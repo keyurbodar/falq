@@ -13,6 +13,7 @@ import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import type {
   ServerConfig,
   ServerConfigStreamEvent,
@@ -64,6 +65,7 @@ import {
   FalqThreadModel,
   type FalqWorktreeSetupState,
   pendingBackgroundTasksOf,
+  resolveApprovalKind,
 } from "./thread.ts";
 import {
   FALQ_APP_CHANNEL,
@@ -89,9 +91,18 @@ import {
   type FalqTurn,
   parseFalqBootstrap,
   parseFalqThreadSnapshot,
+  readJsonRecord,
   threadIdOfTurn,
   tryDecode,
 } from "./wire.ts";
+
+function cardRequestKind(card: FalqPendingCard): ProviderRequestKind | "user_input" {
+  if (card.kind !== "approval") return "user_input";
+  const payload = readJsonRecord(card.payload_json);
+  const tool = typeof payload.tool === "string" ? payload.tool : "";
+  const requestKind = typeof payload.request_kind === "string" ? payload.request_kind : undefined;
+  return resolveApprovalKind(tool, requestKind);
+}
 
 export interface FalqStoreHooks {
   /** A turn this client was not told about is running on an open thread. */
@@ -666,7 +677,10 @@ export class FalqStore {
         pendingList.find((turn) => turn.id === card.turn_id)?.thread_id ||
         threadIdOfTurn(card.turn_id, (id) => this.#threads.has(id)) ||
         "";
-      if (threadId !== "") requestByThread.set(threadId, card);
+      if (threadId === "") continue;
+      const existing = requestByThread.get(threadId);
+      if (existing?.kind === "approval" && card.kind !== "approval") continue;
+      requestByThread.set(threadId, card);
     }
     // A thread runs its oldest pending turn, so that one is written last.
     for (const turn of pendingList.toReversed()) {
@@ -676,9 +690,7 @@ export class FalqStore {
           ? null
           : {
               callId: card.call_id,
-              kind: (card.kind === "approval" ? "command" : "user_input") as
-                | "command"
-                | "user_input",
+              kind: cardRequestKind(card),
               atMs: card.created_at || this.#now(),
             };
       this.#activity.set(turn.thread_id, {
@@ -708,7 +720,7 @@ export class FalqStore {
         error: null,
         request: {
           callId: card.call_id,
-          kind: card.kind === "approval" ? "command" : "user_input",
+          kind: cardRequestKind(card),
           atMs: card.created_at || this.#now(),
         },
       });
@@ -1002,24 +1014,55 @@ export class FalqStore {
         });
         return;
       }
-      case "request_resolved": {
+      case "proposed_plan": {
         const threadId =
           event.data.thread_id || threadIdOfTurn(event.data.turn_id, (id) => this.#threads.has(id));
-        if (threadId === null) return;
+        if (threadId === null || threadId === "") return;
+        const row = this.#threads.get(threadId);
+        if (row !== undefined && !row.has_proposed_plan) {
+          this.#threads.set(threadId, { ...row, has_proposed_plan: true });
+          this.#emitThread(threadId);
+        }
+        return;
+      }
+      case "request_resolved":
+      case "card_resolved": {
+        const threadId =
+          event.data.thread_id || threadIdOfTurn(event.data.turn_id, (id) => this.#threads.has(id));
+        if (threadId === null || threadId === "") return;
+        const model = this.#models.get(threadId);
+        if (model?.loaded && model.pendingRequest(event.data.call_id) !== undefined) {
+          model.apply(event);
+        }
         this.clearPendingRequest(threadId, event.data.call_id);
         return;
       }
+      case "confirm_requested":
       case "approval_pending":
       case "question_requested":
-      case "secret_requested": {
-        const { thread_id: threadId, turn_id: turnId, call_id: callId } = event.data;
+      case "secret_requested":
+      case "link_requested":
+      case "handoff_requested": {
+        const rawThreadId = event.data.thread_id ?? "";
+        const rawTurnId = event.data.turn_id ?? "";
+        const threadId =
+          rawThreadId || (rawTurnId !== "" ? threadIdOfTurn(rawTurnId, (id) => this.#threads.has(id)) : null);
+        if (threadId === null || threadId === "") return;
+        const kind: ProviderRequestKind | "user_input" =
+          event.event === "confirm_requested" || event.event === "approval_pending"
+            ? resolveApprovalKind(event.data.tool, event.data.request_kind)
+            : "user_input";
+        const model = this.#models.get(threadId);
+        if (model?.loaded && event.event !== "approval_pending") {
+          model.apply(event);
+        }
         this.#setActivity(threadId, {
-          turnId,
+          turnId: rawTurnId || this.#activity.get(threadId)?.turnId || "",
           status: "waiting",
           completedAtMs: null,
           request: {
-            callId,
-            kind: event.event === "approval_pending" ? "command" : "user_input",
+            callId: event.data.call_id,
+            kind,
             atMs: this.#now(),
           },
         });
@@ -1199,6 +1242,8 @@ export class FalqStore {
       pendingBackgroundTasks: pendingBackgroundTasksOf(tasks, modelSelection.instanceId),
       blockedOnThreadWait: this.#waitingThreads.has(row.id),
       requestedAtMs: this.activity(row.id)?.requestedAtMs,
+      hasActionableProposedPlan:
+        (row.has_proposed_plan ?? false) || this.#models.get(row.id)?.hasProposedPlan() === true,
       ...(pullRequests !== undefined ? { pullRequests } : {}),
       ...(branchPullRequest !== undefined ? { branchPullRequest } : {}),
     };

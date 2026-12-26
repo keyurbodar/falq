@@ -74,6 +74,30 @@ export function serviceHandlers(context: {
   const signInFailed = (server: string) => (error: Error) =>
     new ProviderMcpSignInError({ server, detail: error.message });
 
+  const completeMcpSignIn = Effect.fnUntraced(function* (server: string, callbackUrl: string) {
+    const completed = yield* client.mcpOAuthComplete(server, callbackUrl).pipe(
+      Effect.catchTag("FalqUnsupportedError", () =>
+        Effect.gen(function* () {
+          const { code, state, error } = readCallback(callbackUrl);
+          if (code === "" || state === "") {
+            return yield* new ProviderMcpSignInError({
+              server,
+              detail: error || "This address does not carry a sign-in. Copy the whole address.",
+            });
+          }
+          yield* client
+            .finishMcpSignIn(server, { code, state })
+            .pipe(Effect.mapError(signInFailed(server)));
+          return { ok: true, signed_in_at: undefined, error: "" };
+        }),
+      ),
+      Effect.mapError((error) =>
+        error instanceof ProviderMcpSignInError ? error : signInFailed(server)(error),
+      ),
+    );
+    return { signedInAt: completed.signed_in_at ?? new Date(store.now()).toISOString() };
+  });
+
   return {
     // ---- projects ----
     [WS_METHODS.projectsCreateNew]: ({ name }) =>
@@ -109,38 +133,59 @@ export function serviceHandlers(context: {
 
     // ---- MCP ----
     [WS_METHODS.mcpGatewayServers]: ({ projectId }) =>
-      client.mcpTools.pipe(
-        Effect.map(({ tools, exposed_tools }) => ({
-          enabled: true,
-          // Falq has one list for all projects, and tells only of the servers it reached.
-          servers:
-            projectId === undefined
-              ? [...new Set([...tools, ...exposed_tools].map(({ server }) => server.trim()))]
-                  .filter((name) => name !== "")
-                  .toSorted()
-                  .map((name) => ({ name, summary: "", signIn: "no-sign-in" as const }))
-              : [],
-          ...(projectId === undefined ? {} : { projectId }),
+      client.mcpGateway().pipe(
+        Effect.map((gateway) => ({
+          enabled: gateway.enabled,
+          servers: gateway.servers.map((server) => ({
+            name: server.name,
+            summary: server.summary,
+            signIn: server.sign_in,
+            ...(server.icon !== undefined ? { icon: server.icon } : {}),
+            ...(server.unavailable !== undefined ? { unavailable: server.unavailable } : {}),
+            ...(server.unreachable_reason !== undefined
+              ? { unreachableReason: server.unreachable_reason }
+              : {}),
+          })),
+          ...(projectId !== undefined
+            ? { projectId }
+            : gateway.project_id !== undefined
+              ? { projectId: ProjectId.make(gateway.project_id) }
+              : {}),
         })),
+        Effect.catchTag("FalqUnsupportedError", () =>
+          client.mcpTools.pipe(
+            Effect.map(({ tools, exposed_tools }) => ({
+              enabled: true,
+              // Falq has one list for all projects, and tells only of the servers it reached.
+              servers:
+                projectId === undefined
+                  ? [...new Set([...tools, ...exposed_tools].map(({ server }) => server.trim()))]
+                      .filter((name) => name !== "")
+                      .toSorted()
+                      .map((name) => ({ name, summary: "", signIn: "no-sign-in" as const }))
+                  : [],
+              ...(projectId === undefined ? {} : { projectId }),
+            })),
+          ),
+        ),
       ),
     [WS_METHODS.mcpGatewaySignInStart]: ({ server }) =>
-      client.startMcpSignIn(server).pipe(
+      client.mcpOAuthStart(server).pipe(
         Effect.map(({ authorize_url: authorizationUrl }) => ({ authorizationUrl })),
         Effect.mapError(signInFailed(server)),
       ),
-    [WS_METHODS.mcpGatewaySignInComplete]: Effect.fnUntraced(function* ({ server, callbackUrl }) {
-      const { code, state, error } = readCallback(callbackUrl);
-      if (code === "" || state === "") {
-        return yield* new ProviderMcpSignInError({
-          server,
-          detail: error || "This address does not carry a sign-in. Copy the whole address.",
-        });
-      }
-      yield* client
-        .finishMcpSignIn(server, { code, state })
-        .pipe(Effect.mapError(signInFailed(server)));
-      return { signedInAt: new Date(store.now()).toISOString() };
-    }),
+    [WS_METHODS.mcpGatewaySignInComplete]: ({ server, callbackUrl }) =>
+      completeMcpSignIn(server, callbackUrl),
+    [WS_METHODS.providerMcpSignInStart]: ({ server }) =>
+      client.mcpOAuthStart(server).pipe(
+        Effect.map((reply) => ({
+          authorizationUrl: reply.authorize_url !== "" ? reply.authorize_url : null,
+          signedInAt: reply.signed_in_at ?? null,
+        })),
+        Effect.mapError(signInFailed(server)),
+      ),
+    [WS_METHODS.providerMcpSignInComplete]: ({ server, callbackUrl }) =>
+      completeMcpSignIn(server, callbackUrl),
     [WS_METHODS.mcpGatewaySignOut]: ({ server }) =>
       client.deleteVaultSecret(mcpVaultKey(server)).pipe(Effect.asVoid),
     // These are servers an agent has of its own, for the app to offer to add. Falq reads none.

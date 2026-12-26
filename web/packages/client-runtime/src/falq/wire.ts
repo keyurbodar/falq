@@ -3503,6 +3503,37 @@ export const parseFalqHarnessSessionReply: FalqParser<FalqHarnessSessionReply> =
   };
 };
 
+export interface FalqSecretRequestField {
+  readonly name: string;
+  readonly label?: string;
+  readonly placeholder?: string;
+  readonly secret?: boolean;
+  readonly optional?: boolean;
+}
+
+export function parseFalqSecretRequestFields(
+  raw: unknown,
+): ReadonlyArray<FalqSecretRequestField> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const fields: Array<FalqSecretRequestField> = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!isObj(item)) continue;
+    const name = str(item, "name").trim();
+    if (name === "") continue;
+    const label = str(item, "label").trim();
+    const placeholder = str(item, "placeholder");
+    fields.push({
+      name,
+      ...(label !== "" ? { label } : {}),
+      ...(placeholder !== "" ? { placeholder } : {}),
+      ...(typeof item.secret === "boolean" ? { secret: item.secret } : {}),
+      ...(typeof item.optional === "boolean" ? { optional: item.optional } : {}),
+    });
+  }
+  return fields.length > 0 ? fields : undefined;
+}
+
 export interface FalqMcpTools {
   readonly tools: ReadonlyArray<{ readonly server: string; readonly name: string }>;
   readonly exposed_tools: ReadonlyArray<{ readonly server: string; readonly name: string }>;
@@ -3521,20 +3552,176 @@ export const parseFalqMcpTools: FalqParser<FalqMcpTools> = (raw) => {
   };
 };
 
+export type FalqMcpGatewaySignInState = "signed-in" | "signed-out" | "no-sign-in" | "unreachable";
+export type FalqMcpGatewayUnavailableReason =
+  | "turned-off"
+  | "labs-off"
+  | "runs-locally"
+  | "insecure-address";
+
+export interface FalqMcpGatewayServer {
+  readonly name: string;
+  readonly summary: string;
+  readonly sign_in: FalqMcpGatewaySignInState;
+  readonly icon?: string;
+  readonly unavailable?: FalqMcpGatewayUnavailableReason;
+  readonly unreachable_reason?: "untrusted-certificate";
+}
+
+export interface FalqMcpGateway {
+  readonly enabled: boolean;
+  readonly servers: ReadonlyArray<FalqMcpGatewayServer>;
+  readonly project_id?: string;
+}
+
+const parseMcpGatewaySignInState = (o: Record<string, unknown>): FalqMcpGatewaySignInState => {
+  const raw = str(o, "sign_in") || str(o, "signIn");
+  if (
+    raw === "signed-in" ||
+    raw === "signed-out" ||
+    raw === "no-sign-in" ||
+    raw === "unreachable"
+  ) {
+    return raw;
+  }
+  if (o.signed_in === true) return "signed-in";
+  if (o.signed_in === false) return "signed-out";
+  return "no-sign-in";
+};
+
+const parseMcpGatewayUnavailable = (
+  o: Record<string, unknown>,
+): FalqMcpGatewayUnavailableReason | undefined => {
+  const raw = str(o, "unavailable");
+  if (
+    raw === "turned-off" ||
+    raw === "labs-off" ||
+    raw === "runs-locally" ||
+    raw === "insecure-address"
+  ) {
+    return raw;
+  }
+  return undefined;
+};
+
+const parseFalqMcpGatewayServer: FalqParser<FalqMcpGatewayServer> = (raw) => {
+  const o = obj(raw);
+  const icon = str(o, "icon");
+  const unavailable = parseMcpGatewayUnavailable(o);
+  const unreachableRaw = str(o, "unreachable_reason") || str(o, "unreachableReason");
+  return {
+    name: reqStr(o, "name"),
+    summary: str(o, "summary") || str(o, "url"),
+    sign_in: parseMcpGatewaySignInState(o),
+    ...(icon !== "" ? { icon } : {}),
+    ...(unavailable !== undefined ? { unavailable } : {}),
+    ...(unreachableRaw === "untrusted-certificate"
+      ? { unreachable_reason: "untrusted-certificate" as const }
+      : {}),
+  };
+};
+
+export const parseFalqMcpGateway: FalqParser<FalqMcpGateway> = (raw) => {
+  const o = obj(raw);
+  const project_id = str(o, "project_id") || str(o, "projectId");
+  return {
+    enabled: flag(o, "enabled", true),
+    servers: arr(o, "servers", parseFalqMcpGatewayServer),
+    ...(project_id !== "" ? { project_id } : {}),
+  };
+};
+
 export interface FalqMcpOAuthStart {
   readonly ok: boolean;
   readonly authorize_url: string;
+  readonly signed_in_at?: string;
   readonly state: string;
   readonly error: string;
 }
 
 export const parseFalqMcpOAuthStart: FalqParser<FalqMcpOAuthStart> = (raw) => {
   const o = obj(raw);
+  const authorize_url =
+    str(o, "authorize_url") || str(o, "authorization_url") || str(o, "authorizationUrl");
+  const signed_in_at = str(o, "signed_in_at") || str(o, "signedInAt");
   return {
-    ok: reqBool(o, "ok"),
-    authorize_url: str(o, "authorize_url"),
+    ok: typeof o.ok === "boolean" ? o.ok : authorize_url !== "" || signed_in_at !== "",
+    authorize_url,
+    ...(signed_in_at !== "" ? { signed_in_at } : {}),
     state: str(o, "state"),
     error: str(o, "error"),
+  };
+};
+
+export interface FalqMcpOAuthComplete {
+  readonly ok: boolean;
+  readonly signed_in_at?: string;
+  readonly error: string;
+}
+
+export const parseFalqMcpOAuthComplete: FalqParser<FalqMcpOAuthComplete> = (raw) => {
+  const o = obj(raw);
+  const signed_in_at = str(o, "signed_in_at") || str(o, "signedInAt");
+  return {
+    ok: flag(o, "ok", true),
+    ...(signed_in_at !== "" ? { signed_in_at } : {}),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqLinkAnswerReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly status?: string;
+  readonly linked_environment_id?: string;
+  readonly linked_label?: string;
+  readonly linked_access?: string;
+  readonly failure?: string;
+}
+
+export const parseFalqLinkAnswerReply: FalqParser<FalqLinkAnswerReply> = (raw) => {
+  const o = obj(raw);
+  const status = str(o, "status");
+  const linked_environment_id = str(o, "linked_environment_id");
+  const linked_label = str(o, "linked_label");
+  const linked_access = str(o, "linked_access");
+  const failure = str(o, "failure");
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    ...(status !== "" ? { status } : {}),
+    ...(linked_environment_id !== "" ? { linked_environment_id } : {}),
+    ...(linked_label !== "" ? { linked_label } : {}),
+    ...(linked_access !== "" ? { linked_access } : {}),
+    ...(failure !== "" ? { failure } : {}),
+  };
+};
+
+export interface FalqHandoffAnswerReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly status?: string;
+  readonly accepted_environment_id?: string;
+  readonly accepted_label?: string;
+  readonly accepted_handoff_id?: string;
+  readonly failure?: string;
+}
+
+export const parseFalqHandoffAnswerReply: FalqParser<FalqHandoffAnswerReply> = (raw) => {
+  const o = obj(raw);
+  const status = str(o, "status");
+  const accepted_environment_id = str(o, "accepted_environment_id");
+  const accepted_label = str(o, "accepted_label");
+  const accepted_handoff_id = str(o, "accepted_handoff_id");
+  const failure = str(o, "failure");
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    ...(status !== "" ? { status } : {}),
+    ...(accepted_environment_id !== "" ? { accepted_environment_id } : {}),
+    ...(accepted_label !== "" ? { accepted_label } : {}),
+    ...(accepted_handoff_id !== "" ? { accepted_handoff_id } : {}),
+    ...(failure !== "" ? { failure } : {}),
   };
 };
 
@@ -3718,10 +3905,16 @@ const eventParsers = {
   },
   confirm_requested: (raw: unknown) => {
     const o = obj(raw);
+    const thread_id = str(o, "thread_id");
+    const turn_id = str(o, "turn_id");
+    const request_kind = str(o, "request_kind");
     return {
+      ...(thread_id !== "" ? { thread_id } : {}),
+      ...(turn_id !== "" ? { turn_id } : {}),
       call_id: reqStr(o, "call_id"),
       tool: str(o, "tool"),
       args_json: str(o, "args_json"),
+      ...(request_kind !== "" ? { request_kind } : {}),
     };
   },
   turn_cancelled: (raw: unknown) => ({ steps: num(obj(raw), "steps") }),
@@ -3737,12 +3930,102 @@ const eventParsers = {
   },
   secret_requested: (raw: unknown) => {
     const o = obj(raw);
+    const url = str(o, "url");
+    const placeholder = str(o, "placeholder");
+    const delivery = str(o, "delivery");
+    const fields = parseFalqSecretRequestFields(o.fields);
     return {
       thread_id: str(o, "thread_id"),
       turn_id: str(o, "turn_id"),
       call_id: reqStr(o, "call_id"),
       key: str(o, "key"),
       prompt: str(o, "prompt"),
+      ...(url !== "" ? { url } : {}),
+      ...(placeholder !== "" ? { placeholder } : {}),
+      ...(delivery !== "" ? { delivery } : {}),
+      ...(fields !== undefined ? { fields } : {}),
+    };
+  },
+  proposed_plan: (raw: unknown) => {
+    const o = obj(raw);
+    const title = str(o, "title");
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      plan_id: str(o, "plan_id"),
+      markdown: str(o, "markdown"),
+      ...(title !== "" ? { title } : {}),
+      open: flag(o, "open", false),
+    };
+  },
+  link_requested: (raw: unknown) => {
+    const o = obj(raw);
+    const url = str(o, "url");
+    const environment_id = str(o, "environment_id");
+    const label = str(o, "label");
+    const hint = str(o, "hint");
+    const requested_access = str(o, "requested_access");
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      call_id: reqStr(o, "call_id"),
+      ...(url !== "" ? { url } : {}),
+      reason: str(o, "reason"),
+      ...(environment_id !== "" ? { environment_id } : {}),
+      ...(label !== "" ? { label } : {}),
+      ...(hint !== "" ? { hint } : {}),
+      ...(requested_access !== "" ? { requested_access } : {}),
+    };
+  },
+  handoff_requested: (raw: unknown) => {
+    const o = obj(raw);
+    const environment_id = str(o, "environment_id");
+    const label = str(o, "label");
+    const project_id = str(o, "project_id");
+    const continuation_prompt = str(o, "continuation_prompt");
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      call_id: reqStr(o, "call_id"),
+      ...(environment_id !== "" ? { environment_id } : {}),
+      ...(label !== "" ? { label } : {}),
+      ...(project_id !== "" ? { project_id } : {}),
+      ...(continuation_prompt !== "" ? { continuation_prompt } : {}),
+    };
+  },
+  mcp_sign_in_requested: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      call_id: str(o, "call_id"),
+      server: reqStr(o, "server"),
+      requested: flag(o, "requested", true),
+    };
+  },
+  card_resolved: (raw: unknown) => {
+    const o = obj(raw);
+    const status = str(o, "status");
+    const linked_environment_id = str(o, "linked_environment_id");
+    const linked_label = str(o, "linked_label");
+    const linked_access = str(o, "linked_access");
+    const accepted_environment_id = str(o, "accepted_environment_id");
+    const accepted_label = str(o, "accepted_label");
+    const accepted_handoff_id = str(o, "accepted_handoff_id");
+    const failure = str(o, "failure");
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      call_id: reqStr(o, "call_id"),
+      kind: str(o, "kind"),
+      ...(status !== "" ? { status } : {}),
+      ...(linked_environment_id !== "" ? { linked_environment_id } : {}),
+      ...(linked_label !== "" ? { linked_label } : {}),
+      ...(linked_access !== "" ? { linked_access } : {}),
+      ...(accepted_environment_id !== "" ? { accepted_environment_id } : {}),
+      ...(accepted_label !== "" ? { accepted_label } : {}),
+      ...(accepted_handoff_id !== "" ? { accepted_handoff_id } : {}),
+      ...(failure !== "" ? { failure } : {}),
     };
   },
   turn_steered: (raw: unknown) => {
@@ -3872,11 +4155,13 @@ const eventParsers = {
   },
   approval_pending: (raw: unknown) => {
     const o = obj(raw);
+    const request_kind = str(o, "request_kind");
     return {
       thread_id: reqStr(o, "thread_id"),
       turn_id: str(o, "turn_id"),
       call_id: reqStr(o, "call_id"),
       tool: str(o, "tool"),
+      ...(request_kind !== "" ? { request_kind } : {}),
     };
   },
   subagent_started: (raw: unknown) => {

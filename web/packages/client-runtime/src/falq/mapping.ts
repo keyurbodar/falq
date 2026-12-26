@@ -18,7 +18,11 @@ import {
   type RepositoryIdentity,
 } from "@t3tools/contracts/environment";
 import type { ThreadGuestShare } from "@t3tools/contracts/guestShare";
-import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type {
+  ProviderInteractionMode,
+  ProviderRequestKind,
+  RuntimeMode,
+} from "@t3tools/contracts/providerPolicy";
 import type { EditorId } from "@t3tools/contracts/editor";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
@@ -152,6 +156,7 @@ export function falqDescriptor(
       ignoredFileSearch: true,
       databaseStorage: true,
       oneTimeSchedules: true,
+      peerLinks: true,
     },
   };
 }
@@ -759,7 +764,7 @@ export interface FalqThreadActivity {
   readonly error: string | null;
   readonly request: {
     readonly callId: string;
-    readonly kind: "command" | "user_input";
+    readonly kind: ProviderRequestKind | "user_input";
     readonly atMs: number;
   } | null;
 }

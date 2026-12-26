@@ -17,7 +17,9 @@ import {
   type FalqDeferredTurnWork,
   type FalqEvent,
   type FalqPendingCard,
+  type FalqSecretRequestField,
   type FalqTurnItem,
+  parseFalqSecretRequestFields,
   readJsonRecord,
   readJsonStrings,
 } from "./wire.ts";
@@ -68,6 +70,7 @@ export type FalqTurnPart =
       readonly callId: string;
       readonly tool: string;
       readonly args: string;
+      readonly requestKind?: string;
       readonly state: RequestState;
       readonly atMs: number;
       readonly endedAtMs: number | null;
@@ -90,9 +93,55 @@ export type FalqTurnPart =
       readonly callId: string;
       readonly key: string;
       readonly prompt: string;
+      readonly url?: string;
+      readonly placeholder?: string;
+      readonly delivery?: string;
+      readonly fields?: ReadonlyArray<FalqSecretRequestField>;
       readonly state: RequestState;
       readonly atMs: number;
       readonly endedAtMs: number | null;
+      readonly seq?: number;
+    }
+  | {
+      readonly kind: "link";
+      readonly callId: string;
+      readonly url?: string;
+      readonly reason: string;
+      readonly environmentId?: string;
+      readonly label?: string;
+      readonly hint?: string;
+      readonly requestedAccess?: string;
+      readonly state: RequestState | "failed";
+      readonly linkedEnvironmentId?: string;
+      readonly linkedLabel?: string;
+      readonly linkedAccess?: string;
+      readonly failure?: string;
+      readonly atMs: number;
+      readonly endedAtMs: number | null;
+      readonly seq?: number;
+    }
+  | {
+      readonly kind: "handoff_request";
+      readonly callId: string;
+      readonly environmentId?: string;
+      readonly label?: string;
+      readonly projectId?: string;
+      readonly continuationPrompt?: string;
+      readonly state: RequestState;
+      readonly acceptedEnvironmentId?: string;
+      readonly acceptedLabel?: string;
+      readonly acceptedHandoffId?: string;
+      readonly failure?: string;
+      readonly atMs: number;
+      readonly endedAtMs: number | null;
+      readonly seq?: number;
+    }
+  | {
+      readonly kind: "mcp_sign_in";
+      readonly callId: string;
+      readonly server: string;
+      readonly requested: boolean;
+      readonly atMs: number;
       readonly seq?: number;
     }
   | {
@@ -114,6 +163,7 @@ export type FalqTurnPart =
       readonly kind: "proposed_plan";
       readonly planId: string;
       readonly markdown: string;
+      readonly title?: string;
       readonly open: boolean;
       readonly atMs: number;
       readonly endedAtMs: number | null;
@@ -135,7 +185,7 @@ export type FalqTurnPart =
 
 export type FalqRequestPart = Extract<
   FalqTurnPart,
-  { readonly kind: "approval" | "question" | "secret" }
+  { readonly kind: "approval" | "question" | "secret" | "link" | "handoff_request" }
 >;
 
 export interface FalqTurnUsage {
@@ -242,7 +292,11 @@ export const newFalqTurn = (
 });
 
 export const isRequestPart = (part: FalqTurnPart): part is FalqRequestPart =>
-  part.kind === "approval" || part.kind === "question" || part.kind === "secret";
+  part.kind === "approval" ||
+  part.kind === "question" ||
+  part.kind === "secret" ||
+  part.kind === "link" ||
+  part.kind === "handoff_request";
 
 const replaceAt = <T>(items: ReadonlyArray<T>, index: number, item: T): ReadonlyArray<T> =>
   items.map((existing, at) => (at === index ? item : existing));
@@ -323,6 +377,72 @@ export function answerFalqRequest(
   );
   const ended = endWaiting(parts, callId, state, atMs);
   return { ...turn, status: openStatus(turn, ended), parts: ended };
+}
+
+export interface FalqLinkResolution {
+  readonly linkedEnvironmentId?: string;
+  readonly linkedLabel?: string;
+  readonly linkedAccess?: string;
+  readonly failure?: string;
+}
+
+export function answerFalqLinkRequest(
+  turn: FalqTurnState,
+  callId: string,
+  state: Exclude<RequestState | "failed", "pending">,
+  atMs: number,
+  detail: FalqLinkResolution = {},
+): FalqTurnState {
+  const parts = turn.parts.map((part) =>
+    part.kind === "link" && part.callId === callId
+      ? {
+          ...part,
+          state,
+          endedAtMs: atMs,
+          ...(detail.linkedEnvironmentId !== undefined
+            ? { linkedEnvironmentId: detail.linkedEnvironmentId }
+            : {}),
+          ...(detail.linkedLabel !== undefined ? { linkedLabel: detail.linkedLabel } : {}),
+          ...(detail.linkedAccess !== undefined ? { linkedAccess: detail.linkedAccess } : {}),
+          ...(detail.failure !== undefined ? { failure: detail.failure } : {}),
+        }
+      : part,
+  );
+  return { ...turn, status: openStatus(turn, parts), parts };
+}
+
+export interface FalqHandoffResolution {
+  readonly acceptedEnvironmentId?: string;
+  readonly acceptedLabel?: string;
+  readonly acceptedHandoffId?: string;
+  readonly failure?: string;
+}
+
+export function answerFalqHandoffRequest(
+  turn: FalqTurnState,
+  callId: string,
+  state: Exclude<RequestState, "pending">,
+  atMs: number,
+  detail: FalqHandoffResolution = {},
+): FalqTurnState {
+  const parts = turn.parts.map((part) =>
+    part.kind === "handoff_request" && part.callId === callId
+      ? {
+          ...part,
+          state,
+          endedAtMs: atMs,
+          ...(detail.acceptedEnvironmentId !== undefined
+            ? { acceptedEnvironmentId: detail.acceptedEnvironmentId }
+            : {}),
+          ...(detail.acceptedLabel !== undefined ? { acceptedLabel: detail.acceptedLabel } : {}),
+          ...(detail.acceptedHandoffId !== undefined
+            ? { acceptedHandoffId: detail.acceptedHandoffId }
+            : {}),
+          ...(detail.failure !== undefined ? { failure: detail.failure } : {}),
+        }
+      : part,
+  );
+  return { ...turn, status: openStatus(turn, parts), parts };
 }
 
 const openStatus = (
@@ -433,7 +553,12 @@ const TURN_EVENTS: ReadonlySet<FalqEvent["event"]> = new Set([
   "confirm_requested",
   "question_requested",
   "secret_requested",
+  "proposed_plan",
+  "link_requested",
+  "handoff_requested",
+  "mcp_sign_in_requested",
   "request_resolved",
+  "card_resolved",
   "turn_cancelled",
   "turn_steered",
   "compaction_completed",
@@ -523,18 +648,35 @@ export function applyFalqTurnEvent(
       return withParts(endWaiting(withAnswers, call_id, blocked ? "declined" : "resolved", atMs));
     }
     case "confirm_requested":
+      if (
+        turn.parts.some(
+          (part) => part.kind === "approval" && part.callId === event.data.call_id,
+        )
+      ) {
+        return turn;
+      }
       return withParts(
         append(turn.parts, {
           kind: "approval",
           callId: event.data.call_id,
           tool: event.data.tool,
           args: event.data.args_json,
+          ...(event.data.request_kind !== undefined
+            ? { requestKind: event.data.request_kind }
+            : {}),
           state: "pending",
           atMs,
           endedAtMs: null,
         }),
       );
     case "question_requested":
+      if (
+        turn.parts.some(
+          (part) => part.kind === "question" && part.callId === event.data.call_id,
+        )
+      ) {
+        return turn;
+      }
       return withParts(
         append(turn.parts, {
           kind: "question",
@@ -548,19 +690,177 @@ export function applyFalqTurnEvent(
         }),
       );
     case "secret_requested":
+      if (
+        turn.parts.some(
+          (part) => part.kind === "secret" && part.callId === event.data.call_id,
+        )
+      ) {
+        return turn;
+      }
       return withParts(
         append(turn.parts, {
           kind: "secret",
           callId: event.data.call_id,
           key: event.data.key,
           prompt: event.data.prompt,
+          ...(event.data.url !== undefined ? { url: event.data.url } : {}),
+          ...(event.data.placeholder !== undefined ? { placeholder: event.data.placeholder } : {}),
+          ...(event.data.delivery !== undefined ? { delivery: event.data.delivery } : {}),
+          ...(event.data.fields !== undefined ? { fields: event.data.fields } : {}),
           state: "pending",
           atMs,
           endedAtMs: null,
         }),
       );
+    case "proposed_plan": {
+      const planId = event.data.plan_id || `${turn.id}:plan`;
+      const existingIndex = turn.parts.findLastIndex(
+        (part) => part.kind === "proposed_plan" && part.planId === planId,
+      );
+      const nextPart: FalqTurnPart = {
+        kind: "proposed_plan",
+        planId,
+        markdown: event.data.markdown,
+        ...(event.data.title !== undefined ? { title: event.data.title } : {}),
+        open: event.data.open,
+        atMs: existingIndex === -1 ? atMs : turn.parts[existingIndex]!.atMs,
+        endedAtMs: event.data.open ? null : atMs,
+      };
+      const parts =
+        existingIndex === -1
+          ? append(turn.parts, nextPart)
+          : replaceAt(turn.parts, existingIndex, nextPart);
+      return { ...withParts(parts), hasProposedPlan: true };
+    }
+    case "link_requested":
+      if (
+        turn.parts.some(
+          (part) => part.kind === "link" && part.callId === event.data.call_id,
+        )
+      ) {
+        return turn;
+      }
+      return withParts(
+        append(turn.parts, {
+          kind: "link",
+          callId: event.data.call_id,
+          ...(event.data.url !== undefined ? { url: event.data.url } : {}),
+          reason: event.data.reason,
+          ...(event.data.environment_id !== undefined
+            ? { environmentId: event.data.environment_id }
+            : {}),
+          ...(event.data.label !== undefined ? { label: event.data.label } : {}),
+          ...(event.data.hint !== undefined ? { hint: event.data.hint } : {}),
+          ...(event.data.requested_access !== undefined
+            ? { requestedAccess: event.data.requested_access }
+            : {}),
+          state: "pending",
+          atMs,
+          endedAtMs: null,
+        }),
+      );
+    case "handoff_requested":
+      if (
+        turn.parts.some(
+          (part) => part.kind === "handoff_request" && part.callId === event.data.call_id,
+        )
+      ) {
+        return turn;
+      }
+      return withParts(
+        append(turn.parts, {
+          kind: "handoff_request",
+          callId: event.data.call_id,
+          ...(event.data.environment_id !== undefined
+            ? { environmentId: event.data.environment_id }
+            : {}),
+          ...(event.data.label !== undefined ? { label: event.data.label } : {}),
+          ...(event.data.project_id !== undefined ? { projectId: event.data.project_id } : {}),
+          ...(event.data.continuation_prompt !== undefined
+            ? { continuationPrompt: event.data.continuation_prompt }
+            : {}),
+          state: "pending",
+          atMs,
+          endedAtMs: null,
+        }),
+      );
+    case "mcp_sign_in_requested":
+      if (
+        event.data.call_id !== "" &&
+        turn.parts.some(
+          (part) => part.kind === "mcp_sign_in" && part.callId === event.data.call_id,
+        )
+      ) {
+        return turn;
+      }
+      return withParts(
+        append(turn.parts, {
+          kind: "mcp_sign_in",
+          callId: event.data.call_id || `${turn.id}:mcp_sign_in:${event.data.server}`,
+          server: event.data.server,
+          requested: event.data.requested,
+          atMs,
+        }),
+      );
     case "request_resolved":
       return withParts(endWaiting(turn.parts, event.data.call_id, "resolved", atMs));
+    case "card_resolved": {
+      const {
+        call_id,
+        kind,
+        status,
+        linked_environment_id,
+        linked_label,
+        linked_access,
+        accepted_environment_id,
+        accepted_label,
+        accepted_handoff_id,
+        failure,
+      } = event.data;
+      if (
+        kind === "link" ||
+        turn.parts.some((part) => part.kind === "link" && part.callId === call_id)
+      ) {
+        const linkState: Exclude<RequestState | "failed", "pending"> =
+          status === "declined"
+            ? "declined"
+            : status === "cancelled"
+              ? "cancelled"
+              : status === "failed"
+                ? "failed"
+                : "resolved";
+        return answerFalqLinkRequest(turn, call_id, linkState, atMs, {
+          ...(linked_environment_id !== undefined
+            ? { linkedEnvironmentId: linked_environment_id }
+            : {}),
+          ...(linked_label !== undefined ? { linkedLabel: linked_label } : {}),
+          ...(linked_access !== undefined ? { linkedAccess: linked_access } : {}),
+          ...(failure !== undefined ? { failure } : {}),
+        });
+      }
+      if (
+        kind === "handoff" ||
+        turn.parts.some((part) => part.kind === "handoff_request" && part.callId === call_id)
+      ) {
+        const handoffState: Exclude<RequestState, "pending"> =
+          status === "declined"
+            ? "declined"
+            : status === "cancelled"
+              ? "cancelled"
+              : "resolved";
+        return answerFalqHandoffRequest(turn, call_id, handoffState, atMs, {
+          ...(accepted_environment_id !== undefined
+            ? { acceptedEnvironmentId: accepted_environment_id }
+            : {}),
+          ...(accepted_label !== undefined ? { acceptedLabel: accepted_label } : {}),
+          ...(accepted_handoff_id !== undefined ? { acceptedHandoffId: accepted_handoff_id } : {}),
+          ...(failure !== undefined ? { failure } : {}),
+        });
+      }
+      const genericState: Exclude<RequestState, "pending"> =
+        status === "declined" ? "declined" : status === "cancelled" ? "cancelled" : "resolved";
+      return withParts(endWaiting(turn.parts, call_id, genericState, atMs));
+    }
     case "step_finished": {
       const { usage, cumulative } = event.data;
       return {
@@ -696,13 +996,18 @@ function answeredCard(tool: ToolPart): FalqTurnPart {
   const { callId, atMs, endedAtMs, seq } = tool;
   const seqField = seq !== undefined && seq > 0 ? { seq } : {};
   if (canonicalInteractiveToolName(tool.name) === "ask_secret") {
-    const { key, prompt } = args;
+    const { key, prompt, url, placeholder, delivery } = args;
+    const fields = parseFalqSecretRequestFields(args.fields);
     const state = readJsonRecord(tool.output).ok === true ? "resolved" : "declined";
     return {
       kind: "secret",
       callId,
       key: typeof key === "string" ? key : "",
       prompt: typeof prompt === "string" ? prompt : "",
+      ...(typeof url === "string" && url !== "" ? { url } : {}),
+      ...(typeof placeholder === "string" && placeholder !== "" ? { placeholder } : {}),
+      ...(typeof delivery === "string" && delivery !== "" ? { delivery } : {}),
+      ...(fields !== undefined ? { fields } : {}),
       state,
       atMs,
       endedAtMs,
@@ -923,18 +1228,142 @@ function applyItem(
     case "proposed_plan": {
       const meta = readMeta(item);
       const planId = textIn(meta, "plan_id") ?? item.id ?? `${turn.id}:plan`;
+      const title = textIn(meta, "title") ?? undefined;
+      const markdown = item.content || textIn(meta, "markdown") || "";
+      const open = meta.open === true;
       return {
         ...add({
           kind: "proposed_plan",
           planId,
-          markdown: item.content,
-          open: false,
+          markdown,
+          ...(title === undefined ? {} : { title }),
+          open,
           atMs,
-          endedAtMs: atMs,
+          endedAtMs: open ? null : atMs,
           ...seqField,
         }),
         hasProposedPlan: true,
       };
+    }
+    case "secret_request": {
+      const meta = readMeta(item);
+      const url = textIn(meta, "url") ?? undefined;
+      const placeholder = textIn(meta, "placeholder") ?? undefined;
+      const delivery = textIn(meta, "delivery") ?? undefined;
+      const fields = parseFalqSecretRequestFields(meta.fields);
+      const rawStatus = textIn(meta, "status") ?? textIn(meta, "secret_status") ?? "resolved";
+      const state: RequestState =
+        rawStatus === "pending"
+          ? "pending"
+          : rawStatus === "declined"
+            ? "declined"
+            : rawStatus === "cancelled"
+              ? "cancelled"
+              : "resolved";
+      return add({
+        kind: "secret",
+        callId: item.call_id || item.id,
+        key: textIn(meta, "key") ?? (item.name || "Secret"),
+        prompt: item.content || textIn(meta, "prompt") || "",
+        ...(url === undefined ? {} : { url }),
+        ...(placeholder === undefined ? {} : { placeholder }),
+        ...(delivery === undefined ? {} : { delivery }),
+        ...(fields === undefined ? {} : { fields }),
+        state,
+        atMs,
+        endedAtMs: state === "pending" ? null : atMs,
+        ...seqField,
+      });
+    }
+    case "link_request": {
+      const meta = readMeta(item);
+      const url = textIn(meta, "url") ?? undefined;
+      const environmentId = textIn(meta, "environment_id") ?? undefined;
+      const label = textIn(meta, "label") ?? undefined;
+      const hint = textIn(meta, "hint") ?? undefined;
+      const requestedAccess = textIn(meta, "requested_access") ?? undefined;
+      const linkedEnvironmentId = textIn(meta, "linked_environment_id") ?? undefined;
+      const linkedLabel = textIn(meta, "linked_label") ?? undefined;
+      const linkedAccess = textIn(meta, "linked_access") ?? undefined;
+      const failure = textIn(meta, "failure") ?? undefined;
+      const rawStatus = textIn(meta, "status") ?? textIn(meta, "link_status") ?? "linked";
+      const state: RequestState | "failed" =
+        rawStatus === "pending"
+          ? "pending"
+          : rawStatus === "declined"
+            ? "declined"
+            : rawStatus === "cancelled"
+              ? "cancelled"
+              : rawStatus === "failed"
+                ? "failed"
+                : "resolved";
+      return add({
+        kind: "link",
+        callId: item.call_id || item.id,
+        ...(url === undefined ? {} : { url }),
+        reason: item.content || textIn(meta, "reason") || "",
+        ...(environmentId === undefined ? {} : { environmentId }),
+        ...(label === undefined ? {} : { label }),
+        ...(hint === undefined ? {} : { hint }),
+        ...(requestedAccess === undefined ? {} : { requestedAccess }),
+        state,
+        ...(linkedEnvironmentId === undefined ? {} : { linkedEnvironmentId }),
+        ...(linkedLabel === undefined ? {} : { linkedLabel }),
+        ...(linkedAccess === undefined ? {} : { linkedAccess }),
+        ...(failure === undefined ? {} : { failure }),
+        atMs,
+        endedAtMs: state === "pending" ? null : atMs,
+        ...seqField,
+      });
+    }
+    case "handoff_request": {
+      const meta = readMeta(item);
+      const environmentId = textIn(meta, "environment_id") ?? undefined;
+      const label = textIn(meta, "label") ?? undefined;
+      const projectId = textIn(meta, "project_id") ?? undefined;
+      const continuationPrompt = textIn(meta, "continuation_prompt") ?? undefined;
+      const acceptedEnvironmentId = textIn(meta, "accepted_environment_id") ?? undefined;
+      const acceptedLabel = textIn(meta, "accepted_label") ?? undefined;
+      const acceptedHandoffId = textIn(meta, "accepted_handoff_id") ?? undefined;
+      const failure = textIn(meta, "failure") ?? undefined;
+      const rawStatus = textIn(meta, "status") ?? textIn(meta, "handoff_status") ?? "accepted";
+      const state: RequestState =
+        rawStatus === "pending"
+          ? "pending"
+          : rawStatus === "declined"
+            ? "declined"
+            : rawStatus === "cancelled"
+              ? "cancelled"
+              : "resolved";
+      return add({
+        kind: "handoff_request",
+        callId: item.call_id || item.id,
+        ...(environmentId === undefined ? {} : { environmentId }),
+        ...(label === undefined ? {} : { label }),
+        ...(projectId === undefined ? {} : { projectId }),
+        ...(continuationPrompt === undefined ? {} : { continuationPrompt }),
+        state,
+        ...(acceptedEnvironmentId === undefined ? {} : { acceptedEnvironmentId }),
+        ...(acceptedLabel === undefined ? {} : { acceptedLabel }),
+        ...(acceptedHandoffId === undefined ? {} : { acceptedHandoffId }),
+        ...(failure === undefined ? {} : { failure }),
+        atMs,
+        endedAtMs: state === "pending" ? null : atMs,
+        ...seqField,
+      });
+    }
+    case "mcp_sign_in": {
+      const meta = readMeta(item);
+      const server = textIn(meta, "server") ?? (item.name || item.content.trim());
+      if (server === "") return turn;
+      return add({
+        kind: "mcp_sign_in",
+        callId: item.call_id || item.id,
+        server,
+        requested: meta.requested !== false,
+        atMs,
+        ...seqField,
+      });
     }
     case "error":
       return settle(
@@ -1009,6 +1438,7 @@ export function restoreFalqCards(
     const known = next.parts.some(
       (part) =>
         (isRequestPart(part) && part.callId === card.call_id) ||
+        (part.kind === "mcp_sign_in" && part.callId === card.call_id) ||
         (part.kind === "tool" && part.callId === card.call_id && part.state !== "running"),
     );
     if (known) return next;

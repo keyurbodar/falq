@@ -53,6 +53,8 @@ const outline = (turn: FalqTurnState | undefined) =>
         return `handoff ${part.fromHarness}/${part.fromModel}→${part.toHarness}/${part.toModel} ${part.status}`;
       case "proposed_plan":
         return `proposed_plan ${part.planId} ${part.markdown}`;
+      case "mcp_sign_in":
+        return `mcp_sign_in ${part.server}`;
       default:
         return `${part.kind} ${part.state}`;
     }

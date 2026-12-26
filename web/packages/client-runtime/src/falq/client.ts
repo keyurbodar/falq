@@ -471,6 +471,32 @@ export interface FalqAnswerInput {
   readonly dismissed?: boolean;
 }
 
+export interface FalqSecretAnswerOptions {
+  readonly values?: Readonly<Record<string, string>>;
+  readonly declined?: boolean;
+}
+
+export interface FalqLinkAnswerInput {
+  readonly call_id: string;
+  readonly type: "link" | "use-existing" | "decline";
+  readonly environment_id?: string;
+  readonly label?: string;
+  readonly urls?: ReadonlyArray<string>;
+  readonly access?: string;
+  readonly pairing_code?: string;
+  readonly declined?: boolean;
+}
+
+export interface FalqHandoffAnswerInput {
+  readonly call_id: string;
+  readonly status: "accepted" | "declined" | "cancelled";
+  readonly environment_id?: string;
+  readonly label?: string;
+  readonly project_id?: string;
+  readonly handoff_id?: string;
+  readonly declined?: boolean;
+}
+
 export interface FalqBtwInput {
   readonly question: string;
   /** Continues an earlier aside. */
@@ -1383,10 +1409,32 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       accepted(Wire.parseFalqOk, thread(id, "/confirm"), { method: "POST", json: input }),
     answer: (id: string, input: FalqAnswerInput) =>
       accepted(Wire.parseFalqOk, thread(id, "/answer"), { method: "POST", json: input }),
-    secret: (id: string, call_id: string, key: string, value: string) =>
+    secret: (
+      id: string,
+      call_id: string,
+      key: string,
+      value: string,
+      options?: FalqSecretAnswerOptions,
+    ) =>
       accepted(Wire.parseFalqOk, thread(id, "/secret"), {
         method: "POST",
-        json: { call_id, key, value },
+        json: {
+          call_id,
+          key,
+          value,
+          ...(options?.values !== undefined ? { values: options.values } : {}),
+          ...(options?.declined === true ? { declined: true } : {}),
+        },
+      }),
+    linkAnswer: (id: string, input: FalqLinkAnswerInput) =>
+      accepted(Wire.parseFalqLinkAnswerReply, thread(id, "/link-answer"), {
+        method: "POST",
+        json: input,
+      }),
+    handoffAnswer: (id: string, input: FalqHandoffAnswerInput) =>
+      accepted(Wire.parseFalqHandoffAnswerReply, thread(id, "/handoff-answer"), {
+        method: "POST",
+        json: input,
       }),
 
     queue: (id: string) => request(Wire.parseFalqQueue, thread(id, "/queue")),
@@ -1466,6 +1514,24 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         }),
       ),
     mcpTools: optional("MCP servers", request(Wire.parseFalqMcpTools, "/api/v1/mcp/tools")),
+    mcpGateway: () =>
+      optional("MCP gateway", request(Wire.parseFalqMcpGateway, "/api/v1/mcp/gateway")),
+    mcpOAuthStart: (server: string) =>
+      optional(
+        "signing in to an MCP server",
+        accepted(Wire.parseFalqMcpOAuthStart, `/api/v1/mcp/${segment(server)}/oauth/start`, {
+          method: "POST",
+          json: {},
+        }),
+      ),
+    mcpOAuthComplete: (server: string, callbackUrl: string) =>
+      optional(
+        "completing MCP server sign-in",
+        accepted(Wire.parseFalqMcpOAuthComplete, `/api/v1/mcp/${segment(server)}/oauth/complete`, {
+          method: "POST",
+          json: { callback_url: callbackUrl },
+        }),
+      ),
     startMcpSignIn: (server: string) =>
       optional(
         "signing in to an MCP server",

@@ -1,14 +1,17 @@
 /** One open Falq thread as the projection and stream items the app's thread store consumes. */
+import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
   ContextHandoffId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
   PlanId,
+  ProjectId,
   ProviderTurnId,
   RunAttemptId,
   ThreadId,
@@ -34,6 +37,7 @@ import type {
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
+  OrchestrationV2SecretRequestField,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
@@ -43,7 +47,10 @@ import type {
 import { RUN_STOPPED_BY_USER_REASON } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
+import type {
+  ProviderApprovalPushHooks,
+  ProviderRequestKind,
+} from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -62,10 +69,14 @@ import {
 } from "./mapping.ts";
 import type { FalqAnswerInput } from "./client.ts";
 import {
+  answerFalqHandoffRequest,
+  answerFalqLinkRequest,
   answerFalqRequest,
   applyFalqTurnEvent,
   canonicalInteractiveToolName,
   FALQ_QUESTION_ID,
+  type FalqHandoffResolution,
+  type FalqLinkResolution,
   type FalqMergeSource,
   type FalqPrompt,
   type FalqRequestPart,
@@ -185,7 +196,7 @@ const BASE_SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] 
     supportsApplyPatchApproval: true,
     approvalsHaveNativeRequestIds: true,
     approvalCallbacksAreLiveOnly: false,
-    approvalsCanOriginateFromSubagents: false,
+    approvalsCanOriginateFromSubagents: true,
   },
   planning: {
     emitsPlanUpdated: false,
@@ -274,6 +285,59 @@ function approvalKind(tool: string): ProviderRequestKind {
   return "permission";
 }
 
+export function resolveApprovalKind(tool: string, requestKind?: string): ProviderRequestKind {
+  switch (requestKind) {
+    case "command":
+    case "file-read":
+    case "file-change":
+    case "mcp-elicitation":
+    case "permission":
+      return requestKind;
+    case "push-hooks":
+      return "command";
+    default:
+      return approvalKind(tool);
+  }
+}
+
+function parsePushHooksDetails(json: string): ProviderApprovalPushHooks | undefined {
+  const args = readJsonRecord(json);
+  const branch = typeof args.branch === "string" ? args.branch : "";
+  const files = Array.isArray(args.files)
+    ? args.files.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  const commands = Array.isArray(args.commands)
+    ? args.commands.flatMap((entry) =>
+        typeof entry === "object" &&
+        entry !== null &&
+        typeof (entry as Record<string, unknown>).name === "string" &&
+        typeof (entry as Record<string, unknown>).command === "string"
+          ? [
+              {
+                name: (entry as Record<string, unknown>).name as string,
+                command: (entry as Record<string, unknown>).command as string,
+              },
+            ]
+          : [],
+      )
+    : [];
+  if (branch === "" && files.length === 0 && commands.length === 0) return undefined;
+  return { branch, files, commands };
+}
+
+function toAuthMcpClientAccess(value: string | undefined): AuthMcpClientAccess | undefined {
+  switch (value) {
+    case "read-only":
+    case "approval-required":
+    case "auto-accept-edits":
+    case "auto":
+    case "full-access":
+      return value;
+    default:
+      return undefined;
+  }
+}
+
 /** What the approval card shows: the command or file, or the call itself when it has neither. */
 function approvalPrompt(tool: string, json: string): string {
   const args = readJsonRecord(json);
@@ -290,10 +354,13 @@ const QuestionForm = Schema.fromJsonString(
     fields: Schema.NonEmptyArray(
       Schema.Struct({
         name: Schema.String.check(Schema.isTrimmed(), Schema.isNonEmpty()),
+        header: Schema.optionalKey(Schema.String),
         title: Schema.optionalKey(Schema.String),
         description: Schema.optionalKey(Schema.String),
         kind: Schema.optionalKey(Schema.String),
         required: Schema.optionalKey(Schema.Boolean),
+        multiSelect: Schema.optionalKey(Schema.Boolean),
+        multi_select: Schema.optionalKey(Schema.Boolean),
         options: Schema.optionalKey(
           Schema.Array(
             Schema.Struct({
@@ -321,8 +388,12 @@ const CHOICES = new Set(["SingleChoice", "MultiChoice"]);
 function fieldQuestion(field: FormField, lead: string): OrchestrationV2UserInputQuestion {
   const { kind = "Text", name, title = "", description = "", default_value: initial = "" } = field;
   const choices: NonNullable<FormField["options"]> =
-    kind === "Bool" ? YES_NO : CHOICES.has(kind) ? (field.options ?? []) : [];
-  const header = nonEmpty(title, name);
+    kind === "Bool"
+      ? YES_NO
+      : CHOICES.has(kind) || (field.options !== undefined && field.options.length > 0)
+        ? (field.options ?? [])
+        : [];
+  const header = nonEmpty(field.header ?? title, name);
   const asked = [lead, description].filter((text) => text.trim() !== "").join("\n\n");
   return {
     id: name,
@@ -336,7 +407,8 @@ function fieldQuestion(field: FormField, lead: string): OrchestrationV2UserInput
         value: choice.value,
       };
     }),
-    multiSelect: kind === "MultiChoice",
+    multiSelect:
+      kind === "MultiChoice" || field.multiSelect === true || field.multi_select === true,
     allowCustomAnswer: choices.length === 0 || field.allow_custom === true,
     required: field.required === true,
     ...(initial === "" ? {} : { initialAnswer: initial }),
@@ -924,7 +996,10 @@ function requestOf(
     nodeId: nodeId(turn),
     providerTurnId: providerTurnId(turn),
     nativeRequestRef: null,
-    kind: part.kind === "question" ? "user_input" : approvalKind(part.tool),
+    kind:
+      part.kind === "question"
+        ? "user_input"
+        : resolveApprovalKind(part.tool, part.requestKind),
     status:
       part.state === "pending" ? "pending" : part.state === "cancelled" ? "cancelled" : "resolved",
     responseCapability: { type: "live", providerSessionId: falqSessionId(thread.id) },
@@ -1113,7 +1188,9 @@ function partEntities(
       };
     case "tool":
       return { item: canonicalInteractiveToolName(part.name) !== null ? null : toolItem(base, part) };
-    case "approval":
+    case "approval": {
+      const pushHooks =
+        part.requestKind === "push-hooks" ? parsePushHooksDetails(part.args) : undefined;
       return {
         request: requestOf(context, turn, part),
         item: {
@@ -1122,8 +1199,9 @@ function partEntities(
           status: REQUEST_ITEM_STATUS[part.state],
           completedAt: optionalAt(part.endedAtMs),
           requestId: falqRequestId(part.callId),
-          requestKind: approvalKind(part.tool),
+          requestKind: resolveApprovalKind(part.tool, part.requestKind),
           prompt: approvalPrompt(part.tool, part.args),
+          ...(pushHooks === undefined ? {} : { pushHooks }),
           options: [
             { decision: "accept", label: "Approve" },
             { decision: "acceptForSession", label: "Approve for this session" },
@@ -1132,6 +1210,7 @@ function partEntities(
           ],
         },
       };
+    }
     case "question":
       return {
         request: requestOf(context, turn, part),
@@ -1157,7 +1236,24 @@ function partEntities(
           ...(part.afterTokens > 0 ? { afterTokenCount: part.afterTokens } : {}),
         },
       };
-    case "secret":
+    case "secret": {
+      const url = part.url?.trim() ?? "";
+      const placeholder = part.placeholder?.trim() ?? "";
+      const mappedFields: ReadonlyArray<OrchestrationV2SecretRequestField> | undefined =
+        part.fields !== undefined && part.fields.length > 0
+          ? part.fields.map((field) => {
+              const name = nonEmpty(field.name, "value");
+              return {
+                name,
+                label: nonEmpty(field.label ?? "", name),
+                ...(field.placeholder !== undefined && field.placeholder !== ""
+                  ? { placeholder: field.placeholder }
+                  : {}),
+                secret: field.secret ?? true,
+                optional: field.optional ?? false,
+              };
+            })
+          : undefined;
       return {
         item: {
           ...base,
@@ -1166,13 +1262,102 @@ function partEntities(
           completedAt: optionalAt(part.endedAtMs),
           label: nonEmpty(part.key, "Secret"),
           reason: part.prompt,
+          ...(url !== "" ? { url } : {}),
+          ...(placeholder !== "" ? { placeholder } : {}),
+          ...(part.delivery === "file" ? { delivery: "file" as const } : {}),
+          ...(mappedFields !== undefined ? { fields: mappedFields } : {}),
           secretStatus: part.state === "resolved" ? "saved" : part.state,
+        },
+      };
+    }
+    case "link": {
+      const requestedAccess = toAuthMcpClientAccess(part.requestedAccess);
+      const linkedAccess = toAuthMcpClientAccess(part.linkedAccess);
+      const url = part.url?.trim() ?? "";
+      return {
+        item: {
+          ...base,
+          type: "link_request",
+          status: part.state === "failed" ? "failed" : REQUEST_ITEM_STATUS[part.state],
+          completedAt: optionalAt(part.endedAtMs),
+          ...(url !== "" ? { url } : {}),
+          reason: part.reason,
+          ...(part.environmentId !== undefined && part.environmentId.trim() !== ""
+            ? { environmentId: EnvironmentId.make(part.environmentId.trim()) }
+            : {}),
+          ...(part.label !== undefined && part.label.trim() !== ""
+            ? { label: part.label.trim() }
+            : {}),
+          ...(part.hint !== undefined && part.hint.trim() !== "" ? { hint: part.hint.trim() } : {}),
+          ...(requestedAccess !== undefined ? { requestedAccess } : {}),
+          linkStatus: part.state === "resolved" ? "linked" : part.state,
+          ...(part.linkedEnvironmentId !== undefined && part.linkedEnvironmentId.trim() !== ""
+            ? { linkedEnvironmentId: EnvironmentId.make(part.linkedEnvironmentId.trim()) }
+            : {}),
+          ...(part.linkedLabel !== undefined && part.linkedLabel.trim() !== ""
+            ? { linkedLabel: part.linkedLabel.trim() }
+            : {}),
+          ...(linkedAccess !== undefined ? { linkedAccess } : {}),
+          ...(part.failure !== undefined && part.failure.trim() !== ""
+            ? { failure: part.failure.trim() }
+            : {}),
+        },
+      };
+    }
+    case "handoff_request":
+      return {
+        item: {
+          ...base,
+          type: "handoff_request",
+          status: REQUEST_ITEM_STATUS[part.state],
+          completedAt: optionalAt(part.endedAtMs),
+          ...(part.environmentId !== undefined && part.environmentId.trim() !== ""
+            ? { environmentId: EnvironmentId.make(part.environmentId.trim()) }
+            : {}),
+          ...(part.label !== undefined && part.label.trim() !== ""
+            ? { label: part.label.trim() }
+            : {}),
+          ...(part.projectId !== undefined && part.projectId.trim() !== ""
+            ? { projectId: ProjectId.make(part.projectId.trim()) }
+            : {}),
+          ...(part.continuationPrompt !== undefined && part.continuationPrompt !== ""
+            ? { continuationPrompt: part.continuationPrompt }
+            : {}),
+          handoffStatus: part.state === "resolved" ? "accepted" : part.state,
+          ...(part.acceptedEnvironmentId !== undefined && part.acceptedEnvironmentId.trim() !== ""
+            ? { acceptedEnvironmentId: EnvironmentId.make(part.acceptedEnvironmentId.trim()) }
+            : {}),
+          ...(part.acceptedLabel !== undefined && part.acceptedLabel.trim() !== ""
+            ? { acceptedLabel: part.acceptedLabel.trim() }
+            : {}),
+          ...(part.acceptedHandoffId !== undefined && part.acceptedHandoffId.trim() !== ""
+            ? { acceptedHandoffId: part.acceptedHandoffId.trim() }
+            : {}),
+          ...(part.failure !== undefined && part.failure.trim() !== ""
+            ? { failure: part.failure.trim() }
+            : {}),
+        },
+      };
+    case "mcp_sign_in":
+      return {
+        item: {
+          ...base,
+          providerThreadId: falqProviderThreadId(context.thread.id),
+          type: "system_notice",
+          status: "completed",
+          completedAt: at(part.atMs),
+          message: `Sign in to ${part.server}`,
+          level: "info",
+          mcpSignIn: part.requested
+            ? { server: part.server, requested: true as const }
+            : { server: part.server },
         },
       };
     case "proposed_plan":
       return {
         item: {
           ...base,
+          title: part.title ?? null,
           updatedAt: at(part.endedAtMs ?? part.atMs),
           type: "proposed_plan",
           status: part.open ? "running" : "completed",
@@ -1771,7 +1956,10 @@ export class FalqThreadModel {
           ? null
           : {
               callId: request.callId,
-              kind: request.kind === "approval" ? "command" : "user_input",
+              kind:
+                request.kind === "approval"
+                  ? resolveApprovalKind(request.tool, request.requestKind)
+                  : "user_input",
               atMs: request.atMs,
             },
     };
@@ -2111,7 +2299,7 @@ export class FalqThreadModel {
     if (event.event === "btw_delta" || event.event === "btw_done") return this.#applyBtw(event);
     if (!isFalqTurnEvent(event)) return;
     const before = this.#turns;
-    if (event.event === "request_resolved") {
+    if (event.event === "request_resolved" || event.event === "card_resolved") {
       const atMs = this.#options.now();
       this.#turns = this.#turns.map((turn) =>
         (event.data.turn_id !== "" && turn.id === event.data.turn_id) ||
@@ -2379,10 +2567,54 @@ export class FalqThreadModel {
     answers?: Readonly<Record<string, unknown>>,
   ): void {
     this.#flushPendingDeltas();
-    const active = this.#active;
-    if (active === undefined) return;
-    this.#change(active.id, (turn) =>
+    const target =
+      this.#active ??
+      this.#turns.findLast((turn) =>
+        turn.parts.some((part) => isRequestPart(part) && part.callId === callId),
+      );
+    if (target === undefined) return;
+    this.#change(target.id, (turn) =>
       answerFalqRequest(turn, callId, state, this.#options.now(), answers),
+    );
+  }
+
+  answerLink(
+    callId: string,
+    state: "resolved" | "declined" | "cancelled" | "failed",
+    detail: FalqLinkResolution = {},
+  ): void {
+    this.#flushPendingDeltas();
+    const target =
+      this.#active ??
+      this.#turns.findLast((turn) =>
+        turn.parts.some((part) => part.kind === "link" && part.callId === callId),
+      );
+    if (target === undefined) return;
+    this.#change(target.id, (turn) =>
+      answerFalqLinkRequest(turn, callId, state, this.#options.now(), detail),
+    );
+  }
+
+  answerHandoff(
+    callId: string,
+    state: "resolved" | "declined" | "cancelled",
+    detail: FalqHandoffResolution = {},
+  ): void {
+    this.#flushPendingDeltas();
+    const target =
+      this.#active ??
+      this.#turns.findLast((turn) =>
+        turn.parts.some((part) => part.kind === "handoff_request" && part.callId === callId),
+      );
+    if (target === undefined) return;
+    this.#change(target.id, (turn) =>
+      answerFalqHandoffRequest(turn, callId, state, this.#options.now(), detail),
+    );
+  }
+
+  hasProposedPlan(): boolean {
+    return this.#turns.some(
+      (turn) => turn.hasProposedPlan || turn.parts.some((part) => part.kind === "proposed_plan"),
     );
   }
 
@@ -2548,9 +2780,32 @@ export class FalqThreadModel {
 
   /** The secret card shown as timeline row `itemId`, while it waits for the user. */
   pendingSecret(itemId: string): Extract<FalqRequestPart, { kind: "secret" }> | undefined {
-    const turn = this.#active;
-    const part = turn?.parts.find((candidate, index) => partId(turn, candidate, index) === itemId);
-    return part?.kind === "secret" && part.state === "pending" ? part : undefined;
+    const turns = this.#active !== undefined ? [this.#active, ...this.#turns] : this.#turns;
+    for (const turn of turns) {
+      const part = turn.parts.find((candidate, index) => partId(turn, candidate, index) === itemId);
+      if (part?.kind === "secret" && part.state === "pending") return part;
+    }
+    return undefined;
+  }
+
+  /** The machine link card shown as timeline row `itemId`, while it waits for the user. */
+  pendingLink(itemId: string): Extract<FalqRequestPart, { kind: "link" }> | undefined {
+    const turns = this.#active !== undefined ? [this.#active, ...this.#turns] : this.#turns;
+    for (const turn of turns) {
+      const part = turn.parts.find((candidate, index) => partId(turn, candidate, index) === itemId);
+      if (part?.kind === "link" && part.state === "pending") return part;
+    }
+    return undefined;
+  }
+
+  /** The thread handoff card shown as timeline row `itemId`, while it waits for the user. */
+  pendingHandoff(itemId: string): Extract<FalqRequestPart, { kind: "handoff_request" }> | undefined {
+    const turns = this.#active !== undefined ? [this.#active, ...this.#turns] : this.#turns;
+    for (const turn of turns) {
+      const part = turn.parts.find((candidate, index) => partId(turn, candidate, index) === itemId);
+      if (part?.kind === "handoff_request" && part.state === "pending") return part;
+    }
+    return undefined;
   }
 
   #sameForkedFrom(

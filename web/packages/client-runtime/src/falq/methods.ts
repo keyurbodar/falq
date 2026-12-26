@@ -28,6 +28,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { FilesystemBrowseError } from "@t3tools/contracts/filesystem";
+import { PeerLinkRequestError, ThreadHandoffError } from "@t3tools/contracts/peerLink";
 import {
   type DiscoveredLocalServer,
   type DiscoveredLocalServerList,
@@ -78,6 +79,13 @@ import {
 } from "./git.ts";
 import { pullRequestHandlers } from "./pullRequests.ts";
 import {
+  falqMachineEnvironmentId,
+  falqMachineIdOf,
+  isFalqMachineOnline,
+  isLocalFalqMachine,
+} from "./machines.ts";
+import {
+  at,
   falqFolderProject,
   falqModelFields,
   findFalqProject,
@@ -2364,17 +2372,229 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       if (answer.type === "reference") {
         return yield* new FalqUnsupportedError({ method: "secret references" });
       }
-      const value =
-        answer.type === "decline"
-          ? ""
-          : "secret" in answer
-            ? answer.secret
-            : (Object.values(answer.values)[0] ?? "");
-      // Falq reads an empty value as the user declining.
-      yield* client.secret(input.threadId, secret.callId, secret.key, value);
+      if (answer.type === "decline") {
+        yield* client.secret(input.threadId, secret.callId, secret.key, "", { declined: true });
+        store.updateModel(input.threadId, (model) => model.answer(secret.callId, "declined"));
+        store.clearPendingRequest(input.threadId, secret.callId);
+        return;
+      }
+      if ("values" in answer) {
+        yield* client.secret(input.threadId, secret.callId, secret.key, "", {
+          values: answer.values,
+        });
+        store.updateModel(input.threadId, (model) => model.answer(secret.callId, "resolved"));
+        store.clearPendingRequest(input.threadId, secret.callId);
+        return;
+      }
+      yield* client.secret(input.threadId, secret.callId, secret.key, answer.secret);
       store.updateModel(input.threadId, (model) =>
-        model.answer(secret.callId, value === "" ? "declined" : "resolved"),
+        model.answer(secret.callId, answer.secret === "" ? "declined" : "resolved"),
       );
+      store.clearPendingRequest(input.threadId, secret.callId);
+    }),
+
+    // ---- peer links and thread handoffs ----
+    [WS_METHODS.peerLinksList]: () =>
+      Effect.sync(() => {
+        const nowMs = store.now();
+        const links = store
+          .machines()
+          .filter((machine) => !isLocalFalqMachine(machine.id) && machine.enabled)
+          .map((machine) => {
+            const online = isFalqMachineOnline(machine);
+            const updatedAtMs = machine.updated_at || nowMs;
+            const endpoint = machine.endpoint.trim();
+            return {
+              environmentId: falqMachineEnvironmentId(machine.id),
+              label: machine.name.trim() || machine.id,
+              urls: endpoint === "" ? [] : [endpoint],
+              access: "full-access" as const,
+              linkedAt: at(updatedAtMs),
+              expiresAt: at(updatedAtMs + 365 * 24 * 60 * 60 * 1000),
+              lastReachedAt: online ? at(updatedAtMs) : null,
+              lastError: online ? null : machine.status || "offline",
+              status: online ? ("reachable" as const) : ("unreachable" as const),
+            };
+          });
+        return { links };
+      }),
+    [WS_METHODS.peerLinksNames]: () =>
+      Effect.sync(() => ({
+        links: store.machineEnvironments().map(({ environmentId, label }) => ({
+          environmentId,
+          label,
+        })),
+      })),
+    [WS_METHODS.peerLinksAnswerRequest]: Effect.fnUntraced(function* (input) {
+      const pending = store.model(input.threadId)?.pendingLink(input.turnItemId);
+      if (pending === undefined) {
+        return yield* new PeerLinkRequestError({ reason: "not_found" });
+      }
+      const { answer } = input;
+      const payload =
+        answer.type === "decline"
+          ? { call_id: pending.callId, type: "decline" as const, declined: true }
+          : answer.type === "use-existing"
+            ? {
+                call_id: pending.callId,
+                type: "use-existing" as const,
+                environment_id: falqMachineIdOf(answer.environmentId) ?? answer.environmentId,
+              }
+            : {
+                call_id: pending.callId,
+                type: "link" as const,
+                ...(answer.environmentId !== undefined
+                  ? {
+                      environment_id:
+                        falqMachineIdOf(answer.environmentId) ?? answer.environmentId,
+                    }
+                  : {}),
+                ...(answer.label !== undefined ? { label: answer.label } : {}),
+                urls: answer.urls,
+                access: answer.access,
+                pairing_code: answer.pairingCode,
+              };
+      const reply = yield* client.linkAnswer(input.threadId, payload).pipe(
+        Effect.mapError((cause) => new PeerLinkRequestError({ reason: "record_failed", cause })),
+      );
+      if (answer.type === "decline" || reply.status === "declined") {
+        store.updateModel(input.threadId, (model) => model.answerLink(pending.callId, "declined"));
+        store.clearPendingRequest(input.threadId, pending.callId);
+        return;
+      }
+      if (reply.status === "failed") {
+        store.updateModel(input.threadId, (model) =>
+          model.answerLink(pending.callId, "failed", {
+            failure: reply.failure ?? (reply.error || "Could not link environment."),
+          }),
+        );
+        store.clearPendingRequest(input.threadId, pending.callId);
+        return;
+      }
+      const fallbackEnvId =
+        answer.type === "use-existing"
+          ? answer.environmentId
+          : (answer.environmentId ?? pending.environmentId);
+      const fallbackLabel =
+        answer.type === "link"
+          ? (answer.label ?? pending.label)
+          : (store
+              .machineEnvironments()
+              .find((machine) => machine.environmentId === answer.environmentId)?.label ??
+            pending.label);
+      const fallbackAccess =
+        answer.type === "link" ? answer.access : (pending.requestedAccess ?? "full-access");
+      store.updateModel(input.threadId, (model) =>
+        model.answerLink(pending.callId, "resolved", {
+          ...(reply.linked_environment_id !== undefined
+            ? { linkedEnvironmentId: reply.linked_environment_id }
+            : fallbackEnvId !== undefined
+              ? { linkedEnvironmentId: fallbackEnvId }
+              : {}),
+          ...(reply.linked_label !== undefined
+            ? { linkedLabel: reply.linked_label }
+            : fallbackLabel !== undefined
+              ? { linkedLabel: fallbackLabel }
+              : {}),
+          ...(reply.linked_access !== undefined
+            ? { linkedAccess: reply.linked_access }
+            : { linkedAccess: fallbackAccess }),
+        }),
+      );
+      store.clearPendingRequest(input.threadId, pending.callId);
+    }),
+    [WS_METHODS.threadHandoffOptions]: () =>
+      Effect.sync(() => ({
+        options: store.machineEnvironments().map((machine) => ({
+          environmentId: machine.environmentId,
+          label: machine.label,
+          projectId: null,
+          reason: machine.online ? null : "Machine is offline",
+        })),
+      })),
+    [WS_METHODS.threadHandoffStart]: Effect.fnUntraced(function* (input) {
+      const pending =
+        input.turnItemId !== undefined
+          ? store.model(input.threadId)?.pendingHandoff(input.turnItemId)
+          : undefined;
+      const machine = store
+        .machineEnvironments()
+        .find((candidate) => candidate.environmentId === input.environmentId);
+      const label = machine?.label ?? pending?.label ?? String(input.environmentId);
+      const handoffId = `falq-handoff:${crypto.randomUUID()}`;
+      const reply = yield* client
+        .handoffAnswer(input.threadId, {
+          call_id: pending?.callId ?? input.turnItemId ?? "",
+          status: "accepted",
+          environment_id: falqMachineIdOf(input.environmentId) ?? input.environmentId,
+          label,
+          ...(input.projectId !== undefined ? { project_id: input.projectId } : {}),
+          handoff_id: handoffId,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ThreadHandoffError({
+                reason: "failed",
+                message: cause.message || "Could not move thread.",
+                cause,
+              }),
+          ),
+        );
+      const acceptedHandoffId = reply.accepted_handoff_id ?? handoffId;
+      const acceptedLabel = reply.accepted_label ?? label;
+      if (pending !== undefined) {
+        store.updateModel(input.threadId, (model) =>
+          model.answerHandoff(pending.callId, "resolved", {
+            acceptedEnvironmentId: reply.accepted_environment_id ?? input.environmentId,
+            acceptedLabel,
+            acceptedHandoffId,
+          }),
+        );
+        store.clearPendingRequest(input.threadId, pending.callId);
+      }
+      return {
+        state: "pending" as const,
+        handoffId: acceptedHandoffId,
+        environmentId: input.environmentId,
+        label: acceptedLabel,
+        ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
+        ...(pending?.continuationPrompt === undefined
+          ? {}
+          : { continuationPrompt: pending.continuationPrompt }),
+        acceptedAt: new Date(store.now()).toISOString(),
+      };
+    }),
+    [WS_METHODS.threadHandoffCancel]: Effect.fnUntraced(function* (input) {
+      const pending =
+        input.turnItemId !== undefined
+          ? store.model(input.threadId)?.pendingHandoff(input.turnItemId)
+          : undefined;
+      const isDecline = input.turnItemId !== undefined;
+      yield* client
+        .handoffAnswer(input.threadId, {
+          call_id: pending?.callId ?? input.turnItemId ?? "",
+          status: isDecline ? "declined" : "cancelled",
+          ...(isDecline ? { declined: true } : {}),
+          ...(input.handoffId !== undefined ? { handoff_id: input.handoffId } : {}),
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ThreadHandoffError({
+                reason: "failed",
+                message: cause.message || "Could not cancel handoff.",
+                cause,
+              }),
+          ),
+        );
+      if (pending !== undefined) {
+        store.updateModel(input.threadId, (model) =>
+          model.answerHandoff(pending.callId, isDecline ? "declined" : "cancelled"),
+        );
+        store.clearPendingRequest(input.threadId, pending.callId);
+      }
+      return {};
     }),
   };
 

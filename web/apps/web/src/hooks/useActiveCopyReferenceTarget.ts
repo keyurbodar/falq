@@ -1,8 +1,8 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import type { AtomRegistry } from "@t3tools/client-runtime/reactive";
 import { type M, mSource, useMessages } from "gt-react";
 import { useContext } from "react";
 

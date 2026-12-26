@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { DesktopPortForward } from "@t3tools/contracts/ipc";
 import { allowsPreviewTunnel } from "@t3tools/contracts/managedPolicy";
@@ -9,8 +9,7 @@ import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
+import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
 import { type M, msg } from "gt-react";
 
 import type { ConnectionTarget } from "@t3tools/client-runtime/connection";

@@ -9,7 +9,7 @@ import { request } from "../rpc/client.ts";
 import { foldSearchText } from "@t3tools/shared/path";
 import { scoreQueryMatch } from "@t3tools/shared/searchRanking";
 import { graphemeCutIndex } from "@t3tools/shared/String";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "../reactive/index.ts";
 
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";

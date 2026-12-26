@@ -29,9 +29,7 @@ import type {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AsyncResult, Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
 import { describe, expect, it } from "vite-plus/test";
 
 import { resolveBackgroundThreadRequest } from "../components/backgroundThreadAnnouncement";

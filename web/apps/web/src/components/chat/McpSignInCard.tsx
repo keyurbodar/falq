@@ -1,5 +1,5 @@
 import type { EnvironmentId, ProviderThreadId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { T, useGT, useMessages } from "gt-react";
 import { CheckIcon } from "lucide-react";
 

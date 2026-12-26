@@ -2,13 +2,13 @@ import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const server = vi.hoisted(() => ({
-  settings: null as unknown as import("effect/reactivity").Atom.Writable<ServerSettings>,
-  configs: null as unknown as import("effect/reactivity").Atom.Writable<
+  settings: null as unknown as import("@t3tools/client-runtime/reactive").Atom.Writable<ServerSettings>,
+  configs: null as unknown as import("@t3tools/client-runtime/reactive").Atom.Writable<
     ReadonlyMap<string, { readonly settings: ServerSettings }>
   >,
 }));
 vi.mock(import("../state/server"), async () => {
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   const { DEFAULT_SERVER_SETTINGS } = await import("@t3tools/contracts/settings");
   server.settings = Atom.make<ServerSettings>(DEFAULT_SERVER_SETTINGS);
   server.configs = Atom.make<ReadonlyMap<string, { readonly settings: ServerSettings }>>(new Map());
@@ -47,7 +47,7 @@ vi.mock(
     }) as never,
 );
 vi.mock(import("../state/primaryEnvironment"), async () => {
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   return { localEnvironmentIdAtom: Atom.make<string | null>("env-1") } as never;
 });
 

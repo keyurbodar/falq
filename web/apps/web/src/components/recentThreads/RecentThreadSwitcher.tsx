@@ -1,4 +1,4 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import {
   parseScopedThreadKey,
   scopedThreadKey,
@@ -15,7 +15,7 @@ import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { threadRecentUse } from "@t3tools/shared/paletteSearch";
 import { useRouter, type AnyRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import type { AtomRegistry } from "@t3tools/client-runtime/reactive";
 import { use, useId, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 

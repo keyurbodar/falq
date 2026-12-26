@@ -82,7 +82,7 @@ vi.mock("../state/environments", () => ({
   usePrimaryEnvironmentId: () => mocks.primaryEnvironmentId,
 }));
 vi.mock("../state/presentation", async () => {
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   return {
     environmentPresentations: {
       presentationAtom: (environmentId: string) =>

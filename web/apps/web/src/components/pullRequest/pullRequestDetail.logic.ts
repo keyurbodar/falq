@@ -33,7 +33,7 @@ import {
   type ChangeRequestTerminology,
 } from "~/components/pullRequest/compat/source-control-clients";
 import * as Schema from "effect/Schema";
-import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import type { AsyncResult } from "@t3tools/client-runtime/reactive";
 import {
   COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
   type PullRequestContextMetadata,

@@ -1,8 +1,8 @@
 import { lazy, Suspense } from "react";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { useAtomValue } from "@effect/atom-react";
-import * as Atom from "effect/reactivity/Atom";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { Atom } from "@t3tools/client-runtime/reactive";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { appAtomRegistry } from "~/rpc/atomRegistry";

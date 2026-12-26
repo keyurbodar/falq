@@ -1,5 +1,5 @@
 import { type ShellAppProps, Tokens } from "@falq/sdk";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { useLocation, useRouter } from "@tanstack/react-router";
 import { type ReactNode, use, useEffect, useSyncExternalStore } from "react";
 

@@ -1,8 +1,8 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DiscoveredLocalServer } from "@t3tools/contracts/preview";
 import * as Option from "effect/Option";
-import type * as Atom from "effect/reactivity/Atom";
+import type { Atom } from "@t3tools/client-runtime/reactive";
 import { Profiler } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
@@ -67,8 +67,8 @@ vi.mock(import("../../state/session"), async (importOriginal) => ({
   useEnvironmentScope: () => true,
 }));
 vi.mock(import("../../state/presentation"), async (importOriginal) => {
-  const { useAtomValue } = await import("@effect/atom-react");
-  const { Atom: ReactivityAtom } = await import("effect/reactivity");
+  const { useAtomValue } = await import("@t3tools/client-runtime/reactive/react");
+  const { Atom: ReactivityAtom } = await import("@t3tools/client-runtime/reactive");
   const actual = await importOriginal();
   const presentationAtom = ReactivityAtom.make<ReturnType<typeof makePresentation> | null>(null);
   mocks.presentationAtom = presentationAtom;
@@ -90,7 +90,7 @@ vi.mock(import("../../state/presentation"), async (importOriginal) => {
   };
 });
 vi.mock(import("../../state/preview"), async (importOriginal) => {
-  const { Atom: ReactivityAtom } = await import("effect/reactivity");
+  const { Atom: ReactivityAtom } = await import("@t3tools/client-runtime/reactive");
   const actual = await importOriginal();
   return {
     ...actual,

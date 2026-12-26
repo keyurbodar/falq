@@ -1,7 +1,7 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 import { CircleAlertIcon, GitBranchIcon } from "lucide-react";
 import { useGT } from "gt-react";
 

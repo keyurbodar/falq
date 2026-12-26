@@ -24,7 +24,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
 
 vi.mock(import("~/state/server"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
   const keybindings = compileResolvedKeybindingsConfig([
     { key: "mod+shift+]", command: "thread.next", when: "!previewFocus && !previewOpen" },

@@ -9,9 +9,7 @@ import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrat
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AsyncResult, Atom, type AtomRegistry } from "../reactive/index.ts";
 import { msg } from "gt-i18n";
 
 import { translatableMessage } from "../errors/translatable.ts";

@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import {
   type HostStorageSummary,
   percentOf,
@@ -9,8 +9,7 @@ import type {
   HostPressureLevel,
   HostResourcesSnapshot,
 } from "@t3tools/contracts/resourceTelemetry";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
+import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
 import { useGT, plural, part } from "gt-react";
 import { useState, useSyncExternalStore } from "react";
 

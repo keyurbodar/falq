@@ -6,8 +6,8 @@ import { act, fakeTimers, render } from "../../../test/render";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 
 const state = vi.hoisted(() => ({ providers: [] as ServerProvider[] }));
-vi.mock("@effect/atom-react", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@effect/atom-react")>()),
+vi.mock("@t3tools/client-runtime/reactive/react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@t3tools/client-runtime/reactive/react")>()),
   useAtomValue: () => state.providers,
 }));
 vi.mock("../../state/server", () => ({

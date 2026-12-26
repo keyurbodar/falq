@@ -25,9 +25,7 @@ import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AsyncResult, Atom, AtomRegistry } from "../../src/reactive/index.ts";
 
 import {
   requestGuarded,
@@ -186,7 +184,7 @@ const overlayAtom = (ctx: CommandsContext, hostRef: HostRef, file: ProjectFileRe
   ctx.runtime.projects.optimisticFile({ environmentId: hostRef.environmentId, ...file });
 const afterScheduledTasks = (registry: AtomRegistry.AtomRegistry) =>
   Effect.callback<void>((resume) => {
-    registry.schedulerAsync.makeDispatcher().scheduleTask(() => resume(Effect.void), 0);
+    registry.defer(() => resume(Effect.void));
   });
 
 const expectPeerLinksList = Effect.fn("CommandsStory.expectPeerLinksList")(function* (

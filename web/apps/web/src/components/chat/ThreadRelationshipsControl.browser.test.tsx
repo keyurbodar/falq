@@ -4,7 +4,7 @@ import type { OrchestrationV2ThreadFamily } from "@t3tools/contracts/orchestrati
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { AsyncResult } from "@t3tools/client-runtime/reactive";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -55,7 +55,7 @@ vi.mock(import("../../state/orchestration"), async (original) => {
   };
 });
 
-vi.mock(import("@effect/atom-react"), async (original) => ({
+vi.mock(import("@t3tools/client-runtime/reactive/react"), async (original) => ({
   ...(await original()),
   useAtomValue: (() => false) as never,
 }));

@@ -5,9 +5,9 @@ import {
   type DesktopPreviewRecordingArtifact,
 } from "@t3tools/contracts/ipc";
 import { PreviewCaptureFailure } from "@t3tools/contracts/previewCapture";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import * as Schema from "effect/Schema";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 
 import { previewBridge } from "~/components/preview/previewBridge";
 import { ensureClientSettingsHydrated, getClientSettings } from "~/hooks/useSettings";

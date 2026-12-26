@@ -1,8 +1,7 @@
 import type { ChildThreadApproval } from "@t3tools/client-runtime/state/thread-requests";
 import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
+import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
 import { expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";

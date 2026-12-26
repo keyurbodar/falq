@@ -10,8 +10,7 @@ import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
+import { AsyncResult, Atom } from "../reactive/index.ts";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import { visitThread, type VisitThreadInput } from "../operations/commands.ts";

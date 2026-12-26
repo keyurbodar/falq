@@ -1,5 +1,5 @@
 import { WS_METHODS } from "@t3tools/contracts/rpc";
-import type * as Atom from "effect/reactivity/Atom";
+import type { Atom } from "../reactive/index.ts";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createEnvironmentRpcCommand, createEnvironmentRpcQueryAtomFamily } from "./runtime.ts";

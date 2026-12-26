@@ -10,8 +10,8 @@ import {
   type RemoteOpenTarget,
 } from "@t3tools/contracts/editor";
 import * as Option from "effect/Option";
-import * as Atom from "effect/reactivity/Atom";
-import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "@t3tools/client-runtime/reactive";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 
 import { browserClientOs, type BrowserIdentity } from "~/connection/clientMetadata";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";

@@ -1,5 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import {
   AuthEnvironmentMaintainScope,
   sessionGrantsScope,
@@ -12,7 +12,7 @@ import type {
 } from "@t3tools/contracts/environment";
 import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
-import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import type { AsyncResult } from "@t3tools/client-runtime/reactive";
 import { environmentSession } from "~/state/session";
 import {
   serverUpdateFailureText,

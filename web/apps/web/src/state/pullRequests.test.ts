@@ -13,8 +13,7 @@ import type { PullRequestAnswerHandlers } from "@t3tools/client-runtime/state/pu
 import * as Cause from "effect/Cause";
 
 import * as Effect from "effect/Effect";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
+import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const listAnswers = vi.hoisted(() => new Map<string, unknown>());
@@ -22,15 +21,15 @@ const observations = vi.hoisted(() => ({
   handlers: undefined as PullRequestAnswerHandlers | undefined,
 }));
 const registry = await vi.hoisted(async () =>
-  (await import("effect/reactivity")).AtomRegistry.make(),
+  (await import("@t3tools/client-runtime/reactive")).AtomRegistry.make(),
 );
 
 vi.mock("gt-react", async (importOriginal) => {
   const gt = await importOriginal<typeof import("gt-react")>();
   return { ...gt, useMessages: () => gt.mSource };
 });
-vi.mock("@effect/atom-react", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@effect/atom-react")>()),
+vi.mock("@t3tools/client-runtime/reactive/react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@t3tools/client-runtime/reactive/react")>()),
   useAtomValue: <A, B>(atom: Atom.Atom<A>, select?: (value: A) => B) => {
     const value = registry.get(atom);
     return select === undefined ? value : select(value);

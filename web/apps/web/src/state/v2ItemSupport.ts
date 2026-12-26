@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import {
   EMPTY_V2_ITEM_SUPPORT,
   resolveV2ItemSupport,
@@ -7,7 +7,7 @@ import {
 } from "@t3tools/client-runtime/state/item-support";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 
 import { environmentThreadDetails } from "./threads";
 

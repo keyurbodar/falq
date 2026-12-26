@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
-import * as Atom from "effect/reactivity/Atom";
-import { RegistryContext, useAtomSet, useAtomValue } from "@effect/atom-react";
+import { Atom } from "@t3tools/client-runtime/reactive";
+import { RegistryContext, useAtomSet, useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
   isAtomCommandInterrupted,

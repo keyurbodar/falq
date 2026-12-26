@@ -22,7 +22,7 @@ import { useEnvironmentScope } from "./state/session";
 import { shellEnvironment } from "./state/shell";
 import { useAtomCommand } from "./state/use-atom-command";
 import { toastManager } from "./components/ui/toast";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { msg, useMessages } from "gt-react";
 
 import type { MessageResolver } from "./i18n/messages";

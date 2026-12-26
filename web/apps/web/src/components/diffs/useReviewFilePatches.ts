@@ -1,11 +1,10 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import type { FileDiffMetadata } from "@pierre/diffs";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ReviewDiffPreviewInput, ReviewDiffPreviewSource } from "@t3tools/contracts/review";
 import { reviewFileGroupSize, reviewFilePatchQueries } from "@t3tools/client-runtime/state/review";
 import * as Option from "effect/Option";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
+import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
 import { useContext, useState } from "react";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { getRenderablePatch, resolveFileDiffPath, type RenderablePatch } from "~/lib/diffRendering";

@@ -1,4 +1,5 @@
-import { RegistryProvider } from "@effect/atom-react";
+import { AtomRegistry } from "@t3tools/client-runtime/reactive";
+import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
 import { formatComposerModelMention } from "@t3tools/client-runtime/composer-model-mentions";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useRef, useState } from "react";
@@ -154,18 +155,19 @@ it("keeps a stashed Arabic prompt right-to-left when it holds a tilde-fenced cod
 
 it("shows a listed model mention in a stashed prompt as its slug and leaves other text alone", async () => {
   const environmentId = EnvironmentId.make("stash-models");
+  const registry = AtomRegistry.make({
+    initialValues: [
+      [
+        modelMentionKeysAtom(environmentId),
+        new Set([
+          modelMentionKey("codex", "gpt-6.1"),
+          modelMentionKey("opencode", "anthropic/opus"),
+        ]),
+      ],
+    ],
+  });
   await using _screen = await render(
-    <RegistryProvider
-      initialValues={[
-        [
-          modelMentionKeysAtom(environmentId),
-          new Set([
-            modelMentionKey("codex", "gpt-6.1"),
-            modelMentionKey("opencode", "anthropic/opus"),
-          ]),
-        ],
-      ]}
-    >
+    <RegistryContext.Provider value={registry}>
       <ComposerStashMenu
         environmentId={environmentId}
         composerFormRef={{ current: null }}
@@ -183,7 +185,7 @@ it("shows a listed model mention in a stashed prompt as its slug and leaves othe
         onDelete={() => {}}
         onClose={() => {}}
       />
-    </RegistryProvider>,
+    </RegistryContext.Provider>,
   );
   await expect
     .element(stash().getByRole("button", { name: /Compare/ }))

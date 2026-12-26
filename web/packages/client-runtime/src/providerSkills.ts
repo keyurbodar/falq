@@ -9,7 +9,7 @@ import {
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
 } from "@t3tools/contracts/server";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "./reactive/index.ts";
 
 import { deadlineStore } from "./clock.ts";
 import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";

@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 
 import { subscribeAtomChanges } from "../rpc/atomRegistry";
 import {

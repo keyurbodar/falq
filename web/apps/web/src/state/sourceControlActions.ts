@@ -1,5 +1,5 @@
 import { msg, useMessages } from "gt-react";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import type {
   AtomCommandFailure,
   AtomCommandResult,
@@ -23,7 +23,7 @@ import type {
   SourceControlRepositoryVisibility,
 } from "@t3tools/contracts/sourceControl";
 import * as Cause from "effect/Cause";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { AsyncResult } from "@t3tools/client-runtime/reactive";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
 

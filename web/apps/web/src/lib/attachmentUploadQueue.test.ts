@@ -1,7 +1,6 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import * as Atom from "effect/reactivity/Atom";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
 import {
@@ -50,7 +49,7 @@ vi.mock("@t3tools/client-runtime/state/runtime", async () => {
 });
 
 vi.mock("../rpc/atomRegistry", async () => {
-  const { AtomRegistry } = await import("effect/reactivity");
+  const { AtomRegistry } = await import("@t3tools/client-runtime/reactive");
   return { appAtomRegistry: AtomRegistry.make() };
 });
 

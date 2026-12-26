@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { SidebarOutlet, StatusBarOutlet } from "~/plugins/shellOutlets";
 import { useGT } from "gt-react";
 import {

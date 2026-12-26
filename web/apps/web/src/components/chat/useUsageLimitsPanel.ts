@@ -1,5 +1,5 @@
-import { useAtomValue } from "@effect/atom-react";
-import * as Atom from "effect/reactivity/Atom";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { Atom } from "@t3tools/client-runtime/reactive";
 import { msg, useMessages } from "gt-react";
 
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";

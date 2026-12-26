@@ -14,7 +14,7 @@ import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestratio
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import type { AtomRegistry } from "@t3tools/client-runtime/reactive";
 import {
   CircleAlertIcon,
   CircleCheckIcon,

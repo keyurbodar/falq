@@ -1,6 +1,5 @@
 import { RunId } from "@t3tools/contracts/baseSchemas";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { Atom, AtomRegistry } from "./reactive/index.ts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

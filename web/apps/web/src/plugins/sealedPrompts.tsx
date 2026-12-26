@@ -24,9 +24,9 @@ import { AuthOrchestrationOperateScope, AuthSettingsWriteScope } from "@t3tools/
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ProviderApprovalOption } from "@t3tools/contracts/providerPolicy";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import * as Option from "effect/Option";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 import { T, useGT, useMessages } from "gt-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 

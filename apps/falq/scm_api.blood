@@ -1,4 +1,4 @@
-/// The routes of git, pull requests, local servers and settings (`FalqScmApi`), apart from the others for the reason
+/// The routes of git, pull requests, local servers, settings, thread history and documents (`FalqScmApi`), apart from the others for the reason
 /// [[FalqWebApi]] is: each service expands on its own. What no longer fits in that one is here too.
 namespace falq
 
@@ -95,11 +95,71 @@ pub shareable service FalqScmApi {
     @http.raw_body(body)
     fn thread_pull_requests(id: str, op: str, body: [u8]) -> http.Response fails { http.Answered }
 
+    /// The last 1 to 200 `turns` of the thread, 20 unless asked, or those that began before `before_seq`; with
+    /// `around_item_id` the turn of that item in the middle of as many others, for a jump to it in one request. Tool calls and
+    /// thinking are summed up in `deferred_turns`, except for the last turn and the one with the item, unless
+    /// `defer_older_work` is `0`.
+    @http.get(path: "/api/v1/threads/{id}/history", body_plan: .Worker)
+    @http.query_params(before_seq: "before_seq", turns: "turns", defer_older_work: "defer_older_work", around_item_id: "around_item_id")
+    fn thread_history(id: str, before_seq: Option<i64>, turns: Option<i64>, defer_older_work: Option<str>, around_item_id: Option<str>) -> ThreadHistoryReply fails { http.Answered }
+
+    /// Every tool call, tool result and thought of a turn, word for word, as `{ turn_id, items, attachments, has_more }`. Only
+    /// a turn with over 4 MiB of them has more, after the last `seq` as `after_seq`.
+    @http.get(path: "/api/v1/threads/{id}/turns/{turn_id}/work", body_plan: .Worker)
+    @http.query_params(after_seq: "after_seq")
+    fn turn_work(id: str, turn_id: str, after_seq: Option<i64>) -> http.Response fails { http.Answered }
+
+    /// An attached file. With `max_edge`, 32 to 4096, a picture that is larger comes as a PNG with no side over that; anything
+    /// else comes as it is.
+    @http.get(path: "/api/v1/blobs/{id}/raw", body_plan: .Worker)
+    @http.query_params(max_edge: "max_edge")
+    @http.request(req)
+    fn raw_blob(id: str, max_edge: Option<u64>, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// Up to 64 texts of GitHub-flavored Markdown as safe HTML: `{ results: [{ id, html, title, excerpt, error }] }`, in the order
+    /// of the request. Code is highlighted and formulas are drawn unless the request says otherwise.
+    @http.post(path: "/api/v1/markdown/render-batch", body_plan: .Worker, max_body: 13107200)
+    fn render_markdown_items(body: MarkdownBatchRequest) -> http.Response fails { http.Answered }
+
+    /// How many pages a PDF has and how large they are, and with `query` which of them have it.
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/pdf/meta", body_plan: .Worker)
+    @http.query_params(path: "path", query: "query", cwd: "cwd")
+    fn preview_workspace_pdf(id: str, path: str, query: Option<str>, cwd: Option<str>) -> http.Response fails { http.Answered }
+
+    /// Page `n` of a PDF, from 1, as a PDF of its own.
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/pdf/page/{n}", body_plan: .Worker)
+    @http.query_params(path: "path", cwd: "cwd")
+    @http.request(req)
+    fn preview_workspace_pdf_page(id: str, n: u64, path: str, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// A `.docx`, `.xlsx`, `.odt`, `.ods` or `.epub` as safe HTML with its headings or sheets, see [[DocumentPreviewReply]].
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/document", body_plan: .Worker)
+    @http.query_params(path: "path", cwd: "cwd")
+    fn preview_workspace_document(id: str, path: str, cwd: Option<str>) -> http.Response fails { http.Answered }
+
+    /// The columns of a Parquet file, from its metadata alone.
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/parquet", body_plan: .Worker)
+    @http.query_params(path: "path", cwd: "cwd")
+    fn preview_workspace_parquet(id: str, path: str, cwd: Option<str>) -> ParquetPreviewReply fails { http.Answered }
+
+    /// What a 64-bit ELF or Mach-O, a PE or a static library is made of, see [[BinaryInfoReply]].
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/binary-info", body_plan: .Worker)
+    @http.query_params(path: "path", cwd: "cwd")
+    fn preview_workspace_binary(id: str, path: str, cwd: Option<str>) -> http.Response fails { http.Answered }
+
+    /// What a source file declares, or with `query` what of it has that in its name.
+    @http.get(path: "/api/v1/projects/{id}/workspace/symbols", body_plan: .Worker)
+    @http.query_params(path: "path", query: "query", cwd: "cwd")
+    fn workspace_file_symbols(id: str, path: str, query: Option<str>, cwd: Option<str>) -> WorkspaceSymbolsReply fails { http.Answered }
+
     /// Which tools for hosted repositories work here.
     @http.post(path: "/api/v1/source-control/discover", body_plan: .Worker)
     @http.raw_body(_body)
     fn discover_source_control(_body: [u8]) -> http.Response
 }
+
+/// A reply that is JSON already.
+priv fn kept_json(json: str) -> http.Response { http.Response.ok(json.clone()).with_content_type("application/json; charset=utf-8") }
 
 pub layer FalqScmApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
@@ -216,6 +276,69 @@ pub layer FalqScmApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         pr_reply(try { run_thread_pr_op(fx, id, op, sent_body(body)?)? })
+    }
+
+    fn thread_history(id: str, before_seq: Option<i64>, turns: Option<i64>, defer_older_work: Option<str>, around_item_id: Option<str>) -> ThreadHistoryReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        thread_history_of(fx, id, HistoryAsk {
+            before_seq: before_seq ?? 0i64,
+            turns: turns ?? 20i64,
+            defer_older_work: is_wanted(defer_older_work, true),
+            around_item_id: (around_item_id ?? "").clone(),
+        })?
+    }
+
+    fn turn_work(id: str, turn_id: str, after_seq: Option<i64>) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        kept_json(turn_work_json(fx, id, turn_id, after_seq ?? 0i64)?)
+    }
+
+    fn raw_blob(id: str, max_edge: Option<u64>, req: http.Request) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        serve_blob(fx, id, max_edge, req)?
+    }
+
+    fn render_markdown_items(body: MarkdownBatchRequest) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        kept_json(render_markdown_batch(fx.web.snippets, body)?)
+    }
+
+    fn preview_workspace_pdf(id: str, path: str, query: Option<str>, cwd: Option<str>) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        kept_json(pdf_meta(project_path(cell, id, path, cwd ?? "")?, fx.web.documents, query ?? "")?)
+    }
+
+    fn preview_workspace_pdf_page(id: str, n: u64, path: str, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        pdf_page(project_path(cell, id, path, cwd ?? "")?, fx.web.pages, n, req)?
+    }
+
+    fn preview_workspace_document(id: str, path: str, cwd: Option<str>) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        kept_json(preview_document(project_path(cell, id, path, cwd ?? "")?, fx.web.documents)?)
+    }
+
+    fn preview_workspace_parquet(id: str, path: str, cwd: Option<str>) -> ParquetPreviewReply fails { http.Answered } {
+        preview_parquet(project_path(cell, id, path, cwd ?? "")?)?
+    }
+
+    fn preview_workspace_binary(id: str, path: str, cwd: Option<str>) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        kept_json(binary_info(project_path(cell, id, path, cwd ?? "")?, fx.web.documents)?)
+    }
+
+    fn workspace_file_symbols(id: str, path: str, query: Option<str>, cwd: Option<str>) -> WorkspaceSymbolsReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        workspace_symbols(project_path(cell, id, path, cwd ?? "")?, fx.home_dir, query ?? "")?
     }
 
     fn discover_source_control(_body: [u8]) -> http.Response {

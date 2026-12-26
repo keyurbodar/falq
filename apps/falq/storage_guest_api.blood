@@ -526,6 +526,7 @@ priv fn rewind_thread_conversation(fx: FalqRuntime, thread_id: str, body: Rewind
     match rewound {
         .Ok((.Ok { deleted_items }, row_opt)) => {
             close_kept_agents(fx, thread_id)
+            forget_turn_work(fx)
             if row_opt is .Some(row) {
                 publish_thread_row(fx.hub, row)
             }

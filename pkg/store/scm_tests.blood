@@ -823,22 +823,22 @@ test "both sides of a file match the worktree, index, range and commit diffs" {
         let _ = commit_file(repo, "a.txt", "one\nmain\n")?
 
         // A range starts where the branch forked, not at the tip of `main`.
-        assert git_diff_file_contents(repo, "a.txt", "main", "feature")? == pair(.Some("one\n"), .Some("one\nfeature\n"))
-        assert git_diff_file_contents(repo, "a.txt", "", "feature")? == pair(.Some("one\n"), .Some("one\nfeature\n"))
-        assert git_diff_file_contents(repo, "a.txt", "feature")? == pair(.Some("one\n"), .Some("one\nmain\n"))
-        assert git_diff_file_contents(repo, "a.txt", "", "", change)? == pair(.Some("one\n"), .Some("one\nfeature\n"))
-        assert git_diff_file_contents("${repo}/sub dir", "sub dir/caf\u{e9}.txt", "", "", first)? == pair(.None, .Some("base\n"))
-        assert git_diff_file_contents(repo, "a.txt", "", "", "${first}~1")? == pair(.None, .Some("one\n"))
-        assert git_diff_file_contents(repo, "gone.txt", "main", "feature")? == GitFilePair {} && git_diff_file_contents(repo, "sub dir", "main")? == GitFilePair {}
+        assert git_diff_file_contents(repo, "a.txt", GitDiffRevSpec { base_ref: "main", head_ref: "feature" })? == pair(.Some("one\n"), .Some("one\nfeature\n"))
+        assert git_diff_file_contents(repo, "a.txt", GitDiffRevSpec { head_ref: "feature" })? == pair(.Some("one\n"), .Some("one\nfeature\n"))
+        assert git_diff_file_contents(repo, "a.txt", GitDiffRevSpec { base_ref: "feature" })? == pair(.Some("one\n"), .Some("one\nmain\n"))
+        assert git_diff_file_contents(repo, "a.txt", GitDiffRevSpec { commit: change.clone() })? == pair(.Some("one\n"), .Some("one\nfeature\n"))
+        assert git_diff_file_contents("${repo}/sub dir", "sub dir/caf\u{e9}.txt", GitDiffRevSpec { commit: first.clone() })? == pair(.None, .Some("base\n"))
+        assert git_diff_file_contents(repo, "a.txt", GitDiffRevSpec { commit: "${first}~1" })? == pair(.None, .Some("one\n"))
+        assert git_diff_file_contents(repo, "gone.txt", GitDiffRevSpec { base_ref: "main", head_ref: "feature" })? == GitFilePair {} && git_diff_file_contents(repo, "sub dir", GitDiffRevSpec { base_ref: "main" })? == GitFilePair {}
 
         // One edit is staged and another is not.
         std.sys.write_text("${repo}/a.txt", "staged\n")?
         scm_test_git(repo, ["add", "a.txt"])?
         std.sys.write_text("${repo}/a.txt", "loose\n")?
         assert git_diff_file_contents(repo, "a.txt")? == pair(.Some("staged\n"), .Some("loose\n"))
-        assert git_diff_file_contents(repo, "a.txt", "", "", "", true)? == pair(.Some("one\nmain\n"), .Some("staged\n"))
+        assert git_diff_file_contents(repo, "a.txt", GitDiffRevSpec { staged: true })? == pair(.Some("one\nmain\n"), .Some("staged\n"))
         std.sys.write_text("${repo}/new.txt", "")?
-        assert git_diff_file_contents(repo, "new.txt")? == pair(.None, .Some("")) && git_diff_file_contents(repo, "new.txt", "", "", "", true)? == GitFilePair {}
+        assert git_diff_file_contents(repo, "new.txt")? == pair(.None, .Some("")) && git_diff_file_contents(repo, "new.txt", GitDiffRevSpec { staged: true })? == GitFilePair {}
         std.sys.Fs.remove("${repo}/a.txt")?
         assert git_diff_file_contents(repo, "a.txt")? == pair(.Some("staged\n"), .None)
         std.sys.Fs.write("${repo}/new.txt", [1u8, 0u8])?
@@ -846,12 +846,12 @@ test "both sides of a file match the worktree, index, range and commit diffs" {
 
         // Packed objects and refs read the same.
         scm_test_git(repo, ["gc", "--quiet"])?
-        assert git_diff_file_contents(repo, "a.txt", "main", "feature")? == pair(.Some("one\n"), .Some("one\nfeature\n"))
+        assert git_diff_file_contents(repo, "a.txt", GitDiffRevSpec { base_ref: "main", head_ref: "feature" })? == pair(.Some("one\n"), .Some("one\nfeature\n"))
     }
 }
 
 priv fn pair_error(repo: str, path: str, base: str = "") -> str needs { std.sys.Fs, std.sys.Process } {
-    try { std.text.show(git_diff_file_contents(repo, path, base)?) } catch { ScmError { message, .. } => message }
+    try { std.text.show(git_diff_file_contents(repo, path, GitDiffRevSpec { base_ref: base.clone() })?) } catch { ScmError { message, .. } => message }
 }
 
 test "a file pair never leaves the repository, and says why it cannot be read" {

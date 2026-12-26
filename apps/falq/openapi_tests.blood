@@ -112,6 +112,16 @@ test "the OpenAPI document is JSON with routes of every contract and of the edge
         ("get", "/api/v1/projects/{id}/workspace/file"),
         ("get", "/api/v1/projects/{id}/workspace/file-lines"),
         ("post", "/api/v1/threads/{id}/pull-requests/{op}"),
+        ("get", "/api/v1/threads/{id}/history"),
+        ("get", "/api/v1/threads/{id}/turns/{turn_id}/work"),
+        ("get", "/api/v1/blobs/{id}/raw"),
+        ("post", "/api/v1/markdown/render-batch"),
+        ("get", "/api/v1/projects/{id}/workspace/preview/pdf/meta"),
+        ("get", "/api/v1/projects/{id}/workspace/preview/pdf/page/{n}"),
+        ("get", "/api/v1/projects/{id}/workspace/preview/document"),
+        ("get", "/api/v1/projects/{id}/workspace/preview/parquet"),
+        ("get", "/api/v1/projects/{id}/workspace/preview/binary-info"),
+        ("get", "/api/v1/projects/{id}/workspace/symbols"),
     ] {
         assert operation(doc, path, method)?.is_object()
     }

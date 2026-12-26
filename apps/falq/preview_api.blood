@@ -26,6 +26,8 @@ priv const CSV_CELL_COST: u64 = 16u64
 priv const IMAGE_PREVIEW_READ: u64 = 25_165_824u64
 /// The longest side of an image that is decoded.
 priv const IMAGE_PREVIEW_SIDE: u32 = 16_384u32
+/// The most bytes of an SVG that are drawn.
+priv const SVG_PREVIEW_READ: u64 = 4_194_304u64
 priv const THUMB_SIDE: u64 = 320u64
 priv const THUMB_MIN_SIDE: u64 = 32u64
 priv const THUMB_MAX_SIDE: u64 = 1024u64
@@ -587,7 +589,35 @@ priv fn thumbnail_size(w: u32, h: u32, side: u32) -> (u32, u32) {
     (shrink(w, side.to_u64(), long), shrink(h, side.to_u64(), long))
 }
 
+/// An SVG drawn within `side`. It draws nothing from outside of the file, and an unsafe or endless one ends at the limits of
+/// `svg`.
+priv fn draw_svg(data: [u8], path: str, side: u32) -> Thumbnail fails { http.Answered } {
+    if data.len() > SVG_PREVIEW_READ { fail answered(413u16, "too_large", "'${path}' is over ${SVG_PREVIEW_READ} bytes, the most of an SVG that is drawn") }
+    if !holds_svg(data) { fail answered(422u16, "invalid_image", "'${path}' is a damaged image") }
+    try {
+        let full = svg.probe_svg_viewport(data, 0u64, 0u64)?
+        let (full_w, full_h) = (std.num.clamp(full.width, 1u64, 65_535u64).to_u32(), std.num.clamp(full.height, 1u64, 65_535u64).to_u32())
+        // Lines have no size of their own, so a small one is drawn large.
+        let long = std.num.max(full_w, full_h).to_u64()
+        let (w, h) = (shrink(full_w, side.to_u64(), long), shrink(full_h, side.to_u64(), long))
+        let drawn = svg.render(data, w.to_u64(), h.to_u64())?
+        let picture = image.Image { w: drawn.width.to_u32(), h: drawn.height.to_u32(), pixels: drawn.pixels }
+        Thumbnail { png: image.png_encode(picture)?, w: picture.w, h: picture.h, full_w: full_w, full_h: full_h }
+    } catch {
+        svg.Error.CanvasTooLarge { .. } => fail answered(413u16, "too_large", "'${path}' is too large to preview")
+        svg.Error.InvalidDimension => fail answered(422u16, "invalid_image", "'${path}' is a damaged image")
+        svg.Error.LimitExceeded => fail answered(413u16, "too_large", "'${path}' is too complex to preview")
+        _ => fail answered(422u16, "invalid_image", "'${path}' is a damaged image")
+    }
+}
+
+/// Whether the start of `data` has the element that an SVG is.
+priv fn holds_svg(data: [u8]) -> bool {
+    std.text.from_utf8_lossy(data[0u64..std.num.min(data.len(), 65_536u64)]).contains("<svg")
+}
+
 priv fn make_thumbnail(data: [u8], path: str, side: u32) -> Thumbnail fails { http.Answered } {
+    if std.text.ascii_lower_str(path).ends_with(".svg") { return draw_svg(data, path, side)? }
     try {
         let caps = image.Caps {}
         // The header alone tells whether decoding is affordable.
@@ -638,6 +668,66 @@ priv fn preview_thumbnail(at: ProjectPath, thumbs: std.sync.Shared<KeptReplies<T
         http.Answered { answer } => fail http.Answered { answer: answer }
         e => fail io_answer(e, path)
     }
+}
+
+// ---- attached files ----
+
+priv const BLOB_EDGE_MIN: u64 = 32u64
+priv const BLOB_EDGE_MAX: u64 = 4096u64
+
+/// The attached file `id`.
+priv fn read_blob(fx: FalqRuntime, id: str) -> store.BlobRow needs { std.sys.Fs } fails { http.Answered } {
+    let read: Result<Option<store.BlobRow>, bsqlite.Error> = if fx.readers is .Some(rp) && (try rp.get_blob(id)) is .Ok(row) {
+        .Ok(row)
+    } else {
+        std.sync.Shared.with_mutex<store.Store, Result<Option<store.BlobRow>, bsqlite.Error>>(fx.db) { mut s => try s.get_blob(id) }
+    }
+    match read {
+        .Ok(.Some(blob)) => blob.clone()
+        .Ok(.None) => fail answered(404u16, "unknown_blob", "no blob '${id}'")
+        .Err(e) => fail store_failed(e)
+    }
+}
+
+/// The picture in `blob` with no side over `edge`; one without a PNG when it is best sent as it is: no picture that can be
+/// read, a moving or a small one, or one that a PNG would only make larger.
+priv fn shrink_blob(blob: store.BlobRow, edge: u32) -> Thumbnail {
+    let as_it_is = Thumbnail { png: [], w: 0u32, h: 0u32, full_w: 0u32, full_h: 0u32 }
+    let mime = plain_mime(blob.meta.mime_type)
+    if !mime.starts_with("image/") || mime == "image/gif" || mime.starts_with("image/svg") || blob.data.len() > IMAGE_PREVIEW_READ { return as_it_is }
+    let head = image.inspect(blob.data.view_of(), image.Caps {}) ?? return as_it_is
+    if std.num.max(head.w, head.h) <= edge { return as_it_is }
+    let made = make_thumbnail(blob.data.view_of(), "", edge) ?? return as_it_is
+    if made.png.len() < blob.data.len() { made } else { as_it_is }
+}
+
+/// `data`, or the part of it that `req` asks for, for `cache` to say how long it may be kept.
+priv fn bytes_reply(req: http.Request, etag: str, mime: str, data: [u8], cache: str, csp: str = RAW_CSP) -> http.Response {
+    let answer = match plan_raw(req, data.len(), etag) {
+        .Reply { answer } => answer.clone()
+        .Send { status, start, len } => raw_part(status, start, data.len(), mime, data[start..start + len].to_vec())
+    }
+    guard_raw(move answer, etag, cache, csp)
+}
+
+/// What is attached never changes.
+priv const BLOB_CACHE: str = "private, max-age=31536000, immutable"
+
+/// The attached file `id`, as a smaller picture when that is asked for and helps.
+priv fn serve_blob(fx: FalqRuntime, id: str, max_edge: Option<u64>, req: http.Request) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
+    let edge: u64 = if max_edge is .Some(n) { std.num.clamp(n, BLOB_EDGE_MIN, BLOB_EDGE_MAX) } else { 0u64 }
+    let key = "blob|${id}|${edge}"
+    let known: Option<Thumbnail> = if edge == 0u64 { .None } else {
+        std.sync.Shared.with<KeptReplies<Thumbnail>, Option<Thumbnail>>(fx.web.thumbs) { c => c.find_thumbnail(key) }
+    }
+    if known is .Some(t) && !t.png.is_empty() { return bytes_reply(req, "\"${id}-${edge}\"", "image/png", t.png.view_of(), BLOB_CACHE) }
+    let blob = read_blob(fx, id)?
+    if edge > 0u64 && known is .None {
+        let made = shrink_blob(blob, edge.to_u32())
+        std.sync.Shared.with<KeptReplies<Thumbnail>, ()>(fx.web.thumbs) { c => c.keep(key, made.clone(), made.png.len() + 64u64) }
+        if !made.png.is_empty() { return bytes_reply(req, "\"${id}-${edge}\"", "image/png", made.png.view_of(), BLOB_CACHE) }
+    }
+    bytes_reply(req, "\"${blob.meta.id}\"", plain_mime(blob.meta.mime_type), blob.data.view_of(), BLOB_CACHE, blob_csp(blob.meta.mime_type))
 }
 
 // ---- source text ----

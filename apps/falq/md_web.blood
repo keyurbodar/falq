@@ -657,7 +657,7 @@ priv fn render_markdown(body: MarkdownRenderRequest) -> MarkdownRenderReply fail
     if is_suspect && base > 0u64 && repeats_links(body.markdown) { fail repeated_links() }
     let seen = scan_md(raw[base..raw.len()], RENDER_EXCERPT_BYTES, true, is_suspect && base == 0u64)
     if seen.link_bytes > MAX_LINK_BYTES { fail repeated_links() }
-    let page = md.to_html_with(body.markdown, md.Options.gfm())
+    let page = if body.math { math_html(body.markdown) } else { md.to_html_with(body.markdown, md.Options.gfm()) }
     if body.highlight {
         let budget = HIGHLIGHT_MAX_BYTES
         page = highlight_fences(page, mut budget)
@@ -667,7 +667,7 @@ priv fn render_markdown(body: MarkdownRenderRequest) -> MarkdownRenderReply fail
 
 /// What [[render_markdown_cached]] keeps a reply by: a digest that no two texts share, rather than the text.
 priv fn render_key(body: MarkdownRenderRequest) -> str {
-    "${if body.highlight { "h" } else { "p" }}:${body.markdown.len()}:${store.sha256_hex(body.markdown)}"
+    "${if body.highlight { "h" } else { "p" }}${if body.math { "m" } else { "" }}:${body.markdown.len()}:${store.sha256_hex(body.markdown)}"
 }
 
 /// The JSON of [[render_markdown]], unless `kept` has it from before.

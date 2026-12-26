@@ -53,9 +53,18 @@ pub fn KeptReplies.find_thumbnail(k: KeptReplies<Thumbnail>, key: str) -> Option
     if k.held is .Some(c) { c.shard_for_str(key).with { mut s => s.get(key) } } else { .None }
 }
 
+pub fn KeptReplies.find_bytes(k: KeptReplies<Vec<u8>>, key: str) -> Option<Vec<u8>> {
+    if k.held is .Some(c) { c.shard_for_str(key).with { mut s => s.get(key) } } else { .None }
+}
+
 /// `bytes` is the size of `v`.
 pub fn KeptReplies.keep<V: Clone + std.Portable>(k: KeptReplies<V>, key: str, v: V, bytes: u64) {
     if k.held is .Some(c) { c.shard_for_str(key).with { mut s => put_kept<V>(mut s, key, v, bytes) } }
+}
+
+/// Forgets all, for when none of it can be trusted any more.
+pub fn KeptReplies.forget_all<V: std.Portable>(k: KeptReplies<V>) {
+    if k.held is .Some(c) { c.clear() }
 }
 
 priv fn put_kept<V: Clone>(mut s: cache.Cache<str, V>, key: str, v: V, bytes: u64) {

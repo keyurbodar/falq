@@ -769,6 +769,39 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           { query: { ...input, path } },
         ),
       ),
+    workspaceMarkdownChunks: (
+      projectId: string,
+      path: string,
+      input: InFolder & { readonly target_chars?: number } = {},
+    ) =>
+      optional(
+        "reading markdown chunks",
+        request(
+          Wire.parseFalqMarkdownChunksReply,
+          `/api/v1/projects/${segment(projectId)}/workspace/markdown-chunks`,
+          { query: { ...input, path } },
+        ),
+      ),
+    markdownRender: (markdown: string, highlight = true) =>
+      optional(
+        "rendering markdown",
+        request(Wire.parseFalqMarkdownRenderReply, "/api/v1/markdown/render", {
+          method: "POST",
+          json: { markdown, highlight },
+        }),
+      ),
+    searchDocuments: (input: {
+      readonly query: string;
+      readonly limit?: number;
+      readonly project_id?: string;
+    }) =>
+      optional(
+        "searching documents",
+        request(Wire.parseFalqDocumentSearchReply, "/api/v1/documents/search", {
+          method: "POST",
+          json: input,
+        }),
+      ),
     /** Renders a Mermaid diagram (flowchart, sequence, state) into strict XSS-free SVG via Blood 0.0.23. */
     renderMermaid: (diagram: string, theme: "light" | "dark" = "light") =>
       optional(
@@ -907,7 +940,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
 
     thread: (id: string) => request(Wire.parseFalqThreadReply, thread(id)),
     createThread: (row: Wire.FalqThread) =>
-      accepted(Wire.parseFalqOk, "/api/v1/threads", { method: "POST", json: row }),
+      accepted(Wire.parseFalqCreateThreadReply, "/api/v1/threads", { method: "POST", json: row }),
     updateThread: (id: string, patch: FalqThreadPatch) =>
       accepted(Wire.parseFalqThreadUpdateReply, thread(id), { method: "PATCH", json: patch }),
     deleteThread: (id: string) => accepted(Wire.parseFalqOk, thread(id), { method: "DELETE" }),
@@ -1006,7 +1039,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     forkThread: (id: string, input: FalqForkInput) =>
       accepted(Wire.parseFalqThreadUpdateReply, thread(id, "/fork"), { method: "POST", json: input }),
     searchThreads: (query: string, limit: number) =>
-      request(Wire.parseFalqThreadList, "/api/v1/threads/search", {
+      request(Wire.parseFalqThreadSearchReply, "/api/v1/threads/search", {
         method: "POST",
         json: { query, limit },
       }),

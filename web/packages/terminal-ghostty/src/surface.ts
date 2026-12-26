@@ -1012,6 +1012,22 @@ export class GhosttyTerminalSurface {
     this.requestRender();
   }
 
+  /** Feeds raw PTY bytes directly into `core.feedBytes` without UTF-16 decode/re-encode. */
+  writeBytes(bytes: Uint8Array): void {
+    if (this.disposed) return;
+    this.findCache = null;
+    this.core.feedBytes(
+      bytes,
+      this.synchronizedRenderTimer === null
+        ? undefined
+        : () => this.cancelSynchronizedRenderTimer(),
+    );
+    this.synchronizeMouseTrackingState();
+    this.cursorOn = true;
+    this.scrollbarDirty = true;
+    this.requestRender();
+  }
+
   resetAndWrite(data: string | Uint8Array): void {
     if (this.disposed) return;
     this.cancelSynchronizedRenderTimer();

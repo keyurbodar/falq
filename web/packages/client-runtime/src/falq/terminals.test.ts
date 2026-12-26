@@ -1,7 +1,8 @@
 import { retainedTerminalHistory } from "@t3tools/contracts/terminal";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
-import { FalqTerminalHistory } from "./terminals.ts";
+import type { FalqWebSocket, FalqWebSocketConstructor } from "./socket.ts";
+import { FalqTerminalHistory, FalqTerminals } from "./terminals.ts";
 
 describe("FalqTerminalHistory", () => {
   it("keeps short output whole, and nothing after a clear", () => {
@@ -69,5 +70,58 @@ describe("FalqTerminalHistory", () => {
     }
     expect(best).toBeLessThan(15);
     expect(history.read().length).toBeLessThanOrEqual(512 * 1024);
+  });
+
+  it("bypasses TextDecoder on the binary PTY hot path and decodes lazily on .data or read()", () => {
+    const sockets: Array<FalqWebSocket> = [];
+    const FakeWebSocket: FalqWebSocketConstructor = () => {
+      const ws: FalqWebSocket = {
+        readyState: 1,
+        binaryType: "arraybuffer",
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        send: () => {},
+        close: () => {},
+      };
+      sockets.push(ws);
+      return ws;
+    };
+    const terminals = new FalqTerminals({
+      wsBaseUrl: "wss://falq.test/ws",
+      webSocket: FakeWebSocket,
+      now: () => 1_000,
+    });
+    const received: Array<{ readonly type: string; readonly dataBytes?: Uint8Array; readonly data?: string }> = [];
+    const stop = terminals.attach(
+      { threadId: "t1", terminalId: "term-1" },
+      { cwd: "/repo", rows: 24, cols: 80 },
+      (event) => {
+        if (event.type === "output") {
+          // Hot-path consumer reads ONLY dataBytes and never accesses event.data.
+          const withBytes = event as typeof event & { readonly dataBytes?: Uint8Array };
+          received.push({ type: event.type, ...(withBytes.dataBytes ? { dataBytes: withBytes.dataBytes } : {}) });
+        }
+      },
+    );
+    const decodeSpy = vi.spyOn(TextDecoder.prototype, "decode");
+    const payload = new TextEncoder().encode("hello zero-copy\r\n");
+    const buffer = payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+    sockets[0]!.onmessage?.({ data: buffer });
+
+    expect(received).toHaveLength(1);
+    expect(received[0]!.dataBytes).toBeInstanceOf(Uint8Array);
+    expect(Array.from(received[0]!.dataBytes!)).toEqual(Array.from(payload));
+    // Zero UTF-16 decode happened on the live binary hot path!
+    expect(decodeSpy).not.toHaveBeenCalled();
+
+    // Now verify lazy decoding works when a snapshot/history consumer reads text.
+    const snap = terminals.open({ threadId: "t1", terminalId: "term-1" }, { cwd: "/repo" });
+    expect(snap.history).toBe("hello zero-copy\r\n");
+    expect(decodeSpy).toHaveBeenCalled();
+
+    decodeSpy.mockRestore();
+    stop();
+    terminals.dispose();
   });
 });

@@ -87,18 +87,37 @@ const HISTORY_CHUNK_LENGTH = 16 * 1024;
 
 /**
  * The newest `maxBytes` of a terminal's output. It lets output pile up past that and then drops whole
- * old chunks, so a write costs its own length; only `read` cuts to the exact size.
+ * old chunks, so a write costs its own length; only `read` cuts to the exact size. Raw byte chunks
+ * stay undecoded on the live hot path and are decoded lazily on eviction or `read()`.
  */
 export class FalqTerminalHistory {
   readonly #maxBytes: number;
-  #chunks: Array<string> = [];
-  /** UTF-16 units in `#chunks`. Each encodes to at least one byte, so this never overstates bytes. */
+  #chunks: Array<string | Uint8Array> = [];
+  /** Byte/code-unit count in `#chunks`. Each UTF-16 unit encodes to at least one byte. */
   #length = 0;
   /** The parser state that dropped output left the first chunk in. */
   #sequenceState = TERMINAL_SEQUENCE_GROUND;
+  #dropDecoder: TextDecoder | null = null;
 
   constructor(maxBytes: number = DEFAULT_MAX_TERMINAL_BUFFER_BYTES) {
     this.#maxBytes = maxBytes;
+  }
+
+  writeBytes(bytes: Uint8Array): void {
+    if (bytes.byteLength === 0) return;
+    if (bytes.byteLength > this.#maxBytes) {
+      const step = Math.max(HISTORY_CHUNK_LENGTH, Math.floor(this.#maxBytes / 2));
+      for (let off = 0; off < bytes.byteLength; off += step) {
+        const piece = bytes.subarray(off, Math.min(off + step, bytes.byteLength));
+        this.#chunks.push(piece);
+        this.#length += piece.byteLength;
+      }
+      if (this.#length > this.#maxBytes * 1.5) this.#dropOldest();
+      return;
+    }
+    this.#chunks.push(bytes);
+    this.#length += bytes.byteLength;
+    if (this.#length > this.#maxBytes * 1.5) this.#dropOldest();
   }
 
   write(text: string): void {
@@ -113,8 +132,9 @@ export class FalqTerminalHistory {
       return;
     }
     const last = this.#chunks.length - 1;
-    if (last >= 0 && this.#chunks[last]!.length + text.length <= HISTORY_CHUNK_LENGTH) {
-      this.#chunks[last] += text;
+    const prev = last >= 0 ? this.#chunks[last] : undefined;
+    if (typeof prev === "string" && prev.length + text.length <= HISTORY_CHUNK_LENGTH) {
+      this.#chunks[last] = prev + text;
     } else {
       this.#chunks.push(text);
     }
@@ -123,22 +143,55 @@ export class FalqTerminalHistory {
   }
 
   read(): string {
-    return retainedTerminalHistory(this.#chunks.join(""), this.#maxBytes, this.#sequenceState);
+    if (this.#chunks.length === 0) return "";
+    let decoder: TextDecoder | null = null;
+    const parts: Array<string> = [];
+    for (const chunk of this.#chunks) {
+      if (typeof chunk === "string") {
+        if (decoder !== null) {
+          const tail = decoder.decode();
+          if (tail !== "") parts.push(tail);
+          decoder = null;
+        }
+        parts.push(chunk);
+      } else {
+        decoder ??= new TextDecoder();
+        const decoded = decoder.decode(chunk, { stream: true });
+        if (decoded !== "") parts.push(decoded);
+      }
+    }
+    if (decoder !== null) {
+      const tail = decoder.decode();
+      if (tail !== "") parts.push(tail);
+    }
+    return retainedTerminalHistory(parts.join(""), this.#maxBytes, this.#sequenceState);
   }
 
   clear(): void {
     this.#chunks = [];
     this.#length = 0;
     this.#sequenceState = TERMINAL_SEQUENCE_GROUND;
+    this.#dropDecoder = null;
+  }
+
+  #chunkLength(chunk: string | Uint8Array): number {
+    return typeof chunk === "string" ? chunk.length : chunk.byteLength;
   }
 
   #dropOldest(): void {
     let dropped = 0;
     // Keeping more than `maxBytes` leaves the cut in `read` inside a chunk that is still here.
-    while (this.#length - this.#chunks[dropped]!.length > this.#maxBytes) {
+    while (
+      dropped < this.#chunks.length &&
+      this.#length - this.#chunkLength(this.#chunks[dropped]!) > this.#maxBytes
+    ) {
       const chunk = this.#chunks[dropped]!;
-      this.#sequenceState = terminalSequenceStateAfter(this.#sequenceState, chunk);
-      this.#length -= chunk.length;
+      const text =
+        typeof chunk === "string"
+          ? chunk
+          : (this.#dropDecoder ??= new TextDecoder()).decode(chunk, { stream: true });
+      this.#sequenceState = terminalSequenceStateAfter(this.#sequenceState, text);
+      this.#length -= this.#chunkLength(chunk);
       dropped += 1;
     }
     this.#chunks.splice(0, dropped);
@@ -514,6 +567,7 @@ export class FalqTerminals {
       );
       this.#emitMetadata({ type: "upsert", terminal: this.summary(key, terminal.cwd) });
     };
+    let lazyOutputDecoder: TextDecoder | null = null;
     const socket = new FalqTerminalSocket(
       {
         ...this.#options,
@@ -530,10 +584,26 @@ export class FalqTerminals {
           }
           this.#emitMetadata({ type: "upsert", terminal: this.summary(key, terminal.cwd) });
         },
-        // Events carry text, so the socket's one decode of each frame is the only one.
         onOutput: (data) => {
           terminal.history.write(data);
           this.#emit(terminal, { type: "output", ...key, data });
+        },
+        onOutputBytes: (bytes) => {
+          terminal.history.writeBytes(bytes);
+          let decoded: string | undefined;
+          const event: TerminalAttachStreamEvent & { readonly dataBytes: Uint8Array } = {
+            type: "output",
+            ...key,
+            dataBytes: bytes,
+            get data(): string {
+              if (decoded === undefined) {
+                lazyOutputDecoder ??= new TextDecoder();
+                decoded = lazyOutputDecoder.decode(bytes, { stream: true });
+              }
+              return decoded;
+            },
+          };
+          this.#emit(terminal, event);
         },
         onExit: () => end("exited", null),
         onError: (message) => end("error", message === "" ? "The terminal failed." : message),

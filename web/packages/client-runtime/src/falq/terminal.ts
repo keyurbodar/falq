@@ -87,8 +87,8 @@ export class FalqTerminalSocket {
       falqSocketProtocols(options.token),
     );
     this.#socket.binaryType = "arraybuffer";
-    // One decoder for the whole stream, since a character can span two frames.
-    const decoder = new TextDecoder();
+    // One decoder for the whole stream, created lazily only when `onOutputBytes` is absent.
+    let decoder: TextDecoder | null = null;
     let ended = false;
     this.#socket.onopen = () => {
       for (const frame of this.#queued.splice(0)) this.#socket.send(frame);
@@ -99,6 +99,7 @@ export class FalqTerminalSocket {
           if (data.byteLength > 0) listener.onOutputBytes(new Uint8Array(data));
           return;
         }
+        decoder ??= new TextDecoder();
         const text = decoder.decode(data, { stream: true });
         if (text !== "") listener.onOutput(text);
         return;

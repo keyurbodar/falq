@@ -127,6 +127,7 @@ describe("Wave 13 state-transition & badge fixes", () => {
       expect(patches).toEqual([
         {
           last_visited_at_ms: 12_000,
+          unread: false,
           snoozed_until_ms: 0,
         },
       ]);

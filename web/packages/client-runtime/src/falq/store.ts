@@ -78,9 +78,11 @@ import {
   type FalqTerminal,
   type FalqThread,
   type FalqThreadPrLink,
+  type FalqThreadSnapshot,
   falqThreadChannel,
   type FalqTurn,
   parseFalqBootstrap,
+  parseFalqThreadSnapshot,
   threadIdOfTurn,
   tryDecode,
 } from "./wire.ts";
@@ -397,7 +399,17 @@ export class FalqStore {
     }
   }
 
-  /** Synchronously hydrates projects, threads, branches, and PR badges from a local hot snapshot. */
+  #lastActiveThread: { readonly threadId: string; readonly snapshot: FalqThreadSnapshot } | null =
+    null;
+  #wirePendingTurns: ReadonlyArray<FalqTurn> = [];
+  #wirePendingRequests: ReadonlyArray<FalqPendingCard> = [];
+  #wireThreadPrLinks: ReadonlyArray<FalqThreadPrLink> = [];
+
+  setActiveThreadSnapshot(threadId: string, snapshot: FalqThreadSnapshot): void {
+    this.#lastActiveThread = { threadId, snapshot };
+  }
+
+  /** Synchronously hydrates projects, threads, branches, PR badges, active thread, and catalog state from a local hot snapshot. */
   hydrateFromHotSnapshot(snapshot: {
     readonly epoch: string;
     readonly sequence: number;
@@ -405,7 +417,15 @@ export class FalqStore {
     readonly threads: ReadonlyArray<unknown>;
     readonly threadBranches: Readonly<Record<string, string>>;
     readonly branchPrs: Readonly<Record<string, unknown>>;
+    readonly activeThread?: { readonly threadId: string; readonly snapshot: unknown } | null;
     readonly extensions?: unknown;
+    readonly models?: ReadonlyArray<unknown>;
+    readonly harnesses?: ReadonlyArray<unknown>;
+    readonly pending_turns?: ReadonlyArray<unknown>;
+    readonly pending_requests?: ReadonlyArray<unknown>;
+    readonly thread_pull_requests?: ReadonlyArray<unknown>;
+    readonly waiting_thread_ids?: ReadonlyArray<unknown>;
+    readonly project_t3_json?: Readonly<Record<string, unknown>>;
   }): void {
     if (this.epoch !== "") return;
     const decoded = tryDecode(parseFalqBootstrap, {
@@ -416,9 +436,47 @@ export class FalqStore {
       thread_branches: snapshot.threadBranches,
       branch_prs: snapshot.branchPrs,
       ...(snapshot.extensions != null ? { extensions: snapshot.extensions } : {}),
+      ...(snapshot.models != null ? { models: snapshot.models } : {}),
+      ...(snapshot.harnesses != null ? { harnesses: snapshot.harnesses } : {}),
+      ...(snapshot.pending_turns != null ? { pending_turns: snapshot.pending_turns } : {}),
+      ...(snapshot.pending_requests != null ? { pending_requests: snapshot.pending_requests } : {}),
+      ...(snapshot.thread_pull_requests != null
+        ? { thread_pull_requests: snapshot.thread_pull_requests }
+        : {}),
+      ...(snapshot.waiting_thread_ids != null
+        ? { waiting_thread_ids: snapshot.waiting_thread_ids }
+        : {}),
+      ...(snapshot.project_t3_json != null ? { project_t3_json: snapshot.project_t3_json } : {}),
     });
     if (decoded !== null) {
       this.hydrateFromBootstrap(decoded);
+    }
+    if (snapshot.activeThread != null) {
+      const decodedThread = tryDecode(parseFalqThreadSnapshot, snapshot.activeThread.snapshot);
+      if (decodedThread !== null) {
+        const threadId = snapshot.activeThread.threadId;
+        if (decodedThread.thread != null && !this.#threads.has(threadId)) {
+          this.#threads.set(threadId, decodedThread.thread);
+        }
+        const model = this.openModel(threadId);
+        if (model !== undefined) {
+          model.load({
+            items: decodedThread.items,
+            pending: decodedThread.pending_turns,
+            cards: decodedThread.pending_requests,
+            queue: decodedThread.queue,
+            todos: decodedThread.todos,
+            held: [],
+            since: [],
+          });
+          if (decodedThread.context_tokens > 0) model.setContextUsage(decodedThread.context_tokens);
+          model.setHistoryPagination(
+            decodedThread.has_more,
+            decodedThread.has_more ? String(decodedThread.oldest_seq) : null,
+          );
+        }
+        this.#lastActiveThread = { threadId, snapshot: decodedThread };
+      }
     }
   }
 
@@ -441,6 +499,10 @@ export class FalqStore {
     for (const [cwd, pr] of this.#wireBranchPrs) {
       branchPrs[cwd] = pr;
     }
+    const projectT3Json: Record<string, string> = {};
+    for (const [projectId, content] of this.#projectT3Json) {
+      projectT3Json[projectId] = content;
+    }
     return {
       v: 1,
       savedAtMs: this.#now(),
@@ -452,8 +514,15 @@ export class FalqStore {
       threads,
       threadBranches,
       branchPrs,
-      activeThread: options.activeThread ?? null,
+      activeThread: options.activeThread ?? this.#lastActiveThread,
       extensions: this.#bootstrapExtensions,
+      models: this.#catalog.models,
+      harnesses: this.#catalog.harnesses,
+      pending_turns: this.#wirePendingTurns,
+      pending_requests: this.#wirePendingRequests,
+      thread_pull_requests: this.#wireThreadPrLinks,
+      waiting_thread_ids: [...this.#waitingThreads],
+      project_t3_json: projectT3Json,
     };
   }
 
@@ -598,6 +667,7 @@ export class FalqStore {
       list.push(mapped);
       groupedPrLinks.set(rawLink.thread_id, list);
     }
+    this.#wireThreadPrLinks = bootstrap.thread_pull_requests;
     this.#threadPrLinks.replace(groupedPrLinks);
     this.#bootstrapTerminals = bootstrap.terminals;
     this.#localServers = {
@@ -611,6 +681,7 @@ export class FalqStore {
       allPending.set(turn.id, turn);
     }
     const pendingList = [...allPending.values()];
+    this.#wirePendingTurns = pendingList;
     const running = new Set(pendingList.map((turn) => turn.thread_id));
     for (const [threadId, activity] of this.#activity) {
       if (isOpenRun(activity.status) && !running.has(threadId)) this.#activity.delete(threadId);
@@ -620,6 +691,7 @@ export class FalqStore {
     for (const card of [...bootstrap.pending_requests, ...pendingRequests]) {
       allRequests.set(card.call_id, card);
     }
+    this.#wirePendingRequests = [...allRequests.values()];
     const requestByThread = new Map<string, FalqPendingCard>();
     for (const card of allRequests.values()) {
       const threadId =
@@ -891,11 +963,18 @@ export class FalqStore {
           (existing?.turnId === turnId ? existing.completedAtMs : null) ??
           (stored?.turnId === turnId ? stored.completedAtMs : null) ??
           this.#now();
-        if (hasPlan) {
-          const row = this.#threads.get(threadId);
-          if (row !== undefined && !row.has_proposed_plan) {
-            this.#threads.set(threadId, { ...row, has_proposed_plan: true });
-          }
+        const visitedAt = this.#visitedAt.get(threadId) ?? 0;
+        const shouldMarkUnread = visitedAt < completedAtMs;
+        const row = this.#threads.get(threadId);
+        if (
+          row !== undefined &&
+          ((shouldMarkUnread && !row.unread) || (hasPlan && !row.has_proposed_plan))
+        ) {
+          this.#threads.set(threadId, {
+            ...row,
+            ...(shouldMarkUnread ? { unread: true } : {}),
+            ...(hasPlan ? { has_proposed_plan: true } : {}),
+          });
         }
         const model = this.#models.get(threadId);
         if (model?.loaded) {

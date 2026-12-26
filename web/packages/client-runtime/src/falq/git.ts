@@ -418,11 +418,16 @@ export const readFalqDiffSources = Effect.fnUntraced(function* (
   input: ReviewDiffPreviewInput,
 ) {
   const { cwd, commitSha } = input;
+  const ignoreWhitespace =
+    input.ignoreWhitespace === true ? { ignore_whitespace: true as const } : {};
   const asked = [...(input.files ?? []), ...(input.file === undefined ? [] : [input.file])];
   const wanted = asked.length === 0 ? null : new Set(asked.map(({ path }) => path));
   if (commitSha !== undefined) {
     const [reply, { commits }] = yield* Effect.all(
-      [client.gitDiff(cwd, { commit_sha: commitSha }), client.gitLog(cwd, COMMITS_LISTED)],
+      [
+        client.gitDiff(cwd, { commit_sha: commitSha, ...ignoreWhitespace }),
+        client.gitLog(cwd, COMMITS_LISTED),
+      ],
       { concurrency: 2 },
     );
     const subject = commits.find(({ hash }) => hash.startsWith(commitSha))?.subject.trim() ?? "";
@@ -454,7 +459,7 @@ export const readFalqDiffSources = Effect.fnUntraced(function* (
               baseRef: "HEAD",
               headRef: null,
             },
-            yield* client.gitDiff(cwd),
+            yield* client.gitDiff(cwd, ignoreWhitespace),
             wanted,
           ),
         ];
@@ -471,7 +476,7 @@ export const readFalqDiffSources = Effect.fnUntraced(function* (
         baseRef: base,
         headRef: "HEAD",
       },
-      yield* client.gitDiff(cwd, { base_ref: base }),
+      yield* client.gitDiff(cwd, { base_ref: base, ...ignoreWhitespace }),
       wanted,
     ),
   ];

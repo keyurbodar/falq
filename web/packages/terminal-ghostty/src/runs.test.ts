@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { GhosttyTerminalCore, type GhosttyTerminalEvent } from "./core";
+import { GhosttyTerminalSurface } from "./surface";
 import { renderGhosttySnapshot } from "./renderer";
 import { OUTPUT_PIECES, randomSource, recordingContext, testMetrics } from "./testing";
 import "../../../apps/web/src/lib/falqCompute";
@@ -87,6 +88,26 @@ describe("raw bytes", () => {
     expect(ended).toHaveBeenCalledTimes(1);
     expect(core.isSynchronizedOutput()).toBe(true);
   });
+
+  it("feeds raw bytes through core.feedBytes and GhosttyTerminalSurface.writeBytes", () => {
+    const bytes = encoder.encode("hello-vt");
+    const feedSpy = vi.spyOn(core, "feedBytes");
+    const fakeSurface = {
+      disposed: false,
+      findCache: {},
+      core,
+      synchronizedRenderTimer: null,
+      synchronizeMouseTrackingState: vi.fn(),
+      cursorOn: false,
+      scrollbarDirty: false,
+      requestRender: vi.fn(),
+    };
+    GhosttyTerminalSurface.prototype.writeBytes.call(fakeSurface, bytes);
+    expect(feedSpy).toHaveBeenCalledTimes(1);
+    expect(feedSpy).toHaveBeenCalledWith(bytes, undefined);
+    expect(fakeSurface.requestRender).toHaveBeenCalledTimes(1);
+    expect(core.snapshot().rowData[0]!.text).toContain("hello-vt");
+  });
 });
 
 describe("program events", () => {
@@ -98,13 +119,13 @@ describe("program events", () => {
     core.write(output);
     // Neither a PRIMARY write, a query nor text that is not UTF-8 is a copy.
     expect(events).toEqual([
-      { type: "clipboard", text: "h\u00e9" },
       { type: "prompt", mark: "prompt" },
       { type: "prompt", mark: "command" },
       { type: "prompt", mark: "output" },
       { type: "prompt", mark: "end", exitCode: -1 },
       { type: "prompt", mark: "end", exitCode: null },
       { type: "progress", progress: { state: "normal", percent: 40 } },
+      { type: "clipboard", text: "h\u00e9" },
     ]);
     core.write("x");
     expect(events).toHaveLength(7);

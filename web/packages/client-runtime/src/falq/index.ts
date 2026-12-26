@@ -19,15 +19,20 @@ export {
   falqPlatformOs,
   falqSessionState,
 } from "./mapping.ts";
-export { fetchFalqDescriptor, makeFalqTransport } from "./session.ts";
+export { fetchFalqDescriptor, getFalqClientForEnvironment, makeFalqTransport } from "./session.ts";
 export { FalqBlob } from "./blobSchema.ts";
 export {
   type FalqBootstrap,
+  type FalqDocumentSearchHit,
+  type FalqDocumentSearchReply,
   type FalqExtensionEvent,
   type FalqGitPr,
   type FalqHotSnapshotPayload,
   type FalqHotSnapshotV1,
   type FalqMachine,
+  type FalqMarkdownChunk,
+  type FalqMarkdownChunksReply,
+  type FalqMarkdownRenderReply,
   type FalqMermaidReply,
   type FalqProject,
   type FalqSyntaxToken,

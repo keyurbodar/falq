@@ -1,3 +1,4 @@
+import type { FalqWorkspacePreviewBinaryInfo } from "@t3tools/client-runtime/falq";
 import { FilePasswordPrompt } from "./FilePasswordPrompt";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { decodeFilePreviewText, filePreviewKind } from "@t3tools/shared/filePreview";
@@ -5,6 +6,7 @@ import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments"
 import {
   fetchFalqWorkspaceArchiveEntryPreview,
   fetchFalqWorkspaceArchivePreview,
+  fetchFalqWorkspacePreviewBinaryInfo,
   resolveFalqEnvironmentTarget,
 } from "~/state/falqClient";
 import { base64Bytes } from "../../lib/base64";
@@ -109,13 +111,134 @@ function ArchiveFile(props: { readonly path: string; readonly bytes: Uint8Array<
   );
 }
 
+const INSPECTABLE_BINARY_RE = /\.(?:so(?:\.\d+)*|dylib|dll|exe|o|a|obj|lib|elf|node|wasm)$/i;
+
+/** Returns true for executable / object / library binaries inspected by Blood's `/preview/binary-info`. */
+export function isInspectableBinaryPath(name: string): boolean {
+  return INSPECTABLE_BINARY_RE.test(name);
+}
+
+export function BinaryInfoView(props: {
+  readonly info: FalqWorkspacePreviewBinaryInfo;
+  readonly name: string;
+}) {
+  const messages = useMessages();
+  const locale = useFormattingLocale();
+  const { info } = props;
+  const libraries = info.libraries.length > 0 ? info.libraries : info.imports;
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="blood-binary-info">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 px-4 py-2 text-xs">
+        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-foreground">
+          {info.format || "Binary"}
+        </span>
+        {info.arch ? (
+          <span className="font-mono text-foreground">
+            {info.arch}
+            {info.bits > 0 ? ` (${info.bits}-bit)` : ""}
+          </span>
+        ) : null}
+        {info.endian ? (
+          <span className="text-muted-foreground">{info.endian}-endian</span>
+        ) : null}
+        {info.file_type ? (
+          <span className="text-muted-foreground">· {info.file_type}</span>
+        ) : null}
+        {info.entry_point ? (
+          <span className="font-mono text-muted-foreground">entry {info.entry_point}</span>
+        ) : null}
+        {info.size_bytes > 0 ? (
+          <span className="ml-auto text-muted-foreground">
+            {formatAttachmentSize(info.size_bytes, messages, locale)}
+          </span>
+        ) : null}
+      </div>
+      <div className="min-h-0 flex-1 space-y-5 overflow-auto p-4">
+        {info.sections.length > 0 ? (
+          <section>
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Sections ({info.sections.length})
+            </h3>
+            <div className="overflow-x-auto rounded-md border border-border/60">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead className="bg-muted/70">
+                  <tr>
+                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Section</th>
+                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Size</th>
+                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Offset</th>
+                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Address</th>
+                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Flags</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {info.sections.map((section, idx) => (
+                    <tr
+                      key={`${section.name}:${idx}`}
+                      className="border-b border-border/40 last:border-b-0"
+                    >
+                      <td className="px-2.5 py-1.5 font-mono font-medium text-foreground">
+                        {section.name}
+                      </td>
+                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
+                        {formatAttachmentSize(section.size, messages, locale)}
+                      </td>
+                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
+                        0x{section.offset.toString(16)}
+                      </td>
+                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
+                        {section.address || "—"}
+                      </td>
+                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
+                        {section.flags || "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        ) : null}
+        {libraries.length > 0 ? (
+          <section>
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Dynamic Libraries &amp; Imports ({libraries.length})
+            </h3>
+            <ul className="space-y-1 rounded-md border border-border/60 p-2.5 font-mono text-xs text-foreground/90">
+              {libraries.map((lib, idx) => (
+                <li key={`${lib}:${idx}`} className="truncate">
+                  {lib}
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+        {info.exports.length > 0 ? (
+          <section>
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Exports ({info.exports.length})
+            </h3>
+            <ul className="max-h-60 space-y-1 overflow-auto rounded-md border border-border/60 p-2.5 font-mono text-xs text-foreground/90">
+              {info.exports.map((sym, idx) => (
+                <li key={`${sym}:${idx}`} className="truncate">
+                  {sym}
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export default function BinaryViewer(props: {
   readonly environmentId?: EnvironmentId | null;
   readonly src: string;
   readonly name: string;
-  readonly kind: "archive";
+  readonly kind: "archive" | "binary";
   readonly onRetry?: () => void;
   readonly onLoad?: () => void;
+  readonly onUnsupported?: () => void;
   readonly allowLargeFile?: boolean;
   readonly onLoadAnyway?: () => void;
 }) {
@@ -125,6 +248,7 @@ export default function BinaryViewer(props: {
   const handleLoad = useEffectEvent(() => props.onLoad?.());
   const locale = useFormattingLocale();
   const [sizeBytes, setSizeBytes] = useState<number | null>(null);
+  const [binaryInfo, setBinaryInfo] = useState<FalqWorkspacePreviewBinaryInfo | null>(null);
   const [archive, setArchive] = useState<Archive | null>(null);
   const [entry, setEntry] = useState<Extract<BinaryWorkerResult, { type: "entry" }> | null>(null);
   const [folder, setFolder] = useState("");
@@ -272,7 +396,7 @@ export default function BinaryViewer(props: {
             if (!controller.signal.aborted) {
               if (props.allowLargeFile) timerRef.current = startTimeout();
               setSizeBytes(bytes.byteLength);
-              worker.postMessage({ type: "open", name: props.name, kind: props.kind, bytes }, [
+              worker.postMessage({ type: "open", name: props.name, kind: "archive", bytes }, [
                 bytes,
               ]);
             }
@@ -287,7 +411,40 @@ export default function BinaryViewer(props: {
     startWorkerFallbackRef.current = startWorkerFallback;
 
     const workspaceRef = !diskImage ? parseFalqWorkspaceRawSrc(props.src) : null;
-    if (workspaceRef !== null) {
+    const inspectBinary = props.kind === "binary" || isInspectableBinaryPath(props.name);
+    if (workspaceRef !== null && inspectBinary) {
+      void (async () => {
+        try {
+          const target = await resolveFalqEnvironmentTarget(props.environmentId);
+          if (controller.signal.aborted) return;
+          if (target !== null) {
+            const info = await fetchFalqWorkspacePreviewBinaryInfo({
+              httpBaseUrl: target.httpBaseUrl,
+              token: target.token,
+              projectId: workspaceRef.projectId,
+              path: workspaceRef.path,
+              cwd: workspaceRef.cwd,
+            });
+            if (controller.signal.aborted) return;
+            if (info !== null && info.ok && (info.format !== "" || info.sections.length > 0)) {
+              setBinaryInfo(info);
+              setBusy(false);
+              handleLoad();
+              return;
+            }
+          }
+        } catch {
+          // Blood binary-info unavailable -> fall back below.
+        }
+        if (controller.signal.aborted) return;
+        if (props.kind === "binary") {
+          setBusy(false);
+          props.onUnsupported?.();
+          return;
+        }
+        startWorkerFallback();
+      })();
+    } else if (workspaceRef !== null) {
       void (async () => {
         try {
           const target = await resolveFalqEnvironmentTarget(props.environmentId);
@@ -329,6 +486,9 @@ export default function BinaryViewer(props: {
         }
         startWorkerFallback();
       })();
+    } else if (props.kind === "binary") {
+      setBusy(false);
+      props.onUnsupported?.();
     } else {
       startWorkerFallback();
     }
@@ -410,6 +570,8 @@ export default function BinaryViewer(props: {
         />
       ) : busy ? (
         <FileSurfaceLoading />
+      ) : binaryInfo ? (
+        <BinaryInfoView info={binaryInfo} name={props.name} />
       ) : selectedPath ? (
         entry ? (
           <ArchiveFile key={entry.path} path={entry.path} bytes={entry.bytes} />

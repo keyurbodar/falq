@@ -10,8 +10,10 @@ import {
   HOT_SNAPSHOT_MAX_BYTES,
   HOT_SNAPSHOT_STORAGE_KEY,
   readHotSnapshot,
+  readServerInlinedBoot,
   saveHotSnapshot,
   saveHotSnapshotExtensions,
+  SERVER_INLINED_BOOT_ELEMENT_ID,
 } from "./falqHotSnapshot";
 
 const ORIGIN = "https://falq.test";
@@ -110,6 +112,55 @@ describe("the hot snapshot", () => {
     clearHotSnapshot();
     vi.runAllTimers();
     expect(local.values.size).toBe(0);
+  });
+
+  it("reads <script id='__FALQ_BOOT__'> once, strips the DOM node, and validates owner", () => {
+    let removed = false;
+    const scriptNode = {
+      textContent: JSON.stringify({
+        epoch: "ep-inline",
+        sequence: 19,
+        environment_id: "env-1",
+        origin: ORIGIN,
+        projects: [{ id: "p1" }],
+        threads: [{ id: "t1" }],
+      }),
+      remove: () => {
+        removed = true;
+      },
+    };
+    vi.stubGlobal("document", {
+      getElementById: (id: string) =>
+        id === SERVER_INLINED_BOOT_ELEMENT_ID && !removed ? scriptNode : null,
+    });
+
+    const boot = readServerInlinedBoot(owner);
+    expect(removed).toBe(true);
+    expect(boot?.epoch).toBe("ep-inline");
+    expect(boot?.sequence).toBe(19);
+    expect(boot?.projects).toEqual([{ id: "p1" }]);
+    // Cached after DOM node removal, still enforces owner check:
+    expect(readServerInlinedBoot({ httpBaseUrl: ORIGIN, environmentId: "env-1" })?.epoch).toBe(
+      "ep-inline",
+    );
+    expect(readServerInlinedBoot({ httpBaseUrl: "https://other.test", environmentId: "env-1" })).toBeNull();
+    expect(readServerInlinedBoot({ httpBaseUrl: ORIGIN, environmentId: "env-2" })).toBeNull();
+
+    // Malformed JSON degrades cleanly to null:
+    let badRemoved = false;
+    vi.stubGlobal("document", {
+      getElementById: (id: string) =>
+        id === SERVER_INLINED_BOOT_ELEMENT_ID && !badRemoved
+          ? {
+              textContent: "{not-json",
+              remove: () => {
+                badRemoved = true;
+              },
+            }
+          : null,
+    });
+    expect(readServerInlinedBoot(owner)).toBeNull();
+    expect(badRemoved).toBe(true);
   });
 });
 

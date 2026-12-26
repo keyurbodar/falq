@@ -79,6 +79,8 @@ const NON_MUTATING_POST_EXACT = new Set([
   "/api/v1/pull-requests/label-candidates",
   "/api/v1/pull-requests/linked-threads",
   "/api/v1/mermaid/render",
+  "/api/v1/markdown/render",
+  "/api/v1/markdown/render-batch",
 ]);
 
 const THREAD_SNAPSHOT_RE = /^\/api\/v1\/threads\/[^/]+\/snapshot$/;
@@ -88,6 +90,8 @@ const THREAD_FAMILY_RE = /^\/api\/v1\/threads\/[^/]+\/family$/;
 const PROJECT_METADATA_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/metadata$/;
 const PROJECT_METADATA_BATCH_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/metadata\/batch$/;
 const PROJECT_SYNTAX_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/syntax$/;
+const PROJECT_PREVIEW_GET_RE =
+  /^\/api\/v1\/projects\/[^/]+\/workspace\/(?:markdown-outline|symbols|preview\/(?:document|pdf\/meta|parquet|binary-info))$/;
 
 function readCoalescePolicy(method: string, pathname: string): CoalescePolicy {
   if (method === "GET") {
@@ -98,6 +102,8 @@ function readCoalescePolicy(method: string, pathname: string): CoalescePolicy {
     if (THREAD_TURN_WORK_RE.test(pathname)) return { coalesce: true, ttlMs: 0, negative404TtlMs: 0 };
     if (THREAD_FAMILY_RE.test(pathname)) return { coalesce: true, ttlMs: 3_000, negative404TtlMs: 0 };
     if (PROJECT_METADATA_RE.test(pathname))
+      return { coalesce: true, ttlMs: 5_000, negative404TtlMs: 0 };
+    if (PROJECT_PREVIEW_GET_RE.test(pathname))
       return { coalesce: true, ttlMs: 5_000, negative404TtlMs: 0 };
     if (pathname === "/api/v1/workspace/file")
       return { coalesce: true, ttlMs: 0, negative404TtlMs: 30_000 };
@@ -857,6 +863,107 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           method: "POST",
           json: { markdown, highlight },
         }),
+      ),
+    markdownRenderBatch: (
+      items: ReadonlyArray<{ readonly id: string; readonly markdown: string }>,
+      highlight = true,
+    ) =>
+      optional(
+        "batch rendering markdown",
+        request(Wire.parseFalqMarkdownRenderBatchReply, "/api/v1/markdown/render-batch", {
+          method: "POST",
+          json: { items, highlight },
+        }),
+      ),
+    workspacePreviewDocument: (projectId: string, path: string, cwd?: string) =>
+      optional(
+        "previewing a document",
+        request(
+          Wire.parseFalqWorkspacePreviewDocument,
+          `/api/v1/projects/${segment(projectId)}/workspace/preview/document`,
+          {
+            query: {
+              path,
+              ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
+            },
+          },
+        ),
+      ),
+    workspacePreviewPdfMeta: (
+      projectId: string,
+      path: string,
+      opts: InFolder & { readonly query?: string } = {},
+    ) =>
+      optional(
+        "reading PDF metadata",
+        request(
+          Wire.parseFalqWorkspacePreviewPdfMeta,
+          `/api/v1/projects/${segment(projectId)}/workspace/preview/pdf/meta`,
+          {
+            query: {
+              path,
+              ...(opts.cwd !== undefined && opts.cwd !== "" ? { cwd: opts.cwd } : {}),
+              ...(opts.query !== undefined && opts.query !== "" ? { q: opts.query } : {}),
+            },
+          },
+        ),
+      ),
+    workspacePreviewPdfPageUrl: (
+      projectId: string,
+      path: string,
+      page: number,
+      cwd?: string,
+    ) =>
+      falqHttpUrl(
+        options.httpBaseUrl,
+        `/api/v1/projects/${segment(projectId)}/workspace/preview/pdf/page/${Math.max(1, Math.floor(page))}`,
+        {
+          path,
+          ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
+        },
+      ),
+    workspacePreviewParquet: (projectId: string, path: string, cwd?: string) =>
+      optional(
+        "previewing a Parquet file",
+        request(
+          Wire.parseFalqWorkspacePreviewParquet,
+          `/api/v1/projects/${segment(projectId)}/workspace/preview/parquet`,
+          {
+            query: {
+              path,
+              ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
+            },
+          },
+        ),
+      ),
+    workspacePreviewBinaryInfo: (projectId: string, path: string, cwd?: string) =>
+      optional(
+        "inspecting a binary file",
+        request(
+          Wire.parseFalqWorkspacePreviewBinaryInfo,
+          `/api/v1/projects/${segment(projectId)}/workspace/preview/binary-info`,
+          {
+            query: {
+              path,
+              ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
+            },
+          },
+        ),
+      ),
+    workspaceSymbols: (projectId: string, path?: string, query?: string, cwd?: string) =>
+      optional(
+        "listing workspace symbols",
+        request(
+          Wire.parseFalqWorkspaceSymbolsReply,
+          `/api/v1/projects/${segment(projectId)}/workspace/symbols`,
+          {
+            query: {
+              ...(path !== undefined && path !== "" ? { path } : {}),
+              ...(query !== undefined && query !== "" ? { q: query } : {}),
+              ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
+            },
+          },
+        ),
       ),
     searchDocuments: (input: {
       readonly query: string;
@@ -1831,7 +1938,36 @@ export function falqBlobHeaders(input: { readonly name: string; readonly mimeTyp
   return { "content-type": input.mimeType, "x-filename": encodeURIComponent(input.name) };
 }
 
-export const falqBlobPath = (id: string) => `/api/v1/blobs/${segment(id)}/raw`;
+export const falqBlobPath = (id: string, options?: { readonly maxEdge?: number }) => {
+  const base = `/api/v1/blobs/${segment(id)}/raw`;
+  if (options?.maxEdge !== undefined && Number.isFinite(options.maxEdge) && options.maxEdge > 0) {
+    return `${base}?max_edge=${Math.floor(options.maxEdge)}`;
+  }
+  return base;
+};
+
+export const FALQ_CHAT_THUMBNAIL_MAX_EDGE = 1600;
+
+/**
+ * Appends `?max_edge=<N>` to a Falq `/api/v1/blobs/{id}/raw` URL for fast inline chat thumbnails
+ * without mutating non-blob URLs (e.g. `blob:`, `data:`, external URLs, or full-size lightbox URLs).
+ */
+export function falqBlobThumbnailUrl(
+  url: string,
+  maxEdge: number = FALQ_CHAT_THUMBNAIL_MAX_EDGE,
+): string {
+  if (!url || !Number.isFinite(maxEdge) || maxEdge <= 0) return url;
+  if (url.startsWith("blob:") || url.startsWith("data:")) return url;
+  try {
+    const parsed = new URL(url, "http://falq.local");
+    if (!/\/api\/v1\/blobs\/[^/]+\/raw$/.test(parsed.pathname)) return url;
+    if (parsed.searchParams.has("max_edge")) return url;
+    parsed.searchParams.set("max_edge", String(Math.floor(maxEdge)));
+    return url.startsWith("/") ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();
+  } catch {
+    return url;
+  }
+}
 export const falqWorkspaceRawPath = (
   project_id: string,
   input: InFolder & { readonly path: string },

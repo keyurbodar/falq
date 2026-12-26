@@ -3,6 +3,7 @@ import type { FileOptions } from "@pierre/diffs/react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   getCachedFalqInlineSyntax,
+  type FalqWorkspaceSymbol,
   type FalqWorkspaceSyntaxTokens,
 } from "@t3tools/client-runtime/falq";
 import { type ClipboardEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
@@ -14,6 +15,7 @@ import { useDiffThemeName } from "~/lib/diffRendering";
 import { isElementOfAnyWindow } from "~/lib/ownerWindow";
 import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 import {
+  fetchFalqWorkspaceSymbols,
   fetchFalqWorkspaceSyntaxTokens,
   resolveFalqEnvironmentTarget,
 } from "~/state/falqClient";
@@ -258,6 +260,7 @@ export default function ReadOnlySourcePreview(props: {
   readonly onPostRender?: FileOptions<unknown, undefined>["onPostRender"];
   /** A preview's own wrap toggle; omitted follows the word wrap setting. */
   readonly wordWrap?: boolean;
+  readonly cwd?: string | undefined;
   /** Files with more lines than this render without highlighting; omitted keeps Pierre's limit. */
   readonly tokenizeMaxLength?: number;
   readonly onQuoteSelection?: (selection: ReadOnlySourceQuoteSelection) => void;
@@ -267,6 +270,46 @@ export default function ReadOnlySourcePreview(props: {
   const defaultWordWrap = useClientSettings((settings) => settings.wordWrap);
   const wordWrap = props.wordWrap ?? defaultWordWrap;
   const { text, onPostRender, onQuoteSelection } = props;
+  const [symbolsOpen, setSymbolsOpen] = useState(false);
+  const [symbolOutline, setSymbolOutline] = useState<{
+    readonly key: string;
+    readonly symbols: ReadonlyArray<FalqWorkspaceSymbol>;
+  } | null>(null);
+  const symbolsKey =
+    props.projectId && isBloodSyntaxSupportedPath(props.name)
+      ? `${props.projectId}:${props.cwd ?? ""}:${props.name}`
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch Blood workspace symbols for supported code files, degrading silently on 404/405.
+  useEffect(() => {
+    if (symbolsKey === null || !props.projectId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const target = await resolveFalqEnvironmentTarget(props.environmentId);
+        if (cancelled || target === null) return;
+        const reply = await fetchFalqWorkspaceSymbols({
+          httpBaseUrl: target.httpBaseUrl,
+          token: target.token,
+          projectId: props.projectId!,
+          path: props.name,
+          cwd: props.cwd,
+        });
+        if (!cancelled && reply !== null && reply.ok && reply.symbols.length > 0) {
+          setSymbolOutline({ key: symbolsKey, symbols: reply.symbols });
+        }
+      } catch {
+        // Gracefully omit symbols outline when unavailable.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [symbolsKey, props.environmentId, props.projectId, props.name, props.cwd]);
+
+  const activeSymbols =
+    symbolsKey !== null && symbolOutline?.key === symbolsKey ? symbolOutline.symbols : [];
+
   const [bloodTokens, setBloodTokens] = useState<{
     readonly key: string;
     readonly data: FalqWorkspaceSyntaxTokens;
@@ -481,9 +524,65 @@ export default function ReadOnlySourcePreview(props: {
       ? { range: { startLine: Math.min(start, end), endLine: Math.max(start, end) }, placement }
       : null;
   };
+  const jumpToSymbolLine = (line: number) => {
+    if (bloodScrollContainer) {
+      bloodScrollContainer
+        .querySelector<HTMLElement>(`tr[data-line="${line}"]`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    const root =
+      wrapper.current?.querySelector("diffs-container")?.shadowRoot ?? scrollContainer;
+    root
+      ?.querySelector<HTMLElement>(`[data-line="${line}"], [data-column-number="${line}"]`)
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  const symbolOutlineBar =
+    activeSymbols.length > 0 ? (
+      <div
+        className="flex shrink-0 flex-col border-b border-border/60 bg-muted/20 px-3 py-1.5 text-xs"
+        data-testid="workspace-symbols-outline"
+      >
+        <button
+          type="button"
+          onClick={() => setSymbolsOpen((open) => !open)}
+          className="self-start font-medium text-muted-foreground hover:text-foreground"
+        >
+          {symbolsOpen ? "▾" : "▸"} Symbols ({activeSymbols.length})
+        </button>
+        {symbolsOpen ? (
+          <nav
+            aria-label="Symbol outline"
+            className="mt-1.5 max-h-48 space-y-0.5 overflow-auto border-t border-border/40 pt-1.5"
+          >
+            {activeSymbols.map((sym, idx) => (
+              <button
+                key={`${sym.name}:${sym.line}:${idx}`}
+                type="button"
+                onClick={() => jumpToSymbolLine(sym.line)}
+                className="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left hover:bg-muted"
+              >
+                <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  {sym.kind}
+                </span>
+                <span className="min-w-0 flex-1 truncate font-mono text-foreground">
+                  {sym.container ? `${sym.container}.${sym.name}` : sym.name}
+                </span>
+                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                  :{sym.line}
+                </span>
+              </button>
+            ))}
+          </nav>
+        ) : null}
+      </div>
+    ) : null;
+
   if (activeBloodTokens !== null) {
     return (
       <div className="contents">
+        {symbolOutlineBar}
         <BloodSyntaxCodeView
           name={props.name}
           text={text}
@@ -527,6 +626,7 @@ export default function ReadOnlySourcePreview(props: {
         if (root) selection.sync(root, text);
       }}
     >
+      {symbolOutlineBar}
       <div
         // Not keyed on the text: a file that grows or finishes downloading keeps its scroll position.
         key={`${props.name}:${resolvedTheme}`}

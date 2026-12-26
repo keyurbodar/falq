@@ -1,6 +1,8 @@
-import { makeFalqClient } from "@t3tools/client-runtime/falq";
+import { falqBlobThumbnailUrl, makeFalqClient } from "@t3tools/client-runtime/falq";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
+
+export { falqBlobThumbnailUrl };
 
 import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
 import { readPrimaryEnvironmentTarget } from "~/environments/primary/target";
@@ -217,5 +219,157 @@ export function fetchFalqWorkspaceFileLines(input: {
         ...(input.grep !== undefined && input.grep !== "" ? { grep: input.grep } : {}),
       },
     ),
+  );
+}
+
+export function fetchFalqWorkspaceMarkdownOutline(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly cwd?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .workspaceMarkdownOutline(
+        input.projectId,
+        input.path,
+        input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {},
+      )
+      .pipe(Effect.catch(() => Effect.succeed(null))),
+  );
+}
+
+export function renderFalqMarkdown(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly markdown: string;
+  readonly highlight?: boolean | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .markdownRender(input.markdown, input.highlight ?? true)
+      .pipe(Effect.catch(() => Effect.succeed(null))),
+  );
+}
+
+export function renderFalqMarkdownBatch(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly items: ReadonlyArray<{ readonly id: string; readonly markdown: string }>;
+  readonly highlight?: boolean | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .markdownRenderBatch(input.items, input.highlight ?? true)
+      .pipe(Effect.catch(() => Effect.succeed(null))),
+  );
+}
+
+export function fetchFalqWorkspacePreviewDocument(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly cwd?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .workspacePreviewDocument(input.projectId, input.path, input.cwd)
+      .pipe(Effect.catch(() => Effect.succeed(null))),
+  );
+}
+
+export function fetchFalqWorkspacePreviewPdfMeta(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly cwd?: string | undefined;
+  readonly query?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .workspacePreviewPdfMeta(input.projectId, input.path, {
+        ...(input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {}),
+        ...(input.query !== undefined && input.query !== "" ? { query: input.query } : {}),
+      })
+      .pipe(Effect.catch(() => Effect.succeed(null))),
+  );
+}
+
+export function buildFalqWorkspacePdfPageUrl(input: {
+  readonly httpBaseUrl: string;
+  readonly projectId: string;
+  readonly path: string;
+  readonly page: number;
+  readonly cwd?: string | undefined;
+}): string {
+  return makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: null }).workspacePreviewPdfPageUrl(
+    input.projectId,
+    input.path,
+    input.page,
+    input.cwd,
+  );
+}
+
+export function fetchFalqWorkspacePreviewParquet(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly cwd?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .workspacePreviewParquet(input.projectId, input.path, input.cwd)
+      .pipe(Effect.catch(() => Effect.succeed(null))),
+  );
+}
+
+export function fetchFalqWorkspacePreviewBinaryInfo(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly cwd?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .workspacePreviewBinaryInfo(input.projectId, input.path, input.cwd)
+      .pipe(Effect.catch(() => Effect.succeed(null))),
+  );
+}
+
+export function fetchFalqWorkspaceSymbols(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path?: string | undefined;
+  readonly query?: string | undefined;
+  readonly cwd?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .workspaceSymbols(input.projectId, input.path, input.query, input.cwd)
+      .pipe(Effect.catch(() => Effect.succeed(null))),
+  );
+}
+
+export function searchFalqDocuments(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly query: string;
+  readonly limit?: number | undefined;
+  readonly projectId?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
+      .searchDocuments({
+        query: input.query,
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.projectId !== undefined ? { project_id: input.projectId } : {}),
+      })
+      .pipe(Effect.catch(() => Effect.succeed(null))),
   );
 }

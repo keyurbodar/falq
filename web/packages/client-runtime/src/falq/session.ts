@@ -61,7 +61,9 @@ import {
   type FalqEvent,
   falqThreadChannel,
   type FalqTurnItem,
+  parseFalqBootstrap,
   readJsonStrings,
+  tryDecode,
 } from "./wire.ts";
 import { falqSocketUrl } from "./url.ts";
 
@@ -75,6 +77,15 @@ export interface FalqTransportOptions {
   readonly storage?: FalqSettingsStorage | null;
   /** Called whenever Falq rejects the bearer token (401/403 or close 4001), with the rejected token. */
   readonly onAuthRejected?: (rejectedToken: string | null) => void;
+  /**
+   * Optional 0-RTT server-inlined bootstrap payload (e.g. from `<script id="__FALQ_BOOT__">`).
+   * When present and valid, hydrates `FalqStore` synchronously on frame 1 and skips the redundant
+   * initial `GET /api/v1/bootstrap` HTTP RTT while still opening `/ws` from `epoch`/`sequence`.
+   */
+  readonly serverInlinedBoot?: (owner: {
+    readonly httpBaseUrl: string;
+    readonly environmentId: string;
+  }) => unknown | null;
   /** Optional local hot-snapshot cache for synchronous 0ms reload hydration. */
   readonly hotSnapshot?: {
     readonly read: (owner: {
@@ -959,12 +970,38 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
     environment.store.setProjectFields(
       readFalqProjectFields(environment.storage, descriptor.environmentId),
     );
-    const cachedHot = options.hotSnapshot?.read({
+    const inlinedBootRaw = options.serverInlinedBoot?.({
       httpBaseUrl,
       environmentId: descriptor.environmentId,
     });
-    if (cachedHot !== null && cachedHot !== undefined) {
-      environment.store.hydrateFromHotSnapshot(cachedHot);
+    let hydratedFromServerBoot = false;
+    if (inlinedBootRaw !== null && inlinedBootRaw !== undefined) {
+      const decodedBoot = tryDecode(parseFalqBootstrap, inlinedBootRaw);
+      if (decodedBoot !== null && decodedBoot.epoch !== "") {
+        environment.store.httpBaseUrl = httpBaseUrl;
+        environment.store.applyBootstrap(
+          decodedBoot,
+          decodedBoot.pending_turns,
+          decodedBoot.pending_requests,
+        );
+        if (decodeFalqSettingsJson(decodedBoot.settings_json) !== null) {
+          writeFalqSettings(
+            environment.storage,
+            descriptor.environmentId,
+            environment.store.settings,
+          );
+        }
+        hydratedFromServerBoot = true;
+      }
+    }
+    if (!hydratedFromServerBoot) {
+      const cachedHot = options.hotSnapshot?.read({
+        httpBaseUrl,
+        environmentId: descriptor.environmentId,
+      });
+      if (cachedHot !== null && cachedHot !== undefined) {
+        environment.store.hydrateFromHotSnapshot(cachedHot);
+      }
     }
     environments.set(descriptor.environmentId, environment);
     falqEnvironments.set(descriptor.environmentId, environment);

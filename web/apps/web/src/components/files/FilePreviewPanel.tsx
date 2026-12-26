@@ -131,11 +131,23 @@ import { FileBreadcrumbs } from "./FileBreadcrumbs";
 import { breadcrumbPathOf, retainedBreadcrumbTrail, trailChildOf } from "./filePath";
 import { ChunkedMarkdown } from "./ChunkedMarkdown";
 import { createPositionMemory, PreviewPositionKey, previewPositionKey } from "./previewPosition";
+import type { FalqMarkdownOutlineHeading } from "@t3tools/client-runtime/falq";
 import { type MarkdownChunk, splitMarkdown } from "@t3tools/shared/markdownChunks";
 import {
   fetchFalqWorkspaceMarkdownChunks,
+  fetchFalqWorkspaceMarkdownOutline,
+  renderFalqMarkdown,
   resolveFalqEnvironmentTarget,
 } from "~/state/falqClient";
+import { resolveMarkdownFileLinkMeta } from "~/markdown-links";
+import {
+  BloodBinaryInfoPreview,
+  BloodDocumentPreview,
+  BloodParquetPreview,
+  isBloodDocumentPreviewPath,
+  isInspectableBinaryPath,
+  isParquetPreviewPath,
+} from "./BloodWorkspacePreview";
 import {
   type FileCommentAnnotationEntry,
   type FileCommentAnnotationGroup,
@@ -1478,6 +1490,15 @@ function EditableFileSurface({
 
 const LARGE_MARKDOWN_SERVER_CHUNKS_BYTES = 16_384;
 
+function hasInteractiveMarkdownDirectives(markdown: string): boolean {
+  if (/^---\r?\n/.test(markdown)) return true;
+  if (/^\s*[-*+]\s+\[[ xX]\]/m.test(markdown)) return true;
+  if (/```mermaid\b/i.test(markdown)) return true;
+  if (/[^\n]*\[\^/.test(markdown)) return true;
+  if (/\$\$/.test(markdown)) return true;
+  return false;
+}
+
 function RenderedMarkdownSurface({
   environmentId,
   projectId,
@@ -1488,6 +1509,7 @@ function RenderedMarkdownSurface({
   workspaceMutationId,
   readOnly,
   onPendingChange,
+  onOpenFile,
 }: Omit<
   EditableFileSurfaceProps,
   | "resolvedTheme"
@@ -1501,22 +1523,40 @@ function RenderedMarkdownSurface({
   threadRef: ScopedThreadRef;
   readOnly: boolean;
   workspaceMutationId: string | null;
+  onOpenFile?: ((relativePath: string) => void) | undefined;
 }) {
   const saveTarget = { environmentId, cwd, relativePath };
   useFileSaveSession(saveTarget, onPendingChange);
   const math = useClientSettings((settings) => settings.mathRenderingEnabled);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [outlineHeadings, setOutlineHeadings] = useState<{
+    readonly key: string;
+    readonly headings: ReadonlyArray<FalqMarkdownOutlineHeading>;
+  } | null>(null);
+  const [serverHtml, setServerHtml] = useState<{
+    readonly key: string;
+    readonly html: string;
+  } | null>(null);
+  const [copiedCodeBlock, setCopiedCodeBlock] = useState<string | null>(null);
   const [serverChunks, setServerChunks] = useState<{
     readonly key: string;
     readonly chunks: readonly MarkdownChunk[];
     readonly definitions: string;
   } | null>(null);
   const hasFootnoteDefinitions = /[^\n]*\[\^/.test(contents);
+  const fileKey = `${projectId ?? ""}:${cwd}:${relativePath}:${contents.length}:${workspaceMutationId ?? ""}`;
   const serverChunksKey =
     projectId && !hasFootnoteDefinitions && contents.length >= LARGE_MARKDOWN_SERVER_CHUNKS_BYTES
-      ? `${projectId}:${cwd}:${relativePath}:${contents.length}:${workspaceMutationId ?? ""}`
+      ? fileKey
       : null;
+  const canUseBloodRender =
+    readOnly &&
+    contents.length > 0 &&
+    contents.length < LARGE_MARKDOWN_SERVER_CHUNKS_BYTES &&
+    !hasInteractiveMarkdownDirectives(contents);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch server-side Blood markdown chunks for large files, falling back to client-side splitMarkdown.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch server-side Blood markdown chunks (and heading outline) for large files, falling back to client-side splitMarkdown.
   useEffect(() => {
     if (serverChunksKey === null || !projectId) return;
     let cancelled = false;
@@ -1532,20 +1572,20 @@ function RenderedMarkdownSurface({
           cwd,
           targetChars: 4_096,
         });
-        if (
-          !cancelled &&
-          reply !== null &&
-          reply.frontmatter.length === 0 &&
-          reply.chunks.length > 0
-        ) {
-          setServerChunks({
-            key: serverChunksKey,
-            chunks: reply.chunks.map((chunk) => ({
-              text: chunk.text,
-              lines: Math.max(1, chunk.end_line - chunk.start_line + 1),
-            })),
-            definitions: reply.definitions,
-          });
+        if (!cancelled && reply !== null) {
+          if (reply.headings.length > 0) {
+            setOutlineHeadings({ key: fileKey, headings: reply.headings });
+          }
+          if (reply.frontmatter.length === 0 && reply.chunks.length > 0) {
+            setServerChunks({
+              key: serverChunksKey,
+              chunks: reply.chunks.map((chunk) => ({
+                text: chunk.text,
+                lines: Math.max(1, chunk.end_line - chunk.start_line + 1),
+              })),
+              definitions: reply.definitions,
+            });
+          }
         }
       } catch {
         // Gracefully fall back to client-side splitMarkdown.
@@ -1554,7 +1594,138 @@ function RenderedMarkdownSurface({
     return () => {
       cancelled = true;
     };
-  }, [serverChunksKey, environmentId, projectId, relativePath, cwd]);
+  }, [serverChunksKey, fileKey, environmentId, projectId, relativePath, cwd]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch Blood heading outline for TOC navigation when not already supplied by markdown-chunks.
+  useEffect(() => {
+    if (!projectId || serverChunksKey !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const target = await resolveFalqEnvironmentTarget(environmentId);
+        if (cancelled || target === null) return;
+        const outline = await fetchFalqWorkspaceMarkdownOutline({
+          httpBaseUrl: target.httpBaseUrl,
+          token: target.token,
+          projectId,
+          path: relativePath,
+          cwd,
+        });
+        if (!cancelled && outline !== null && outline.headings.length > 0) {
+          setOutlineHeadings({ key: fileKey, headings: outline.headings });
+        }
+      } catch {
+        // Gracefully omit outline when unavailable.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [fileKey, serverChunksKey, environmentId, projectId, relativePath, cwd]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Render read-only markdown via Blood POST /api/v1/markdown/render with clean fallback to @pierre/words.
+  useEffect(() => {
+    if (!canUseBloodRender) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const target = await resolveFalqEnvironmentTarget(environmentId);
+        if (cancelled || target === null) return;
+        const reply = await renderFalqMarkdown({
+          httpBaseUrl: target.httpBaseUrl,
+          token: target.token,
+          markdown: contents,
+          highlight: true,
+        });
+        if (!cancelled && reply !== null && reply.ok && reply.html.trim() !== "") {
+          setServerHtml({ key: fileKey, html: reply.html });
+        }
+      } catch {
+        // Gracefully fall back to @pierre/words ChunkedMarkdown.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [canUseBloodRender, fileKey, environmentId, contents]);
+
+  const activeHeadings =
+    outlineHeadings?.key === fileKey ? outlineHeadings.headings : [];
+  const activeServerHtml =
+    canUseBloodRender && serverHtml?.key === fileKey ? serverHtml.html : null;
+
+  const scrollToHeading = (heading: FalqMarkdownOutlineHeading) => {
+    const root = surfaceRef.current;
+    if (!root) return;
+    const escapedSlug =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(heading.slug)
+        : heading.slug.replace(/[^a-zA-Z0-9_-]/g, "");
+    const target =
+      (escapedSlug
+        ? root.querySelector<HTMLElement>(
+            `#${escapedSlug}, #user-content-${escapedSlug}, [data-heading-slug="${escapedSlug}"]`,
+          )
+        : null) ??
+      Array.from(root.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")).find(
+        (el) => el.textContent?.trim() === heading.text.trim(),
+      );
+    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const handleServerHtmlClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const anchor = target.closest<HTMLAnchorElement>("a[href]");
+    if (anchor) {
+      const href = anchor.getAttribute("href") ?? "";
+      if (href.startsWith("#")) {
+        event.preventDefault();
+        const slug = decodeURIComponent(href.slice(1));
+        scrollToHeading({
+          level: 1,
+          slug,
+          text: slug,
+          start_line: 1,
+          end_line: 1,
+          byte_start: 0,
+          byte_end: 0,
+        });
+        return;
+      }
+      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) && onOpenFile) {
+        const baseDir = relativePath.includes("/")
+          ? relativePath.slice(0, relativePath.lastIndexOf("/"))
+          : "";
+        const resolved = resolveMarkdownFileLinkMeta(href, cwd, baseDir);
+        if (resolved) {
+          event.preventDefault();
+          onOpenFile(resolved.filePath);
+          return;
+        }
+      }
+      if (/^https?:\/\//i.test(href)) {
+        anchor.target = "_blank";
+        anchor.rel = "noopener noreferrer";
+      }
+      return;
+    }
+    const copyTrigger = target.closest<HTMLElement>(
+      "[data-copy-code], pre[data-lang], code[data-lang]",
+    );
+    if (copyTrigger && (target.closest("[data-copy-code]") || event.altKey)) {
+      const pre = copyTrigger.closest("pre") ?? copyTrigger;
+      const code = pre.querySelector("code") ?? pre;
+      const textToCopy = code.textContent ?? "";
+      if (textToCopy !== "" && typeof navigator !== "undefined" && navigator.clipboard) {
+        event.preventDefault();
+        void navigator.clipboard.writeText(textToCopy).then(() => {
+          setCopiedCodeBlock(textToCopy.slice(0, 32));
+          setTimeout(() => setCopiedCodeBlock(null), 1_500);
+        });
+      }
+    }
+  };
 
   const onTaskListChange = readOnly
     ? undefined
@@ -1575,14 +1746,67 @@ function RenderedMarkdownSurface({
       : splitMarkdown(contents, undefined, { math, mathHtmlBlocks: true });
 
   return (
-    <ChunkedMarkdown
-      {...split}
-      cwd={cwd}
-      relativePath={relativePath}
-      threadRef={threadRef}
-      workspaceMutationId={workspaceMutationId}
-      onTaskListChange={onTaskListChange}
-    />
+    <div ref={surfaceRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {activeHeadings.length >= 2 ? (
+        <div
+          className="flex shrink-0 flex-col border-b border-border/60 bg-muted/20 px-3 py-1.5 text-xs"
+          data-testid="markdown-outline-toc"
+        >
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setOutlineOpen((open) => !open)}
+              className="font-medium text-muted-foreground hover:text-foreground"
+            >
+              {outlineOpen ? "▾" : "▸"} Outline ({activeHeadings.length})
+            </button>
+            {copiedCodeBlock !== null ? (
+              <span className="ml-auto text-[11px] text-emerald-500">Copied code block</span>
+            ) : null}
+          </div>
+          {outlineOpen ? (
+            <nav
+              aria-label="Markdown outline"
+              className="mt-1.5 max-h-48 space-y-0.5 overflow-auto border-t border-border/40 pt-1.5"
+            >
+              {activeHeadings.map((heading, idx) => (
+                <button
+                  key={`${heading.slug}:${heading.start_line}:${idx}`}
+                  type="button"
+                  onClick={() => scrollToHeading(heading)}
+                  style={{ paddingLeft: `${Math.max(0, heading.level - 1) * 12}px` }}
+                  className="block w-full truncate rounded px-1.5 py-0.5 text-left text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  {heading.text}
+                </button>
+              ))}
+            </nav>
+          ) : null}
+        </div>
+      ) : null}
+      {activeServerHtml !== null ? (
+        <div
+          className="min-h-0 flex-1 overflow-auto px-6 py-5"
+          data-testid="blood-markdown-render"
+          onClick={handleServerHtmlClick}
+        >
+          <div
+            className="prose prose-sm dark:prose-invert mx-auto max-w-4xl break-words"
+            // Server-sanitized HTML returned by Blood `POST /api/v1/markdown/render`.
+            dangerouslySetInnerHTML={{ __html: activeServerHtml }}
+          />
+        </div>
+      ) : (
+        <ChunkedMarkdown
+          {...split}
+          cwd={cwd}
+          relativePath={relativePath}
+          threadRef={threadRef}
+          workspaceMutationId={workspaceMutationId}
+          onTaskListChange={onTaskListChange}
+        />
+      )}
+    </div>
   );
 }
 
@@ -2421,21 +2645,97 @@ function FilePreviewPanelContent({
                 ) : relativePath &&
                   absolutePath &&
                   (isDocument || file.readError?.failure === "binary_file") ? (
-                  <WorkspaceDocumentPreview
-                    key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
-                    environmentId={environmentId}
-                    threadRef={threadRef}
-                    draft={draft}
-                    document={isDocument}
-                    // The panel's toggle already chose source over its own browser preview.
-                    sourceOnly={isHtml}
-                    absolutePath={absolutePath}
-                    workspaceRoot={cwd}
-                    name={relativePath.split(/[\\/]/).at(-1) || relativePath}
-                    workspaceMutationId={workspaceMutationId}
-                    refreshRevision={fileRefreshRevision}
-                    actionsTarget={showsHeader ? documentActionsSlot : undefined}
-                  />
+                  projectId && isBloodDocumentPreviewPath(relativePath) ? (
+                    <BloodDocumentPreview
+                      key={`doc:${environmentId}:${projectId}:${relativePath}:${fileRefreshRevision}`}
+                      environmentId={environmentId}
+                      projectId={projectId}
+                      path={relativePath}
+                      cwd={cwd}
+                      fallback={() => (
+                        <WorkspaceDocumentPreview
+                          key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
+                          environmentId={environmentId}
+                          threadRef={threadRef}
+                          draft={draft}
+                          document={isDocument}
+                          sourceOnly={isHtml}
+                          absolutePath={absolutePath}
+                          workspaceRoot={cwd}
+                          name={relativePath.split(/[\\/]/).at(-1) || relativePath}
+                          workspaceMutationId={workspaceMutationId}
+                          refreshRevision={fileRefreshRevision}
+                          actionsTarget={showsHeader ? documentActionsSlot : undefined}
+                        />
+                      )}
+                    />
+                  ) : projectId && isParquetPreviewPath(relativePath) ? (
+                    <BloodParquetPreview
+                      key={`parquet:${environmentId}:${projectId}:${relativePath}:${fileRefreshRevision}`}
+                      environmentId={environmentId}
+                      projectId={projectId}
+                      path={relativePath}
+                      cwd={cwd}
+                      fallback={() => (
+                        <WorkspaceDocumentPreview
+                          key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
+                          environmentId={environmentId}
+                          threadRef={threadRef}
+                          draft={draft}
+                          document={isDocument}
+                          sourceOnly={isHtml}
+                          absolutePath={absolutePath}
+                          workspaceRoot={cwd}
+                          name={relativePath.split(/[\\/]/).at(-1) || relativePath}
+                          workspaceMutationId={workspaceMutationId}
+                          refreshRevision={fileRefreshRevision}
+                          actionsTarget={showsHeader ? documentActionsSlot : undefined}
+                        />
+                      )}
+                    />
+                  ) : projectId &&
+                    (isInspectableBinaryPath(relativePath) ||
+                      file.readError?.failure === "binary_file") ? (
+                    <BloodBinaryInfoPreview
+                      key={`bin:${environmentId}:${projectId}:${relativePath}:${fileRefreshRevision}`}
+                      environmentId={environmentId}
+                      projectId={projectId}
+                      path={relativePath}
+                      cwd={cwd}
+                      fallback={() => (
+                        <WorkspaceDocumentPreview
+                          key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
+                          environmentId={environmentId}
+                          threadRef={threadRef}
+                          draft={draft}
+                          document={isDocument}
+                          sourceOnly={isHtml}
+                          absolutePath={absolutePath}
+                          workspaceRoot={cwd}
+                          name={relativePath.split(/[\\/]/).at(-1) || relativePath}
+                          workspaceMutationId={workspaceMutationId}
+                          refreshRevision={fileRefreshRevision}
+                          actionsTarget={showsHeader ? documentActionsSlot : undefined}
+                        />
+                      )}
+                    />
+                  ) : (
+                    <WorkspaceDocumentPreview
+                      key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
+                      environmentId={environmentId}
+                      threadRef={threadRef}
+                      draft={draft}
+                      document={isDocument}
+                      // The panel's toggle already chose source over its own browser preview.
+                      sourceOnly={isHtml}
+                      absolutePath={absolutePath}
+                      workspaceRoot={cwd}
+                      name={relativePath.split(/[\\/]/).at(-1) || relativePath}
+                      workspaceMutationId={workspaceMutationId}
+                      refreshRevision={fileRefreshRevision}
+                      actionsTarget={showsHeader ? documentActionsSlot : undefined}
+                    />
+                  )
                 ) : relativePath && file.error && file.data === null ? (
                   <div
                     role="alert"
@@ -2500,6 +2800,7 @@ function FilePreviewPanelContent({
                         !canWriteFiles
                       }
                       onPendingChange={handlePendingChange}
+                      onOpenFile={(targetPath) => onOpenFile(targetPath)}
                     />
                   ) : tableDelimiter && renderTable ? (
                     <DelimitedTablePreview

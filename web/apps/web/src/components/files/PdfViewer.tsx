@@ -31,6 +31,12 @@ import { readBoundedDocument } from "./readBoundedDocument";
 import { previewErrorText } from "./previewFailureMessages";
 import { previewDownloadFailure, type PreviewFailure } from "./previewFailure";
 import { openPdf } from "./pdfDocument";
+import { parseFalqWorkspaceRawSrc } from "./BinaryViewer";
+import {
+  buildFalqWorkspacePdfPageUrl,
+  fetchFalqWorkspacePreviewPdfMeta,
+  resolveFalqEnvironmentTarget,
+} from "~/state/falqClient";
 import {
   currentPdfPage,
   foldPdfPageText,
@@ -51,6 +57,91 @@ import "./pdfViewer.css";
 
 const MAX_PAGES = 2000;
 const MAX_FIND_TEXT = 4 * 1024 * 1024;
+const BLOOD_PDF_SLICE_MIN_BYTES = 5 * 1024 * 1024;
+const BLOOD_PDF_SLICE_MIN_PAGES = 20;
+const BLOOD_PDF_SLICE_CACHE_SIZE = 12;
+
+function createSlicedPdfProxy(input: {
+  readonly numPages: number;
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly cwd?: string | undefined;
+}): { readonly proxy: PDFDocumentProxy; readonly destroy: () => Promise<void> } {
+  const pageTasks = new Map<
+    number,
+    { readonly task: ReturnType<typeof openPdf>; readonly doc: PDFDocumentProxy }
+  >();
+  const inflight = new Map<number, Promise<PDFDocumentProxy>>();
+  let destroyed = false;
+
+  const loadSliceDoc = (pageNumber: number): Promise<PDFDocumentProxy> => {
+    const cached = pageTasks.get(pageNumber);
+    if (cached) {
+      pageTasks.delete(pageNumber);
+      pageTasks.set(pageNumber, cached);
+      return Promise.resolve(cached.doc);
+    }
+    const existing = inflight.get(pageNumber);
+    if (existing) return existing;
+    const url = buildFalqWorkspacePdfPageUrl({
+      httpBaseUrl: input.httpBaseUrl,
+      projectId: input.projectId,
+      path: input.path,
+      page: pageNumber,
+      cwd: input.cwd,
+    });
+    const promise = fetch(
+      url,
+      input.token ? { headers: { authorization: `Bearer ${input.token}` } } : undefined,
+    )
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const bytes = await res.arrayBuffer();
+        const sliceTask = openPdf(bytes);
+        const doc = await sliceTask.promise;
+        if (destroyed) {
+          void sliceTask.destroy();
+          throw new Error("PDF viewer disposed");
+        }
+        pageTasks.set(pageNumber, { task: sliceTask, doc });
+        while (pageTasks.size > BLOOD_PDF_SLICE_CACHE_SIZE) {
+          const oldest = pageTasks.keys().next();
+          if (oldest.done) break;
+          const evicted = pageTasks.get(oldest.value);
+          pageTasks.delete(oldest.value);
+          void evicted?.task.destroy();
+        }
+        return doc;
+      })
+      .finally(() => {
+        inflight.delete(pageNumber);
+      });
+    inflight.set(pageNumber, promise);
+    return promise;
+  };
+
+  const destroy = async () => {
+    destroyed = true;
+    const entries = [...pageTasks.values()];
+    pageTasks.clear();
+    inflight.clear();
+    await Promise.allSettled(entries.map((entry) => entry.task.destroy()));
+  };
+
+  const proxy = {
+    numPages: input.numPages,
+    getPage: async (pageNumber: number) => {
+      const slice = await loadSliceDoc(pageNumber);
+      return slice.getPage(1);
+    },
+    getDestination: async () => null,
+    getPageIndex: async () => -1,
+  } as unknown as PDFDocumentProxy;
+
+  return { proxy, destroy };
+}
 
 const MAX_POSITIONS = 50;
 type PdfPosition = PdfViewState & { width: number; ratios: readonly number[] };
@@ -333,6 +424,13 @@ export default function PdfViewer(props: {
     pdf: PDFDocumentProxy;
     pages: { extractedLength: number; folded: string }[];
   } | null>(null);
+  const bloodPdfContext = useRef<{
+    readonly httpBaseUrl: string;
+    readonly token: string | null;
+    readonly projectId: string;
+    readonly path: string;
+    readonly cwd?: string | undefined;
+  } | null>(null);
   const zoomAnchor = useRef<{
     page: number;
     offset: number;
@@ -369,57 +467,126 @@ export default function PdfViewer(props: {
     const controller = new AbortController();
     let disposed = false;
     let task: ReturnType<typeof openPdf> | undefined;
+    let destroySlicedProxy: (() => Promise<void>) | undefined;
+    bloodPdfContext.current = null;
     const startTimeout = () =>
       setTimeout(() => {
         setError(readMessages()(msg("This PDF took too long to load. Try again.")));
         controller.abort();
         void task?.destroy();
+        void destroySlicedProxy?.();
       }, 30_000);
     let timeout = allowLargeFile ? undefined : startTimeout();
-    void readBoundedDocument(src, controller.signal, allowLargeFile ? Infinity : 50 * 1024 * 1024, {
-      cache: revision > 0 ? "reload" : "default",
-    })
-      .then(async (bytes) => {
-        controller.signal.throwIfAborted();
-        setRetrying(false);
-        if (timeout === undefined) timeout = startTimeout();
-        task = openPdf(bytes);
-        task.onPassword = (updatePassword: (password: string) => void, reason: number) => {
-          if (controller.signal.aborted) return;
-          clearTimeout(timeout);
-          submitPassword.current = (password) => {
-            submitPassword.current = null;
-            timeout = startTimeout();
-            updatePassword(password);
-          };
-          setIncorrectPassword(reason === PasswordResponses.INCORRECT_PASSWORD);
-        };
-        const document = await task.promise;
-        if (document.numPages > MAX_PAGES)
-          throw new Error(
-            readMessages()(
-              msg("Preview limited to 2,000 pages. Save this PDF to read it in full."),
-            ),
-          );
-        const first = (await document.getPage(1)).getViewport({ scale: 1 });
-        const sizes = await Promise.all(
-          Array.from({ length: Math.min(initialPage + 1, document.numPages) }, async (_, index) => {
-            const size = (await document.getPage(index + 1)).getViewport({ scale: 1 });
-            return size.height / size.width;
-          }),
-        );
+
+    const loadFullPdf = async () => {
+      const bytes = await readBoundedDocument(
+        src,
+        controller.signal,
+        allowLargeFile ? Infinity : 50 * 1024 * 1024,
+        {
+          cache: revision > 0 ? "reload" : "default",
+        },
+      );
+      controller.signal.throwIfAborted();
+      setRetrying(false);
+      if (timeout === undefined) timeout = startTimeout();
+      task = openPdf(bytes);
+      task.onPassword = (updatePassword: (password: string) => void, reason: number) => {
         if (controller.signal.aborted) return;
-        setPageWidth(first.width);
-        setRatios(
-          savedPosition?.ratios.length === document.numPages
-            ? savedPosition.ratios
-            : Array.from(
-                { length: document.numPages },
-                (_, index) => sizes[index] ?? first.height / first.width,
-              ),
+        clearTimeout(timeout);
+        submitPassword.current = (password) => {
+          submitPassword.current = null;
+          timeout = startTimeout();
+          updatePassword(password);
+        };
+        setIncorrectPassword(reason === PasswordResponses.INCORRECT_PASSWORD);
+      };
+      const document = await task.promise;
+      if (document.numPages > MAX_PAGES)
+        throw new Error(
+          readMessages()(
+            msg("Preview limited to 2,000 pages. Save this PDF to read it in full."),
+          ),
         );
-        setPdf(document);
-      })
+      const first = (await document.getPage(1)).getViewport({ scale: 1 });
+      const sizes = await Promise.all(
+        Array.from({ length: Math.min(initialPage + 1, document.numPages) }, async (_, index) => {
+          const size = (await document.getPage(index + 1)).getViewport({ scale: 1 });
+          return size.height / size.width;
+        }),
+      );
+      if (controller.signal.aborted) return;
+      setPageWidth(first.width);
+      setRatios(
+        savedPosition?.ratios.length === document.numPages
+          ? savedPosition.ratios
+          : Array.from(
+              { length: document.numPages },
+              (_, index) => sizes[index] ?? first.height / first.width,
+            ),
+      );
+      setPdf(document);
+    };
+
+    void (async () => {
+      const workspaceRef = parseFalqWorkspaceRawSrc(src);
+      if (workspaceRef !== null) {
+        try {
+          const target = await resolveFalqEnvironmentTarget(null);
+          if (!controller.signal.aborted && target !== null) {
+            const meta = await fetchFalqWorkspacePreviewPdfMeta({
+              httpBaseUrl: target.httpBaseUrl,
+              token: target.token,
+              projectId: workspaceRef.projectId,
+              path: workspaceRef.path,
+              cwd: workspaceRef.cwd,
+            });
+            if (!controller.signal.aborted && meta !== null && meta.ok && meta.page_count > 0) {
+              bloodPdfContext.current = {
+                httpBaseUrl: target.httpBaseUrl,
+                token: target.token,
+                projectId: workspaceRef.projectId,
+                path: workspaceRef.path,
+                cwd: workspaceRef.cwd,
+              };
+              const useSliced =
+                !meta.encrypted &&
+                (meta.size_bytes > BLOOD_PDF_SLICE_MIN_BYTES ||
+                  meta.page_count > BLOOD_PDF_SLICE_MIN_PAGES);
+              if (useSliced && meta.page_count <= MAX_PAGES) {
+                const sliced = createSlicedPdfProxy({
+                  numPages: meta.page_count,
+                  httpBaseUrl: target.httpBaseUrl,
+                  token: target.token,
+                  projectId: workspaceRef.projectId,
+                  path: workspaceRef.path,
+                  cwd: workspaceRef.cwd,
+                });
+                destroySlicedProxy = sliced.destroy;
+                const firstPage = await sliced.proxy.getPage(1);
+                if (controller.signal.aborted) {
+                  void sliced.destroy();
+                  return;
+                }
+                const first = firstPage.getViewport({ scale: 1 });
+                setRetrying(false);
+                setPageWidth(first.width);
+                setRatios(
+                  savedPosition?.ratios.length === meta.page_count
+                    ? savedPosition.ratios
+                    : Array.from({ length: meta.page_count }, () => first.height / first.width),
+                );
+                setPdf(sliced.proxy);
+                return;
+              }
+            }
+          }
+        } catch {
+          // Blood PDF meta/slice unavailable -> fall back to full PDF download below.
+        }
+      }
+      await loadFullPdf();
+    })()
       .catch((cause: unknown) => {
         if (!disposed && !controller.signal.aborted) {
           setDownloadTooLarge(previewDownloadFailure(cause));
@@ -432,9 +599,11 @@ export default function PdfViewer(props: {
     return () => {
       disposed = true;
       submitPassword.current = null;
+      bloodPdfContext.current = null;
       controller.abort();
       clearTimeout(timeout);
       void task?.destroy();
+      void destroySlicedProxy?.();
     };
   }, [src, revision, initialPage, savedPosition, allowLargeFile]);
   const retry = () => {
@@ -653,6 +822,25 @@ export default function PdfViewer(props: {
       setMatches([]);
       setMatch(0);
       void (async () => {
+        const bloodCtx = bloodPdfContext.current;
+        if (bloodCtx !== null) {
+          try {
+            const reply = await fetchFalqWorkspacePreviewPdfMeta({
+              ...bloodCtx,
+              query: query.trim(),
+            });
+            if (cancelled) return;
+            if (reply !== null && reply.ok) {
+              const serverPages = reply.matches
+                .map((hit) => hit.page - 1)
+                .filter((pageIdx) => pageIdx >= 0 && pageIdx < pdf.numPages);
+              setMatches(serverPages);
+              return;
+            }
+          } catch {
+            // Fall back to client-side pdf.js text extraction.
+          }
+        }
         if (findText.current?.pdf !== pdf) findText.current = { pdf, pages: [] };
         const { pages } = findText.current;
         const found: number[] = [];

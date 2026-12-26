@@ -4,6 +4,7 @@
  * the key and the shape are shared with its inline script.
  */
 export const HOT_SNAPSHOT_STORAGE_KEY = "falq:hot-snapshot:v1";
+export const SERVER_INLINED_BOOT_ELEMENT_ID = "__FALQ_BOOT__";
 export const HOT_SNAPSHOT_MAX_BYTES = 98_304;
 export const HOT_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 export const HOT_SNAPSHOT_MAX_THREADS = 40;
@@ -286,11 +287,133 @@ export function clearHotSnapshot(): void {
   clearTimeout(timer);
   timer = undefined;
   pending = null;
+  cachedServerInlinedBoot = null;
   try {
     storage()?.removeItem(HOT_SNAPSHOT_STORAGE_KEY);
   } catch {
     // Storage may be blocked, and then nothing was saved.
   }
+}
+
+export interface FalqServerInlinedBoot {
+  readonly epoch: string;
+  readonly sequence: number;
+  readonly environment_id?: string;
+  readonly httpBaseUrl?: string;
+  readonly origin?: string;
+  readonly projects: readonly unknown[];
+  readonly threads: readonly unknown[];
+  readonly thread_branches?: Readonly<Record<string, string>>;
+  readonly branch_prs?: Readonly<Record<string, unknown>>;
+  readonly extensions?: unknown;
+  readonly settings_json?: string;
+  readonly models?: readonly unknown[];
+  readonly harnesses?: readonly unknown[];
+  readonly pending_turns?: readonly unknown[];
+  readonly pending_requests?: readonly unknown[];
+  readonly thread_pull_requests?: readonly unknown[];
+  readonly waiting_thread_ids?: readonly string[];
+  readonly project_t3_json?: Readonly<Record<string, unknown>>;
+  readonly terminals?: readonly unknown[];
+  readonly [key: string]: unknown;
+}
+
+let cachedServerInlinedBoot: FalqServerInlinedBoot | null = null;
+
+function originOfUrl(raw: string): string | null {
+  try {
+    const base = typeof window !== "undefined" ? window.location?.origin : undefined;
+    return new URL(raw, base || "http://localhost").origin;
+  } catch {
+    return null;
+  }
+}
+
+function matchesServerBootOwner(
+  payload: FalqServerInlinedBoot,
+  owner: HotSnapshotOwner,
+): boolean {
+  const payloadEnvId =
+    typeof payload.environment_id === "string"
+      ? payload.environment_id.trim()
+      : typeof payload.environmentId === "string"
+        ? payload.environmentId.trim()
+        : "";
+  if (payloadEnvId !== "" && owner.environmentId !== "") {
+    if (
+      payloadEnvId !== owner.environmentId &&
+      !owner.environmentId.endsWith(`:${payloadEnvId}`)
+    ) {
+      return false;
+    }
+  }
+  const explicitOrigin =
+    typeof payload.httpBaseUrl === "string" && payload.httpBaseUrl !== ""
+      ? originOfUrl(payload.httpBaseUrl)
+      : typeof payload.origin === "string" && payload.origin !== ""
+        ? originOfUrl(payload.origin)
+        : null;
+  if (explicitOrigin !== null) {
+    const ownerOrigin = originOfUrl(owner.httpBaseUrl);
+    if (ownerOrigin !== null && ownerOrigin !== explicitOrigin) return false;
+  } else if (typeof window !== "undefined" && window.location?.origin && owner.httpBaseUrl !== "") {
+    const ownerOrigin = originOfUrl(owner.httpBaseUrl);
+    if (ownerOrigin !== null && ownerOrigin !== window.location.origin) return false;
+  }
+  return true;
+}
+
+/**
+ * Reads Blood's 0-RTT server-inlined `<script id="__FALQ_BOOT__" type="application/json">`
+ * payload once on startup, defensively parsing JSON and stripping the DOM node to free memory.
+ */
+export function readServerInlinedBoot(owner?: HotSnapshotOwner): FalqServerInlinedBoot | null {
+  if (typeof document !== "undefined") {
+    const node = document.getElementById(SERVER_INLINED_BOOT_ELEMENT_ID);
+    if (node !== null) {
+      const raw = node.textContent ?? "";
+      node.remove();
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isRecord(parsed)) {
+          cachedServerInlinedBoot = null;
+          return null;
+        }
+        const inner = isRecord(parsed.bootstrap) ? parsed.bootstrap : parsed;
+        if (
+          typeof inner.epoch !== "string" ||
+          inner.epoch === "" ||
+          typeof inner.sequence !== "number" ||
+          !Number.isFinite(inner.sequence)
+        ) {
+          cachedServerInlinedBoot = null;
+          return null;
+        }
+        const merged: Record<string, unknown> = {
+          ...inner,
+          ...(typeof parsed.environment_id === "string" && inner.environment_id === undefined
+            ? { environment_id: parsed.environment_id }
+            : {}),
+          ...(typeof parsed.httpBaseUrl === "string" && inner.httpBaseUrl === undefined
+            ? { httpBaseUrl: parsed.httpBaseUrl }
+            : {}),
+          ...(typeof parsed.origin === "string" && inner.origin === undefined
+            ? { origin: parsed.origin }
+            : {}),
+          projects: Array.isArray(inner.projects) ? inner.projects : [],
+          threads: Array.isArray(inner.threads) ? inner.threads : [],
+        };
+        cachedServerInlinedBoot = merged as FalqServerInlinedBoot;
+      } catch {
+        cachedServerInlinedBoot = null;
+        return null;
+      }
+    }
+  }
+  const payload = cachedServerInlinedBoot;
+  if (payload === null) return null;
+  if (owner !== undefined && !matchesServerBootOwner(payload, owner)) return null;
+  return payload;
 }
 
 /** Tells access keys apart without keeping one. `index.html` has the same function. */

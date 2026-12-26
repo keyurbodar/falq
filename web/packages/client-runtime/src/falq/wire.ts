@@ -1889,6 +1889,43 @@ export const parseFalqMarkdownRenderReply: FalqParser<FalqMarkdownRenderReply> =
   };
 };
 
+export interface FalqMarkdownRenderBatchItem {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly html: string;
+  readonly title: string;
+  readonly excerpt: string;
+  readonly error: string;
+}
+
+export interface FalqMarkdownRenderBatchReply {
+  readonly ok: boolean;
+  readonly items: ReadonlyArray<FalqMarkdownRenderBatchItem>;
+}
+
+const parseFalqMarkdownRenderBatchItem: FalqParser<FalqMarkdownRenderBatchItem> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: str(o, "id"),
+    ok: flag(o, "ok", true),
+    html: str(o, "html"),
+    title: str(o, "title"),
+    excerpt: str(o, "excerpt"),
+    error: str(o, "error"),
+  };
+};
+
+export const parseFalqMarkdownRenderBatchReply: FalqParser<FalqMarkdownRenderBatchReply> = (
+  raw,
+) => {
+  const o = obj(raw);
+  const key = Array.isArray(o.items) ? "items" : "results";
+  return {
+    ok: flag(o, "ok", true),
+    items: arr(o, key, parseFalqMarkdownRenderBatchItem),
+  };
+};
+
 export interface FalqDocumentSearchHit {
   readonly id: string;
   readonly title: string;
@@ -2067,6 +2104,294 @@ export interface FalqWorkspaceSyntaxTokens {
   readonly lines: ReadonlyArray<ReadonlyArray<FalqSyntaxToken>>;
   readonly error: string;
 }
+
+// ---- Wave 25B Workspace Previews & Symbols ----
+
+export interface FalqDocumentPreviewPage {
+  readonly title: string;
+  readonly html: string;
+}
+
+export interface FalqDocumentPreviewSheet {
+  readonly name: string;
+  readonly headers: ReadonlyArray<string>;
+  readonly rows: ReadonlyArray<ReadonlyArray<string>>;
+  readonly total_rows: number;
+  readonly truncated: boolean;
+}
+
+export interface FalqWorkspacePreviewDocument {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly format: string;
+  readonly title: string;
+  readonly html: string;
+  readonly pages: ReadonlyArray<FalqDocumentPreviewPage>;
+  readonly sheets: ReadonlyArray<FalqDocumentPreviewSheet>;
+  readonly total_bytes: number;
+  readonly truncated: boolean;
+  readonly error: string;
+}
+
+export const parseFalqWorkspacePreviewDocument: FalqParser<FalqWorkspacePreviewDocument> = (
+  raw,
+) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    path: str(o, "path"),
+    format: str(o, "format"),
+    title: str(o, "title"),
+    html: str(o, "html"),
+    pages: arr(o, "pages", (item) => {
+      const p = obj(item);
+      return { title: str(p, "title"), html: str(p, "html") };
+    }),
+    sheets: arr(o, "sheets", (item) => {
+      const s = obj(item);
+      const rows = arr(s, "rows", (rowRaw) => {
+        if (!Array.isArray(rowRaw)) fail();
+        return rowRaw.map((cell) => (typeof cell === "string" ? cell : String(cell ?? "")));
+      });
+      return {
+        name: str(s, "name"),
+        headers: strArr(s, "headers"),
+        rows,
+        total_rows: num(s, "total_rows", rows.length),
+        truncated: flag(s, "truncated"),
+      };
+    }),
+    total_bytes: num(o, "total_bytes"),
+    truncated: flag(o, "truncated"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqPdfSearchMatch {
+  readonly page: number;
+  readonly count: number;
+  readonly snippet: string;
+}
+
+export interface FalqWorkspacePreviewPdfMeta {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly page_count: number;
+  readonly size_bytes: number;
+  readonly title: string;
+  readonly author: string;
+  readonly encrypted: boolean;
+  readonly matches: ReadonlyArray<FalqPdfSearchMatch>;
+  readonly error: string;
+}
+
+export const parseFalqWorkspacePreviewPdfMeta: FalqParser<FalqWorkspacePreviewPdfMeta> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    path: str(o, "path"),
+    page_count: num(o, "page_count"),
+    size_bytes: num(o, "size_bytes", num(o, "total_bytes")),
+    title: str(o, "title"),
+    author: str(o, "author"),
+    encrypted: flag(o, "encrypted"),
+    matches: arr(o, "matches", (item) => {
+      const m = obj(item);
+      return {
+        page: num(m, "page"),
+        count: num(m, "count", 1),
+        snippet: str(m, "snippet"),
+      };
+    }),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqParquetColumn {
+  readonly name: string;
+  readonly physical_type: string;
+  readonly logical_type: string;
+  readonly nullable: boolean;
+  readonly null_count: number | null;
+  readonly min_value: string | null;
+  readonly max_value: string | null;
+  readonly distinct_count: number | null;
+}
+
+export interface FalqParquetRowGroup {
+  readonly index: number;
+  readonly row_count: number;
+  readonly total_byte_size: number;
+  readonly compressed_bytes: number;
+}
+
+export interface FalqWorkspacePreviewParquet {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly row_count: number;
+  readonly row_group_count: number;
+  readonly size_bytes: number;
+  readonly created_by: string;
+  readonly columns: ReadonlyArray<FalqParquetColumn>;
+  readonly row_groups: ReadonlyArray<FalqParquetRowGroup>;
+  readonly error: string;
+}
+
+const optStatStr = (o: Record<string, unknown>, k: string): string | null => {
+  const v = o[k];
+  if (v === undefined || v === null) return null;
+  return typeof v === "string" ? v : String(v);
+};
+
+const optStatNum = (o: Record<string, unknown>, k: string): number | null => {
+  const v = o[k];
+  if (v === undefined || v === null) return null;
+  return typeof v === "number" && !Number.isNaN(v) ? v : null;
+};
+
+export const parseFalqWorkspacePreviewParquet: FalqParser<FalqWorkspacePreviewParquet> = (raw) => {
+  const o = obj(raw);
+  const rowGroups = arr(o, "row_groups", (item, ) => {
+    const g = obj(item);
+    return {
+      index: num(g, "index"),
+      row_count: num(g, "row_count", num(g, "num_rows")),
+      total_byte_size: num(g, "total_byte_size", num(g, "uncompressed_bytes")),
+      compressed_bytes: num(g, "compressed_bytes"),
+    };
+  });
+  return {
+    ok: flag(o, "ok", true),
+    path: str(o, "path"),
+    row_count: num(o, "row_count", num(o, "num_rows")),
+    row_group_count: num(o, "row_group_count", rowGroups.length),
+    size_bytes: num(o, "size_bytes", num(o, "total_bytes")),
+    created_by: str(o, "created_by"),
+    columns: arr(o, "columns", (item) => {
+      const c = obj(item);
+      return {
+        name: str(c, "name"),
+        physical_type: str(c, "physical_type") || str(c, "type"),
+        logical_type: str(c, "logical_type"),
+        nullable: flag(c, "nullable", true),
+        null_count: optStatNum(c, "null_count"),
+        min_value: optStatStr(c, "min_value") ?? optStatStr(c, "min"),
+        max_value: optStatStr(c, "max_value") ?? optStatStr(c, "max"),
+        distinct_count: optStatNum(c, "distinct_count"),
+      };
+    }),
+    row_groups: rowGroups,
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqBinarySection {
+  readonly name: string;
+  readonly size: number;
+  readonly offset: number;
+  readonly address: string;
+  readonly flags: string;
+}
+
+export interface FalqWorkspacePreviewBinaryInfo {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly format: string;
+  readonly arch: string;
+  readonly bits: number;
+  readonly endian: string;
+  readonly file_type: string;
+  readonly entry_point: string;
+  readonly size_bytes: number;
+  readonly sections: ReadonlyArray<FalqBinarySection>;
+  readonly libraries: ReadonlyArray<string>;
+  readonly imports: ReadonlyArray<string>;
+  readonly exports: ReadonlyArray<string>;
+  readonly error: string;
+}
+
+export const parseFalqWorkspacePreviewBinaryInfo: FalqParser<FalqWorkspacePreviewBinaryInfo> = (
+  raw,
+) => {
+  const o = obj(raw);
+  const libraries = Array.isArray(o.libraries)
+    ? strArr(o, "libraries")
+    : Array.isArray(o.dynamic_libraries)
+      ? strArr(o, "dynamic_libraries")
+      : [];
+  return {
+    ok: flag(o, "ok", true),
+    path: str(o, "path"),
+    format: str(o, "format"),
+    arch: str(o, "arch") || str(o, "architecture") || str(o, "machine"),
+    bits: num(o, "bits"),
+    endian: str(o, "endian"),
+    file_type: str(o, "file_type") || str(o, "kind"),
+    entry_point:
+      typeof o.entry_point === "number"
+        ? `0x${o.entry_point.toString(16)}`
+        : str(o, "entry_point"),
+    size_bytes: num(o, "size_bytes", num(o, "total_bytes")),
+    sections: arr(o, "sections", (item) => {
+      const s = obj(item);
+      return {
+        name: str(s, "name"),
+        size: num(s, "size"),
+        offset: num(s, "offset"),
+        address:
+          typeof s.address === "number" ? `0x${s.address.toString(16)}` : str(s, "address"),
+        flags: str(s, "flags"),
+      };
+    }),
+    libraries,
+    imports: strArr(o, "imports"),
+    exports: strArr(o, "exports"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqWorkspaceSymbol {
+  readonly name: string;
+  readonly kind: string;
+  readonly path: string;
+  readonly line: number;
+  readonly end_line: number;
+  readonly column: number;
+  readonly container: string;
+  readonly signature: string;
+}
+
+export interface FalqWorkspaceSymbolsReply {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly symbols: ReadonlyArray<FalqWorkspaceSymbol>;
+  readonly truncated: boolean;
+  readonly error: string;
+}
+
+export const parseFalqWorkspaceSymbolsReply: FalqParser<FalqWorkspaceSymbolsReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    path: str(o, "path"),
+    symbols: arr(o, "symbols", (item) => {
+      const s = obj(item);
+      const line = num(s, "line", num(s, "start_line", 1));
+      return {
+        name: str(s, "name"),
+        kind: str(s, "kind", "symbol"),
+        path: str(s, "path"),
+        line,
+        end_line: num(s, "end_line", line),
+        column: num(s, "column"),
+        container: str(s, "container"),
+        signature: str(s, "signature"),
+      };
+    }),
+    truncated: flag(o, "truncated"),
+    error: str(o, "error"),
+  };
+};
 
 export const parseFalqWorkspaceSyntaxTokens: FalqParser<FalqWorkspaceSyntaxTokens> = (raw) => {
   const o = obj(raw);

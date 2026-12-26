@@ -65,6 +65,7 @@ import { FreshSessionRow, useModelSwitchNote } from "./V2LifecycleRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
+import { falqBlobThumbnailUrl } from "~/state/falqClient";
 import {
   buildAttachmentVideoAsset,
   buildAttachmentVideoPreview,
@@ -1030,13 +1031,13 @@ function UserTimelineRow({
                   <LoneMessageImage
                     name={image.name}
                     mimeType={image.mimeType}
-                    src={image.previewUrl}
+                    src={falqBlobThumbnailUrl(image.previewUrl)}
                   />
                 ) : (
                   <AttachmentImage
                     name={image.name}
                     mimeType={image.mimeType}
-                    src={image.previewUrl}
+                    src={falqBlobThumbnailUrl(image.previewUrl)}
                     alt={image.name}
                     decoding="async"
                     loading="lazy"

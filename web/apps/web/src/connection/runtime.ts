@@ -23,7 +23,12 @@ import * as Runtime from "../lib/runtime";
 import { observeExtensionEvents } from "../plugins/extensionEvents";
 import { observeFalqMachineEvents } from "../state/falqMachines";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
-import { clearHotSnapshot, readHotSnapshot, saveHotSnapshot } from "./falqHotSnapshot";
+import {
+  clearHotSnapshot,
+  readHotSnapshot,
+  readServerInlinedBoot,
+  saveHotSnapshot,
+} from "./falqHotSnapshot";
 import * as ConnectionPlatform from "./platform";
 
 type FalqTransportOptions = Parameters<typeof makeFalqTransport>[0];
@@ -78,6 +83,7 @@ const layerFalqConnection = falqLayerWithOptions({
       // The key is kept when a newer one was saved meanwhile.
       if (readStoredAccessKey() === null) clearHotSnapshot();
     },
+    serverInlinedBoot: (owner) => readServerInlinedBoot(owner),
     hotSnapshot: {
       read: (owner) => readHotSnapshot(owner),
       save: (owner, patch) => saveHotSnapshot(() => owner, patch),

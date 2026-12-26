@@ -1,6 +1,7 @@
 export {
   cacheFalqInlineSyntax,
   defaultFalqRequestCoalescer,
+  FALQ_CHAT_THUMBNAIL_MAX_EDGE,
   type FalqClient,
   type FalqClientOptions,
   type FalqPreloadEntry,
@@ -8,6 +9,8 @@ export {
   FalqRequestCoalescer,
   type FalqRequestCoalescerOptions,
   falqBlobHeaders,
+  falqBlobPath,
+  falqBlobThumbnailUrl,
   getCachedFalqInlineSyntax,
   hashFalqToken,
   makeFalqClient,
@@ -24,7 +27,10 @@ export {
 export { fetchFalqDescriptor, getFalqClientForEnvironment, makeFalqTransport } from "./session.ts";
 export { FalqBlob } from "./blobSchema.ts";
 export {
+  type FalqBinarySection,
   type FalqBootstrap,
+  type FalqDocumentPreviewPage,
+  type FalqDocumentPreviewSheet,
   type FalqDocumentSearchHit,
   type FalqDocumentSearchReply,
   type FalqExtensionEvent,
@@ -34,8 +40,14 @@ export {
   type FalqMachine,
   type FalqMarkdownChunk,
   type FalqMarkdownChunksReply,
+  type FalqMarkdownOutlineHeading,
+  type FalqMarkdownRenderBatchItem,
+  type FalqMarkdownRenderBatchReply,
   type FalqMarkdownRenderReply,
   type FalqMermaidReply,
+  type FalqParquetColumn,
+  type FalqParquetRowGroup,
+  type FalqPdfSearchMatch,
   type FalqProject,
   type FalqSyntaxToken,
   type FalqThread,
@@ -43,6 +55,13 @@ export {
   type FalqWorkspaceArchivePreview,
   type FalqWorkspaceCsvPreview,
   type FalqWorkspaceFileLinesReply,
+  type FalqWorkspaceMarkdownOutline,
+  type FalqWorkspacePreviewBinaryInfo,
+  type FalqWorkspacePreviewDocument,
+  type FalqWorkspacePreviewParquet,
+  type FalqWorkspacePreviewPdfMeta,
+  type FalqWorkspaceSymbol,
+  type FalqWorkspaceSymbolsReply,
   type FalqWorkspaceSyntaxTokens,
 } from "./wire.ts";
 export {

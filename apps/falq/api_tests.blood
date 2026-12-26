@@ -1288,7 +1288,7 @@ test "a page behind a proxy is of this origin by the first X-Forwarded-Host or t
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let f = EdgeFixture.open()?
         defer { f.close() }
-        let named = ClientLimiter.new(1000u64, 1000u64, "", [], "falq.example")?
+        let named = ClientLimiter.new(1000u64, 1000u64, "127.0.0.1", [], "falq.example")?
         defer { ClientLimiter.close(move named) }
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
         defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }

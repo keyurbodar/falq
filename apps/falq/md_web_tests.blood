@@ -149,7 +149,10 @@ priv fn text_of_html(page: str) -> str {
 }
 
 /// `src` rendered with its code highlighted.
-priv fn highlighted(src: str) -> str { render_markdown(MarkdownRenderRequest { markdown: src.clone() }).html }
+priv fn highlighted(src: str) -> str {
+    let made = try render_markdown(MarkdownRenderRequest { markdown: src.clone() })
+    if made is .Ok(reply) { reply.html.clone() } else { "refused" }
+}
 
 test "code in a fence of a known language is highlighted and still reads the same" {
     for (lang, code, token) in [
@@ -172,7 +175,7 @@ test "code in a fence of a known language is highlighted and still reads the sam
     let two = render_guest_html_page("t", "", [GuestMessageHtml { author: "A", text: "```c\n/* open\n```" }, GuestMessageHtml { author: "B", text: "```c\nint a;\n```" }])
     assert two.contains("<span class=\"tok-comment\">/* open</span>\n</code>") && !two.contains("tok-comment\">int")
     for src in ["```\nlet x = 1\n```", "```nonsense\nlet x = 1\n```", "```text\nlet x\n```", "```ts\n```", "    let x = 1", "`const x`", "```ts"] { assert highlighted(src) == whole_html(src) }
-    assert render_markdown(MarkdownRenderRequest { markdown: "```ts\nlet x\n```", highlight: false }).html == whole_html("```ts\nlet x\n```")
+    assert render_markdown(MarkdownRenderRequest { markdown: "```ts\nlet x\n```", highlight: false })?.html == whole_html("```ts\nlet x\n```")
 }
 
 test "every kind of token that is styled has a color on the page" {
@@ -228,7 +231,7 @@ test "rendered Markdown is kept by its text and whether it is highlighted" {
     let first = render_markdown_cached(kept, ask)?
     assert first.contains("tok-keyword") && !render_markdown_cached(kept, MarkdownRenderRequest { highlight: false, ..ask.clone() })?.contains("tok-")
     // What is kept answers, and not a new rendering.
-    std.sync.Shared.with_mutex<KeptReplies<str>, ()>(kept) { mut c => c.keep("h\x00${ask.markdown}", "kept", 4u64) }
+    std.sync.Shared.with_mutex<KeptReplies<str>, ()>(kept) { mut c => c.keep(render_key(ask), "kept", 4u64) }
     assert render_markdown_cached(kept, ask)? == "kept"
 }
 
@@ -401,7 +404,7 @@ test "shared pages, exports and Markdown files are served to who may have them, 
                 let made = srv.call(http.TestReq.post(render).json(ask).bearer(EDGE_KEY))
                 assert made.status == 200u16 && made.header("Content-Type") == .Some("application/json; charset=utf-8")
                 let reply = made.json<MarkdownRenderReply>()?
-                assert reply.ok && reply == render_markdown(ask) && reply.title == "A plan" && reply.excerpt.starts_with("A plan Some prose")
+                assert reply.ok && reply == render_markdown(ask)? && reply.title == "A plan" && reply.excerpt.starts_with("A plan Some prose")
                 assert reply.html.contains("<span class=\"tok-keyword\">const</span>") && reply.html.contains("&lt;script&gt;")
                 assert !reply.html.contains("<script") && !reply.html.contains("javascript:") && !reply.html.contains("<b>")
             }
@@ -435,4 +438,61 @@ test "shared pages, exports and Markdown files are served to who may have them, 
             }
         }
     }
+}
+
+test "secrets in headings are hidden in the text and the slug, for outlines and chunks alike" {
+    let key: Vec<u8> = [7u8, 7u8]
+    let src = "# Setup\n\n# Key ${TEST_API_KEY}\n\ntext\n\n# Setup\n"
+    let heads = outline_reply("a.md", src, key).headings
+    assert heads.len() == 3u64 && heads[1].text.starts_with("Key [REDACTED:") && !heads[1].slug.is_empty()
+    assert !std.json.encode(outline_reply("a.md", src, key)).contains("abcdefghijklmnopqrstuvwxyz")
+    // The others keep the slugs they had, and all stay unique.
+    assert heads[0].slug == "setup" && heads[2].slug == "setup-1" && heads[1].slug != "setup"
+    assert [h.slug.clone() for h in md_split_chunks_native(src, 4096u64, key).headings] == [h.slug.clone() for h in heads]
+}
+
+/// Writes `text` to `path` as if a long time ago.
+priv fn write_long_ago(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    let _ = std.sys.Process.run_status(std.sys.Command { program: "touch", args: ["-d", "@1000000000", path.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
+}
+
+test "an outline is read once for each version of a file, and at once after that" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-outline")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let at = ProjectPath { root: root.clone(), real: "${root}/a.md" }
+        let kept = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(OUTLINES_KEPT, OUTLINES_KEPT_BYTES))
+        defer { std.sync.Shared.release_mutex<KeptReplies<str>>(move kept) }
+        let text = std.text.repeat("# Heading\n\ntext and more text\n\n", 2000u64)
+        write_long_ago(at.real, text)?
+        let first = outline_json_cached(kept, at, [])?
+        assert first.contains("Heading")
+        // The same time and size is the same file, which is not read again.
+        write_long_ago(at.real, text.replace("Heading", "Changed"))?
+        let best = 1_000_000_000u64
+        for _ in 0u64..20u64 {
+            let started = std.sys.Clock.now()
+            assert outline_json_cached(kept, at, [])? == first
+            best = std.num.min(best, std.sys.Clock.now() - started)
+        }
+        assert best < 500_000u64
+
+        // A file written just now may change again within the same time, so it is read every time.
+        for word in ["One", "Two"] {
+            std.sys.write_text(at.real, "# ${word}\n")?
+            assert outline_json_cached(kept, at, [])?.contains(word)
+        }
+        std.sys.Fs.remove(at.real)?
+        assert (try outline_json_cached(kept, at, [])) is .Err(_)
+    }
+}
+
+test "a shared page stops rendering once it is too large to be served" {
+    // Every quote is six bytes on the page, so the first message is over the limit by itself.
+    let quotes = GuestMessageHtml { author: "A", text: std.text.repeat("\"", MAX_RAW_REPLY_BYTES / 6u64 + 1u64) }
+    let page = render_guest_html_page("t", "", [quotes, GuestMessageHtml { author: "B", text: "never rendered" }])
+    assert page.len() > MAX_RAW_REPLY_BYTES && !page.contains("never rendered")
+    assert (try thread_text_response(page, "text/html")) is .Err(e) && e.answer.status == 413u16
 }

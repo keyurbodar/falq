@@ -205,6 +205,14 @@ pub struct OkReply {
     pub error: str = ""
 }
 
+/// An [[OkReply]] with the thread as it is stored, whose `cwd` may be a scratch folder made for it.
+@derive(std.Json)
+pub struct CreateThreadReply {
+    pub ok: bool
+    pub error: str = ""
+    pub thread: Option<store.ThreadRow> = .None
+}
+
 @derive(std.Json)
 pub struct CoreMemoryReply {
     pub blocks: Vec<store.CoreMemoryBlock>

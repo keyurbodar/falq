@@ -990,6 +990,16 @@ priv fn attachment_names(fx: FalqRuntime, ids: Vec<str>) -> Vec<str> needs { std
     }
 }
 
+/// Tells every client what the thread is after a turn was committed, its unread mark included.
+priv fn publish_stored_thread(fx: FalqRuntime, mut s: store.Store, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if (s.get_thread(thread_id) ?? .None) is .Some(row) { publish_whole_thread(fx.hub, mut s, row) }
+}
+
+/// [[is_turn_gone]] for who does not hold the store.
+priv fn turn_is_gone(fx: FalqRuntime, turn_id: str) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => is_turn_gone(mut s, turn_id) }
+}
+
 /// Runs a claimed turn to its end, settles it, and frees its thread.
 /// Needs real threads: native `Tasks.Deterministic` runs a fork inline, so the cancel watcher would never return.
 pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
@@ -1043,7 +1053,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     // What becomes of a worktree of its own is part of the result, so that turn ends after it. Every other one ends first.
     let is_isolated = job.options.machine_id == WORKTREE_MACHINE
     let note = if is_isolated { leave_turn_worktree(fx, job, result.is_ok() && !cancelled) } else { "" }
-    record_turn_rest(fx, job, track, result.is_ok() && !cancelled, if result is .Ok(o) { o.text } else { "" })
+    if !turn_is_gone(fx, job.turn_id) { record_turn_rest(fx, job, track, result.is_ok() && !cancelled, if result is .Ok(o) { o.text } else { "" }) }
     let (spent, plan) = std.sync.Shared.with_mutex<TurnTrack, (agent.TokenUsage, str)>(track) { mut t => (t.usage, t.plan.clone()) }
     let ended = commit_result(fx, job, result, cancelled, note, spent, plan)
     let end = ended.reply.clone()
@@ -1087,7 +1097,7 @@ priv fn commit_result(
     note: str,
     spent: agent.TokenUsage,
     plan: str = "",
-) -> EndedTurn needs { std.sys.Fs, std.sys.Clock } {
+) -> EndedTurn needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
     let phase = if cancelled { "cancelled" } else if result.is_ok() { "done" } else { "failed" }
     let text = if result is .Ok(o) { with_note(o.text, note) } else { "" }
@@ -1160,6 +1170,7 @@ priv fn commit_result(
                 let row: Vec<bsqlite.OwnedVal> = [db_text(attached), db_text("${job.turn_id}:u")]
                 let _ = s.db.exec_params("UPDATE session_events SET attachment_ids_json = ? WHERE id = ?", row.view_of())?
             }
+            publish_stored_thread(fx, mut s, job.thread_id)
             .Ok(if is_gone { "cancelled" } else { final_phase })
         } catch {
             err => .Err(std.text.show(err))
@@ -1169,7 +1180,7 @@ priv fn commit_result(
         .Ok(final_phase) => ThreadReply { turn_id: job.turn_id.clone(), phase: final_phase.clone(), text: text, error: error, thread_id: job.thread_id.clone() }
         .Err(e) => ThreadReply { turn_id: job.turn_id.clone(), phase: "failed", error: "failed to commit turn: ${e}", thread_id: job.thread_id.clone() }
     }
-    record_turn_end(fx, job, end)
+    if !turn_is_gone(fx, job.turn_id) { record_turn_end(fx, job, end) }
     let is_proposed = has_plan && end.phase == "done"
     if is_proposed && proposes_answer && result is .Ok(o) {
         store_items(fx.db, fx.telemetry.logs, fx.scrubber, job.thread_id, [store.TurnItemRow { kind: "proposed_plan", ..bare_item(job.turn_id, "plan", o.text) }])
@@ -1845,12 +1856,14 @@ pub fn resume_incomplete_turns(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.s
         let why = "exceeded max crash recovery attempts"
         let now_ms = wall_ms()
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-            (try s.commit_turn(store.TurnCommit {
+            let done = (try s.commit_turn(store.TurnCommit {
                 turn_id: job.turn_id.clone(),
                 phase: "max_recovery_exceeded",
                 error_msg: why.clone(),
                 now_ms: now_ms,
             })).is_ok()
+            if done { publish_stored_thread(fx, mut s, job.thread_id) }
+            done
         }
         let end = ThreadReply { turn_id: job.turn_id.clone(), phase: "failed", error: why, thread_id: job.thread_id.clone() }
         record_turn_start(fx, job)

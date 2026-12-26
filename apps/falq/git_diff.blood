@@ -10,12 +10,25 @@ priv fn plain_diff_args(command: Vec<str>, rest: Vec<str>) -> Vec<str> {
     out
 }
 
-/// The full hash of the commit `rev` names, which git takes neither for an option nor for a range.
-priv fn commit_hash(dir: str, rev: str) -> str needs { std.sys.Fs, std.sys.Process } fails { store.ScmError } {
-    store.run_hardened_git(dir, "diff", ["rev-parse", "--verify", "--end-of-options", "${rev}^{commit}"])?.trim()
+/// The hashes to compare, read without a subprocess: the commit that is asked for, or where HEAD forked from `base_ref`, which
+/// is `base_ref` itself when they share no commit, and HEAD. git takes a hash neither for an option nor for a range.
+priv fn compared_commits(dir: str, body: GitDirRequest) -> Vec<str> needs { std.sys.Fs } fails { store.ScmError } {
+    let asked = if body.commit_sha.is_empty() { body.base_ref } else { body.commit_sha }
+    try {
+        let repo = git.open(dir)?
+        let objects = git.object.Store.open(repo)?
+        let (base, _) = objects.peel_to_commit(git.rev.rev_parse(repo, mut objects, asked)?)?
+        if !body.commit_sha.is_empty() { return [base.to_hex()] }
+        let (head, _) = objects.peel_to_commit(git.rev.rev_parse(repo, mut objects, "HEAD")?)?
+        let fork = git.rev.merge_base(mut objects, base, head)? ?? base
+        [fork.to_hex(), head.to_hex()]
+    } catch {
+        std.sys.IoError { kind, path } => fail store.ScmError { op: "diff", message: "cannot read '${path}': ${kind.message()}" }
+        e => fail store.ScmError { op: "diff", message: "cannot resolve '${asked}': ${std.text.show(e)}" }
+    }
 }
 
-/// Reads `--numstat -z`: `added TAB deleted TAB path NUL`. A rename leaves the path empty and has `old NUL new NUL` after it,
+/// `store` keeps its own reader of these to itself. Reads `--numstat -z`: `added TAB deleted TAB path NUL`. A rename leaves the path empty and has `old NUL new NUL` after it,
 /// and a binary file counts `-`.
 priv fn read_numstat(raw: str) -> Vec<store.GitFileStat> {
     let fields = raw.split("\0")
@@ -38,16 +51,9 @@ priv fn read_numstat(raw: str) -> Vec<store.GitFileStat> {
 
 /// [[store.git_diff_range]] and [[store.git_commit_diff]] without changes of white space.
 priv fn commit_diff_ignoring_space(dir: str, body: GitDirRequest) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } fails { store.ScmError } {
-    let (command, revs): (Vec<str>, Vec<str>) = if body.commit_sha.is_empty() {
-        let base = commit_hash(dir, body.base_ref)?
-        let head = commit_hash(dir, "HEAD")?
-        let fork = try { store.run_hardened_git(dir, "diff", ["merge-base", base.clone(), head.clone()])?.trim() } catch { store.ScmError { .. } => base }
-        (["diff"], [fork, head])
-    } else {
-        (["show", "--format=", "--no-show-signature", "--diff-merges=first-parent"], [commit_hash(dir, body.commit_sha)?])
-    }
+    let command: Vec<str> = if body.commit_sha.is_empty() { ["diff"] } else { ["show", "--format=", "--no-show-signature", "--diff-merges=first-parent"] }
     let rest: Vec<str> = ["--numstat", "-z", "--patch"]
-    rest.append_move(revs)
+    rest.append_move(compared_commits(dir, body)?)
     let raw = store.run_hardened_git(dir, "diff", plain_diff_args(command, rest))?
     // An empty record ends the counts.
     let end = raw.find("\0\0") ?? return GitDiffReply { ok: true, files: read_numstat(raw) }

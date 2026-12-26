@@ -12,26 +12,32 @@ priv const ENDED_LEASE_WAIT_MS: u64 = 10_000u64
 priv const LEASE_POLL_MS: i64 = 20i64
 
 /// The repository worktree that holds `dir`, with every symlink followed; `.None` outside git.
-priv fn worktree_root(fx: FalqRuntime, dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn worktree_root(dir: str) -> Option<str> needs { std.sys.Fs } {
     if !std.path.is_abs(dir) || !(std.sys.Fs.exists(dir) ?? false) {
         return .None
     }
-    match worktree_git(dir, ["rev-parse", "--show-toplevel"], fx.base_child_env) {
-        .Ok(top) => if top.is_empty() { .None } else { .Some(canonical_repo(top)) }
-        .Err(_) => .None
-    }
+    let opened: Option<git.Repo> = try git.open(dir)
+    if opened is .Some(repo) && !repo.root.is_empty() { .Some(canonical_repo(repo.root)) } else { .None }
 }
 
-/// What to lease for work in `dir`: its worktree, or outside git the directory itself.
-priv fn lease_root(fx: FalqRuntime, dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    worktree_root(fx, dir) ?? canonical_repo(dir)
+/// What to lease for work in `dir`: the scratch folder that holds it, which can be moved with all that is in it, and its
+/// worktree, or without either the directory itself.
+priv fn lease_roots(fx: FalqRuntime, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let owner = scratch_child_owner(fx, dir)
+    let out: Vec<str> = if owner.is_empty() { [] } else { [owner] }
+    if worktree_root(dir) is .Some(root) && !out.contains(root) { out.push(root) }
+    if out.is_empty() { [canonical_repo(dir)] } else { out }
 }
 
-/// Leases `root` to `holder`, waiting up to `wait_ms` for whoever is in the way unless `gives_up` says to stop. Returns
+/// Leases `root` to `holder`; see [[lease_workspaces]].
+priv fn lease_workspace(fx: FalqRuntime, holder: str, root: str, kind: durable.LeaseKind, wait_ms: u64 = 0u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    lease_workspaces(fx, holder, [root.clone()], kind, wait_ms)
+}
+
+/// Leases all of `roots` to `holder`, waiting up to `wait_ms` for whoever is in the way unless `gives_up` says to stop. Returns
 /// why it could not, or "".
-priv fn lease_workspace(fx: FalqRuntime, holder: str, root: str, kind: durable.LeaseKind, wait_ms: u64 = 0u64, thread_id: str = "") -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn lease_workspaces(fx: FalqRuntime, holder: str, roots: Vec<str>, kind: durable.LeaseKind, wait_ms: u64 = 0u64, thread_id: str = "") -> str needs { std.sys.Fs, std.sys.Clock } {
     let started = std.sys.Clock.now()
-    let roots = [root.clone()]
     loop {
         let blocked = std.sync.Shared.with_mutex<durable.WorkspaceLeaseState, Option<durable.WorkspaceLease>>(fx.leases) { mut st =>
             if st.try_acquire_all(holder, roots, kind) { .None } else { st.blocking_lease(holder, roots, kind) }
@@ -39,7 +45,7 @@ priv fn lease_workspace(fx: FalqRuntime, holder: str, root: str, kind: durable.L
         let .Some(by) = blocked else { return "" }
         let limit = if is_ending_turn(fx, by.holder_id) { std.num.max(wait_ms, ENDED_LEASE_WAIT_MS) } else { wait_ms }
         if (std.sys.Clock.now() - started) / 1_000_000u64 >= limit || (!thread_id.is_empty() && fx.turns.is_cancelled(thread_id)) {
-            return "'${root}' is in use: ${lease_use(by.kind)}"
+            return "'${by.root}' is in use: ${lease_use(by.kind)}"
         }
         std.sys.Clock.sleep(std.time.millis(LEASE_POLL_MS))
     }
@@ -88,38 +94,29 @@ priv fn await_ended_checkpoints(fx: FalqRuntime, job: agent.TurnJob) needs { std
 /// worktree stays in use by something the turn may not overlap; a checkpoint that cannot be taken leaves the turn with
 /// the per-file ones. A resumed turn keeps the baseline of its first run.
 priv fn begin_turn_checkpoint(fx: FalqRuntime, job: agent.TurnJob, cwd: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
-    let git_root = worktree_root(fx, cwd)
-    let scratch_owner = if git_root is .None && !cwd.is_empty() { scratch_child_owner(fx, cwd) } else { "" }
-    let lease_root = if git_root is .Some(r) {
-        r
-    } else if !scratch_owner.is_empty() {
-        scratch_owner.clone()
-    } else if !cwd.is_empty() && (std.sys.Fs.exists(cwd) ?? false) {
-        canonical_repo(cwd)
-    } else {
-        return
-    }
+    if cwd.is_empty() { return }
+    let git_root = worktree_root(cwd)
+    let is_scratch = !scratch_child_owner(fx, cwd).is_empty()
+    if !is_scratch && !(std.sys.Fs.exists(cwd) ?? false) { return }
+    let roots = lease_roots(fx, cwd)
     if git_root is .Some(_) {
         await_ended_checkpoints(fx, job)
     }
     let starting = "start:${job.turn_id}"
-    let why = lease_workspace(fx, starting, lease_root, .TurnStart, TURN_LEASE_WAIT_MS, job.thread_id)
+    let why = lease_workspaces(fx, starting, roots, .TurnStart, TURN_LEASE_WAIT_MS, job.thread_id)
     if !why.is_empty() {
         fail agent.LlmError { status: 0u64, message: why }
     }
     defer release_leases(fx, starting)
     // Re-check the thread's cwd (and scratch folder existence) under the lease so a concurrent promotion cannot move it out from under us.
     if load_thread(fx, job.thread_id) is .Some(cur) && !cur.cwd.is_empty() {
-        if !is_same_dir(cur.cwd, cwd) || (!scratch_owner.is_empty() && !(std.sys.Fs.exists(cwd) ?? false)) {
+        if !is_same_dir(cur.cwd, cwd) || (is_scratch && !(std.sys.Fs.exists(cwd) ?? false)) {
             fail agent.LlmError { status: 0u64, message: "workspace moved while turn was starting; retry" }
         }
     }
     // Nothing exclusive can be in between, since that would conflict with the lease held above.
-    let _ = lease_workspace(fx, running_holder(job.turn_id), lease_root, .Terminal)
+    let _ = lease_workspaces(fx, running_holder(job.turn_id), roots, .Terminal)
     let .Some(root) = git_root else { return }
-    if own_filters_refusal(fx, root) is .Some(_) {
-        return
-    }
     let scope_id = job.thread_id.clone()
     let next = std.sync.Shared.with_mutex<store.Store, Option<i64>>(fx.db) { mut s =>
         if (s.get_vcs_checkpoint_by_turn(job.turn_id) ?? .None) is .Some(_) { return .None }
@@ -151,7 +148,7 @@ priv fn end_turn_checkpoint(fx: FalqRuntime, turn_id: str) needs { std.sys.Fs, s
     defer release_leases(fx, running_holder(turn_id))
     let found = std.sync.Shared.with_mutex<store.Store, Option<store.VcsCheckpointRow>>(fx.db) { mut s => s.get_vcs_checkpoint_by_turn(turn_id) ?? .None }
     let .Some(row) = found else { return }
-    if !(std.sys.Fs.exists(row.cwd) ?? false) || own_filters_refusal(fx, row.cwd) is .Some(_) {
+    if !(std.sys.Fs.exists(row.cwd) ?? false) {
         return
     }
     let taken: Result<store.VcsCheckpoint, store.ScmError> = try store.capture_vcs_checkpoint(row.cwd, row.scope_id, baseline_ordinal(row.ordinal) + 1u64)
@@ -186,9 +183,6 @@ priv fn checkpoint_diff(fx: FalqRuntime, first: store.VcsCheckpointRow, last: st
     }
     if repo != last.cwd {
         fail store.ScmError { op: "diff", message: "'${last.cwd}' is gone, and the turn left no checkpoint when it ended" }
-    }
-    if own_filters_refusal(fx, repo) is .Some(no) {
-        fail store.ScmError { op: "diff", message: no.error }
     }
     // A name of its own, so that two requests at once do not take each other's away.
     let scope_id = "preview:${last.turn_id}:${std.sync.next_unique_id()}"
@@ -232,14 +226,11 @@ priv fn undo_turn_worktree(fx: FalqRuntime, turn_id: str) -> Option<UndoReply> n
         return .Some(UndoReply { ok: false, error: "'${row.cwd}' is gone" })
     }
     let holder = "undo:${turn_id}:${std.sync.next_unique_id()}"
-    let why = lease_workspace(fx, holder, row.cwd, .Exclusive)
+    let why = lease_workspaces(fx, holder, lease_roots(fx, row.cwd), .Exclusive)
     if !why.is_empty() {
         return .Some(UndoReply { ok: false, error: why })
     }
     defer release_leases(fx, holder)
-    if own_filters_refusal(fx, row.cwd) is .Some(no) {
-        return .Some(UndoReply { ok: false, error: no.error })
-    }
     let done: Result<UndoReply, store.ScmError> = try {
         let safety = store.capture_vcs_checkpoint(row.cwd, undo_scope(row.thread_id), wall_ms().to_u64())?
         let changed = store.diff_vcs_checkpoints(row.cwd, row.baseline_ref, safety.ref_name)?.files.len()
@@ -269,7 +260,7 @@ priv fn drop_thread_checkpoints(fx: FalqRuntime, thread_id: str) needs { std.sys
     let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints(thread_id) ?? [] }
     let repos = [checkpoint_repo(r) for r in rows]
     // An undo of every turn leaves no row, but the state from before it.
-    if load_thread(fx, thread_id) is .Some(t) { repos.push(worktree_root(fx, t.cwd) ?? "") }
+    if load_thread(fx, thread_id) is .Some(t) { repos.push(worktree_root(t.cwd) ?? "") }
     let seen: Vec<str> = []
     for repo in repos {
         if repo.is_empty() || seen.contains(repo) { continue }

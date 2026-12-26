@@ -191,9 +191,13 @@ priv fn save_and_announce(fx: FalqRuntime, row: store.ProjectRow) needs { std.sy
     // Published before the store is free again, so events come in the order of the writes.
     std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
         let done = try s.upsert_project(row)
-        if done.is_ok() { agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row.clone() })) }
+        if done.is_ok() { publish_project(fx, row) }
         done
     }?
+}
+
+priv fn publish_project(fx: FalqRuntime, row: store.ProjectRow) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row.clone() }))
 }
 
 /// A new directory with an empty git repository, as a project.
@@ -259,10 +263,10 @@ priv fn claim_scratch_dir(fx: FalqRuntime, t: store.ThreadRow) -> Result<str, st
     let is_side = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (s.get_thread_lineage(t.id) ?? .None) is .Some(l) && l.is_side_chat }
     if is_side { return .Ok("") }
     let dir = std.path.join(root, scratch_dir_name(t.id))
-    match try std.sys.Fs.make_dir_all(dir) {
-        .Ok(_) => .Ok(dir)
-        .Err(e) => .Err("cannot make '${dir}': ${e.kind.message()}")
-    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { return .Err("cannot make '${dir}': ${e.kind.message()}") }
+    // What was there before may be a link, and the thread would then work somewhere else.
+    let is_dir = (try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind == .Dir
+    if is_dir && is_scratch_child(fx, dir) { .Ok(dir) } else { .Err("'${dir}' is not a directory of its own") }
 }
 
 /// Stores `row`, and `own_dir`, unless it is "", as the folder made for it.
@@ -373,14 +377,14 @@ priv fn dir_slug(title: str) -> str {
     if name.is_empty() { "project" } else { name }
 }
 
-/// Moves what is in `from` to `to`, an empty directory that is there already.
-priv fn move_dir(from: str, to: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
-    if (try std.sys.Fs.rename(from, to)).is_ok() { return .Ok(()) }
+/// Moves what is in `from` to `to`, an empty directory that is there already. Answers what of `from` could not be removed
+/// after it was copied, or "".
+priv fn move_dir(from: str, to: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.rename(from, to)).is_ok() { return .Ok("") }
     // Another file system. `cp` keeps links, modes and times.
     let ran = try std.sys.Process.run_status(std.sys.Command { program: "/bin/cp", args: ["-a", "--", "${from}/.", "${to}/"], cwd: "/", stdout: .Null, stderr: .Capture, timeout_ns: 600_000_000_000u64 })
     if ran is .Ok(done) && done.status is .Code { code: 0u8 } {
-        let _ = (try std.sys.Fs.remove_tree(from)).is_ok()
-        return .Ok(())
+        return .Ok(if (try std.sys.Fs.remove_tree(from)) is .Err(e) { "a copy of '${to}' stays at '${from}': ${e.kind.message()}" } else { "" })
     }
     .Err(if ran is .Ok(done) { done.stderr.trim() } else { "cannot run cp" })
 }
@@ -404,14 +408,18 @@ priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.Project
     let found = std.sync.Shared.with_mutex<store.Store, Result<Vec<(str, str)>, bsqlite.Error>>(fx.db) { mut s => try threads_in_dir(mut s, from) }
     let threads = try { found? } catch { e => fail store_failed(e) }
     for (id, _) in threads {
-        if fx.turns.active_turn(id) is .Some(_) { fail answered(409u16, "thread_busy", "thread '${id}' is still running") }
+        // Also one that is being cancelled: its tools still write to the folder.
+        if fx.turns.running_turn(id) is .Some(_) { fail answered(409u16, "thread_busy", "thread '${id}' is still running") }
     }
     // Agents kept warm for the threads sit in the old directory.
     for (id, _) in threads { close_kept_agents(fx, id) }
     let to = claim_free_dir(fx, dir_slug(t.title))?
-    if move_dir(from, to) is .Err(e) {
-        let _ = (try std.sys.Fs.remove_tree(to)).is_ok()
-        fail answered(500u16, "move_failed", "cannot move '${from}' to '${to}': ${e}")
+    match move_dir(from, to) {
+        .Ok(left) => if !left.is_empty() { log_timeline_problem(fx.telemetry.logs, left) }
+        .Err(e) => {
+            if (try std.sys.Fs.remove_tree(to)) is .Err(kept) { log_timeline_problem(fx.telemetry.logs, "cannot remove '${to}' after a failed move: ${kept.kind.message()}") }
+            fail answered(500u16, "move_failed", "cannot move '${from}' to '${to}': ${e}")
+        }
     }
     if !(std.sys.Fs.exists(std.path.join(to, ".git")) ?? false) {
         // Without a repository it is a project all the same.
@@ -419,10 +427,42 @@ priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.Project
     }
     let title = t.title.trim()
     let row = local_project(fresh_slug("project"), if title.is_empty() { last_part(to) } else { title }, to, wall_ms())
-    try { save_and_announce(fx, row)? } catch { e => fail store_failed(e) }
-    let moved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try move_threads(mut s, fx.hub, threads, from, to) }
-    try { moved? } catch { e => fail store_failed(e) }
+    // Published before the store is free again, so events come in the order of the writes, but only once they all stand.
+    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        let done = try save_promoted(mut s, row, threads, from, to)
+        if done.is_ok() {
+            publish_project(fx, row)
+            for (id, _) in threads {
+                if (s.get_thread(id) ?? .None) is .Some(now) { publish_whole_thread(fx.hub, mut s, now) }
+            }
+        }
+        done
+    }
+    if saved is .Err(e) {
+        // The threads still name the old folder, so it goes back there.
+        let _ = (try std.sys.Fs.make_dir_all(from)).is_ok()
+        match move_dir(to, from) {
+            .Ok(left) => if !left.is_empty() { log_timeline_problem(fx.telemetry.logs, left) }
+            .Err(why) => log_timeline_problem(fx.telemetry.logs, "the files of '${from}' stay in '${to}': ${why}")
+        }
+        fail store_failed(e)
+    }
     row
+}
+
+/// Stores the project of a promoted scratch folder and moves its threads, all or nothing.
+priv fn save_promoted(mut s: store.Store, project: store.ProjectRow, threads: Vec<(str, str)>, from: str, to: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    try {
+        s.upsert_project(project)?
+        move_threads(mut s, threads, from, to)?
+        let _ = s.db.exec("COMMIT")?
+    } catch {
+        e => {
+            let _ = (try s.db.exec("ROLLBACK")).is_ok()
+            fail e
+        }
+    }
 }
 
 /// Makes the first free one of `name`, `name-2` and so on under [[projects_root]].
@@ -439,15 +479,14 @@ priv fn claim_free_dir(fx: FalqRuntime, name: str) -> str needs { std.sys.Fs } f
     fail answered(409u16, "directory_exists", "'${parent}' has too many directories called '${name}'")
 }
 
-/// Has the threads that worked in `from` work in `to`, using suffixes computed before the move, and tells every client.
-priv fn move_threads(mut s: store.Store, hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, entries: Vec<(str, str)>, from: str, to: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { bsqlite.Error } {
+/// Has the threads that worked in `from` work in `to`, using suffixes computed before the move.
+priv fn move_threads(mut s: store.Store, entries: Vec<(str, str)>, from: str, to: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     for (id, suffix) in entries {
         if (s.get_thread(id)?) is .None { continue }
         s.move_thread(id, "${to}${suffix}")?
         if s.get_thread_lineage(id)? is .Some(l) { s.set_thread_lineage(store.ThreadLineage { worktree_path: "", ..l.clone() })? }
         let moved: Vec<bsqlite.OwnedVal> = [db_text(to), db_text(id), db_text(from)]
         let _ = s.db.exec_params("UPDATE vcs_checkpoints SET cwd = ? WHERE thread_id = ? AND cwd = ?", moved.view_of())?
-        if s.get_thread(id)? is .Some(row) { publish_whole_thread(hub, mut s, row) }
     }
 }
 

@@ -1,4 +1,4 @@
-import { decodeString } from "micromark-util-decode-string";
+import { decodeMarkdownString } from "./markdownDecode.ts";
 
 function headingText(line: string): string | null {
   const heading = line.match(/^ {0,3}#{1,6}([ \t].*)?$/s);
@@ -101,7 +101,7 @@ function decodeHeadingText(raw: string, definedLabels: ReadonlySet<string>): str
     if (ch === "&") {
       const entity = /^&(?:#(?:[xX][0-9a-fA-F]+|\d+)|[a-zA-Z][a-zA-Z0-9]*);/.exec(raw.slice(i));
       if (entity) {
-        out += decodeString(entity[0]);
+        out += decodeMarkdownString(entity[0]);
         i += entity[0].length;
         continue;
       }

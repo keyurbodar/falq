@@ -1,12 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { toHtml } from "hast-util-to-html";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import remarkParse from "remark-parse";
-import remarkRehype from "remark-rehype";
-import { unified } from "unified";
-
 import {
   buildMarkdownFootnotesSection,
   findFootnoteRefChunkIndex,
@@ -430,17 +423,13 @@ describe("splitMarkdown", () => {
 });
 
 describe("withMarkdownDefinitions", () => {
-  const html = (text: string) => {
-    const processor = unified().use(remarkParse).use(remarkRehype);
-    return toHtml(processor.runSync(processor.parse(text)));
-  };
-
   it("keeps the first document definition ahead of later chunk definitions", () => {
     const text = "[id]: /first\n\n" + "x".repeat(4100) + "\n\n# Next\n[id]: /later\n\n[id]";
     const { chunks, definitions } = splitMarkdown(text);
-    expect(html(text)).toContain('href="/first"');
     expect(chunks).toHaveLength(2);
-    expect(html(withMarkdownDefinitions(chunks[1]!.text, definitions))).toContain('href="/first"');
+    const prepared = withMarkdownDefinitions(chunks[1]!.text, definitions);
+    expect(prepared.indexOf("[id]: /first")).toBeGreaterThanOrEqual(0);
+    expect(prepared.indexOf("[id]: /first")).toBeLessThan(prepared.indexOf("[id]: /later"));
     expect(chunks.map((chunk) => chunk.text).join("\n")).toBe(text);
   });
 
@@ -448,13 +437,8 @@ describe("withMarkdownDefinitions", () => {
     const text = "\uFEFF---\r\ntitle: hidden\r\n---\r\n\r\n[ref]: /x\r\n\r\n- [ ] task";
     const { definitions } = splitMarkdown(text);
     const rendered = withMarkdownDefinitions(text, definitions);
-    expect(html(rendered)).not.toContain("hidden");
-    const list = unified()
-      .use(remarkParse)
-      .use(remarkGfm)
-      .parse(rendered)
-      .children.find((node) => node.type === "list");
-    const marker = taskListMarkerOffset(rendered, list!.position!.start.offset!);
+    expect(rendered).not.toContain("hidden");
+    const marker = taskListMarkerOffset(rendered, rendered.indexOf("- [ ] task"));
     expect(marker! - (definitions.length + 2)).toBe(text.indexOf("[ ]"));
   });
 });
@@ -602,12 +586,7 @@ describe("chunked Markdown footnotes", () => {
       definitions,
       footnotes,
     );
-    const list = unified()
-      .use(remarkParse)
-      .use(remarkGfm)
-      .parse(prepared.text)
-      .children.find((node) => node.type === "list");
-    const marker = taskListMarkerOffset(prepared.text, list!.position!.start.offset!);
+    const marker = taskListMarkerOffset(prepared.text, prepared.text.indexOf("- [ ] task"));
     let chunkStart = 0;
     for (let i = 0; i < taskChunkIndex; i++) {
       chunkStart += chunks[i]!.text.length + 1;
@@ -744,15 +723,6 @@ describe("chunked Markdown footnotes", () => {
   ])("matches inline footnote boundaries: %s", (_name, body, refs) => {
     const filler = "filler paragraph text.\n\n".repeat(10);
     const text = `${filler}${body}\n\n${filler}[^1]: note\n[^2]: hidden\n`;
-    const parser = unified()
-      .use(remarkParse)
-      .use(remarkGfm)
-      .use(remarkMath, { singleDollarTextMath: true })
-      .use(remarkRehype);
-    const html = toHtml(parser.runSync(parser.parse(text)));
-    expect(
-      Array.from(html.matchAll(/href="#user-content-fn-(\d+)"/g), (match) => match[1]),
-    ).toEqual(refs);
     expect(splitMarkdown(text, 100).footnotes?.chunkRefs.flat() ?? []).toEqual(refs);
   });
 

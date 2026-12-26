@@ -1,12 +1,12 @@
-import type { FootnoteDefinition, Node, RootContent, Root } from "mdast";
-import { unified } from "unified";
-import remarkParse from "remark-parse";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import { remarkCodexDirectives } from "./codexMarkdownDirectives.ts";
 import { blankCodexQuestionFences } from "./codexQuestionBlocks.ts";
-import { remarkGithubAlerts } from "./markdownGithubAlerts.ts";
-import { markdownMathRanges, mayContainMath, parseMarkdownWithMath } from "./markdownMath.ts";
+import {
+  parseMarkdownLite,
+  type LiteContent as RootContent,
+  type LiteFootnoteDefinition as FootnoteDefinition,
+  type LiteNode as Node,
+  type LiteRoot as Root,
+} from "./markdownLiteAst.ts";
+import { markdownMathRanges, mayContainMath } from "./markdownMath.ts";
 import {
   absoluteFilePathMatches,
   inlineCodeFilePathCandidate,
@@ -15,37 +15,21 @@ import {
   safeDecodeURIComponent,
 } from "./markdownLinks.ts";
 import { scanRawHtmlAnchors } from "./markdownRawHtmlAnchors.ts";
-import { remarkEndAutolinksAtScriptPunctuation } from "./markdownScriptPunctuationAutolinks.ts";
-import { remarkKeepWindowsPaths } from "./markdownWindowsPaths.ts";
 import { fileBasename } from "./path.ts";
 import { parseThreadLinkHref } from "./threadLinks.ts";
-
-// Codex citations and follow-ups are read as the chip or label the reply shows, not as syntax.
-// Drive paths keep their backslashes as the reply's renderers do, so the same paths are files.
-const parser = unified()
-  .use(remarkParse)
-  .use(remarkGfm)
-  .use(remarkEndAutolinksAtScriptPunctuation)
-  .use(remarkKeepWindowsPaths)
-  .use(remarkCodexDirectives)
-  .freeze();
-const mathParser = parser().use(remarkMath, { singleDollarTextMath: true }).freeze();
 
 // Playback, seeks, and highlights read the same reply again and again, so the last one is kept.
 // A tree can hold hundreds of bytes per character until the next reply, so long ones are not.
 const MAX_CACHED_CHARS = 100_000;
-const lastParsed = new Map<typeof parser | typeof mathParser, { markdown: string; tree: Root }>();
+const lastParsed = new Map<boolean, { markdown: string; tree: Root }>();
 
 /** The reply's tree, shared between calls: callers must not change it. */
-function parsedReply(markdown: string, used: typeof parser | typeof mathParser): Root {
-  const cached = lastParsed.get(used);
+function parsedReply(markdown: string, math: boolean): Root {
+  const cached = lastParsed.get(math);
   if (cached?.markdown === markdown) return cached.tree;
   const source = blankCodexQuestionFences(markdown);
-  const tree =
-    used === mathParser ? parseMarkdownWithMath(source, mathParser) : parser.parse(source);
-  used.runSync(tree, { value: source });
-  remarkGithubAlerts()(tree, source);
-  if (markdown.length <= MAX_CACHED_CHARS) lastParsed.set(used, { markdown, tree });
+  const tree = parseMarkdownLite(source, { math });
+  if (markdown.length <= MAX_CACHED_CHARS) lastParsed.set(math, { markdown, tree });
   return tree;
 }
 
@@ -635,8 +619,7 @@ function speechOf(
     } else if (node.type !== "html" && node.type !== "definition" && "children" in node)
       for (const child of node.children) block(child);
   };
-  const used = speakMath && mayContainMath(markdown) ? mathParser : parser;
-  const tree = parsedReply(markdown, used);
+  const tree = parsedReply(markdown, Boolean(speakMath && mayContainMath(markdown)));
   const footnotes = markdown.includes("[^") ? visibleFootnotes(tree) : undefined;
   const definitions = markdown.includes("]:") ? linkDefinitions(tree) : undefined;
   // Text in a raw `<a>` is a link's label too, though no link node holds it.

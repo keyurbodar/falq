@@ -1,7 +1,5 @@
-import remarkGfm from "remark-gfm";
-import remarkParse from "remark-parse";
-import { unified } from "unified";
 import { describe, expect, it } from "vite-plus/test";
+import { parseMarkdownLite } from "./markdownLiteAst.ts";
 
 import {
   detectComposerTrigger,
@@ -18,7 +16,7 @@ interface MarkdownNode {
 function parsedLinkLabel(markdown: string): string | undefined {
   const find = (node: MarkdownNode): MarkdownNode | undefined =>
     node.type === "link" ? node : node.children?.map(find).find(Boolean);
-  const link = find(unified().use(remarkParse).use(remarkGfm).parse(markdown) as MarkdownNode);
+  const link = find(parseMarkdownLite(markdown) as MarkdownNode);
   const children = link?.children ?? [];
   return children.length === 1 && children[0]?.type === "text" ? children[0].value : undefined;
 }

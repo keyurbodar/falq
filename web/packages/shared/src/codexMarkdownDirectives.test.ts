@@ -1,59 +1,33 @@
 import { describe, expect, it } from "vite-plus/test";
-import remarkParse from "remark-parse";
-import { unified } from "unified";
 
-import {
-  remarkCodexDirectives,
-  splitCodexArtifactTemplateMarkdown,
-} from "./codexMarkdownDirectives.ts";
+import { splitCodexArtifactTemplateMarkdown } from "./codexMarkdownDirectives.ts";
+import { parseMarkdownLite, type LiteNode } from "./markdownLiteAst.ts";
 import { resolveMarkdownFileLinkTarget } from "./markdownLinks.ts";
-
-interface TestNode {
-  readonly type: string;
-  readonly value?: string;
-  readonly url?: string;
-  readonly position?: {
-    readonly start: { readonly offset?: number };
-    readonly end: { readonly offset?: number };
-  };
-  readonly data?: {
-    readonly hName?: string;
-    readonly hProperties?: Readonly<Record<string, unknown>>;
-  };
-  readonly children?: readonly TestNode[];
-}
 
 const FILE_CITATION = ':codex-file-citation{path="outputs/report.xlsx" purpose="output"}';
 const ARTIFACT_TEMPLATE =
   '::artifact-template{skill_name="artifact-template-hello-world" skill_directory="/Users/test/.codex/skills/artifact-template-hello-world" display_name="Hello World" artifact_kind="document"}';
 
-function parse(markdown: string): TestNode {
-  const processor = unified().use(remarkParse).use(remarkCodexDirectives);
-  return processor.runSync(processor.parse(markdown), { value: markdown }) as TestNode;
+function parse(markdown: string): LiteNode {
+  return parseMarkdownLite(markdown);
 }
 
-function parseOrdinaryMarkdown(markdown: string): TestNode {
-  return unified().use(remarkParse).parse(markdown) as TestNode;
-}
-
-describe("remarkCodexDirectives", () => {
-  it("still renders directives when the file carries no source", () => {
-    const processor = unified().use(remarkParse).use(remarkCodexDirectives);
-    const tree = processor.runSync(processor.parse(FILE_CITATION)) as TestNode;
-    expect(tree.children?.[0]?.children?.[0]).toMatchObject({ type: "link" });
-  });
-
+describe("codex directives", () => {
   it("resolves a sandbox drive citation written with backslashes", () => {
     const source = String.raw`:codex-file-citation{path="sandbox:C:\Users\test\report.md" line_range_start="7"}`;
-    const link = parse(source).children?.[0]?.children?.[0];
-    expect(resolveMarkdownFileLinkTarget(link?.url, "C:\\work")).toBe(
+    const root = parseMarkdownLite(source);
+    const para = root.children[0];
+    const link = para?.type === "paragraph" ? para.children[0] : undefined;
+    expect(resolveMarkdownFileLinkTarget(link?.type === "link" ? link.url : undefined, "C:\\work")).toBe(
       "C:\\Users\\test\\report.md:7",
     );
   });
 
   it("renders a file citation as a link without changing its source position", () => {
     const markdown = `Created ${FILE_CITATION}.`;
-    const link = parse(markdown).children?.[0]?.children?.[1];
+    const root = parseMarkdownLite(markdown);
+    const para = root.children[0];
+    const link = para?.type === "paragraph" ? para.children[1] : undefined;
 
     expect(link).toMatchObject({
       type: "link",
@@ -67,7 +41,8 @@ describe("remarkCodexDirectives", () => {
   });
 
   it("renders an artifact template as semantic block metadata", () => {
-    expect(parse(ARTIFACT_TEMPLATE).children?.[0]).toMatchObject({
+    const root = parse(ARTIFACT_TEMPLATE);
+    expect(root.type === "root" ? root.children[0] : undefined).toMatchObject({
       type: "paragraph",
       children: [],
       data: {
@@ -83,7 +58,11 @@ describe("remarkCodexDirectives", () => {
   });
 
   it.each(["Meeting at 10:30"])("does not change unrelated colon syntax: %s", (markdown) => {
-    expect(parse(markdown)).toEqual(parseOrdinaryMarkdown(markdown));
+    const root = parseMarkdownLite(markdown);
+    expect(root.children[0]).toMatchObject({
+      type: "paragraph",
+      children: [{ type: "text", value: markdown }],
+    });
   });
 });
 

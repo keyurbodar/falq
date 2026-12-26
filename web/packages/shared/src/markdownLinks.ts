@@ -3,8 +3,7 @@
 // parser inside our own Markdown plugins.
 
 import type { ElementContent } from "hast";
-import type { PhrasingContent } from "mdast";
-import { decodeString } from "micromark-util-decode-string";
+import { decodeMarkdownString } from "./markdownDecode.ts";
 import type { mediaKindFromPath } from "./mediaPreview.ts";
 import {
   isHostPath,
@@ -23,7 +22,7 @@ import {
   splitFilePathPosition,
 } from "./fileLinks.ts";
 
-export { decodeString as decodeMarkdownString };
+export { decodeMarkdownString };
 
 const RELATIVE_PATH_PREFIX_PATTERN = /^(~\/|\.{1,2}\/)/;
 // Escaped currency (`\$0.50`, `~\$235/mo`), not a rooted or home path.
@@ -537,17 +536,32 @@ export function isMarkdownFileLinkLabel(label: string, href: string): boolean {
   );
 }
 
+type MarkdownLinkChild =
+  | ElementContent
+  | {
+      readonly type: "text";
+      readonly value: string;
+    }
+  | {
+      readonly type: string;
+      readonly tagName?: string;
+      readonly position?: {
+        readonly start: { readonly offset?: number };
+        readonly end: { readonly offset?: number };
+      };
+    };
+
 /** Only a label that names its file takes precedence over math inside it, as in `$org-$repo.ts`. */
 export function literalFileLinkLabel(
   source: string,
   href: string,
-  children: ReadonlyArray<PhrasingContent | ElementContent>,
+  children: ReadonlyArray<MarkdownLinkChild>,
 ): string | null {
   if (!href.includes("$") && !href.includes("%24")) return null;
   let label = "";
   let hasMath = false;
   for (const child of children) {
-    if (child.type === "text") {
+    if (child.type === "text" && "value" in child && typeof child.value === "string") {
       label += child.value;
       continue;
     }
@@ -557,7 +571,7 @@ export function literalFileLinkLabel(
     const start = child.position?.start.offset;
     const end = child.position?.end.offset;
     if (start === undefined || end === undefined || source[start] !== "$") return null;
-    label += decodeString(source.slice(start, end));
+    label += decodeMarkdownString(source.slice(start, end));
     hasMath = true;
   }
   return hasMath && isMarkdownFileLinkLabel(label, href) ? label : null;

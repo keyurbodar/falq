@@ -165,6 +165,51 @@ describe("FalqClient", () => {
     }),
   );
 
+  it.effect("fetches a server-side markdown outline for a workspace file", () =>
+    Effect.gen(function* () {
+      const { server, client } = setup();
+      server.on("GET /api/v1/projects/p1/workspace/markdown-outline", () => ({
+        path: "docs/README.md",
+        title: "Overview",
+        total_bytes: 2048,
+        total_lines: 80,
+        headings: [
+          {
+            level: 1,
+            slug: "overview",
+            text: "Overview",
+            start_line: 1,
+            end_line: 40,
+            byte_start: 0,
+            byte_end: 1024,
+          },
+        ],
+      }));
+
+      const outline = yield* client.workspaceMarkdownOutline("p1", "docs/README.md");
+      expect(outline).toEqual({
+        path: "docs/README.md",
+        title: "Overview",
+        total_bytes: 2048,
+        total_lines: 80,
+        headings: [
+          {
+            level: 1,
+            slug: "overview",
+            text: "Overview",
+            start_line: 1,
+            end_line: 40,
+            byte_start: 0,
+            byte_end: 1024,
+          },
+        ],
+      });
+      expect(server.requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
+        "GET /api/v1/projects/p1/workspace/markdown-outline?path=docs%2FREADME.md",
+      ]);
+    }),
+  );
+
   it.effect("sends git actions with the folder field each one reads", () =>
     Effect.gen(function* () {
       const { server, client } = setup();

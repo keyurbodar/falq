@@ -2,7 +2,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { decodeString } from "micromark-util-decode-string";
+import { decodeMarkdownString } from "./markdownDecode.ts";
 
 import { appUrl, DEFAULT_HOSTED_APP_URL, resolveAppOrigin } from "./connectAuth.ts";
 import { UNFINISHED_DRIVE_PATH } from "./markdownLinks.ts";
@@ -473,7 +473,7 @@ function decodeInlineLabel(label: string): string {
     if (ch === "&") {
       const entity = /^&(?:#(?:[xX][0-9a-fA-F]+|\d+)|[a-zA-Z][a-zA-Z0-9]*);/.exec(label.slice(i));
       if (entity) {
-        out += decodeString(entity[0]);
+        out += decodeMarkdownString(entity[0]);
         i += entity[0].length;
         continue;
       }

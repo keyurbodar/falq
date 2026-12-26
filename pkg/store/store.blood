@@ -215,10 +215,11 @@ priv fn db_list_threads(mut db: bsqlite.Database, limit: i64) -> Vec<ThreadRow> 
 
 /// Sets the fields `patch` holds, leaves the others alone, and moves `updated_at` forward, in one statement.
 /// Visit-only patches (`last_visited_at_ms` / `unread = false`) keep `updated_at` steady so visiting a thread
-/// never jumps its sidebar timestamp. Answers the thread as it is afterwards; `.None` when there is none.
+/// never jumps its sidebar timestamp. A visit also marks the thread read, unless `patch` says otherwise. Answers the thread as it is afterwards; `.None` when there is none.
 pub fn Store.update_thread_meta(mut s: Store, id: str, patch: ThreadPatch) -> Option<ThreadRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let now_ns = std.sys.Clock.wall().ns
     let title_source_patch: Option<str> = if patch.title is .Some(_) { .Some("user") } else { .None }
+    let unread: Option<bool> = if patch.unread.is_none() && patch.last_visited_at_ms.is_some() { .Some(false) } else { patch.unread }
     let visit_only = patch.title.is_none() && patch.model.is_none() && patch.harness.is_none() && patch.brief.is_none()
         && patch.interaction_mode.is_none() && patch.runtime_mode.is_none() && patch.pinned.is_none()
         && patch.archived.is_none() && patch.settled.is_none() && patch.tags_json.is_none()
@@ -237,7 +238,7 @@ pub fn Store.update_thread_meta(mut s: Store, id: str, patch: ThreadPatch) -> Op
         sql_opt_bool(patch.archived),
         sql_opt_bool(patch.settled),
         if patch.snoozed_until_ms is .Some(until) { .Int(until) } else { .Null },
-        sql_opt_bool(patch.unread),
+        sql_opt_bool(unread),
         sql_opt_text(patch.tags_json),
         if patch.last_visited_at_ms is .Some(v) { .Int(v) } else { .Null },
         sql_opt_bool(patch.has_proposed_plan),

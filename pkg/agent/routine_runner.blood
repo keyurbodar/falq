@@ -170,8 +170,9 @@ priv fn watch_path(cwd: str, rel: str) -> Option<str> needs { std.sys.Fs } fails
     .Some(full)
 }
 
-priv layer LuaWatchHost(cwd: str): lua.Host needs { std.sys.Fs } {
-    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+/// Reads files under `cwd`, and nothing else.
+priv layer LuaWatchCalls(cwd: str): LuaCalls needs { std.sys.Fs } {
+    fn answer(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         match name {
             "read_file" => {
                 let rel = lua_str_arg(name, args, 0u64)?
@@ -185,13 +186,9 @@ priv layer LuaWatchHost(cwd: str): lua.Host needs { std.sys.Fs } {
                 let full = watch_path(cwd, lua_str_arg(name, args, 0u64)?)?
                 [.Bool(if full is .Some(path) { std.sys.Fs.exists(path) ?? false } else { false })]
             }
-            "json_decode" => lua_json_decode(args)?
-            "json_encode" => lua_json_encode(args)?
-            _ => fail lua.Error.host("unknown function '${name}'")
+            _ => fail unknown_lua_function(name)
         }
     }
-
-    fn print(_line: str) {}
 }
 
 /// Runs a routine's Lua watch script, with or without its [[LUA_WATCH_PREFIX]], and returns what it returned, or
@@ -200,7 +197,7 @@ priv layer LuaWatchHost(cwd: str): lua.Host needs { std.sys.Fs } {
 pub fn run_lua_watch_probe(script: str, prev_output: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Random } fails { ToolError } {
     let src = script.strip_prefix(LUA_WATCH_PREFIX) ?? script.clone()
     let vm = new_sandboxed_lua_vm(LUA_WATCH_LIMITS)?
-    let ran: Result<lua.Value, lua.Error> = provide { LuaWatchHost(cwd.clone()) } {
+    let ran: Result<lua.Value, lua.Error> = provide { FalqLuaHost, LuaWatchCalls(cwd.clone()) } {
         try {
             for name in ["read_file", "file_exists", "json_decode", "json_encode"] {
                 vm.register_fn(name)?

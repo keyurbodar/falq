@@ -631,6 +631,132 @@ fn remembered(c: GitStatusCache) -> u64 {
     std.sync.Shared.with_mutex<Map<str, CachedBranchDiff>, u64>(c.diffs) { mut held => held.len() }
 }
 
+/// What `git worktree list --porcelain` says, without what [[git_list_worktrees]] leaves out.
+priv fn cli_worktrees(dir: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    [l.clone() for l in cli_git(dir, ["worktree", "list", "--porcelain"])?.lines() if l.starts_with("worktree ") || l.starts_with("HEAD ") || l.starts_with("branch ")]
+}
+
+priv fn worktree_lines(found: [GitWorktreeInfo]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in found {
+        out.push("worktree ${w.path}")
+        out.push("HEAD ${w.head}")
+        if !w.branch.is_empty() { out.push("branch refs/heads/${w.branch}") }
+    }
+    out
+}
+
+test "worktrees are listed in process as git lists them, and by git where only it can" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-wtlist")?
+        defer { td.close() ?? () }
+        let root = std.sys.Fs.resolve(td.path())?
+        let repo = "${root}/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        scm_test_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+        // Unborn: git writes a hash of zeros.
+        assert native_worktrees(repo)? is .Some(found) && worktree_lines(found.view_of()) == cli_worktrees(repo)?
+        new_scm_repo(repo)?
+        for (name, args) in [("z", ["-b", "zed"]), ("a b", ["-b", "x/y"]), ("m", ["--detach", "--quiet"])] {
+            scm_test_git(repo, ["worktree", "add", "--quiet", args[0].clone(), args[1].clone(), "${root}/${name}"])?
+        }
+        scm_test_git("${root}/z", ["switch", "--quiet", "--orphan", "new"])?
+        scm_test_git(repo, ["pack-refs", "--all"])?
+        std.sys.Fs.make_dir_all("${repo}/sub")?
+        for dir in [repo.clone(), "${repo}/sub", "${root}/a b"] {
+            assert native_worktrees(dir)? is .Some(found) && found.len() == 4u64 && worktree_lines(found.view_of()) == cli_worktrees(dir)?
+        }
+        // One whose directory is gone stays listed until it is pruned.
+        std.sys.Fs.remove_tree("${root}/m")?
+        assert native_worktrees(repo)? is .Some(found) && worktree_lines(found.view_of()) == cli_worktrees(repo)?
+
+        scm_test_git(repo, ["clone", "--quiet", "--bare", repo.clone(), "${root}/bare.git"])?
+        assert native_worktrees("${root}/bare.git")?.is_none() && git_list_worktrees("${root}/bare.git")?.len() == 1u64
+        assert (try git_list_worktrees("${root}/nope")).is_err()
+    }
+}
+
+test "upstream and fork point leave to git what only its config or history rules decide" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-native")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        let fork = commit_file(repo, "b.txt", "b\n")?
+        scm_test_git(repo, ["switch", "--quiet", "-c", "topic"])?
+        let topic = commit_file(repo, "t.txt", "t\n")?
+        scm_test_git(repo, ["branch", "--quiet", "--set-upstream-to=main"])?
+        let local = GitUpstreamStatus { has_upstream: true, upstream_ref: "main", ahead: 1u64 }
+        assert native_upstream_status(repo)? == .Some(local.clone())
+        // The short name could now also be the tag, so git writes more of it.
+        scm_test_git(repo, ["tag", "main", "HEAD"])?
+        assert native_upstream_status(repo)?.is_none() && git_upstream_status(repo)? == GitUpstreamStatus { upstream_ref: "heads/main", ..local.clone() }
+        scm_test_git(repo, ["tag", "-d", "main"])?
+
+        scm_test_git(repo, ["switch", "--quiet", "main"])?
+        let main = commit_file(repo, "m.txt", "m\n")?
+        assert native_merge_base(repo, main, topic)? == .Some(fork)
+        // Each branch merges the other: two fork points.
+        scm_test_git(repo, ["merge", "--quiet", "--no-edit", topic.clone()])?
+        scm_test_git(repo, ["switch", "--quiet", "topic"])?
+        scm_test_git(repo, ["merge", "--quiet", "--no-edit", main.clone()])?
+        let (a, b) = (find_ref(git.open(repo)?, "refs/heads/main"), find_ref(git.open(repo)?, "refs/heads/topic"))
+        assert a is .Some(x) && b is .Some(y) && native_merge_base(repo, x.to_hex(), y.to_hex())?.is_none()
+        assert git_diff_range(repo, "main", "topic").ok
+
+        scm_test_git(repo, ["remote", "add", "fork", "/nowhere"])?
+        scm_test_git(repo, ["config", "remote.fork.fetch", "+refs/heads/*:refs/remotes/mine/*"])?
+        scm_test_git(repo, ["config", "branch.topic.remote", "fork"])?
+        scm_test_git(repo, ["update-ref", "refs/remotes/mine/main", "HEAD"])?
+        assert native_upstream_status(repo)?.is_none() && git_upstream_status(repo)?.upstream_ref == "mine/main"
+        scm_test_git(repo, ["replace", "--graft", topic.clone()])?
+        assert native_merge_base(repo, main, topic)?.is_none()
+    }
+}
+
+test "changed files are counted once, and again after an edit, a staging or a commit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-lines")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        let _ = commit_file(repo, "both", "1\n2\n")?
+        let cache = GitStatusCache.new()
+        defer cache.close()
+        std.sys.write_text("${repo}/a.txt", "one\ntwo\n")?
+        std.sys.write_text("${repo}/new", "n\n")?
+        std.sys.write_text("${repo}/both", "1\n")?
+        scm_test_git(repo, ["add", "both"])?
+        std.sys.write_text("${repo}/both", "1\n5\n6\n")?
+        let first = cache.rich_status(repo)
+        assert first == git_rich_status(repo) && first.insertions == 4u64 && first.deletions == 1u64
+        let counted = std.sync.Shared.with_mutex<ChangedFileMemo, u64>(cache.changed) { mut m =>
+            // Shows whether the next answer comes from here.
+            for k in m.lines.keys() { m.lines.insert(k.clone(), (10u64, 0u64)) }
+            m.lines.len()
+        }
+        assert counted == 4u64
+        let again = cache.rich_status(repo)
+        assert again.insertions == 40u64 && again.files_digest == first.files_digest
+        let brief = cache.rich_status(repo, false)
+        assert brief == GitRichStatus { files: [], ..again.clone() }
+
+        // An edit that keeps the size, then a staging, a commit and a removal: only what changed is counted anew.
+        std.sys.write_text("${repo}/new", "m\n")?
+        assert cache.rich_status(repo).insertions == 31u64
+        scm_test_git(repo, ["add", "new"])?
+        assert cache.rich_status(repo).insertions == 31u64
+        scm_test_git(repo, ["commit", "--quiet", "-am", "all"])?
+        let clean = cache.rich_status(repo)
+        assert clean == git_rich_status(repo) && clean.changed_files == 0u64
+        std.sys.Fs.remove("${repo}/new")?
+        assert cache.rich_status(repo) == git_rich_status(repo) && cache.rich_status(repo).deletions == 1u64
+
+        for i in 0u64..STATUS_CACHE_FILES + 10u64 { keep_lines(cache, "k${i}", (0u64, 0u64)) }
+        assert std.sync.Shared.with_mutex<ChangedFileMemo, u64>(cache.changed) { mut m => m.lines.len() } <= STATUS_CACHE_FILES
+    }
+}
+
 test "a status cache answers as a fresh read does, and compares again only after a commit" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq-scm-cache")?

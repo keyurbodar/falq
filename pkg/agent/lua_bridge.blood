@@ -119,6 +119,16 @@ priv fn lua_str_arg(name: str, args: [lua.Value], at: u64) -> str fails { lua.Er
     fail lua.Error.host("${name}: argument ${at + 1u64} must be a UTF-8 string")
 }
 
+/// The JSON functions of every sandbox, under each name a sandbox registers them by; `.None` for any other name.
+priv fn answer_json_call(name: str, args: [lua.Value]) -> Option<Vec<lua.Value>> fails { lua.Error } {
+    match name {
+        "json_decode" | "__json_decode" | "falq_json_decode" => .Some(lua_json_decode(args)?)
+        "json_encode" | "__json_encode" | "falq_json_encode" => .Some(lua_json_encode(args)?)
+        "__json_array" | "falq_json_array" => .Some(lua_json_array(args))
+        _ => .None
+    }
+}
+
 priv fn lua_json_decode(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
     let text = lua_str_arg("json decode", args, 0u64)?
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail lua.Error.host("invalid JSON") }
@@ -150,4 +160,40 @@ priv fn lua_result_text(v: lua.Value) -> str fails { ToolError } {
         .Str(_) => lua_utf8(v)?
         _ => lua_to_json(v)?.encode()
     }
+}
+
+// ---- the host ----
+
+/// What one kind of script reaches beyond its VM and the JSON functions. Each kind has a layer of its own, so a script
+/// holds only the services of its kind.
+priv service LuaCalls {
+    /// Fails when `name` may not be called, or not any more. Asked before and after every call, JSON ones included.
+    fn admit(name: str) fails { lua.Error } {
+        let _ = name
+    }
+    /// Answers any function but the JSON ones.
+    fn answer(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error }
+    /// Takes a printed line. The VM keeps its lines too.
+    fn print(line: str) {
+        let _ = line
+    }
+}
+
+/// The one `lua.Host` of this package.
+///
+/// The compiler makes a copy of the Lua VM for each set of layers under a host, so there is one for each [[LuaCalls]].
+/// What differs between two scripts of a kind belongs in a field, not in another layer.
+priv layer FalqLuaHost: lua.Host needs { LuaCalls } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        LuaCalls.admit(name)?
+        let answer = answer_json_call(name, args)? ?? LuaCalls.answer(name, args)?
+        LuaCalls.admit(name)?
+        answer
+    }
+
+    fn print(line: str) { LuaCalls.print(line) }
+}
+
+priv fn unknown_lua_function(name: str) -> lua.Error {
+    lua.Error.host("unknown function '${name}'")
 }

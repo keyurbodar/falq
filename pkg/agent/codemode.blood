@@ -488,13 +488,13 @@ priv fn parallel_call(v: std.json.Value) -> (str, std.json.Value) fails { lua.Er
 
 /// Everything a program can do outside its VM. Cancelling the turn, running out of time and `exit` stop it with an
 /// error it cannot catch; a tool that fails raises one it can.
-priv layer CodemodeLuaHost(
+priv layer CodemodeCalls(
     state: std.sync.Shared<std.sync.Mutex<LuaRunState>>,
     deadline_ns: u64,
     budget_ms: u64,
     max_tool_calls: u64,
-): lua.Host needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } {
-    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+): LuaCalls needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } {
+    fn answer(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         match name {
             "__call_tool" => {
                 let tool = lua_str_arg("tools", args, 0u64)?
@@ -521,9 +521,6 @@ priv layer CodemodeLuaHost(
                 }
                 [.Table(entries)]
             }
-            "__json_decode" => lua_json_decode(args)?
-            "__json_encode" => lua_json_encode(args)?
-            "__json_array" => lua_json_array(args)
             "store" => {
                 let key = lua_str_arg("store", args, 0u64)?
                 let value = lua_json_encode(args[1u64..])?[0u64].to_str() ?? "null"
@@ -556,7 +553,7 @@ priv layer CodemodeLuaHost(
                 std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.exited = .Some(value) }
                 fail stop_program("exit")
             }
-            _ => fail lua.Error.host("unknown function '${name}'")
+            _ => fail unknown_lua_function(name)
         }
     }
 
@@ -569,7 +566,7 @@ priv const CODEMODE_LUA_FUNCTIONS: [str; 10] = [
     "__call_tool", "__json_decode", "__json_encode", "__json_array", "parallel", "store", "load", "del", "text", "exit",
 ]
 
-/// The two tables a program finds beside the functions of [[CodemodeLuaHost]], which it gets by their own names.
+/// The two tables a program finds beside the functions of [[CodemodeCalls]] and the JSON ones, which it gets by their own names.
 priv const CODEMODE_LUA_SETUP: str = r#"local call = __call_tool
 tools = setmetatable({}, { __index = function(_, name) return function(args) return call(name, args or {}) end end })
 json = { decode = __json_decode, encode = __json_encode, array = __json_array }"#
@@ -661,7 +658,7 @@ pub fn run_codemode_lua(req: CodemodeLuaRequest) -> CodemodeResult needs { std.t
     let held_bytes = store_bytes(held)
     let state = std.sync.Shared.new_mutex<LuaRunState>(LuaRunState { store: held, store_bytes: held_bytes })
     defer std.sync.Shared.release_mutex<LuaRunState>(move state)
-    let ran: Result<str, lua.Error> = provide { CodemodeLuaHost(state, deadline_ns, budget_ms, req.max_tool_calls) } {
+    let ran: Result<str, lua.Error> = provide { FalqLuaHost, CodemodeCalls(state, deadline_ns, budget_ms, req.max_tool_calls) } {
         try eval_codemode_lua(mut vm, req)
     }
     let end = std.sync.Shared.with_mutex<LuaRunState, LuaRunState>(state) { mut st => st.clone() }

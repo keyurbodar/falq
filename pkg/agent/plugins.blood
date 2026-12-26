@@ -575,28 +575,26 @@ function falq_on_rpc(method, params) return on_rpc(method, params, falq) end
 function falq_on_http(req) return on_http(req, falq) end
 "#
 
-/// The one `lua.Host` of every plugin call: hooks, tools, RPC and HTTP. The compiler makes a copy of the whole Lua VM
-/// for each host layer, so what differs between calls is a field here and not a layer around this one.
+/// What every plugin call reaches: hooks, tools, RPC and HTTP.
 ///
 /// `vault_env` holds the plugin's own `KEY=VALUE` secrets, and `host_calls` counts the calls that went to the
 /// [[ExtensionHost]]. With `caps` a script reaches only what they allow. Nothing answers after `deadline_ns`; the VM's own
 /// limits stop a script that never calls out.
-priv layer LuaPluginHost(
+priv layer LuaPluginCalls(
     plugin_id: str,
     vault_env: Vec<str>,
     host_calls: std.sync.Shared<std.sync.Atomic<u64>>,
     caps: Option<ExtensionCaps>,
     deadline_ns: Option<u64>,
-): lua.Host needs { PluginKv, ExtensionHost, std.sys.Clock } {
-    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+): LuaCalls needs { PluginKv, ExtensionHost, std.sys.Clock } {
+    fn admit(name: str) fails { lua.Error } {
         if caps is .Some(allowed) { check_lua_cap(allowed, name)? }
         check_deadline(deadline_ns)?
-        let answer = answer_plugin_call(plugin_id, vault_env, host_calls, name, args)?
-        check_deadline(deadline_ns)?
-        answer
     }
 
-    fn print(_line: str) {}
+    fn answer(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        answer_plugin_call(plugin_id, vault_env, host_calls, name, args)?
+    }
 }
 
 priv fn answer_plugin_call(
@@ -607,9 +605,6 @@ priv fn answer_plugin_call(
     args: [lua.Value],
 ) -> Vec<lua.Value> needs { PluginKv, ExtensionHost } fails { lua.Error } {
     match name {
-        "falq_json_decode" => lua_json_decode(args)?
-        "falq_json_encode" => lua_json_encode(args)?
-        "falq_json_array" => lua_json_array(args)
         "falq_kv_get" => [lua_opt_str(PluginKv.get(plugin_id, lua_str_arg(name, args, 0u64)?))]
         "falq_kv_set" => [.Bool(PluginKv.set(plugin_id, lua_str_arg(name, args, 0u64)?, lua_str_arg(name, args, 1u64)?))]
         "falq_kv_del" => [.Bool(PluginKv.del(plugin_id, lua_str_arg(name, args, 0u64)?))]
@@ -685,7 +680,7 @@ priv fn call_extension_host(plugin_id: str, name: str, args: [lua.Value]) -> Vec
             let payload = if args.len() > 2u64 { lua_arg_to_json(args[2u64])? } else { std.json.object().finish() }
             [.Bool(ExtensionHost.publish_event(lua_str_arg(name, args, 0u64)?, lua_str_arg(name, args, 1u64)?, payload.encode()))]
         }
-        _ => fail lua.Error.host("unknown function '${name}'")
+        _ => fail unknown_lua_function(name)
     }
 }
 
@@ -931,7 +926,7 @@ priv fn LuaPluginPool.call_first(
     let LuaPluginParts { state, record } = pool.open_slot(plugin)
     defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
     defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
-    provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls, plugin.caps, .None) } {
+    provide { FalqLuaHost, LuaPluginCalls(plugin.id.clone(), vault_env.clone(), host_calls, plugin.caps, .None) } {
         run_call_first(state, record, plugin, names, args, is_hook)?
     }
 }
@@ -1324,7 +1319,7 @@ priv fn run_endpoint(
     let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
     defer std.sync.Shared.release_atomic<u64>(move host_calls)
     let skipped = false
-    let answer: EndpointAnswer = provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls, .Some(caps), .Some(deadline_ns)) } {
+    let answer: EndpointAnswer = provide { FalqLuaHost, LuaPluginCalls(plugin.id.clone(), vault_env.clone(), host_calls, .Some(caps), .Some(deadline_ns)) } {
         try {
             refresh_lua_plugin(mut st, plugin, lua_plugin_record(record).rpc_failures >= PLUGIN_BREAKER_THRESHOLD, record)?
             skipped = lua_plugin_record(record).rpc_failures >= PLUGIN_BREAKER_THRESHOLD

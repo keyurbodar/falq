@@ -18,4 +18,5 @@ Package {
         Dep { name: "trie", source: .Blood }
         Dep { name: "md", source: .Blood }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

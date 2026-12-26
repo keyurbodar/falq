@@ -363,3 +363,36 @@ pub fn ReaderPool.list_queued_messages(p: ReaderPool, thread_id: str) -> Vec<Que
 pub fn ReaderPool.is_queue_held(p: ReaderPool, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     std.sync.Shared.with_mutex<bsqlite.Database, bool>(p.next_reader()) { mut db => db_is_queue_held(mut db, thread_id)? }
 }
+
+/// Lock-free twin of [[Store.list_turn_items_by_turns]].
+pub fn ReaderPool.list_turn_items_by_turns(
+    p: ReaderPool,
+    thread_id: str,
+    max_turns: i64 = DEFAULT_WINDOW_TURNS,
+    before_seq: i64 = 0i64,
+    defer_older_work: bool = true,
+) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, TurnWindowPage>(p.next_reader()) { mut db => db_list_turn_items_by_turns(mut db, thread_id, max_turns, before_seq, defer_older_work)? }
+}
+
+/// Lock-free twin of [[Store.list_turn_work_items]].
+pub fn ReaderPool.list_turn_work_items(p: ReaderPool, thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<TurnItemRow>>(p.next_reader()) { mut db => db_list_turn_work_items(mut db, thread_id, turn_id)? }
+}
+
+/// Lock-free twin of [[Store.find_turn_item_seq]].
+pub fn ReaderPool.find_turn_item_seq(p: ReaderPool, thread_id: str, item_id: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Option<i64>>(p.next_reader()) { mut db => db_find_turn_item_seq(mut db, thread_id, item_id)? }
+}
+
+/// Lock-free twin of [[Store.list_turn_items_around_seq]].
+pub fn ReaderPool.list_turn_items_around_seq(
+    p: ReaderPool,
+    thread_id: str,
+    anchor_seq: i64,
+    turns_before: i64 = 10i64,
+    turns_after: i64 = 10i64,
+    defer_older_work: bool = true,
+) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, TurnWindowPage>(p.next_reader()) { mut db => db_list_turn_items_around_seq(mut db, thread_id, anchor_seq, turns_before, turns_after, defer_older_work)? }
+}

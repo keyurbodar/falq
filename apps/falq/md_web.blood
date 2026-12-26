@@ -4,8 +4,8 @@ namespace falq
 /// How much is parsed at once when the start of a document may be enough.
 priv const MD_FEED_BYTES: u64 = 16_384u64
 priv const MAX_MD_TITLE_BYTES: u64 = 256u64
-/// The most headings an outline lists.
-priv const MAX_MD_HEADINGS: u64 = 20_000u64
+/// The most headings an outline lists (shared with [[agent.MAX_MD_HEADINGS]]).
+priv const MAX_MD_HEADINGS: u64 = agent.MAX_MD_HEADINGS
 priv const DEFAULT_CHUNK_CHARS: u64 = 4_096u64
 /// HTML elements whose content may be Markdown with blank lines in it. A chunk never ends within one.
 priv const MD_WRAPPERS: [str; 3] = ["details", "table", "div"]
@@ -88,20 +88,6 @@ priv fn line_bounds(raw: [u8], from: u64) -> (u64, u64) {
     (end, std.num.min(nl + 1u64, raw.len()))
 }
 
-/// Where the document starts after its YAML frontmatter; 0 when it has none.
-priv fn frontmatter_end(raw: [u8]) -> u64 {
-    let start = if raw.len() >= 3u64 && raw[0] == 0xefu8 && raw[1] == 0xbbu8 && raw[2] == 0xbfu8 { 3u64 } else { 0u64 }
-    let (end, at) = line_bounds(raw, start)
-    if !std.bytes.eq(raw[start..end], b"---") { return 0u64 }
-    while at < raw.len() {
-        let (stop, next) = line_bounds(raw, at)
-        let line = raw[at..stop]
-        if std.bytes.eq(line, b"---") || std.bytes.eq(line, b"...") { return next }
-        at = next
-    }
-    0u64
-}
-
 // ---- titles and excerpts ----
 
 /// Parses `raw` a part at a time until `on_batch` has seen enough, which it says with `true`.
@@ -121,22 +107,14 @@ priv fn parse_until(raw: [u8], on_batch: (md.Batch, mut md.Inlines) -> bool) {
 
 /// The text of the first heading of `src` that has any; "" when there is none.
 pub fn extract_md_title(src: str) -> str {
-    let raw: [u8] = src
-    let title = ""
-    parse_until(raw[frontmatter_end(raw)..raw.len()]) { batch, mut sc =>
-        for event in batch.events {
-            if title.is_empty() && event is .Heading { text, .. } { title = inline_text(mut sc, text.slice(batch.text)) }
-        }
-        !title.is_empty()
-    }
-    clip_words(title, MAX_MD_TITLE_BYTES)
+    clip_words(agent.extract_markdown_title(src), MAX_MD_TITLE_BYTES)
 }
 
 /// The prose of `src` on one line of at most `max_bytes`, without code, tables and HTML.
 pub fn md_plain_excerpt(src: str, max_bytes: u64) -> str {
     let raw: [u8] = src
     let out = ""
-    parse_until(raw[frontmatter_end(raw)..raw.len()]) { batch, mut sc =>
+    parse_until(raw[agent.peel_yaml_frontmatter(src)..raw.len()]) { batch, mut sc =>
         for event in batch.events {
             if out.len() > max_bytes { break }
             let said = match event {
@@ -181,6 +159,27 @@ priv fn LineCursor.lines_of(mut c: LineCursor, raw: [u8], span: md.Span) -> (u64
     (first, c.line_at(raw, if span.is_empty() { span.start } else { span.end - 1u64 }))
 }
 
+priv fn heading_to_wire(h: agent.MdHeading) -> MarkdownHeadingWire {
+    MarkdownHeadingWire {
+        level: h.level,
+        slug: h.slug.clone(),
+        text: h.text.clone(),
+        start_line: h.start_line,
+        end_line: h.end_line,
+        byte_start: h.byte_start,
+        byte_end: h.byte_end,
+    }
+}
+
+priv fn is_indent_bytes(raw: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if raw[i] != ' ' && raw[i] != '\t' { return false }
+        i += 1u64
+    }
+    true
+}
+
 priv struct OutlineBuilder {
     pub headings: Vec<MarkdownHeadingWire> = []
     /// How often each slug was taken.
@@ -188,27 +187,9 @@ priv struct OutlineBuilder {
     pub lines: LineCursor = LineCursor {}
 }
 
-/// `text` as `md.to_html` makes it an id, but keeping letters that are not ASCII.
-priv fn slug_of(text: str) -> str {
-    let raw: [u8] = text
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let dash = false
-    for b in raw {
-        if b == ' ' || b == '-' {
-            dash = !out.is_empty()
-            continue
-        }
-        if b < 128u8 && !std.text.is_ascii_alnum(b) && b != '_' { continue }
-        if dash { out.push_byte('-') }
-        dash = false
-        out.push_byte(std.text.ascii_lower(b))
-    }
-    if out.is_empty() { "section" } else { out.into_str_lossy() }
-}
-
-/// A slug for `text` that no earlier heading has.
+/// A slug for `text` that no earlier heading has, using the canonical [[agent.slugify_markdown_heading]].
 priv fn OutlineBuilder.take_slug(mut o: OutlineBuilder, text: str) -> str {
-    let base = slug_of(text)
+    let base = agent.slugify_markdown_heading(text)
     let n = o.slugs.get_cloned(base) ?? 0u64
     let slug = if n == 0u64 { base.clone() } else { "${base}-${n}" }
     while n > 0u64 && o.slugs.contains(slug) {
@@ -222,33 +203,65 @@ priv fn OutlineBuilder.take_slug(mut o: OutlineBuilder, text: str) -> str {
 
 priv fn OutlineBuilder.add(mut o: OutlineBuilder, raw: [u8], level: u64, text: str, span: md.Span) {
     if o.headings.len() > MAX_MD_HEADINGS { return }
-    let (start_line, end_line) = o.lines.lines_of(raw, span)
+    let line_begin = line_start(raw, span.start, 0u64)
+    let byte_start = if is_indent_bytes(raw, line_begin, span.start) { line_begin } else { span.start }
+    let start_line = o.lines.line_at(raw, byte_start)
     let slug = o.take_slug(text)
-    o.headings.push(MarkdownHeadingWire { level: level, slug: slug, text: text.clone(), start_line: start_line, end_line: end_line, byte_start: span.start, byte_end: span.end })
+    o.headings.push(MarkdownHeadingWire { level: level, slug: slug, text: text.clone(), start_line: start_line, end_line: start_line, byte_start: byte_start, byte_end: raw.len() })
+}
+
+/// Closes each heading's `byte_end` and `end_line` at the next heading of the same or higher level
+/// (matching [[agent.markdown_outline_capped]]).
+priv fn close_wire_sections(mut headings: Vec<MarkdownHeadingWire>, raw: [u8]) {
+    let open: Vec<u64> = []
+    for i in 0u64..headings.len() {
+        let lvl = headings[i].level
+        let next_start = headings[i].byte_start
+        while !open.is_empty() {
+            let top = open[open.len() - 1u64]
+            if headings[top].level >= lvl {
+                open.truncate(open.len() - 1u64)
+                headings[top].byte_end = next_start
+            } else {
+                break
+            }
+        }
+        open.push(i)
+    }
+    for idx in open {
+        headings[idx].byte_end = raw.len()
+    }
+    let line_starts: Vec<u64> = if raw.is_empty() { [] } else {
+        let out: Vec<u64> = [0u64]
+        let at = 0u64
+        while at < raw.len() {
+            let nl = std.bytes.find_byte(raw, at, raw.len(), 10u8)
+            if nl >= raw.len() || nl + 1u64 >= raw.len() { break }
+            out.push(nl + 1u64)
+            at = nl + 1u64
+        }
+        out
+    }
+    for h in mut headings {
+        if h.byte_end > h.byte_start && !line_starts.is_empty() {
+            let off = h.byte_end - 1u64
+            let lo = 0u64
+            let hi = line_starts.len()
+            while lo + 1u64 < hi {
+                let mid = lo + (hi - lo) / 2u64
+                if line_starts[mid] <= off { lo = mid } else { hi = mid }
+            }
+            h.end_line = std.num.max<u64>(h.start_line, lo + 1u64)
+        } else {
+            h.end_line = h.start_line
+        }
+    }
 }
 
 /// Where the source of event `i` is in the whole document, which `base` bytes of frontmatter come before.
 priv fn source_of(batch: md.Batch, i: u64, base: u64) -> md.Span {
     let span = batch.sources[i]
     md.Span { start: span.start + base, end: span.end + base }
-}
-
-/// The headings of `src` in order, those in quotes and lists included, with lines from 1 and byte offsets into `src`. Stops
-/// at one more than [[MAX_MD_HEADINGS]].
-pub fn md_outline_entries(src: str) -> Vec<MarkdownHeadingWire> {
-    let raw: [u8] = src
-    let base = frontmatter_end(raw)
-    let out = OutlineBuilder {}
-    parse_until(raw[base..raw.len()]) { batch, mut sc =>
-        for i in 0u64..batch.events.len() {
-            if batch.events[i] is .Heading { level, text } {
-                out.add(raw, level, inline_text(mut sc, text.slice(batch.text)), source_of(batch, i, base))
-            }
-        }
-        out.headings.len() > MAX_MD_HEADINGS
-    }
-    let OutlineBuilder { headings, .. } = out
-    headings
 }
 
 /// Drops the heading over [[MAX_MD_HEADINGS]], and says whether there was one.
@@ -267,8 +280,8 @@ priv fn title_of(headings: [MarkdownHeadingWire]) -> str {
 
 /// What the outline route says about the file `path` that holds `src`.
 priv fn outline_reply(path: str, src: str) -> MarkdownOutlineReply {
-    let headings = md_outline_entries(src)
-    let is_over = cap_headings(mut headings)
+    let (raw_headings, is_over) = agent.markdown_outline_capped(src, MAX_MD_HEADINGS)
+    let headings = [heading_to_wire(h) for h in raw_headings]
     MarkdownOutlineReply {
         path: path.clone(),
         title: title_of(headings.view_of()),
@@ -506,7 +519,7 @@ priv fn count_chars(raw: [u8]) -> u64 {
 /// when `definitions` come before it, where the first of two for one label wins.
 pub fn md_split_chunks_native(src: str, target_chars: u64) -> MarkdownChunksReply {
     let raw: [u8] = src
-    let base = frontmatter_end(raw)
+    let base = agent.peel_yaml_frontmatter(src)
     let target = if target_chars == 0u64 { DEFAULT_CHUNK_CHARS } else { target_chars }
     let scan = ChunkScan { outline: OutlineBuilder {}, leaf_end: base, probe: md.EventStream.new(.Gfm) }
     let stream = md.EventStream.new(.Gfm)
@@ -542,6 +555,7 @@ pub fn md_split_chunks_native(src: str, target_chars: u64) -> MarkdownChunksRepl
     let ChunkScan { outline, definitions, .. } = scan
     let OutlineBuilder { headings, .. } = outline
     let is_over = cap_headings(mut headings)
+    close_wire_sections(mut headings, raw)
     MarkdownChunksReply {
         title: title_of(headings.view_of()),
         total_bytes: raw.len(),
@@ -563,7 +577,7 @@ priv const GUEST_PAGE_CSS: str = ":root{color-scheme:light dark;--bg:#fff;--fg:#
 pub fn render_guest_html_page(title: str, excerpt: str, messages: [GuestMessageHtml]) -> str {
     let name = escape_html(if title.trim().is_empty() { "Shared thread" } else { title })
     let about = escape_html(excerpt)
-    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"robots\" content=\"noindex\">\n<meta name=\"referrer\" content=\"no-referrer\">\n"
+    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"robots\" content=\"noindex\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:\">\n"
     out.push("<title>${name}</title>\n<meta name=\"description\" content=\"${about}\">\n<meta property=\"og:type\" content=\"article\">\n<meta property=\"og:title\" content=\"${name}\">\n<meta property=\"og:description\" content=\"${about}\">\n")
     out.push("<style>${GUEST_PAGE_CSS}</style>\n</head>\n<body>\n<main>\n<h1 class=\"title\">${name}</h1>\n")
     for m in messages {

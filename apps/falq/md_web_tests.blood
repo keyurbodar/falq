@@ -44,20 +44,30 @@ test "an excerpt is prose on one line, cut between words" {
     assert md_plain_excerpt("", 10u64) == "" && md_plain_excerpt("long text", 2u64) == ""
 }
 
-test "an outline has unique slugs, and lines and bytes of the file as it is" {
-    let heads = md_outline_entries(MD_DOC)
+test "an outline has unique slugs, full section bounds, and matches chunks headings" {
+    let heads = outline_reply("doc.md", MD_DOC).headings
     assert [h.text.clone() for h in heads] == ["Plan for falq & co", "Setext", "Plan for falq & co"]
     assert [h.slug.clone() for h in heads] == ["plan-for-falq-co", "setext", "plan-for-falq-co-1"]
     assert [h.level for h in heads] == [1u64, 1u64, 2u64]
-    assert MD_DOC[heads[0].byte_start..heads[0].byte_end] == "# Plan *for* `falq` &amp; co" && heads[0].start_line == 5u64 && heads[0].end_line == 5u64
-    assert MD_DOC[heads[1].byte_start..heads[1].byte_end] == "Setext\n======" && heads[1].end_line == heads[1].start_line + 1u64
+    assert MD_DOC[heads[0].byte_start..heads[0].byte_end].starts_with("# Plan *for* `falq` &amp; co")
+    assert MD_DOC[heads[0].byte_start..heads[0].byte_end].ends_with("```\n\n") && heads[0].start_line == 5u64 && heads[0].end_line == 15u64
+    assert MD_DOC[heads[1].byte_start..heads[1].byte_end].starts_with("Setext\n======") && heads[1].byte_end == MD_DOC.len()
+    let chunk_heads = md_split_chunks_native(MD_DOC, 4096u64).headings
+    assert chunk_heads.len() == heads.len()
+    for i in 0u64..heads.len() {
+        assert chunk_heads[i].level == heads[i].level && chunk_heads[i].slug == heads[i].slug && chunk_heads[i].text == heads[i].text
+        assert chunk_heads[i].start_line == heads[i].start_line && chunk_heads[i].end_line == heads[i].end_line
+        assert chunk_heads[i].byte_start == heads[i].byte_start && chunk_heads[i].byte_end == heads[i].byte_end
+    }
 
     let crlf = "---\r\na: 1\r\n---\r\n\r\n# A\r\n\r\ntext\r\n\r\n> ## B\r\n\r\nC\r\n---"
-    let at = md_outline_entries(crlf)
-    assert [crlf[h.byte_start..h.byte_end].clone() for h in at] == ["# A", "## B", "C\r\n---"]
-    assert [(h.start_line, h.end_line) for h in at] == [(5u64, 5u64), (9u64, 9u64), (11u64, 12u64)]
+    let at = outline_reply("crlf.md", crlf).headings
+    assert crlf[at[0].byte_start..at[0].byte_end].starts_with("# A\r\n") && crlf[at[0].byte_start..at[0].byte_end].ends_with("C\r\n---")
+    assert crlf[at[1].byte_start..at[1].byte_end].starts_with("## B\r\n") && !crlf[at[1].byte_start..at[1].byte_end].contains("C\r\n---")
+    assert crlf[at[2].byte_start..at[2].byte_end] == "C\r\n---"
+    assert [(h.start_line, h.end_line) for h in at] == [(5u64, 12u64), (9u64, 10u64), (11u64, 12u64)]
     // A heading that reads like the slug of another.
-    assert [h.slug.clone() for h in md_outline_entries("# a\n# a-1\n# a\n# a\n# \u{65e5}\n# !\n")] == ["a", "a-1", "a-2", "a-3", "\u{65e5}", "section"]
+    assert [h.slug.clone() for h in outline_reply("slugs.md", "# a\n# a-1\n# a\n# a\n# \u{65e5}\n# !\n").headings] == ["a", "a-1", "a-2", "a-3", "\u{65e5}", "section"]
 }
 
 test "chunks cover the document and render as it does" {
@@ -124,6 +134,7 @@ test "a page runs no script and escapes what it is given" {
     let safe = "&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&#39;&amp;"
     assert page.contains("<title>${safe}</title>") && page.contains("<meta property=\"og:title\" content=\"${safe}\">") && page.contains("<meta property=\"og:description\" content=\"${safe}\">")
     assert page.contains("<header>${safe}</header>") && page.contains("<strong>fine</strong>") && page.contains("prefers-color-scheme:dark")
+    assert page.contains("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:\">")
     assert render_guest_html_page(" ", "", []).contains("<title>Shared thread</title>")
 }
 
@@ -171,6 +182,10 @@ test "a turn is styled as it comes, a step ends what was held back, and escapes 
         assert !out.contains("\x1b[2J") && !out.contains("owned") && out.contains("[later]\n\nnext") && out.ends_with("step\n")
     }
     provide { std.sys.Stdio.Capture } { assert shown_text(0u64, ["# Ti", "|", "tle **x**"]) == "# Title **x**" }
+    provide { std.sys.Stdio.Capture } {
+        let out = shown_text(80u64, ["   \n", "|", "first"])
+        assert !out.starts_with("\n") && out.contains("first")
+    }
     // Shown before the turn goes on, though a definition for it could still come.
     provide { std.sys.Stdio.Capture } {
         let text = AskText.new(80u64)

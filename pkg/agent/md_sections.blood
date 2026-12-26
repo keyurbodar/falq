@@ -13,21 +13,32 @@ pub struct MdHeading {
     pub byte_end: u64
 }
 
-priv fn is_yaml_fence_line(line: str) -> bool {
+/// Maximum headings indexed when a caller requests a bounded outline.
+pub const MAX_MD_HEADINGS: u64 = 20_000u64
+
+priv const MD_FEED_BYTES: u64 = 16_384u64
+
+priv fn is_yaml_open_line(line: str) -> bool {
     line.starts_with("---") && line[3u64..line.len()].trim().is_empty()
 }
 
-/// Returns the byte offset immediately after a valid leading `---\n...\n---\n` (or `\r\n`) YAML
-/// frontmatter block, or `0u64` if `src` has no closed leading frontmatter.
+priv fn is_yaml_close_line(line: str) -> bool {
+    (line.starts_with("---") || line.starts_with("...")) && line[3u64..line.len()].trim().is_empty()
+}
+
+/// Returns the byte offset immediately after a valid leading `---\n...\n---\n` (or `...`, `\r\n`,
+/// or UTF-8 BOM) YAML frontmatter block, or `0u64` if `src` has no closed leading frontmatter.
 pub fn peel_yaml_frontmatter(src: str) -> u64 {
-    let open = src.find("\n") ?? src.len()
-    if open == src.len() || !is_yaml_fence_line(src[0u64..open]) {
+    let raw: [u8] = src
+    let start = if raw.len() >= 3u64 && raw[0] == 0xefu8 && raw[1] == 0xbbu8 && raw[2] == 0xbfu8 { 3u64 } else { 0u64 }
+    let open = src.find_from("\n", start) ?? src.len()
+    if open == src.len() || !is_yaml_open_line(src[start..open]) {
         return 0u64
     }
     let first = open + 1u64
     loop (at: u64 = first) {
         let end = src.find_from("\n", at) ?? src.len()
-        if is_yaml_fence_line(src[at..end]) {
+        if is_yaml_close_line(src[at..end]) {
             return if end < src.len() { end + 1u64 } else { src.len() }
         }
         if end >= src.len() {
@@ -36,6 +47,24 @@ pub fn peel_yaml_frontmatter(src: str) -> u64 {
         continue(end + 1u64)
     }
     0u64
+}
+
+/// Collapses runs of whitespace and control characters into single spaces on one line.
+priv fn collapse_one_line(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let gap = false
+    for b in raw {
+        if b <= 32u8 || b == 127u8 {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap {
+            out.push_byte(' ')
+        }
+        gap = false
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Decodes a heading's raw Markdown inline bytes into plain text with emphasis, links, code spans,
@@ -49,26 +78,28 @@ priv fn decode_heading_text(raw: [u8], mut inlines: md.Inlines) -> str {
             .Open { .. } | .Close { .. } | .Link { .. } | .EndLink | .Image { .. } | .EndImage | .Html { .. } => {}
         }
     }
-    std.bytes.Bytes.into_str_lossy(move out).trim()
+    collapse_one_line(out.view_of())
 }
 
-/// GitHub-style base slug: lowercase ASCII alphanumerics and `_`, with runs of other bytes collapsed
-/// into single `-` separators and no leading or trailing `-`.
-priv fn slugify_heading(text: str) -> str {
+/// GitHub/md.to_html-compatible heading slug: lowercase ASCII alphanumerics and `_`, preserving
+/// non-ASCII letters, collapsing space/hyphen runs into single `-`, and dropping ASCII punctuation.
+pub fn slugify_markdown_heading(text: str) -> str {
     let b: [u8] = text
     let out = std.bytes.Bytes.with_capacity(b.len())
     let need_dash = false
     for c in b {
-        let low = std.text.ascii_lower(c)
-        if std.text.is_ascii_alnum(low) || low == '_' {
-            if need_dash && out.len() > 0u64 {
-                out.push_byte('-')
-            }
-            out.push_byte(low)
-            need_dash = false
-        } else if out.len() > 0u64 {
-            need_dash = true
+        if c == ' ' || c == '-' {
+            need_dash = !out.is_empty()
+            continue
         }
+        if c < 128u8 && !std.text.is_ascii_alnum(c) && c != '_' {
+            continue
+        }
+        if need_dash {
+            out.push_byte('-')
+        }
+        need_dash = false
+        out.push_byte(std.text.ascii_lower(c))
     }
     if out.len() == 0u64 {
         return "section"
@@ -150,24 +181,47 @@ pub fn count_markdown_lines(src: str) -> u64 {
 
 /// Returns the decoded plain text of the first ATX or Setext heading after optional YAML
 /// frontmatter, skipping fenced code blocks, HTML comments, and link reference definitions, or `""`
-/// if the document has no headings.
+/// if the document has no headings. Streams incrementally and stops as soon as a heading is found.
 pub fn extract_markdown_title(src: str) -> str {
     let fm_end = peel_yaml_frontmatter(src)
     if fm_end >= src.len() {
         return ""
     }
-    let body = src[fm_end..src.len()]
+    let raw: [u8] = src
+    let body = raw[fm_end..raw.len()]
+    let stream = md.EventStream.new(.Gfm)
     let title = ""
-    md.parse_events(body, .Gfm) { batch, mut inlines =>
-        if !title.is_empty() {
-            return
+    let at = 0u64
+    while at < body.len() && title.is_empty() {
+        let end = std.num.min<u64>(at + MD_FEED_BYTES, body.len())
+        stream.feed(body[at..end]) { batch, mut inlines =>
+            if !title.is_empty() {
+                return
+            }
+            for ev in batch.events {
+                if ev is .Heading { text, .. } {
+                    let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
+                    if !decoded.is_empty() {
+                        title = decoded
+                        return
+                    }
+                }
+            }
         }
-        for ev in batch.events {
-            if ev is .Heading { text, .. } {
-                let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
-                if !decoded.is_empty() {
-                    title = decoded
-                    return
+        at = end
+    }
+    if title.is_empty() {
+        stream.finish() { batch, mut inlines =>
+            if !title.is_empty() {
+                return
+            }
+            for ev in batch.events {
+                if ev is .Heading { text, .. } {
+                    let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
+                    if !decoded.is_empty() {
+                        title = decoded
+                        return
+                    }
                 }
             }
         }
@@ -175,41 +229,80 @@ pub fn extract_markdown_title(src: str) -> str {
     title
 }
 
-/// Indexes every heading in `src` with exact 1-based line bounds, raw byte offsets, decoded inline
-/// text, and unique GitHub-style slugs in O(N) time.
-pub fn markdown_outline(src: str) -> Vec<MdHeading> {
+/// Indexes headings in `src` with exact 1-based full-section line bounds, raw byte offsets,
+/// decoded inline text, and unique GitHub-style slugs in O(N) time. When `max_headings > 0u64`,
+/// stops once `max_headings + 1` headings are seen and returns `(headings, truncated)`.
+pub fn markdown_outline_capped(src: str, max_headings: u64) -> (Vec<MdHeading>, bool) {
     if src.is_empty() {
-        return []
+        return ([], false)
     }
     let fm_end = peel_yaml_frontmatter(src)
     if fm_end >= src.len() {
-        return []
+        return ([], false)
     }
-    let body = src[fm_end..src.len()]
-    let line_starts = build_line_starts(src)
     let raw_bytes: [u8] = src
+    let body = raw_bytes[fm_end..raw_bytes.len()]
+    let line_starts = build_line_starts(src)
     let headings: Vec<MdHeading> = []
     let used_slugs: Set<str> = Set.new()
     let slug_counts: Map<str, u64> = Map.new()
+    let truncated = false
+    let stream = md.EventStream.new(.Gfm)
 
-    md.parse_events(body, .Gfm) { batch, mut inlines =>
-        for i in 0u64..batch.events.len() {
-            if batch.events[i] is .Heading { level, text } {
-                let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
-                let slug = next_unique_slug(slugify_heading(decoded), mut used_slugs, mut slug_counts)
-                let raw_start = std.num.min<u64>(fm_end + batch.sources[i].start, src.len())
-                let start_line = line_of_byte(line_starts.view_of(), raw_start)
-                let line_begin = line_starts[start_line - 1u64]
-                let byte_start = if is_indent_only(raw_bytes, line_begin, raw_start) { line_begin } else { raw_start }
-                headings.push(MdHeading {
-                    level: level,
-                    slug: slug,
-                    text: decoded,
-                    start_line: start_line,
-                    end_line: start_line,
-                    byte_start: byte_start,
-                    byte_end: src.len(),
-                })
+    let at = 0u64
+    while at < body.len() && !truncated {
+        let end = std.num.min<u64>(at + MD_FEED_BYTES, body.len())
+        stream.feed(body[at..end]) { batch, mut inlines =>
+            for i in 0u64..batch.events.len() {
+                if batch.events[i] is .Heading { level, text } {
+                    if max_headings > 0u64 && headings.len() >= max_headings {
+                        truncated = true
+                        return
+                    }
+                    let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
+                    let slug = next_unique_slug(slugify_markdown_heading(decoded), mut used_slugs, mut slug_counts)
+                    let raw_start = std.num.min<u64>(fm_end + batch.sources[i].start, src.len())
+                    let start_line = line_of_byte(line_starts.view_of(), raw_start)
+                    let line_begin = line_starts[start_line - 1u64]
+                    let byte_start = if is_indent_only(raw_bytes, line_begin, raw_start) { line_begin } else { raw_start }
+                    headings.push(MdHeading {
+                        level: level,
+                        slug: slug,
+                        text: decoded,
+                        start_line: start_line,
+                        end_line: start_line,
+                        byte_start: byte_start,
+                        byte_end: src.len(),
+                    })
+                }
+            }
+        }
+        at = end
+    }
+    if !truncated {
+        stream.finish() { batch, mut inlines =>
+            for i in 0u64..batch.events.len() {
+                if batch.events[i] is .Heading { level, text } {
+                    if max_headings > 0u64 && headings.len() >= max_headings {
+                        truncated = true
+                        return
+                    }
+                    let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
+                    let slug = next_unique_slug(slugify_markdown_heading(decoded), mut used_slugs, mut slug_counts)
+                    let raw_start = std.num.min<u64>(fm_end + batch.sources[i].start, src.len())
+                    let start_line = line_of_byte(line_starts.view_of(), raw_start)
+                    let line_begin = line_starts[start_line - 1u64]
+                    let byte_start = if is_indent_only(raw_bytes, line_begin, raw_start) { line_begin } else { raw_start }
+                    headings.push(MdHeading {
+                        level: level,
+                        slug: slug,
+                        text: decoded,
+                        start_line: start_line,
+                        end_line: start_line,
+                        byte_start: byte_start,
+                        byte_end: src.len(),
+                    })
+                }
             }
         }
     }
@@ -244,10 +337,18 @@ pub fn markdown_outline(src: str) -> Vec<MdHeading> {
         }
         h.end_line = std.num.max<u64>(h.start_line, end_line)
     }
+    (headings, truncated)
+}
+
+/// Indexes every heading in `src` with exact 1-based line bounds, raw byte offsets, decoded inline
+/// text, and unique GitHub-style slugs in O(N) time.
+pub fn markdown_outline(src: str) -> Vec<MdHeading> {
+    let (headings, _) = markdown_outline_capped(src, 0u64)
     headings
 }
 
-/// Formats an already-indexed heading list into an LLM-friendly outline.
+/// Formats an already-indexed heading list into an LLM-friendly outline. Omits `#slug` on any
+/// heading containing a secret so transformed slugs cannot bypass downstream secret redaction.
 pub fn format_markdown_outline_headings(headings: [MdHeading]) -> str {
     if headings.len() == 0u64 {
         return "(no headings)"
@@ -256,7 +357,9 @@ pub fn format_markdown_outline_headings(headings: [MdHeading]) -> str {
     for h in headings {
         let indent = if h.level > 1u64 { "  ".repeat(h.level - 1u64) } else { "" }
         let bytes = if h.byte_end >= h.byte_start { h.byte_end - h.byte_start } else { 0u64 }
-        lines.push("${indent}L${h.start_line}-L${h.end_line} H${h.level} ${h.text} (#${h.slug}, ${bytes} B)")
+        let has_secret = scrub_secrets(h.text, b"").redacted_count > 0u64
+        let meta = if has_secret { "${bytes} B" } else { "#${h.slug}, ${bytes} B" }
+        lines.push("${indent}L${h.start_line}-L${h.end_line} H${h.level} ${h.text} (${meta})")
     }
     std.text.join(lines, "\n")
 }

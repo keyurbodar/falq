@@ -1156,16 +1156,21 @@ pub fn Store.search_documents(mut s: Store, query: str, limit: i64 = 20i64) -> V
     db_search_documents(mut s.db, query, limit)?
 }
 
-/// Falls back to a substring scan for the same queries as [[db_search_threads]].
+/// Falls back to a substring scan for the same queries as [[db_search_threads]] (or if FTS5 hits ResourceLimit).
 priv fn db_search_documents(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 100i64 { 20i64 } else { limit }
     if fts_match_query(query) is .Some(words) {
-        let found = db_documents_where(
-            mut db,
-            "id IN (SELECT m.doc_id FROM documents_fts f JOIN documents_fts_map m ON m.id = f.rowid WHERE documents_fts MATCH ?)",
-            [sql_text(words), .Int(lim)],
-        )?
-        if !found.is_empty() || !may_be_unspaced(query) {
+        let fts_found: Option<Vec<DocumentRow>> = try {
+            .Some(db_documents_where(
+                mut db,
+                "id IN (SELECT m.doc_id FROM documents_fts f JOIN documents_fts_map m ON m.id = f.rowid WHERE documents_fts MATCH ?)",
+                [sql_text(words), .Int(lim)],
+            )?)
+        } catch {
+            bsqlite.Error.ResourceLimit => .None
+            err => fail err
+        }
+        if fts_found is .Some(found) && (!found.is_empty() || !may_be_unspaced(query)) {
             return found
         }
     }
@@ -1258,12 +1263,17 @@ priv fn db_search_threads(mut db: bsqlite.Database, query: str, limit: i64) -> V
     let lim: i64 = if limit <= 0i64 || limit > 100i64 { 25i64 } else { limit }
     let like = sql_text("%${query.trim()}%")
     if fts_match_query(query) is .Some(words) {
-        let found = db_threads_where(
-            mut db,
-            "id IN (SELECT e.thread_id FROM session_events_fts f JOIN session_events e ON e.seq = f.rowid WHERE session_events_fts MATCH ?)",
-            [like.clone(), like.clone(), sql_text(words), .Int(lim)],
-        )?
-        if !found.is_empty() || !may_be_unspaced(query) {
+        let fts_found: Option<Vec<ThreadRow>> = try {
+            .Some(db_threads_where(
+                mut db,
+                "id IN (SELECT e.thread_id FROM session_events_fts f JOIN session_events e ON e.seq = f.rowid WHERE session_events_fts MATCH ?)",
+                [like.clone(), like.clone(), sql_text(words), .Int(lim)],
+            )?)
+        } catch {
+            bsqlite.Error.ResourceLimit => .None
+            err => fail err
+        }
+        if fts_found is .Some(found) && (!found.is_empty() || !may_be_unspaced(query)) {
             return found
         }
     }

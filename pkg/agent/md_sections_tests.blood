@@ -133,3 +133,19 @@ test "markdown_read_section prioritizes exact slug, then exact text, then substr
     assert markdown_read_section(doc, "nonexistent") is .None
     assert markdown_read_section(doc, "   ") is .None
 }
+
+test "peel_yaml_frontmatter handles UTF-8 BOM and ellipsis close, and secret headings omit slugs" {
+    let bom = "\u{feff}---\na: 1\n...\n# \u{65e5}\n"
+    let bom_end = peel_yaml_frontmatter(bom)
+    assert bom[bom_end..bom.len()] == "# \u{65e5}\n"
+    let bom_hs = markdown_outline(bom)
+    assert bom_hs.len() == 1u64 && bom_hs[0].slug == "\u{65e5}"
+
+    let secret_doc = "# Connect postgres://admin:hunter2@db/x\nBody\n## Safe Heading\nOk\n"
+    let formatted = format_markdown_outline(secret_doc)
+    assert !formatted.contains("#connect-postgres")
+    assert formatted.contains("(#safe-heading, ")
+
+    let (capped, truncated) = markdown_outline_capped("# A\n# B\n# C\n", 2u64)
+    assert truncated && capped.len() == 2u64
+}

@@ -815,16 +815,23 @@ pub fn read_file(
         let headings = markdown_outline(text)
         let lines = count_markdown_lines(text)
         let body = format_markdown_outline_headings(headings.view_of())
-        return "# Outline of ${path} (${headings.len()} headings, ${lines} lines, ${text.len()} B)\n${body}"
+        let out = "# Outline of ${path} (${headings.len()} headings, ${lines} lines, ${text.len()} B)\n${body}"
+        return apply_output_budget(out, TOOL_OUTPUT_MAX_BYTES, 0u64)
     }
     if want_section {
         let .Some((h, slice)) = markdown_read_section(text, section) else {
+            let avail = apply_output_budget(format_markdown_outline(text), 4096u64, 0u64)
             fail ToolError {
                 tool: "read_file",
-                message: "section '${section}' not found in '${path}'. Available headings:\n${format_markdown_outline(text)}",
+                message: "section '${section}' not found in '${path}'. Available headings:\n${avail}",
             }
         }
-        let header = "[${path} L${h.start_line}-L${h.end_line} #${h.slug}]\n"
+        let has_secret = scrub_secrets(h.text, b"").redacted_count > 0u64
+        let header = if has_secret {
+            "[${path} L${h.start_line}-L${h.end_line}]\n"
+        } else {
+            "[${path} L${h.start_line}-L${h.end_line} #${h.slug}]\n"
+        }
         return apply_output_budget("${header}${slice}", TOOL_OUTPUT_MAX_BYTES, 0u64)
     }
     if offset == 0u64 && limit == 0u64 && tail == 0u64 {

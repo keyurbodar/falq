@@ -942,6 +942,8 @@ pub struct AskText {
     pub out: md.Out
     /// Whether the renderer took text since it last ended.
     pub has_text: bool = false
+    /// Whether any rendered bytes were actually emitted since the last flush.
+    pub emitted: bool = false
     /// Whether a blank line belongs before what comes next, which starts a document of its own.
     pub parts: bool = false
 }
@@ -956,6 +958,7 @@ pub fn AskText.print_out(mut t: AskText) needs { std.sys.Stdio } {
     t.parts = false
     let _ = cli_write(t.out.view_of())
     t.out.clear()
+    t.emitted = true
 }
 
 pub fn AskText.push(mut t: AskText, text: str) needs { std.sys.Stdio } {
@@ -975,7 +978,8 @@ pub fn AskText.flush(mut t: AskText) needs { std.sys.Stdio } {
     t.print_out()
     t.renderer.reset()
     t.has_text = false
-    t.parts = true
+    if t.emitted { t.parts = true }
+    t.emitted = false
 }
 
 @derive(std.Json)

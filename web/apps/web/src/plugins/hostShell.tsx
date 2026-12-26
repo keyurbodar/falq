@@ -100,6 +100,7 @@ function PublishTopics() {
   const threads = useVisibleThreadShells();
   const projects = useProjects();
   const activeThreadId = useActiveThreadId();
+  const path = useLocation({ select: readPathname });
   const primaryEnvironmentId = useAtomValue(primaryEnvironmentIdAtom);
   const phase = useEnvironmentConnection(primaryEnvironmentId).connection?.phase ?? null;
   const appearance = useSyncExternalStore(subscribeRenderedAppearance, getRenderedAppearance);
@@ -121,6 +122,16 @@ function PublishTopics() {
   useEffect(() => {
     topics?.publish("theme", { id: themeId, appearance });
   }, [topics, themeId, appearance]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hands the app's route to the topic store extensions read
+  useEffect(() => {
+    topics?.publish("route", { path });
+  }, [topics, path]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- seeds layout topic when no sidebar is mounted yet
+  useEffect(() => {
+    if (topics && topics.get("layout") === undefined) {
+      topics.publish("layout", { sidebarCollapsed: false, isMobile: false });
+    }
+  }, [topics]);
   return null;
 }
 

@@ -212,7 +212,20 @@ export interface IconProps {
   readonly label?: string;
 }
 
-/** Token id to its headless props. */
+/**
+ * Token id to its headless props.
+ *
+ * **Portalled `STABLE_TOKENS` (native events only):** The 7 stateful surfaces — `"shell.app"`,
+ * `"shell.workspaceLayout"`, `"shell.sidebar"`, `"shell.rightPanel"`, `"chat.transcript"`,
+ * `"chat.composer"`, and `"renderer.fileViewer"` — are mounted through DOM portals so scroll
+ * positions, focus, editors, and terminals survive extension hot-swaps. Because React synthetic
+ * events follow the React tree rather than the DOM portal, wrappers around these 7 tokens only
+ * observe events from inside `<BuiltIn />` via native DOM event listeners (`addEventListener`).
+ *
+ * **`<BuiltIn>` prop overrides:** Every wrapped or replaced surface receives a `BuiltIn` component
+ * typed as `ComponentType<Partial<TokenPropsMap[Id]>>`. Passing props to `<BuiltIn {...overrides} />`
+ * overrides the host's props for that render; omitting props forwards the host's original values.
+ */
 export interface TokenPropsMap {
   readonly "shell.app": ShellAppProps;
   readonly "shell.workspaceLayout": WorkspaceLayoutProps;

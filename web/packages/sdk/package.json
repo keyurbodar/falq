@@ -14,12 +14,11 @@
     "generate-dts": "bun scripts/emit-sdk-dts.ts"
   },
   "dependencies": {
-    "culori": "catalog:",
+    "@t3tools/shared": "workspace:*",
     "react": "catalog:"
   },
   "devDependencies": {
     "@effect/tsgo": "0.76.2",
-    "@types/culori": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",

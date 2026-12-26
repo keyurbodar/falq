@@ -1,11 +1,6 @@
-import type { RootContent } from "mdast";
-import remarkGfm from "remark-gfm";
-import remarkParse from "remark-parse";
-import { unified } from "unified";
-
+import { decodeMarkdownString } from "./markdownDecode.ts";
 import { maskMarkdownFrontmatter } from "./markdownFrontmatter.ts";
 import { markdownLinkDestinationScanner } from "./markdownLinks.ts";
-import { parseMarkdownWithMath } from "./markdownMath.ts";
 
 // About one screen of rendered Markdown; parsing costs up to ~40 ms per KB with tables and math.
 const CHUNK_TARGET_CHARS = 4 * 1024;
@@ -73,7 +68,6 @@ const QUOTED_UNSURE = /^(?: {4}| *\t| {0,3}(?:<|\$\$|\\\[|\[\^[^\]]+\]:))/;
 const QUOTED_BLANK_LINE = /^(?: {0,3}>)+[ \t]*\r?$/;
 const closesAtBlankLine = (next: string) => BLANK_LINE.test(next);
 const neverCloses = () => false;
-const flowParser = unified().use(remarkParse).use(remarkGfm).freeze();
 const HTML_FLOW_MAX_CHARS = 8 * 1024;
 // Parsing is far slower than the line scan, so a whole document shares one budget.
 const HTML_PARSE_BUDGET_CHARS = 16 * 1024;
@@ -207,7 +201,230 @@ const CONTAINER_MARKERS = /^(?: {0,3}(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))+/;
 const BODY_CODE_INDENT = /^(?: {4}|\t)/;
 const LIST_ITEM_START = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|\r?$)/;
 const FOOTNOTE_BLOCK_INTERRUPT = /^ {0,3}(?:>|[-*+](?:[ \t]|\r?$)|\d{1,9}[.)](?:[ \t]|\r?$))/;
-const definitionParser = unified().use(remarkParse);
+
+function normalizeLinkIdentifier(label: string): string {
+  return label
+    .replace(/[\t\n\r ]+/g, " ")
+    .replace(/^ | $/g, "")
+    .toLowerCase();
+}
+
+interface ParsedLinkDefinition {
+  readonly identifier: string;
+  readonly url: string;
+  readonly title: string | undefined;
+  readonly end: number; // inclusive line index in `lines`
+}
+
+function isAsciiPunctuationChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x21 && code <= 0x2f) ||
+    (code >= 0x3a && code <= 0x40) ||
+    (code >= 0x5b && code <= 0x60) ||
+    (code >= 0x7b && code <= 0x7e)
+  );
+}
+
+/**
+ * Pure-TS CommonMark link reference definition parser starting at `lines[start]`.
+ * Supports multi-line labels, angle-bracket & balanced-paren destinations, and single/multi-line titles.
+ */
+function parseLinkDefinitionAt(
+  lines: readonly string[],
+  start: number,
+  endLimit: number,
+  texDelimiters: boolean,
+  content: (line: string, lineIndex: number) => string | undefined = (line) => line,
+): ParsedLinkDefinition | null {
+  const firstRaw = content(lines[start]!, start);
+  if (firstRaw === undefined) return null;
+  const opener = LINK_DEFINITION_START.exec(firstRaw);
+  if (!opener) return null;
+
+  // 1. Parse `[label]:`
+  let lineIdx = start;
+  let col = opener[0].length;
+  let labelChars = 0;
+  const labelParts: string[] = [];
+  let labelClosed = false;
+
+  for (; lineIdx < endLimit; lineIdx++) {
+    const line = content(lines[lineIdx]!, lineIdx);
+    if (line === undefined || BLANK_LINE.test(line)) return null;
+    if (lineIdx > start && endsDefinitionRun(line, texDelimiters)) return null;
+    const end = line.endsWith("\r") ? line.length - 1 : line.length;
+    const from = col;
+    for (; col < end && labelChars <= LINK_LABEL_MAX_CHARS; col++, labelChars++) {
+      const ch = line[col];
+      if (ch === "]") {
+        if (line[col + 1] !== ":") return null;
+        labelParts.push(line.slice(from, col));
+        col += 2; // past `]:`
+        labelClosed = true;
+        break;
+      }
+      if (ch === "[") return null;
+      if (ch === "\\" && col + 1 < end && /[\\[\]]/.test(line[col + 1]!)) {
+        col++;
+        labelChars++;
+      }
+    }
+    if (labelClosed) break;
+    if (labelChars > LINK_LABEL_MAX_CHARS) return null;
+    labelParts.push(line.slice(from, end));
+    col = 0;
+  }
+  if (!labelClosed) return null;
+  const rawLabel = labelParts.join("\n");
+  if (!/[^\t\n\r ]/.test(rawLabel)) return null;
+  const identifier = normalizeLinkIdentifier(rawLabel);
+
+  // 2. Skip optional whitespace (and at most one line ending) before destination.
+  let curLine = content(lines[lineIdx]!, lineIdx)!;
+  let lineEnd = curLine.endsWith("\r") ? curLine.length - 1 : curLine.length;
+  while (col < lineEnd && (curLine[col] === " " || curLine[col] === "\t")) col++;
+  if (col >= lineEnd) {
+    lineIdx++;
+    if (lineIdx >= endLimit) return null;
+    const nextLine = content(lines[lineIdx]!, lineIdx);
+    if (nextLine === undefined || endsDefinitionRun(nextLine, texDelimiters)) return null;
+    curLine = nextLine;
+    lineEnd = curLine.endsWith("\r") ? curLine.length - 1 : curLine.length;
+    col = 0;
+    while (col < lineEnd && (curLine[col] === " " || curLine[col] === "\t")) col++;
+    if (col >= lineEnd) return null;
+  }
+
+  // 3. Parse destination.
+  let rawUrl = "";
+  if (curLine[col] === "<") {
+    col++;
+    const urlStart = col;
+    let closedAngle = false;
+    while (col < lineEnd) {
+      const ch = curLine[col]!;
+      if (ch === "\\") {
+        if (col + 1 < lineEnd && isAsciiPunctuationChar(curLine[col + 1])) {
+          col += 2;
+          continue;
+        }
+      }
+      if (ch === "<") return null;
+      if (ch === ">") {
+        rawUrl = curLine.slice(urlStart, col);
+        col++;
+        closedAngle = true;
+        break;
+      }
+      col++;
+    }
+    if (!closedAngle) return null;
+  } else {
+    const urlStart = col;
+    let parens = 0;
+    while (col < lineEnd) {
+      const ch = curLine[col]!;
+      const code = ch.charCodeAt(0);
+      if (ch === "\\" && col + 1 < lineEnd && isAsciiPunctuationChar(curLine[col + 1])) {
+        col += 2;
+        continue;
+      }
+      if (code <= 0x20 || code === 0x7f) break;
+      if (ch === "(") {
+        parens++;
+        if (parens > 32) return null;
+      } else if (ch === ")") {
+        if (parens === 0) return null;
+        parens--;
+      }
+      col++;
+    }
+    if (parens !== 0 || col === urlStart) return null;
+    rawUrl = curLine.slice(urlStart, col);
+  }
+
+  const destEndLine = lineIdx;
+  const decodedUrl = decodeMarkdownString(rawUrl);
+
+  // 4. Optional title.
+  const wsStart = col;
+  while (col < lineEnd && (curLine[col] === " " || curLine[col] === "\t")) col++;
+  const hadSpaceAfterDest = col > wsStart;
+
+  const parseTitle = (
+    tLineIdx: number,
+    tCol: number,
+  ): { title: string; endLine: number } | null => {
+    const tFirst = content(lines[tLineIdx]!, tLineIdx);
+    if (tFirst === undefined) return null;
+    const quote = tFirst[tCol];
+    if (quote !== '"' && quote !== "'" && quote !== "(") return null;
+    const closer = quote === "(" ? ")" : quote;
+    const parts: string[] = [];
+    let idx = tLineIdx;
+    let c = tCol + 1;
+
+    for (; idx < endLimit; idx++) {
+      const l = content(lines[idx]!, idx);
+      if (l === undefined || BLANK_LINE.test(l)) return null;
+      if (idx > tLineIdx && endsDefinitionRun(l, texDelimiters)) return null;
+      const lEnd = l.endsWith("\r") ? l.length - 1 : l.length;
+      const from = c;
+      for (; c < lEnd; c++) {
+        const ch = l[c]!;
+        if (ch === "\\" && c + 1 < lEnd && isAsciiPunctuationChar(l[c + 1])) {
+          c++;
+          continue;
+        }
+        if (quote === "(" && ch === "(") return null;
+        if (ch === closer) {
+          if (!BLANK_LINE.test(l.slice(c + 1))) return null;
+          parts.push(l.slice(from, c));
+          return { title: decodeMarkdownString(parts.join("\n")), endLine: idx };
+        }
+      }
+      parts.push(l.slice(from, lEnd));
+      c = 0;
+    }
+    return null;
+  };
+
+  if (col < lineEnd) {
+    // Non-whitespace on the same line after destination: MUST be a valid title.
+    if (!hadSpaceAfterDest) return null;
+    const parsedTitle = parseTitle(destEndLine, col);
+    if (!parsedTitle) return null;
+    return {
+      identifier,
+      url: decodedUrl,
+      title: parsedTitle.title,
+      end: parsedTitle.endLine,
+    };
+  }
+
+  // Destination ended the line cleanly; optionally check next line for a title.
+  if (destEndLine + 1 < endLimit) {
+    const nextLine = content(lines[destEndLine + 1]!, destEndLine + 1);
+    if (nextLine !== undefined && !endsDefinitionRun(nextLine, texDelimiters)) {
+      const m = LINK_TITLE_START.exec(nextLine);
+      if (m) {
+        const parsedTitle = parseTitle(destEndLine + 1, m[0].length - 1);
+        if (parsedTitle) {
+          return {
+            identifier,
+            url: decodedUrl,
+            title: parsedTitle.title,
+            end: parsedTitle.endLine,
+          };
+        }
+      }
+    }
+  }
+
+  return { identifier, url: decodedUrl, title: undefined, end: destEndLine };
+}
 
 /** The raw label of a definition starting on `lines[start]`, read through `content` of each line. */
 function definitionLabel(
@@ -297,23 +514,23 @@ function readLinkDefinitions(lines: readonly string[], start: number, texDelimit
     }
   }
 
-  const text = lines.slice(start, end).join("\n");
+  let cursor = start;
   let partialTitleStart: number | undefined;
-  for (const node of definitionParser.parse(text).children) {
-    if (node.type !== "definition" || !node.position) break;
-    const { start: from, end: to } = node.position;
-    const firstLine = start + from.line - 1;
-    if (!LINK_DEFINITION_START.test(lines[firstLine]!)) break;
-    const lastLine = start + to.line - 1;
-    definitions.set(firstLine, {
-      text: text.slice(from.offset, to.offset),
-      end: lastLine,
-      identifier: node.identifier,
+  while (cursor < end) {
+    if (!LINK_DEFINITION_START.test(lines[cursor]!)) break;
+    const parsed = parseLinkDefinitionAt(lines, cursor, end, texDelimiters);
+    if (!parsed) break;
+    const defText = lines.slice(cursor, parsed.end + 1).join("\n");
+    definitions.set(cursor, {
+      text: defText,
+      end: parsed.end,
+      identifier: parsed.identifier,
     });
     partialTitleStart =
-      capped && node.title == null && LINK_TITLE_START.test(lines[lastLine + 1] ?? "")
-        ? firstLine
+      capped && parsed.title === undefined && LINK_TITLE_START.test(lines[parsed.end + 1] ?? "")
+        ? cursor
         : undefined;
+    cursor = parsed.end + 1;
   }
   if (partialTitleStart !== undefined) {
     // Retry at the candidate's label before looking beyond the batch limit.
@@ -324,9 +541,8 @@ function readLinkDefinitions(lines: readonly string[], start: number, texDelimit
       const opener = LINK_TITLE_START.exec(lines[titleStart]!)!;
       const titleEnd = findTitleEnd(lines, titleStart, opener, texDelimiters);
       if (titleEnd !== undefined && titleEnd >= end) {
-        const full = definitionParser.parse(lines.slice(start, titleEnd + 1).join("\n"))
-          .children[0];
-        if (full?.type === "definition" && full.title != null) {
+        const full = parseLinkDefinitionAt(lines, start, titleEnd + 1, texDelimiters);
+        if (full && full.title !== undefined) {
           definitions.set(start, { end: titleEnd, identifier: full.identifier });
         }
       }
@@ -382,37 +598,266 @@ function footnoteLabelKey(label: string): string {
     .toUpperCase();
 }
 
+interface ContainerFrame {
+  readonly kind: "quote" | "list" | "footnote";
+  readonly indent: number;
+}
+
+/**
+ * Match existing open container frames against `line`, returning how many frames matched
+ * plus the remaining text and current column offset.
+ */
+function matchContainerFrames(
+  line: string,
+  frames: readonly ContainerFrame[],
+): { matched: number; rest: string; column: number } {
+  let pos = 0;
+  let col = 0;
+  let matched = 0;
+  for (let f = 0; f < frames.length; f++) {
+    const frame = frames[f]!;
+    if (frame.kind === "quote") {
+      let spaces = 0;
+      let p = pos;
+      let c = col;
+      while (p < line.length && line[p] === " " && spaces < 3) {
+        p++;
+        c++;
+        spaces++;
+      }
+      if (p < line.length && line[p] === ">") {
+        p++;
+        c++;
+        if (p < line.length && line[p] === " ") {
+          p++;
+          c++;
+        }
+        pos = p;
+        col = c;
+        matched++;
+      } else {
+        break;
+      }
+    } else {
+      // List or footnote continuation requires indentation >= frame.indent (or a blank line).
+      const rest = line.slice(pos);
+      if (BLANK_LINE.test(rest)) {
+        matched++;
+        continue;
+      }
+      let p = pos;
+      let c = col;
+      while (p < line.length && c < frame.indent) {
+        if (line[p] === " ") {
+          p++;
+          c++;
+        } else if (line[p] === "\t") {
+          const nextTab = c + (4 - (c % 4));
+          p++;
+          c = nextTab;
+        } else {
+          break;
+        }
+      }
+      if (c >= frame.indent) {
+        pos = p;
+        col = c;
+        matched++;
+      } else {
+        break;
+      }
+    }
+  }
+  return { matched, rest: line.slice(pos), column: col };
+}
+
 /** Last lines of the footnote definitions inside quotes and lists, by first line. */
 function readContainedFootnotes(lines: readonly string[], start: number) {
   const found = new Map<number, number>();
-  let tree;
-  try {
-    // Parse with math so quoted display math stays math, as in the preview. remark-math ends a
-    // note at `$$x$$ text`, which the preview keeps in it, so that line's first `$` is masked.
-    const parsed = lines.map((line) => {
-      const content = containedContent(line);
-      return INLINE_MATH_LINE.test(content)
-        ? line.slice(0, line.length - content.length) + content.replace("$", "x")
-        : line;
-    });
-    tree = parseMarkdownWithMath(parsed.join("\n"));
-  } catch {
-    // Deeply nested containers can exhaust the parser's stack; those definitions stay local.
-    return found;
-  }
-  const pending: Array<readonly [node: RootContent, contained: boolean]> = tree.children.map(
-    (node) => [node, false],
-  );
-  for (const [node, contained] of pending) {
-    if (contained && node.type === "footnoteDefinition" && node.position) {
-      // The definition's own end also covers the blank lines it absorbed after its content.
-      const end = node.children.at(-1)?.position?.end.line ?? node.position.start.line;
-      found.set(start + node.position.start.line - 1, start + end - 1);
-    } else if ("children" in node) {
-      const containsChildren = contained || node.type === "blockquote" || node.type === "list";
-      for (const child of node.children) pending.push([child, containsChildren]);
+  const frames: ContainerFrame[] = [];
+  const openFootnotes: Array<{
+    firstLine: number;
+    lastContentLine: number;
+    frameIndex: number;
+    paragraphOpen: boolean;
+  }> = [];
+
+  let fence: { char: string; len: number; frameDepth: number } | null = null;
+  let displayMath: { closeRe: RegExp; frameDepth: number } | null = null;
+  let paragraphOpen = false;
+
+  const closeFootnotesAbove = (depth: number) => {
+    while (openFootnotes.length > 0 && openFootnotes[openFootnotes.length - 1]!.frameIndex >= depth) {
+      const fn = openFootnotes.pop()!;
+      found.set(start + fn.firstLine, start + fn.lastContentLine);
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!;
+    const { matched, rest: initialRest, column: initialCol } = matchContainerFrames(raw, frames);
+    let rest = initialRest;
+    let col = initialCol;
+    const blank = BLANK_LINE.test(rest);
+
+    // Handle active fenced code block or display math block.
+    if (fence) {
+      if (matched < fence.frameDepth) {
+        fence = null;
+      } else {
+        for (const fn of openFootnotes) {
+          if (fn.frameIndex < matched && !blank) fn.lastContentLine = i;
+        }
+        const closeMatch = QUOTED_FENCE_CLOSE.exec(rest)?.[1];
+        if (closeMatch && closeMatch[0] === fence.char && closeMatch.length >= fence.len) {
+          fence = null;
+        }
+        continue;
+      }
+    }
+
+    if (displayMath) {
+      if (matched < displayMath.frameDepth) {
+        displayMath = null;
+      } else {
+        for (const fn of openFootnotes) {
+          if (fn.frameIndex < matched && !blank) fn.lastContentLine = i;
+        }
+        if (displayMath.closeRe.test(rest)) {
+          displayMath = null;
+        }
+        continue;
+      }
+    }
+
+    if (blank) {
+      // Blank line breaks open paragraphs inside footnotes, and closes quotes that weren't matched.
+      if (matched < frames.length) {
+        closeFootnotesAbove(matched);
+        frames.length = matched;
+      }
+      for (const fn of openFootnotes) fn.paragraphOpen = false;
+      paragraphOpen = false;
+      continue;
+    }
+
+    // Check lazy continuation of an open footnote's paragraph if containers dropped.
+    if (matched < frames.length) {
+      const topFn = openFootnotes[openFootnotes.length - 1];
+      const canLazyContinue =
+        topFn !== undefined &&
+        topFn.frameIndex >= matched &&
+        topFn.paragraphOpen &&
+        !interruptsFootnoteDefinition(rest, true, true);
+      if (canLazyContinue) {
+        for (const fn of openFootnotes) fn.lastContentLine = i;
+        continue;
+      }
+      closeFootnotesAbove(matched);
+      frames.length = matched;
+      paragraphOpen = false;
+    }
+
+    // Open new nested containers (quotes, list items, footnote definitions) on this line.
+    let openedNewBlock = false;
+    while (true) {
+      const qMatch = /^( {0,3})>( ?)/.exec(rest);
+      if (qMatch) {
+        col += qMatch[0].length;
+        rest = rest.slice(qMatch[0].length);
+        frames.push({ kind: "quote", indent: col });
+        openedNewBlock = true;
+        paragraphOpen = false;
+        continue;
+      }
+      const listMatch = LIST_ITEM.exec(rest);
+      if (listMatch) {
+        const marker = listMatch[1]!;
+        const ws = listMatch[2]!;
+        const trimmedMarker = marker.trimStart();
+        const isOrdered = /^\d/.test(trimmedMarker);
+        const afterListMarker = rest.slice(marker.length + ws.length);
+        const canInterruptParagraph =
+          !paragraphOpen ||
+          (!BLANK_LINE.test(afterListMarker) &&
+            (!isOrdered || trimmedMarker === "1." || trimmedMarker === "1)"));
+        if (!canInterruptParagraph) break;
+        const markerEndCol = col + marker.length;
+        const wsWidth = ws.length === 0 ? 1 : indentationColumn(ws, markerEndCol) - markerEndCol;
+        const contentIndent = markerEndCol + (wsWidth > 4 ? 1 : wsWidth);
+        const consumed = wsWidth > 4 ? marker.length + 1 : marker.length + ws.length;
+        col += consumed;
+        rest = rest.slice(consumed);
+        frames.push({ kind: "list", indent: contentIndent });
+        openedNewBlock = true;
+        paragraphOpen = false;
+        continue;
+      }
+      if (frames.length > 0 && !paragraphOpen && FOOTNOTE_DEFINITION_START.test(rest)) {
+        const fnMatch = FOOTNOTE_DEFINITION_START.exec(rest)!;
+        const fnIndent = col + 4;
+        const afterColon = rest.slice(fnMatch[0].length);
+        const frameIndex = frames.length;
+        frames.push({ kind: "footnote", indent: fnIndent });
+        openFootnotes.push({
+          firstLine: i,
+          lastContentLine: i,
+          frameIndex,
+          paragraphOpen: opensFootnoteParagraph(afterColon, true),
+        });
+        col += fnMatch[0].length;
+        rest = afterColon;
+        openedNewBlock = true;
+        paragraphOpen = opensFootnoteParagraph(afterColon, true);
+        continue;
+      }
+      break;
+    }
+
+    // Update lastContentLine for all enclosing footnotes.
+    for (const fn of openFootnotes) {
+      fn.lastContentLine = i;
+      if (openedNewBlock && fn.firstLine !== i) {
+        fn.paragraphOpen = false;
+      } else if (fn.firstLine !== i) {
+        fn.paragraphOpen = opensFootnoteParagraph(rest, true);
+      }
+    }
+
+    // Check if remaining content opens a fenced code block or display math block.
+    const fenceOpen = FENCE_OPEN.exec(rest)?.[1];
+    if (fenceOpen) {
+      fence = { char: fenceOpen[0]!, len: fenceOpen.length, frameDepth: frames.length };
+      for (const fn of openFootnotes) fn.paragraphOpen = false;
+      paragraphOpen = false;
+      continue;
+    }
+    if (
+      (DISPLAY_MATH_OPEN.test(rest) && !INLINE_MATH_LINE.test(rest)) ||
+      BRACKET_MATH_OPEN.test(rest)
+    ) {
+      const isBracket = BRACKET_MATH_OPEN.test(rest);
+      const closesOnSameLine = !isBracket && DISPLAY_MATH_CLOSE.test(rest.slice(rest.indexOf("$$") + 2));
+      if (!closesOnSameLine) {
+        displayMath = {
+          closeRe: isBracket ? /^ {0,3}\\\][ \t]*\r?$/ : DISPLAY_MATH_CLOSE,
+          frameDepth: frames.length,
+        };
+      }
+      for (const fn of openFootnotes) fn.paragraphOpen = false;
+      paragraphOpen = false;
+      continue;
+    }
+    if (ATX_HEADING.test(rest) || THEMATIC_BREAK.test(rest) || HTML_BLOCK_TAG.test(rest) || BLANK_LINE.test(rest)) {
+      paragraphOpen = false;
+    } else if (!openedNewBlock) {
+      paragraphOpen = true;
+    } else if (rest.trim().length > 0 && !FOOTNOTE_DEFINITION_START.test(rest)) {
+      paragraphOpen = true;
     }
   }
+
+  closeFootnotesAbove(0);
   return found;
 }
 
@@ -465,35 +910,152 @@ function readContainedLinks(lines: readonly string[], start: number) {
     number,
     { text: string; identifier: string; end: number; title: boolean }
   >();
-  let tree;
-  try {
-    tree = parseMarkdownWithMath(lines.join("\n"));
-  } catch {
-    // Deeply nested containers can exhaust the parser's stack.
-    return;
-  }
-  const pending: Array<readonly [node: RootContent, contained: boolean]> = tree.children.map(
-    (node) => [node, false],
-  );
-  for (const [node, contained] of pending) {
-    if (contained && node.type === "definition" && node.position) {
-      const title = node.title == null ? "" : ` "${escapeDefinitionLiteral(node.title)}"`;
-      found.set(start + node.position.start.line - 1, {
-        // The identifier keeps the label's escapes, so it reads back as the same label.
-        text: `[${node.identifier}]: <${escapeDefinitionLiteral(node.url)}>${title}`,
-        identifier: node.identifier,
-        end: start + node.position.end.line - 1,
-        title: node.title != null,
+  const frames: ContainerFrame[] = [];
+  let fence: { char: string; len: number; frameDepth: number } | null = null;
+  let displayMath: { closeRe: RegExp; frameDepth: number } | null = null;
+  let paragraphOpen = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!;
+    const { matched, rest: initialRest, column: initialCol } = matchContainerFrames(raw, frames);
+    let rest = initialRest;
+    let col = initialCol;
+    const blank = BLANK_LINE.test(rest);
+
+    if (fence) {
+      if (matched < fence.frameDepth) {
+        fence = null;
+      } else {
+        const closeMatch = QUOTED_FENCE_CLOSE.exec(rest)?.[1];
+        if (closeMatch && closeMatch[0] === fence.char && closeMatch.length >= fence.len) {
+          fence = null;
+        }
+        continue;
+      }
+    }
+
+    if (displayMath) {
+      if (matched < displayMath.frameDepth) {
+        displayMath = null;
+      } else {
+        if (displayMath.closeRe.test(rest)) displayMath = null;
+        continue;
+      }
+    }
+
+    if (blank) {
+      if (matched < frames.length) frames.length = matched;
+      paragraphOpen = false;
+      continue;
+    }
+
+    if (matched < frames.length) {
+      frames.length = matched;
+      paragraphOpen = false;
+    }
+
+    let openedContainer = false;
+    while (true) {
+      const qMatch = /^( {0,3})>( ?)/.exec(rest);
+      if (qMatch) {
+        col += qMatch[0].length;
+        rest = rest.slice(qMatch[0].length);
+        frames.push({ kind: "quote", indent: col });
+        openedContainer = true;
+        paragraphOpen = false;
+        continue;
+      }
+      const listMatch = LIST_ITEM.exec(rest);
+      if (listMatch) {
+        const marker = listMatch[1]!;
+        const ws = listMatch[2]!;
+        const markerEndCol = col + marker.length;
+        const wsWidth = ws.length === 0 ? 1 : indentationColumn(ws, markerEndCol) - markerEndCol;
+        const contentIndent = markerEndCol + (wsWidth > 4 ? 1 : wsWidth);
+        const consumed = wsWidth > 4 ? marker.length + 1 : marker.length + ws.length;
+        col += consumed;
+        rest = rest.slice(consumed);
+        frames.push({ kind: "list", indent: contentIndent });
+        openedContainer = true;
+        paragraphOpen = false;
+        continue;
+      }
+      if (FOOTNOTE_DEFINITION_START.test(rest)) {
+        const fnMatch = FOOTNOTE_DEFINITION_START.exec(rest)!;
+        const fnIndent = col + 4;
+        col += fnMatch[0].length;
+        rest = rest.slice(fnMatch[0].length);
+        frames.push({ kind: "footnote", indent: fnIndent });
+        openedContainer = true;
+        paragraphOpen = false;
+        continue;
+      }
+      break;
+    }
+
+    if (BLANK_LINE.test(rest)) {
+      paragraphOpen = false;
+      continue;
+    }
+
+    // Indented code block inside container (when no paragraph is open).
+    if (!paragraphOpen && INDENTED_CODE.test(rest)) {
+      continue;
+    }
+
+    const fenceOpen = FENCE_OPEN.exec(rest)?.[1];
+    if (fenceOpen) {
+      fence = { char: fenceOpen[0]!, len: fenceOpen.length, frameDepth: frames.length };
+      paragraphOpen = false;
+      continue;
+    }
+
+    if (
+      (DISPLAY_MATH_OPEN.test(rest) && !INLINE_MATH_LINE.test(rest)) ||
+      BRACKET_MATH_OPEN.test(rest)
+    ) {
+      const isBracket = BRACKET_MATH_OPEN.test(rest);
+      const closesOnSameLine = !isBracket && DISPLAY_MATH_CLOSE.test(rest.slice(rest.indexOf("$$") + 2));
+      if (!closesOnSameLine) {
+        displayMath = {
+          closeRe: isBracket ? /^ {0,3}\\\][ \t]*\r?$/ : DISPLAY_MATH_CLOSE,
+          frameDepth: frames.length,
+        };
+      }
+      paragraphOpen = false;
+      continue;
+    }
+
+    if (frames.length > 0 && !paragraphOpen && LINK_DEFINITION_START.test(rest)) {
+      const snapshotFrames = frames.slice();
+      const firstLineRest = rest;
+      const parsed = parseLinkDefinitionAt(lines, i, lines.length, true, (line, lineIndex) => {
+        if (lineIndex === i) return firstLineRest;
+        const m = matchContainerFrames(line, snapshotFrames);
+        if (m.matched < snapshotFrames.length) return undefined;
+        return m.rest;
       });
-    } else if ("children" in node) {
-      const containsChildren =
-        contained ||
-        node.type === "blockquote" ||
-        node.type === "list" ||
-        node.type === "footnoteDefinition";
-      for (const child of node.children) pending.push([child, containsChildren]);
+      if (parsed) {
+        const title = parsed.title === undefined ? "" : ` "${escapeDefinitionLiteral(parsed.title)}"`;
+        found.set(start + i, {
+          text: `[${parsed.identifier}]: <${escapeDefinitionLiteral(parsed.url)}>${title}`,
+          identifier: parsed.identifier,
+          end: start + parsed.end,
+          title: parsed.title !== undefined,
+        });
+        i = parsed.end;
+        paragraphOpen = false;
+        continue;
+      }
+    }
+
+    if (ATX_HEADING.test(rest) || THEMATIC_BREAK.test(rest) || HTML_BLOCK_TAG.test(rest)) {
+      paragraphOpen = false;
+    } else if (!openedContainer || rest.trim().length > 0) {
+      paragraphOpen = true;
     }
   }
+
   return found;
 }
 
@@ -1759,25 +2321,126 @@ function splitMarkdownBlocks(
               htmlStarts = new Set();
               flowDefinitions = new Set();
               if (lineIndex < end) {
-                const flowText = sourceLines.slice(flowStart, end).join("\n");
-                parseBudget -= flowText.length;
-                // Quoted display math can end before a raw HTML line that plain Remark reads as lazy text.
-                const flow =
-                  mathHtmlBlocks && math
-                    ? parseMarkdownWithMath(flowText)
-                    : flowParser.parse(flowText);
-                for (const node of flow.children) {
-                  if (node.type === "html" && node.position) {
-                    htmlStarts.add(flowStart + node.position.start.line - 1);
+                const flowSlice = sourceLines.slice(flowStart, end);
+                const flowCharsCount = flowSlice.reduce((sum, l) => sum + l.length + 1, 0);
+                parseBudget -= flowCharsCount;
+                const useMath = mathHtmlBlocks && math;
+                // Linearly determine which lines open top-level HTML blocks or link definitions
+                // (type-7 standalone HTML cannot interrupt an open paragraph, including lazy quote/list continuations).
+                let paraOpen = false;
+                let quoteOpen = false;
+                let quoteParaOpen = false;
+                let quoteMathClose: RegExp | null = null;
+                let flowFence: { char: string; len: number } | null = null;
+                let flowHtmlClose: ((next: string) => boolean) | null = null;
+                for (let k = 0; k < flowSlice.length; k++) {
+                  const fl = flowSlice[k]!;
+                  if (flowFence) {
+                    const cm = QUOTED_FENCE_CLOSE.exec(fl)?.[1];
+                    if (cm && cm[0] === flowFence.char && cm.length >= flowFence.len) {
+                      flowFence = null;
+                    }
+                    continue;
                   }
-                }
-                const nodes: RootContent[] = [...flow.children];
-                for (const node of nodes) {
-                  if (node.type === "definition" && node.position) {
-                    flowDefinitions.add(flowStart + node.position.start.line - 1);
-                  } else if ("children" in node) {
-                    nodes.push(...node.children);
+                  if (flowHtmlClose) {
+                    if (flowHtmlClose(fl)) flowHtmlClose = null;
+                    continue;
                   }
+                  if (BLANK_LINE.test(fl)) {
+                    paraOpen = false;
+                    quoteOpen = false;
+                    quoteParaOpen = false;
+                    quoteMathClose = null;
+                    continue;
+                  }
+                  if (BLOCK_QUOTE.test(fl)) {
+                    const qContent = fl.replace(QUOTE_MARKERS, "");
+                    quoteOpen = true;
+                    paraOpen = false;
+                    if (quoteMathClose) {
+                      if (quoteMathClose.test(qContent)) {
+                        quoteMathClose = null;
+                        quoteParaOpen = false;
+                      }
+                      continue;
+                    }
+                    if (useMath && (DISPLAY_MATH_OPEN.test(qContent) || BRACKET_MATH_OPEN.test(qContent))) {
+                      const isBr = BRACKET_MATH_OPEN.test(qContent);
+                      const closedSame =
+                        !isBr &&
+                        !INLINE_MATH_LINE.test(qContent) &&
+                        DISPLAY_MATH_CLOSE.test(qContent.slice(qContent.indexOf("$$") + 2));
+                      if (!closedSame && !INLINE_MATH_LINE.test(qContent)) {
+                        quoteMathClose = isBr ? /^ {0,3}\\\][ \t]*\r?$/ : DISPLAY_MATH_CLOSE;
+                      }
+                      quoteParaOpen = INLINE_MATH_LINE.test(qContent);
+                      continue;
+                    }
+                    if (!quoteParaOpen && LINK_DEFINITION_START.test(qContent)) {
+                      const def = parseLinkDefinitionAt(flowSlice, k, flowSlice.length, useMath, (l) =>
+                        BLOCK_QUOTE.test(l) ? l.replace(QUOTE_MARKERS, "") : undefined,
+                      );
+                      if (def) {
+                        flowDefinitions.add(flowStart + k);
+                        k = def.end;
+                        quoteParaOpen = false;
+                        continue;
+                      }
+                    }
+                    quoteParaOpen =
+                      !BLANK_LINE.test(qContent) &&
+                      !ATX_HEADING.test(qContent) &&
+                      !THEMATIC_BREAK.test(qContent) &&
+                      !FENCE_OPEN.test(qContent);
+                    continue;
+                  }
+                  // Leaving a blockquote: if quoted paragraph was open, a standalone HTML tag is lazy text!
+                  if (quoteOpen) {
+                    quoteOpen = false;
+                    if (quoteParaOpen) {
+                      paraOpen = true;
+                    }
+                    quoteParaOpen = false;
+                    quoteMathClose = null;
+                  }
+                  const fo = FENCE_OPEN.exec(fl)?.[1];
+                  if (fo) {
+                    flowFence = { char: fo[0]!, len: fo.length };
+                    paraOpen = false;
+                    continue;
+                  }
+                  if (ATX_HEADING.test(fl) || THEMATIC_BREAK.test(fl)) {
+                    paraOpen = false;
+                    continue;
+                  }
+                  if (!paraOpen && LINK_DEFINITION_START.test(fl)) {
+                    const def = parseLinkDefinitionAt(flowSlice, k, flowSlice.length, useMath);
+                    if (def) {
+                      flowDefinitions.add(flowStart + k);
+                      k = def.end;
+                      paraOpen = false;
+                      continue;
+                    }
+                  }
+                  const bc = blockCloser(fl, useMath);
+                  if (bc !== undefined) {
+                    if (HTML_BLOCK_TAG.test(fl) || spanningBlocks(false).some(([open]) => open.test(fl))) {
+                      htmlStarts.add(flowStart + k);
+                    }
+                    if (bc !== null) flowHtmlClose = bc;
+                    paraOpen = false;
+                    continue;
+                  }
+                  if (!paraOpen && HTML_STANDALONE_TAG.test(fl)) {
+                    htmlStarts.add(flowStart + k);
+                    flowHtmlClose = closesAtBlankLine;
+                    paraOpen = false;
+                    continue;
+                  }
+                  if (!paraOpen && INDENTED_CODE.test(fl)) {
+                    continue;
+                  }
+                  paraOpen = true;
                 }
               }
             }

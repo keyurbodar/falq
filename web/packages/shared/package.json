@@ -170,27 +170,15 @@
     "effect": "catalog:",
     "get-east-asian-width": "^1.6.0",
     "gt-i18n": "12.0.0",
-    "mdast-util-directive": "catalog:",
-    "mdast-util-to-hast": "^13.2.1",
-    "micromark-extension-directive": "catalog:",
-    "micromark-util-character": "catalog:",
-    "micromark-util-decode-string": "catalog:",
-    "remark-gfm": "catalog:",
-    "remark-math": "6.0.0",
-    "remark-parse": "catalog:",
-    "remark-rehype": "catalog:",
-    "unicode-segmenter": "0.17.3",
-    "unified": "catalog:"
+    "unicode-segmenter": "0.17.3"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
     "@types/culori": "catalog:",
     "@types/hast": "^3.0.5",
-    "@types/mdast": "^4.0.4",
     "@types/node": "catalog:",
     "hast-util-to-html": "^9.0.5",
-    "micromark-util-types": "catalog:",
     "vite-plus": "catalog:"
   }
 }

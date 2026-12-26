@@ -755,6 +755,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           { query: { ...input } },
         ),
       ),
+    workspaceMarkdownOutline: (projectId: string, path: string, input: InFolder = {}) =>
+      optional(
+        "reading a markdown outline",
+        request(
+          Wire.FalqWorkspaceMarkdownOutline,
+          `/api/v1/projects/${segment(projectId)}/workspace/markdown-outline`,
+          { query: { ...input, path } },
+        ),
+      ),
     pathMetadataBatch: (
       projectId: string,
       input: InFolder & { readonly paths: ReadonlyArray<string> },

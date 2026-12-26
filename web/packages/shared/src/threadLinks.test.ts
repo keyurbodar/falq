@@ -2,9 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { mSource } from "gt-i18n";
-import type { Nodes } from "mdast";
-import remarkParse from "remark-parse";
-import { unified } from "unified";
+import { parseMarkdownLite, type LiteNode as Nodes } from "./markdownLiteAst.ts";
 import type { M } from "gt-i18n";
 
 import {
@@ -17,7 +15,6 @@ import {
   threadLinkLabelText,
   threadLinkRefs,
 } from "./threadLinks.ts";
-import { parseMarkdownWithMath } from "./markdownMath.ts";
 import { relabelThreadLinks } from "./threadLinksCopy.ts";
 
 const ref = (environmentId: string, threadId = "chat-1") => ({
@@ -114,7 +111,7 @@ describe("thread links", () => {
       if (node.type === "link") links.push(text(node));
       else if ("children" in node) node.children.forEach(visit);
     };
-    visit(unified().use(remarkParse).parse(relabeled));
+    visit(parseMarkdownLite(relabeled));
     expect(links).toEqual(["[Project] Set up API key"]);
   });
 
@@ -247,7 +244,9 @@ describe("thread links", () => {
   it("keeps a title's pipes and dollar signs literal in a table cell with math on", () => {
     const title = "Audit | Fix $x + 1$ bug";
     const link = formatThreadLink(ref("there", "t1"), title);
-    const table = parseMarkdownWithMath(`| Thread | Status |\n| --- | --- |\n| ${link} | done |`);
+    const table = parseMarkdownLite(`| Thread | Status |\n| --- | --- |\n| ${link} | done |`, {
+      math: true,
+    });
     expect(table.children[0]).toMatchObject({
       type: "table",
       children: [

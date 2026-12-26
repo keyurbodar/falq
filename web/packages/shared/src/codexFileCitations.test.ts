@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { codexFileCitationMarkdown, resolveCodexFileCitationLink } from "./codexFileCitations.ts";
 
-import { parseMarkdownWithMath } from "./markdownMath.ts";
+import { parseMarkdownLite } from "./markdownLiteAst.ts";
 import { resolveMarkdownFileLink } from "./markdownLinks.ts";
 
 describe("resolveCodexFileCitationLink", () => {
@@ -104,7 +104,7 @@ describe("codexFileCitationMarkdown", () => {
     ["https://example.com/?a=1&copy;", "https://example.com/?a=1%26copy;#L7"],
   ])("keeps web URL query separators when copied: %s", (path, url) => {
     const citation = resolveCodexFileCitationLink({ path, line_range_start: "7" });
-    const tree = parseMarkdownWithMath(citation ? codexFileCitationMarkdown(citation) : "");
+    const tree = parseMarkdownLite(citation ? codexFileCitationMarkdown(citation) : "", { math: true });
     const link = tree.children[0]?.type === "paragraph" ? tree.children[0].children[0] : undefined;
     expect(link?.type === "link" ? link.url : undefined).toBe(url);
   });

@@ -613,6 +613,26 @@ export const FalqWorkspaceFile = Schema.Struct({
   error: text(),
 });
 
+export const FalqMarkdownOutlineHeading = Schema.Struct({
+  level: int(),
+  slug: text(),
+  text: text(),
+  start_line: int(),
+  end_line: int(),
+  byte_start: int(),
+  byte_end: int(),
+});
+export type FalqMarkdownOutlineHeading = typeof FalqMarkdownOutlineHeading.Type;
+
+export const FalqWorkspaceMarkdownOutline = Schema.Struct({
+  path: text(),
+  title: text(),
+  total_bytes: int(),
+  total_lines: int(),
+  headings: list(FalqMarkdownOutlineHeading),
+});
+export type FalqWorkspaceMarkdownOutline = typeof FalqWorkspaceMarkdownOutline.Type;
+
 export const FalqBrowse = Schema.Struct({
   path: text(),
   parent: text(),

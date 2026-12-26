@@ -20,6 +20,8 @@ priv const PTY_DRAIN_BYTES: u64 = 262_144u64
 priv const PTY_HANGUP_WAITS: u64 = 20u64
 priv const PTY_HANGUP_WAIT_MS: i64 = 10i64
 priv const PTY_HANGUP_READS: u64 = 256u64
+/// Directories with a shell waiting. Each one more costs an idle process.
+pub const MAX_STANDBY_SHELLS: u64 = 4u64
 /// How long [[TerminalHubState.exec_in]] waits for output at a time, and how many such waits without any mean that the
 /// command has said it all.
 priv const EXEC_SLICE_MS: u64 = 50u64
@@ -106,7 +108,8 @@ pub struct TermEntry {
     priv subscribers: Vec<TermSubscriber>
 }
 
-/// An idle shell started ahead of the terminal that will use it.
+/// An idle shell started ahead of the terminal that will use it. Its `cwd` is normalized.
+@derive(Eq, Show)
 pub struct StandbyShell {
     pub cwd: str
     priv pty_handle: u64
@@ -115,8 +118,9 @@ pub struct StandbyShell {
 pub struct TerminalHubState {
     pub sessions: std.SecureMap<str, TermEntry>
     pub base_env: Vec<str> = []
-    /// Set by [[TerminalHubState.prewarm_standby]], and taken by the next [[TerminalHubState.open]] that it suits.
-    pub standby: Option<StandbyShell> = .None
+    /// At most [[MAX_STANDBY_SHELLS]], one per directory, the least recently wanted first. Filled by
+    /// [[TerminalHubState.prewarm_standby]], and each is taken by the next [[TerminalHubState.open]] that it suits.
+    pub standby: Vec<StandbyShell> = []
     priv next_subscriber: u64 = 1u64
 }
 
@@ -327,20 +331,17 @@ priv fn is_interpreter(program: str) -> bool {
 }
 
 /// The process that a terminal's shell is running, as `(true, name)`, or `(false, "")` when it waits at its
-/// prompt. A background job counts only when no other program is in the foreground. Linux only.
+/// prompt. Background jobs and the helpers of a prompt (`gitstatusd`, `direnv`) do not count. Linux only.
 pub fn inspect_pty_foreground(shell_pid: u64) -> (bool, str) needs { std.sys.Fs } {
     let .Some(stat) = read_proc_stat(shell_pid) else { return (false, "") }
-    // Only trust `tpgid` when `shell_pid` is the session leader of its own terminal; otherwise a non-PTY
-    // process with `own_group: true` inherits its parent's controlling terminal `tpgid`.
-    if stat.tpgid > 0i64 && stat.tpgid != stat.pgrp.to_i64() && stat.session == stat.pgrp {
-        return (true, process_label(stat.tpgid.to_u64(), ""))
-    }
-    let children = (std.sys.Fs.read_text("/proc/${shell_pid}/task/${shell_pid}/children") ?? "").trim()
-    if children.is_empty() {
-        return (false, "")
-    }
-    let first = std.num.parse_u64(children.split(" ")[0]) ?? return (false, "")
-    (true, process_label(first, ""))
+    if foreground_group(stat) is .Some(leader) { (true, process_label(leader, "")) } else { (false, "") }
+}
+
+/// The process group that has the terminal of the shell `stat` describes, when that is not the shell itself.
+priv fn foreground_group(stat: ProcStat) -> Option<u64> {
+    // Only a session leader has a terminal of its own; any other process shows the `tpgid` of its parent's.
+    let owns_terminal = stat.pgrp > 0u64 && stat.session == stat.pgrp
+    if owns_terminal && stat.tpgid > 0i64 && stat.tpgid != stat.pgrp.to_i64() { .Some(stat.tpgid.to_u64()) } else { .None }
 }
 
 /// The fields of `/proc/<pid>/stat` that tell how a process relates to others.
@@ -628,33 +629,64 @@ priv fn drain_local(mut e: TermEntry, max_bytes: u64) -> u64 needs { pty.PtySys,
     moved
 }
 
-/// Starts an idle shell in `cwd` for the next [[TerminalHubState.open]] there, unless one is already waiting. One that
-/// waits in another directory suits no `open` in `cwd`, so it is closed. A shell
-/// that cannot start is left to that `open` to report.
+/// Two spellings of a directory share a standby shell.
+priv fn standby_key(cwd: str) -> str {
+    if cwd.is_empty() { "" } else { std.path.normalize(cwd) }
+}
+
+/// Takes the shell of `key` out of `pool`.
+priv fn unpark_standby(mut pool: Vec<StandbyShell>, key: str) -> Option<StandbyShell> {
+    let at = pool.find_index({ s => s.cwd == key })?
+    (try pool.remove(at)).ok()
+}
+
+/// Puts `shell` last in `pool`, and returns the one that has to leave for it.
+priv fn park_standby(mut pool: Vec<StandbyShell>, shell: StandbyShell) -> Option<StandbyShell> {
+    let evicted = if pool.len() >= MAX_STANDBY_SHELLS { (try pool.remove(0u64)).ok() } else { .None }
+    pool.push(shell.clone())
+    evicted
+}
+
+/// Starts an idle shell in `cwd` for the next [[TerminalHubState.open]] there, unless one is already waiting. When
+/// [[MAX_STANDBY_SHELLS]] others wait, the one least recently wanted is closed. A shell that cannot start is left to that
+/// `open` to report.
 pub fn TerminalHubState.prewarm_standby(mut st: TerminalHubState, cwd: str) needs { pty.PtySys, std.os.Libc } {
-    if st.standby is .Some(s) && (s.cwd != cwd || pty_has_exited(s.pty_handle)) {
-        st.drop_standby()
+    st.reap_standby()
+    let key = standby_key(cwd)
+    if unpark_standby(mut st.standby, key) is .Some(warm) {
+        let _ = park_standby(mut st.standby, warm)
+        return
     }
-    if st.standby is .Some(_) { return }
     let started: Result<u64, std.sys.IoError> = try open_pty(cwd, pty_win_size(0u64, 0u64), st.base_env)
-    if started is .Ok(h) {
-        st.standby = .Some(StandbyShell { cwd: cwd.clone(), pty_handle: h })
+    if started is .Ok(h) && park_standby(mut st.standby, StandbyShell { cwd: key, pty_handle: h }) is .Some(old) {
+        close_pty(old.pty_handle)
+    }
+}
+
+/// Takes the live standby shell of `cwd` for the caller to use and close. The others keep waiting.
+priv fn TerminalHubState.take_standby(mut st: TerminalHubState, cwd: str) -> Option<u64> needs { pty.PtySys, std.os.Libc } {
+    let warm = unpark_standby(mut st.standby, standby_key(cwd))?
+    if pty_has_exited(warm.pty_handle) {
+        close_pty(warm.pty_handle)
+        return .None
+    }
+    .Some(warm.pty_handle)
+}
+
+/// Closes the standby shells that have exited, so that none takes the place of a live one.
+priv fn TerminalHubState.reap_standby(mut st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
+    for s in std.mem.take(mut st.standby) {
+        if pty_has_exited(s.pty_handle) { close_pty(s.pty_handle) } else { st.standby.push(s.clone()) }
     }
 }
 
 priv fn TerminalHubState.drop_standby(mut st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
-    if st.standby is .Some(s) { close_pty(s.pty_handle) }
-    st.standby = .None
+    for s in std.mem.take(mut st.standby) { close_pty(s.pty_handle) }
 }
 
-/// Makes the standby shell session `id`, if it runs in `cwd` and is still alive.
+/// Makes the standby shell of `cwd` session `id`, if there is one and it is still alive.
 priv fn TerminalHubState.claim_standby(mut st: TerminalHubState, id: str, cwd: str, size: pty.WinSize) -> Option<TermEntry> needs { pty.PtySys, std.os.Libc } {
-    let handle = if st.standby is .Some(s) && s.cwd == cwd { s.pty_handle } else { return .None }
-    if pty_has_exited(handle) {
-        st.drop_standby()
-        return .None
-    }
-    st.standby = .None
+    let .Some(handle) = st.take_standby(cwd) else { return .None }
     let entry = new_term_entry(id, cwd, pty_win_size(0u64, 0u64), .Local { pty_handle: handle })
     // What it has printed was laid out for the size it started with.
     let _ = drain_local(mut entry, PTY_BURST_BYTES)
@@ -670,7 +702,7 @@ priv fn TerminalHubState.claim_standby(mut st: TerminalHubState, id: str, cwd: s
 }
 
 /// Opens a local shell as session `id`, replacing any session of that name. `base_env` is as in [[open_pty]].
-/// Uses the standby shell when it is the shell this would start.
+/// Uses a standby shell when it is the shell this would start.
 pub fn TerminalHubState.open(
     mut st: TerminalHubState,
     id: str,
@@ -747,7 +779,7 @@ pub fn TerminalHubState.contains(st: TerminalHubState, id: str) -> bool {
     st.sessions.get_view(id) is .Some(e) && e.backend != .Exited
 }
 
-/// Whether there is any session to [[TerminalHubState.pump]]. The standby shell is not one.
+/// Whether there is any session to [[TerminalHubState.pump]]. A standby shell is not one.
 pub fn TerminalHubState.has_sessions(st: TerminalHubState) -> bool {
     st.sessions.len() > 0u64
 }
@@ -942,16 +974,15 @@ priv fn TerminalHubState.take(mut st: TerminalHubState, id: str) -> Option<TermE
     st.sessions.remove(id)
 }
 
-/// Every session, and the standby shell as one more.
+/// Every session, and each standby shell as one more.
 priv fn TerminalHubState.take_all(mut st: TerminalHubState) -> Vec<TermEntry> {
     let out: Vec<TermEntry> = []
     for id in st.sessions.keys() {
         if st.sessions.remove(id) is .Some(e) { out.push(move e) }
     }
-    if st.standby is .Some(s) {
+    for s in std.mem.take(mut st.standby) {
         out.push(new_term_entry("", s.cwd, pty_win_size(0u64, 0u64), .Local { pty_handle: s.pty_handle }))
     }
-    st.standby = .None
     out
 }
 
@@ -984,12 +1015,12 @@ pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> TermRoute ne
     route
 }
 
-/// Closes every session and the standby shell. Owning the hub means nobody else can be waiting for its lock.
+/// Closes every session and standby shell. Owning the hub means nobody else can be waiting for its lock.
 pub fn TerminalHubState.close_all(move st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
     hang_up_entries(st.take_all())
 }
 
-/// Closes every session and the standby shell, leaving the hub usable. Kills shells as [[TerminalHubState.close]] does; with a shared hub
+/// Closes every session and standby shell, leaving the hub usable. Kills shells as [[TerminalHubState.close]] does; with a shared hub
 /// use [[close_all_terminals]].
 pub fn TerminalHubState.close_each(mut st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
     for id in st.sessions.keys() {

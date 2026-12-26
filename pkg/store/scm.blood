@@ -865,7 +865,7 @@ priv fn diff_args(command: Vec<str>, format: Vec<str>, revs: Vec<str>) -> Vec<st
 
 /// Parses `--numstat -z`: `added TAB deleted TAB path NUL`, where a rename leaves the path empty and
 /// follows it with `old NUL new NUL`, and a binary file counts `-`.
-priv fn parse_numstat(raw: str) -> Vec<GitFileStat> {
+pub fn parse_numstat(raw: str) -> Vec<GitFileStat> {
     let fields = raw.split("\0")
     let out: Vec<GitFileStat> = []
     let i = 0u64

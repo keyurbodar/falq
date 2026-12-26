@@ -258,3 +258,53 @@ test "yaml_str_list reads sequences and comma lists without splitting glob brace
     assert yaml_str_list(doc, "map").is_empty() && yaml_str_list(doc, "absent").is_empty()
     assert yaml_str_list(yaml.Doc.parse("- a\n")?, "a").is_empty()
 }
+
+test "skills of every harness are found with their path and scope, project before personal before system" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-skills-all")?
+        defer { td.close() ?? () }
+        let cwd = "${td.path()}/proj"
+        let home = "${td.path()}/home"
+        let places: Vec<(str, str)> = []
+        for d in PROJECT_SKILL_DIRS { places.push(("${cwd}/${d}", "project")) }
+        for d in PERSONAL_SKILL_DIRS { places.push(("${home}/${d}", "personal")) }
+        for d in SYSTEM_SKILL_DIRS { places.push(("${home}/${d}", "system")) }
+        assert places.len() == 15u64
+        // Each root has a skill of its own, one that all have, and one that it shares with the roots after it.
+        for i in 0u64..places.len() {
+            put_skill(places[i].0, "own-${i}", "---\ndescription: d${i}\n---\n")?
+            put_skill(places[i].0, "everywhere", "---\ndescription: d${i}\n---\n")?
+            for j in 0u64..i + 1u64 { put_skill(places[i].0, "from-${j}", "---\ndescription: d${i}\n---\n")? }
+        }
+        let found = discover_skills_in(cwd, home)
+        assert found.len() == 2u64 * places.len() + 1u64
+        for s in found {
+            let first = if s.name == "everywhere" { 0u64 } else { std.num.parse_u64(s.name.split("-")[1])? }
+            let (root, scope) = places[first].clone()
+            assert s.description == "d${first}" && s.scope == scope && s.source == root && s.path == "${root}/${s.name}/SKILL.md"
+            assert read_skill_in(cwd, home, s.name)?.meta == s
+        }
+        // In the home directory itself no root is read twice.
+        let roots = skill_roots_with_home(home, "${home}/", ["${home}/.falq/skills"])
+        assert roots.len() == 10u64 && roots[0].scope == "project" && roots[9].scope == "system"
+    }
+}
+
+test "a command file is a skill named after it, and only in a commands directory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-skills-commands")?
+        defer { td.close() ?? () }
+        let cwd = td.path()
+        put_skill("${cwd}/.claude/skills", "ship", "---\ndescription: the skill\n---\n")?
+        std.sys.write_text("${cwd}/.claude/skills/stray.md", "no skill")?
+        std.sys.Fs.make_dir_all("${cwd}/.claude/commands")?
+        std.sys.write_text("${cwd}/.claude/commands/ship.md", "the command")?
+        std.sys.write_text("${cwd}/.claude/commands/fix-issue.md", "---\ndescription: Fix an issue\n---\nFix $$ARGUMENTS\n")?
+        std.sys.write_text("${cwd}/.claude/commands/notes.txt", "no command")?
+        let found = discover_skills_in(cwd)
+        assert skill_names(found.view_of()) == ["fix-issue", "ship"]
+        assert found[0].path == "${cwd}/.claude/commands/fix-issue.md" && found[0].scope == "project" && found[0].description == "Fix an issue"
+        assert found[1].description == "the skill"
+        assert read_skill_in(cwd, "", "fix-issue")?.body == "Fix $$ARGUMENTS\n"
+    }
+}

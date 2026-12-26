@@ -338,7 +338,8 @@ pub struct HarnessCapabilities {
     pub mcp_over_acp: bool = false
     pub prompt_images: bool = false
     pub prompt_audio: bool = false
-    /// The agent may add config options after `session/new` has answered.
+    /// The agent is known to be slow to add config options after `session/new` has answered, so a probe waits for them
+    /// as long as it may. Any other agent's are taken too when they come soon.
     pub late_config_options: bool = false
     /// The agent's `allow_always` saves a rule for the whole workspace, which outlives the session.
     pub allow_always_is_workspace_permanent: bool = false

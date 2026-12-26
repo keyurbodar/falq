@@ -1439,3 +1439,66 @@ test "a version 2 agent ends its turn by going idle, and an older one is met at 
         assert dyn_count(std.sys.Fs.read_text(log_path)?, "\"method\":\"initialize\"") == 2u64
     }
 }
+
+test "a probe hears late commands and options of any harness, and does not wait on a silent one" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-late")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        let req = dyn_turn(td.path(), "")
+        assert !resolve_harness_flavor(req.harness).capabilities.late_config_options
+        let commands_first = MOCK_LATE_ACP
+        let options_first = commands_first.replace("available_commands_update", "@").replace("config_option_update", "available_commands_update").replace("@", "config_option_update")
+            .replace("\"availableCommands\":[{\"name\":\"late\"}]", "@").replace("\"configOptions\":", "\"availableCommands\":").replace("@", "\"configOptions\":[{\"id\":\"late\"}]")
+        for (script, commands, options) in [(commands_first.clone(), "late", "m2"), (options_first, "m2", "late")] {
+            req.launch.args = ["-c", script.clone(), "mock-acp", log_path.clone()]
+            let snap = probe_harness_acp(req, 60000u64)?
+            assert snap.commands_json.contains(commands) && snap.config_options_json.contains(options)
+        }
+
+        // With one of the two missing, or both, the probe gives up long before the grace is over.
+        for kind in ["config_option_update", "_update"] {
+            req.launch.args = ["-c", commands_first.replace(kind, "_nothing"), "mock-acp", log_path.clone()]
+            let from = std.sys.Clock.now()
+            let snap = probe_harness_acp(req, 60000u64)?
+            assert (std.sys.Clock.now() - from) / 1000000u64 < 30000u64
+            assert snap.config_options_json == "[]" && snap.commands_json.contains("late") == (kind == "config_option_update")
+        }
+    }
+}
+
+test "the reasoning option is found by category or id, whatever the harness calls it" {
+    for key in ["thought_level", "reasoning_effort", "effort", "thinking_level", "thinking", "reasoning", "Reasoning-Effort"] {
+        for by_category in [true, false] {
+            let mine = AcpConfigOptionState { id: if by_category { "x" } else { key.clone() }, category: if by_category { key.clone() } else { "" }, current_value: "high", values: ["low", "high"] }
+            let opts = [AcpConfigOptionState { id: "model", category: "model", values: ["m"] }, mine.clone()]
+            assert extract_reasoning_config_option(opts) == .Some(mine)
+        }
+    }
+    let toggle = AcpConfigOptionState { id: "thinking", category: "thought_level", kind: "boolean", current_value: "true" }
+    let effort = AcpConfigOptionState { id: "effort", current_value: "low", values: ["low", "xhigh"] }
+    let level = AcpConfigOptionState { id: "depth", category: "thought_level", current_value: "a", values: ["a"] }
+    assert extract_reasoning_config_option([toggle.clone(), effort.clone()]) == .Some(effort.clone())
+    assert extract_reasoning_config_option([effort.clone(), level.clone()]) == .Some(level)
+    assert extract_reasoning_config_option([toggle.clone()]) == .Some(toggle)
+    let others = [AcpConfigOptionState { id: "reasoning", category: "model", values: ["m"] }, AcpConfigOptionState { id: "sandbox", values: ["on"] }]
+    assert extract_reasoning_config_option(others) == .None
+}
+
+test "an effort asked for as thought_level reaches an agent that calls it something else" {
+    provide { std.sys.Host, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        for (own, want) in [("", "high"), ("low", "low")] {
+            let td = std.r#test.TempDir.with_prefix("falq-acp-effort")?
+            defer { td.close() ?? () }
+            let log_path = "${td.path()}/agent.log"
+            let req = dyn_turn(td.path(), "hello")
+            req.launch.args[1] = req.launch.args[1].replace("thought_level", "effort")
+            req.config_overrides.insert("thought_level", "high")
+            // An override by the agent's own name wins.
+            if !own.is_empty() { req.config_overrides.insert("effort", own.clone()) }
+            let out = run_acp_turn(req)?
+            assert out.text.contains("thought=${want}")
+            assert !std.sys.Fs.read_text(log_path)?.contains("\"configId\":\"thought_level\"")
+        }
+    }
+}

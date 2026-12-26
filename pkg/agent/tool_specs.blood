@@ -299,6 +299,29 @@ priv fn service_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// The tools that show an interactive card in the chat, for a server that runs them. `request_secret` takes what
+/// `ask_secret` does and more, and `ask_user` and the todo tools are the built-in ones. [[builtin_tool_specs]] has
+/// neither `request_secret` nor `html_render`.
+pub fn interactive_card_tool_specs() -> Vec<ToolSpec> {
+    let shared = service_tool_specs()
+    let out = [
+        ToolSpec {
+            name: "request_secret",
+            description: "Ask the user for a secret in a private card and store it in the vault under key, never in the transcript. url links to where the user gets it; fields asks for several values in one card.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"},\"secret\":{\"type\":\"boolean\"},\"optional\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"label\"]}}},\"required\":[\"key\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "html_render",
+            description: "Show an interactive HTML visualization in the chat, such as a chart or a diagram. html is a complete, self-contained document; height is in pixels.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"html\":{\"type\":\"string\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"title\",\"html\"]}",
+        },
+    ]
+    for name in ["ask_user", "todo_write", "todo_read"] {
+        out.append_move([s.clone() for s in shared if s.name == name])
+    }
+    out
+}
+
 priv fn is_mcp_gateway_tool(name: str) -> bool {
     name == "mcp_tool_search" || name == "mcp_tool_call" || name == "mcp_resource_read"
 }
@@ -307,7 +330,7 @@ priv fn is_mcp_gateway_tool(name: str) -> bool {
 /// [[thread_hop_error]] stops it at [[MAX_THREAD_DEPTH]].
 pub fn is_top_level_only_tool(name: str) -> bool {
     match name {
-        "ask_user" | "ask_secret" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "ext_new" | "ext_apply" | "ext_verify" => true
+        "ask_user" | "ask_secret" | "request_secret" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "ext_new" | "ext_apply" | "ext_verify" => true
         _ => false
     }
 }
@@ -318,7 +341,7 @@ pub fn is_tool_allowed_by_list(name: str, allowed_tools: [str]) -> bool {
 }
 
 priv fn is_ask_tool(name: str) -> bool {
-    name == "ask_user" || name == "ask_secret"
+    name == "ask_user" || name == "ask_secret" || name == "request_secret"
 }
 
 /// Which built-in tools a turn can use, and whether it is shown all of them at once.

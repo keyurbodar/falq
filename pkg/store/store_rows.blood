@@ -120,6 +120,8 @@ pub struct ProjectRow {
     pub default_model: str = ""
     /// The harness new threads start with; empty for the built-in agent.
     pub default_harness: str = ""
+    /// What the web client keeps about the project, as a JSON object.
+    pub ui_meta_json: str = "{}"
 }
 
 @derive(std.Json, Eq, Show)

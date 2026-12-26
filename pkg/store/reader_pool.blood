@@ -147,10 +147,15 @@ pub fn ReaderPool.get_project(p: ReaderPool, id: str) -> Option<ProjectRow> need
 priv fn db_get_project(mut db: bsqlite.Database, id: str) -> Option<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     let rs = db.query_params(
-        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness FROM projects WHERE id = ?",
+        "SELECT ${PROJECT_COLUMNS} FROM projects WHERE id = ?",
         params.view_of(),
     )?
     if rs.rows.is_empty() { .None } else { .Some(decode_project_row(rs.rows[0].vals.view_of())) }
+}
+
+/// Lock-free twin of [[Store.get_meta]].
+pub fn ReaderPool.get_meta(pool: ReaderPool, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Option<str>>(pool.next_reader()) { mut db => db_get_meta(mut db, key)? }
 }
 
 /// Lock-free twin of [[Store.get_blob]].

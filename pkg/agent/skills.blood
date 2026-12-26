@@ -1,5 +1,5 @@
-/// Skills: `SKILL.md` files with YAML frontmatter, discovered from project and home skill
-/// directories, listed in a compact index for the model, and read in full on demand.
+/// Skills: `SKILL.md` files with YAML frontmatter, discovered from the project, home and system skill
+/// directories of every harness, listed in a compact index for the model, and read in full on demand.
 namespace agent
 
 priv const SKILL_FILE: str = "SKILL.md"
@@ -9,12 +9,14 @@ priv const SKILL_NAME_MAX: u64 = 64u64
 pub struct SkillMeta {
     pub name: str
     pub description: str = ""
-    /// The `SKILL.md` file this skill was read from.
+    /// The `SKILL.md`, or command file, this skill was read from.
     pub path: str = ""
     /// The directory holding `path`.
     pub base_dir: str = ""
     /// The skills root it was found under.
     pub source: str = ""
+    /// Whose skill it is: `project`, `personal` or `system`; empty when it came from no skills root.
+    pub scope: str = ""
     /// Left out of the index, though still readable by name.
     pub hide: bool = false
     pub globs: Vec<str> = []
@@ -93,43 +95,62 @@ pub fn parse_skill_markdown(raw: str, path: str = "", source: str = "") -> Skill
     SkillDoc { meta: meta, body: fm.body }
 }
 
-/// The skill roots in priority order: project dirs, then `extra_dirs`, then home dirs.
-priv fn skill_roots_with_home(cwd: str, home: str, extra_dirs: Vec<str>) -> Vec<str> {
-    let roots: Vec<str> = []
-    if !cwd.is_empty() {
-        roots.push(std.path.join(cwd, ".falq/skills"))
-        roots.push(std.path.join(cwd, ".agents/skills"))
-        roots.push(std.path.join(cwd, ".claude/skills"))
-    }
-    for d in extra_dirs {
-        if !d.trim().is_empty() {
-            roots.push(d.trim())
-        }
-    }
-    if !home.is_empty() {
-        roots.push(std.path.join(home, ".falq/skills"))
-        roots.push(std.path.join(home, ".agents/skills"))
-    }
-    roots
+/// Where every harness keeps a project's skills, best first.
+priv const PROJECT_SKILL_DIRS: [str; 7] = [".falq/skills", ".agents/skills", ".claude/skills", ".claude/commands", ".gemini/skills", ".codex/skills", ".pi/skills"]
+/// The same under the home directory.
+priv const PERSONAL_SKILL_DIRS: [str; 7] = [".falq/skills", ".agents/skills", ".claude/skills", ".claude/commands", ".gemini/config/skills", ".codex/skills", ".pi/agent/skills"]
+/// The skills that harnesses ship, under the home directory.
+priv const SYSTEM_SKILL_DIRS: [str; 1] = [".gemini/antigravity-cli/builtin/skills"]
+
+/// A directory of skills, and the [[SkillMeta.scope]] of those in it.
+@derive(Eq, Show)
+priv struct SkillRoot {
+    pub path: str
+    pub scope: str
 }
 
-priv fn load_skill_file(path: str, source: str) -> Option<SkillDoc> needs { std.sys.Fs } {
+/// The skill roots in priority order: the project's, then `extra_dirs`, which count as personal, then the user's own,
+/// then what harnesses ship. None comes twice, not even when `cwd` is the home directory.
+priv fn skill_roots_with_home(cwd: str, home: str, extra_dirs: Vec<str>) -> Vec<SkillRoot> {
+    let found: Vec<SkillRoot> = []
+    if !cwd.is_empty() {
+        for d in PROJECT_SKILL_DIRS { found.push(SkillRoot { path: std.path.join(cwd, d), scope: "project" }) }
+    }
+    for d in extra_dirs {
+        if !d.trim().is_empty() { found.push(SkillRoot { path: d.trim(), scope: "personal" }) }
+    }
+    if !home.is_empty() {
+        for d in PERSONAL_SKILL_DIRS { found.push(SkillRoot { path: std.path.join(home, d), scope: "personal" }) }
+        for d in SYSTEM_SKILL_DIRS { found.push(SkillRoot { path: std.path.join(home, d), scope: "system" }) }
+    }
+    let seen: Set<str> = Set.new()
+    [r.clone() for r in found if seen.insert(std.path.normalize(r.path))]
+}
+
+priv fn load_skill_file(path: str, root: SkillRoot) -> Option<SkillDoc> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return .None
         std.Malformed { .. } => return .None
     }
-    let d = parse_skill_markdown(raw, path, source)
+    let d = parse_skill_markdown(raw, path, root.path)
+    d.meta.scope = root.scope.clone()
     if d.meta.name.is_empty() {
         return .None
     }
     .Some(d)
 }
 
-/// The `SKILL.md` files directly inside each subdirectory of `root`, in name order.
+/// The `SKILL.md` files directly inside each subdirectory of `root`, in name order. In a `commands` directory each
+/// Markdown file is one too, named after the file.
 priv fn skill_files_in(root: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return out }
+    let holds_commands = root.ends_with("/commands")
     for e in entries {
+        if holds_commands && e.kind != std.sys.FileKind.Dir && e.name.ends_with(".md") {
+            out.push(std.path.join(root, e.name))
+            continue
+        }
         if e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Symlink {
             let f = std.path.join(std.path.join(root, e.name), SKILL_FILE)
             let present = std.sys.Fs.exists(f) ?? false
@@ -145,7 +166,7 @@ priv fn discover_skill_docs_with_home(cwd: str, home: str, extra_dirs: Vec<str>)
     let seen: Set<str> = Set.new()
     let docs: Vec<SkillDoc> = []
     for root in skill_roots_with_home(cwd, home, extra_dirs) {
-        for f in skill_files_in(root) {
+        for f in skill_files_in(root.path) {
             if load_skill_file(f, root) is .Some(d) {
                 if seen.insert(d.meta.name.clone()) {
                     docs.push(d)

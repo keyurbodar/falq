@@ -198,7 +198,7 @@ test "a shell's exit is reported as a code or as a signal" {
     }
 }
 
-test "without a foreground group the shell's first child is what it runs" {
+test "a shell with only a background child runs nothing" {
     provide { std.sys.Host } {
         let child = std.sys.spawn_io(
             std.sys.Command { program: "/bin/sh", args: ["-c", "sh -c 'echo up; sleep 20; :' & wait"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 30_000_000_000u64 },
@@ -210,7 +210,31 @@ test "without a foreground group the shell's first child is what it runs" {
         let read = lines.read_from(mut child, 10_000u64) ?? 0u64
         let seen = inspect_pty_foreground(pid)
         std.sys.IoChild.abort(move child)
-        assert read > 0u64 && seen == (true, "sh")
+        assert read > 0u64 && seen == (false, "")
         assert inspect_pty_foreground(0u64) == (false, "") && inspect_pty_foreground(pid) == (false, "")
     }
+}
+
+test "only another process group in the foreground of the shell's own terminal counts as running" {
+    let idle = ProcStat { comm: "zsh", ppid: 1u64, pgrp: 42u64, session: 42u64, tpgid: 42i64 }
+    assert foreground_group(idle) == .None
+    assert foreground_group(ProcStat { tpgid: 99i64, ..idle.clone() }) == .Some(99u64)
+    // No terminal, no group, and a process that only sits in the terminal of its parent.
+    for tpgid in [-1i64, 0i64] { assert foreground_group(ProcStat { tpgid: tpgid, ..idle.clone() }) == .None }
+    assert foreground_group(ProcStat { pgrp: 0u64, session: 0u64, tpgid: 99i64, ..idle.clone() }) == .None
+    assert foreground_group(ProcStat { session: 7u64, tpgid: 99i64, ..idle.clone() }) == .None
+}
+
+test "standby shells wait one per directory, and the least recently wanted leaves for a fifth" {
+    let pool: Vec<StandbyShell> = []
+    for (i, cwd) in [(1u64, "/a"), (2u64, "/b/"), (3u64, "/c/./"), (4u64, "/x/../d")] {
+        assert park_standby(mut pool, StandbyShell { cwd: standby_key(cwd), pty_handle: i }) == .None
+    }
+    assert [s.cwd.clone() for s in pool] == ["/a", "/b", "/c", "/d"] && standby_key("") == ""
+    // Wanting `/a` again moves it to the end, so `/b` goes first.
+    let .Some(a) = unpark_standby(mut pool, "/a") else { assert false }
+    assert a.pty_handle == 1u64 && park_standby(mut pool, a) == .None
+    assert park_standby(mut pool, StandbyShell { cwd: "/e", pty_handle: 5u64 }) is .Some(old) && old.pty_handle == 2u64
+    assert unpark_standby(mut pool, "/b") == .None && unpark_standby(mut pool, "/c") is .Some(c) && c.pty_handle == 3u64
+    assert [s.pty_handle for s in pool] == [4u64, 1u64, 5u64]
 }

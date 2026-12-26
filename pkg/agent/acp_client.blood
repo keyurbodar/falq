@@ -16,6 +16,10 @@ priv const ACP_CANCEL_GRACE_MS: u64 = 5000u64
 pub const ACP_MAX_SESSIONS: u64 = 8u64
 /// How long one look at an awaited terminal may take, so the turn keeps hearing its agent.
 priv const ACP_TERMINAL_SLICE_MS: u64 = 20u64
+/// How long a probe listens to an agent that announces nothing after `session/new`.
+priv const ACP_LATE_QUIET_MS: u64 = 2000u64
+/// How much longer it listens for the options once the commands have come, or the other way around.
+priv const ACP_LATE_SETTLE_MS: u64 = 750u64
 /// The most output of one tool that is kept for its result; clients still get all of it live.
 priv const ACP_TOOL_OUTPUT_BYTES: u64 = 262144u64
 /// How often a person is asked again when their answer does not fit an elicitation.
@@ -605,6 +609,8 @@ pub struct AcpSession {
     priv feeds: std.BTreeMap<str, AcpTerminalFeed> = std.BTreeMap.new()
     /// State changes heard outside a turn, reported when the next one starts.
     priv unreported: Vec<AcpStateChange> = []
+    /// Whether a `config_option_update` has come.
+    priv heard_options: bool = false
     /// Whether `initialize` offered the agent `fs/*` access.
     priv client_fs: bool = false
     /// Whether `initialize` offered the agent `terminal/*`.
@@ -1165,6 +1171,38 @@ priv fn acp_parse_config_options(v: std.json.Value) -> Vec<AcpConfigOptionState>
         }
     }
     out
+}
+
+/// The ids and categories agents give the option for how much the model thinks, best first.
+priv const REASONING_OPTION_KEYS: [str; 6] = ["thought_level", "reasoning_effort", "effort", "thinking_level", "thinking", "reasoning"]
+
+priv fn reasoning_key_rank(key: str) -> Option<u64> {
+    let folded = std.text.ascii_lower_str(key.trim()).replace("-", "_")
+    REASONING_OPTION_KEYS.to_vec().find_index({ k => k == folded })
+}
+
+/// The option among an agent's `configOptions` that sets how much the model thinks, with the values it offers and the
+/// one it holds, whatever the agent calls it. One that lists values goes before a plain switch, and then a category,
+/// which ACP defines, before an id, which each agent makes up.
+pub fn extract_reasoning_config_option(options: [AcpConfigOptionState]) -> Option<AcpConfigOptionState> {
+    let best: Option<AcpConfigOptionState> = .None
+    let best_rank = 4u64 * REASONING_OPTION_KEYS.len()
+    for o in options {
+        if o.category == "model" || o.category == "mode" { continue }
+        let named = if reasoning_key_rank(o.category) is .Some(r) {
+            r
+        } else if reasoning_key_rank(o.id) is .Some(r) {
+            REASONING_OPTION_KEYS.len() + r
+        } else {
+            continue
+        }
+        let rank = named + if o.values.is_empty() { 2u64 * REASONING_OPTION_KEYS.len() } else { 0u64 }
+        if rank < best_rank {
+            best = .Some(o.clone())
+            best_rank = rank
+        }
+    }
+    best
 }
 
 /// The offered value `wanted` names, by value or by display name ignoring ASCII case. With nothing
@@ -2016,12 +2054,21 @@ pub fn probe_harness_acp_tracked(req: AcpTurnRequest, grace_ms: u64 = 5000u64) -
     }
 }
 
-/// Listens until the agent has announced its commands, and its options if it is known to be late with
-/// them, or until `deadline`.
+/// Listens until the agent has announced both its commands and its options, or until `deadline`. Unless it is known to
+/// be late with them, silence ends the wait after [[ACP_LATE_QUIET_MS]], and one without the other after
+/// [[ACP_LATE_SETTLE_MS]].
 priv fn AcpSession.await_late_settings(mut s: AcpSession, deadline: u64) needs { std.sys.Clock } {
-    while std.sys.Clock.now() < deadline {
-        if s.unreported.contains(.Commands) && (s.unreported.contains(.Settings) || !s.flavor.capabilities.late_config_options) {
+    let is_late = s.flavor.capabilities.late_config_options
+    let until = if is_late { deadline } else { std.num.min<u64>(deadline, std.sys.Clock.now() + ACP_LATE_QUIET_MS * 1000000u64) }
+    let is_settling = false
+    while std.sys.Clock.now() < until {
+        let has_commands = s.unreported.contains(.Commands)
+        if has_commands && s.heard_options {
             return
+        }
+        if !is_late && !is_settling && (has_commands || s.heard_options) {
+            is_settling = true
+            until = std.num.min<u64>(deadline, std.sys.Clock.now() + ACP_LATE_SETTLE_MS * 1000000u64)
         }
         if !s.hear_between_turns(ACP_TERMINAL_SLICE_MS) {
             return
@@ -2195,6 +2242,23 @@ priv fn AcpSession.sync_options(mut s: AcpSession, req: AcpTurnRequest, deadline
         let wanted = req.config_overrides.get_cloned_str(key) ?? ""
         if s.find_option(key) is .Some(o) && acp_pick(wanted, o.values, o.value_names) is .Some(value) {
             s.set_config(o, value, deadline)?
+        }
+    }
+    s.sync_reasoning(req, deadline)?
+}
+
+/// Sets the agent's reasoning option from an override under another of its usual names, unless one names it exactly.
+priv fn AcpSession.sync_reasoning(mut s: AcpSession, req: AcpTurnRequest, deadline: u64) needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
+    let .Some(o) = extract_reasoning_config_option(s.config_options.view_of()) else { return }
+    for key in req.config_overrides.keys_view() {
+        if s.find_option(key) is .Some(named) && named.id == o.id { return }
+    }
+    for key in REASONING_OPTION_KEYS {
+        if req.config_overrides.get_cloned_str(key) is .Some(wanted) {
+            if acp_pick(wanted, o.values, o.value_names) is .Some(value) {
+                s.set_config(o, value, deadline)?
+            }
+            return
         }
     }
 }
@@ -2425,6 +2489,7 @@ priv fn AcpSession.absorb_state(mut s: AcpSession, u: AcpUpdate) -> Option<AcpSt
             .Some(.Settings)
         }
         "config_option_update" => {
+            s.heard_options = true
             if u.body.get_view("configOptions") is .Some(opts) && opts.is_array() {
                 s.replace_config_options(acp_parse_config_options(opts))
             }

@@ -677,3 +677,26 @@ test "invalid on_http response shapes increment rpc_failures and trip the breake
         assert (try pool.dispatch_http(installed, "p", PluginHttpRequest { method: "GET", path: "/ok" }, http)) is .Err(e) && e.kind == .BreakerOpen
     }
 }
+
+test "the interactive card tools have valid schemas and agree with the built-in ones" {
+    let cards = interactive_card_tool_specs()
+    assert [s.name.clone() for s in cards] == ["request_secret", "html_render", "ask_user", "todo_write", "todo_read"]
+    let builtin = builtin_tool_specs()
+    for (name, props, required) in [
+        ("request_secret", "key prompt description url fields", "key prompt"),
+        ("html_render", "title html height", "title html"),
+        ("ask_user", "question options", "question"),
+        ("todo_write", "items", "items"),
+        ("todo_read", "", ""),
+    ] {
+        let .Some(s) = cards.find({ c => c.name == name }) else { assert false }
+        let schema = std.json.Value.parse(s.params_json)?
+        assert schema.get("type")?.as_str() == .Some("object")
+        for p in props.split(" ") { assert p.is_empty() || schema.get("properties")?.get(p)?.is_object() }
+        let needed = if required.is_empty() { [] } else { std.json.decode<Vec<str>>(std.json.encode(schema.get("required")?))? }
+        assert std.text.join(needed, " ") == required
+        // A built-in tool of the same name is the same tool, so offering both sets never shows two versions of one.
+        assert !builtin.any({ b => b.name == s.name && b != s })
+    }
+    assert is_top_level_only_tool("request_secret")
+}

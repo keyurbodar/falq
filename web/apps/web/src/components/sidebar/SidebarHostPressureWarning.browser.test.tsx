@@ -27,8 +27,8 @@ vi.mock("../../state/presentation", () => ({
   environmentPresentations: { presentationsAtom: state.presentationsAtom },
   environmentHostPressureAtom: state.hostPressureAtom,
 }));
-vi.mock("@t3tools/client-runtime/reactive/react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@t3tools/client-runtime/reactive/react")>();
+vi.mock("@effect/atom-react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@effect/atom-react")>();
   return {
     ...actual,
     useAtomValue: (atom: unknown, ...rest: ReadonlyArray<unknown>) => {
@@ -52,7 +52,7 @@ vi.mock("../../state/entities", () => ({
   useQuietThreadShell: () => state.shell,
 }));
 vi.mock("../../state/threadHandoff", async () => {
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   const canMove = Atom.make(true);
   return { canMoveThreadsAtom: () => canMove, openThreadHandoffDialog: state.openHandoff };
 });

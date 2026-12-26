@@ -5,19 +5,20 @@ import {
   applyTerminalMetadataStreamEvent,
   selectRunningSubprocessTerminalIds,
 } from "@t3tools/client-runtime/state/terminal";
-import { AsyncResult, AtomRegistry } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { attachedTerminalSessionAtom, selectKnownTerminalSessions } from "./terminalSessions";
 
 const attachCalls = vi.hoisted(() => [] as unknown[]);
 const metadataAtom = await vi.hoisted(async () => {
-  const { AsyncResult, Atom } = await import("@t3tools/client-runtime/reactive");
+  const { AsyncResult, Atom } = await import("effect/reactivity");
   return Atom.make<AsyncResult.AsyncResult<ReadonlyArray<TerminalSummary>>>(
     AsyncResult.initial(true),
   );
 });
 vi.mock("./terminal", async () => {
-  const { AsyncResult, Atom } = await import("@t3tools/client-runtime/reactive");
+  const { AsyncResult, Atom } = await import("effect/reactivity");
   return {
     terminalEnvironment: {
       attach: (request: unknown) => {
@@ -29,7 +30,7 @@ vi.mock("./terminal", async () => {
   };
 });
 vi.mock("./session", async () => {
-  const { AsyncResult, Atom } = await import("@t3tools/client-runtime/reactive");
+  const { AsyncResult, Atom } = await import("effect/reactivity");
   const granted = Atom.make(AsyncResult.success({}));
   return {
     environmentSession: { sessionStateAtom: () => granted },

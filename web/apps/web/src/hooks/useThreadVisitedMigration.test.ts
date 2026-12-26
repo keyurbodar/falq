@@ -2,7 +2,9 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { AsyncResult, Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { environmentThreadShells } from "../state/threads";
@@ -18,7 +20,7 @@ vi.mock("../uiStateStore", () => ({
   useUiStateStore: { getState: () => ({ threadLastVisitedAtById: state.localVisits }) },
 }));
 vi.mock("../state/threads", async () => {
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   return {
     environmentThreadShells: {
       threadShellsAtom: Atom.make<ReadonlyArray<EnvironmentThreadShell>>([]),

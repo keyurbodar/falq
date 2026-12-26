@@ -1,4 +1,4 @@
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { classifyMarkdownImageSource } from "@t3tools/client-runtime/markdown-images";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";

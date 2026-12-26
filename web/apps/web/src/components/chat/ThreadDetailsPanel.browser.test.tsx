@@ -1,4 +1,4 @@
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext } from "@effect/atom-react";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { AuthSourceControlWriteScope, type AuthSessionState } from "@t3tools/contracts/auth";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -8,7 +8,8 @@ import { ThreadIssueLink } from "@t3tools/contracts/issue";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 

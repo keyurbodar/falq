@@ -215,7 +215,11 @@ const headScript = Array.from(
 ).find((code) => code?.includes("__falqPreload"));
 
 /** Runs the script of `index.html` in a page at `path`, and returns what it asked for and added. */
-function runHeadScript(path: string, reply: () => Response = () => Response.json({ hi: 1 })) {
+function runHeadScript(
+  path: string,
+  reply: () => Response = () => Response.json({ hi: 1 }),
+  options?: { readonly inlinedBoot?: boolean },
+) {
   const session = new MemoryStorage();
   const links: Array<Record<string, unknown>> = [];
   const fetched = vi.fn(async (_path: string, _init: RequestInit) => reply());
@@ -224,6 +228,8 @@ function runHeadScript(path: string, reply: () => Response = () => Response.json
   vi.stubGlobal("sessionStorage", session);
   vi.stubGlobal("fetch", fetched);
   vi.stubGlobal("document", {
+    getElementById: (id: string) =>
+      options?.inlinedBoot === true && id === SERVER_INLINED_BOOT_ELEMENT_ID ? {} : null,
     createElement: () => ({}),
     head: { append: (link: Record<string, unknown>) => links.push(link) },
   });
@@ -235,7 +241,7 @@ function runHeadScript(path: string, reply: () => Response = () => Response.json
 describe("the preload script in index.html", () => {
   const signIn = (token = "secret-key") => local.setItem("falq:access-key", JSON.stringify(token));
 
-  it("asks for the bootstrap, the thread and the extensions, once each", async () => {
+  it("asks for the bootstrap, the thread and the extensions when __FALQ_BOOT__ is absent", async () => {
     signIn();
     const { paths, fetched, session } = runHeadScript("/env-1/thread%201");
     expect(paths).toEqual([
@@ -261,6 +267,13 @@ describe("the preload script in index.html", () => {
     expect(page.__falqPreload).toMatchObject({ tokenHash: falqTokenHash("secret-key") });
   });
 
+  it("skips /bootstrap and /extensions when Blood inlined __FALQ_BOOT__, while still preloading the active thread", () => {
+    signIn();
+    const { paths } = runHeadScript("/env-1/thread%201", undefined, { inlinedBoot: true });
+    expect(paths).toEqual(["/api/v1/threads/thread%201/snapshot"]);
+    expect(runHeadScript("/", undefined, { inlinedBoot: true }).paths).toEqual([]);
+  });
+
   it.each(["/draft/x", "/p/board", "/app/ide", "/settings/general", "/", "/other-env/t1"])(
     "asks for no thread at %s",
     (path) => {
@@ -273,32 +286,17 @@ describe("the preload script in index.html", () => {
     },
   );
 
-  it("asks for nothing without a key, unless this server has answered without one", () => {
+  it("asks for nothing without a key unless __FALQ_BOOT__ is present, and never on /pair", () => {
     expect(runHeadScript("/").paths).toEqual([]);
     expect(page.__falqPreload).toBeUndefined();
-    saveHotSnapshot(readOwner, {});
-    flushHotSnapshot();
-    expect(runHeadScript("/").paths).toHaveLength(2);
-    expect(runHeadScript("/pair").paths).toEqual([]);
+    expect(runHeadScript("/env-1/t1", undefined, { inlinedBoot: true }).paths).toEqual([
+      "/api/v1/threads/t1/snapshot",
+    ]);
+    expect(runHeadScript("/pair", undefined, { inlinedBoot: true }).paths).toEqual([]);
   });
 
-  it("preloads the extensions of the last visit, and none in safe mode", () => {
+  it("skips extensions in safe mode", () => {
     signIn();
-    saveHotSnapshotExtensions(readOwner, extensions);
-    flushHotSnapshot();
-    expect(runHeadScript("/").links).toEqual([
-      {
-        rel: "modulepreload",
-        crossOrigin: "use-credentials",
-        href: "/extensions/ui/notes/abc/index.js",
-      },
-      { rel: "preload", as: "style", href: "/extensions/ui/notes/abc/style.css" },
-      {
-        rel: "modulepreload",
-        crossOrigin: "use-credentials",
-        href: "/extensions/ui/tiling/def/index.js",
-      },
-    ]);
     const safe = runHeadScript("/?safe=1");
     expect(safe.links).toEqual([]);
     expect(safe.paths).toEqual(["/api/v1/bootstrap"]);

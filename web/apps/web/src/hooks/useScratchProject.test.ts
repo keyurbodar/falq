@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { AtomRegistry } from "@t3tools/client-runtime/reactive";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createScratchProjectActions } from "./useScratchProject";

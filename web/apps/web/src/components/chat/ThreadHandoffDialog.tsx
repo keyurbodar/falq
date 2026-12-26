@@ -1,4 +1,4 @@
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { defaultHandoffTarget } from "@t3tools/client-runtime/state/peerLinks";
 import {
   isAtomCommandInterrupted,

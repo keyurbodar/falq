@@ -4,8 +4,6 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
-    "./reactive": "./src/reactive/index.ts",
-    "./reactive/react": "./src/reactive/react.ts",
     "./list-format": "./src/listFormat.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./search-query-history": "./src/searchQueryHistory.ts",
@@ -201,7 +199,7 @@
     "@pierre/diffs": "catalog:",
     "@t3tools/contracts": "workspace:*",
     "@t3tools/shared": "workspace:*",
-    "@tanstack/store": "0.11.3",
+    "@tanstack/store": "^0.11.3",
     "@tiptap/core": "^3.31.3",
     "@tiptap/extension-blockquote": "^3.31.3",
     "@tiptap/extension-bold": "^3.31.3",
@@ -225,9 +223,7 @@
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
-    "@types/react-dom": "catalog:",
     "react": "catalog:",
-    "react-dom": "catalog:",
     "vite-plus": "catalog:"
   },
   "peerDependencies": {

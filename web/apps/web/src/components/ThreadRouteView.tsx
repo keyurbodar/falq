@@ -1,4 +1,4 @@
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {

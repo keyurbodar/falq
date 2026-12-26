@@ -216,6 +216,35 @@ priv const MAX_WINDOW_TURNS: i64 = 200i64
 /// The kinds a page may defer.
 priv const WORK_KINDS_SQL: str = "('tool_call', 'tool_result', 'thinking')"
 
+/// Strips harness/MCP prefixes (`"MCP Tool "`, `"mcp__server__"`, `"server:tool"`, `"server.tool"`, `"server/tool"`)
+/// to obtain the canonical lowercase tool identifier.
+priv fn canonical_tool_base_name(name: str) -> str {
+    let base = name.trim().lower()
+    if base.is_empty() { return "" }
+    if base.starts_with("mcp tool ") {
+        base = base[9u64..base.len()].trim().clone()
+    }
+    for sep in ["__", ":", ".", "/"] {
+        if base.contains(sep) {
+            let parts = base.split(sep)
+            let last = parts[parts.len() - 1u64].trim()
+            if !last.is_empty() {
+                base = last.clone()
+            }
+        }
+    }
+    base
+}
+
+/// Whether a turn item belongs in collapsed deferred work (`Worked for ... >`) rather than staying inline forever.
+/// Inline visualizations (`html_render`) and interactive request cards (`ask_user`, `request_secret`) are never deferred.
+pub fn is_deferrable_work_item(kind: str, name: str) -> bool {
+    if kind == "thinking" { return true }
+    if kind != "tool_call" && kind != "tool_result" { return false }
+    let base = canonical_tool_base_name(name)
+    !(base == "html_render" || base == "ask_user" || base == "ask_question" || base == "ask_secret" || base == "request_secret")
+}
+
 /// How many rows one step of a walk over a thread reads. `bsqlite` visits every index entry of an open-ended range whatever
 /// the `LIMIT`, so a walk takes few large steps.
 priv const TURN_WALK_ROWS: i64 = 2048i64
@@ -407,10 +436,18 @@ priv fn db_window_page(mut db: bsqlite.Database, thread_id: str, run: TurnRun, w
     page.oldest_seq = run.heads[0].first_seq
     for h in run.heads {
         let filter = ""
-        if defer_work && !h.turn_id.is_empty() && !whole.any({ first => first == h.first_seq }) && db_deferred_work(mut db, thread_id, h.turn_id)? is .Some(work) {
-            page.newest_seq = std.num.max(page.newest_seq, work.last_seq)
-            page.deferred_turns.push(work)
-            filter = "AND +kind NOT IN ${WORK_KINDS_SQL}"
+        if defer_work && !h.turn_id.is_empty() && !whole.any({ first => first == h.first_seq }) {
+            let (work_opt, inline_seqs) = db_deferred_work(mut db, thread_id, h.turn_id)?
+            if work_opt is .Some(work) {
+                page.newest_seq = std.num.max(page.newest_seq, work.last_seq)
+                page.deferred_turns.push(work)
+                filter = if inline_seqs.is_empty() {
+                    "AND +kind NOT IN ${WORK_KINDS_SQL}"
+                } else {
+                    let seq_list = std.text.join(["${seq}" for seq in inline_seqs], ",")
+                    "AND (+kind NOT IN ${WORK_KINDS_SQL} OR seq IN (${seq_list}))"
+                }
+            }
         }
         page.items.append_move(db_turn_rows(mut db, thread_id, h, filter)?)
     }
@@ -433,45 +470,55 @@ priv fn db_turn_rows(mut db: bsqlite.Database, thread_id: str, head: TurnHead, f
 
 priv fn db_list_turn_work_items(mut db: bsqlite.Database, thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     if turn_id.is_empty() { return [] }
-    db_turn_rows(mut db, thread_id, TurnHead { turn_id: turn_id.clone(), first_seq: 0i64 }, "AND +kind IN ${WORK_KINDS_SQL}")?
+    let rows = db_turn_rows(mut db, thread_id, TurnHead { turn_id: turn_id.clone(), first_seq: 0i64 }, "AND +kind IN ${WORK_KINDS_SQL}")?
+    [r.clone() for r in rows if is_deferrable_work_item(r.kind, r.name)]
 }
 
-/// `.None` when the turn neither called a tool nor thought.
-priv fn db_deferred_work(mut db: bsqlite.Database, thread_id: str, turn_id: str) -> Option<DeferredTurnWork> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Summarizes deferrable tool/thinking rows of `turn_id` and also returns the `seq`s of any always-inline card tools
+/// (`html_render`, interactive prompts) that must stay in the visible timeline.
+priv fn db_deferred_work(mut db: bsqlite.Database, thread_id: str, turn_id: str) -> (Option<DeferredTurnWork>, Vec<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let key: Vec<bsqlite.OwnedVal> = [sql_text(turn_id), sql_text(thread_id)]
     let rs = db.query_params(
-        "SELECT kind, COUNT(*), MIN(seq), MAX(seq), MIN(created_at), MAX(created_at) FROM turn_items WHERE turn_id = ? AND +thread_id = ? AND +kind IN ${WORK_KINDS_SQL} GROUP BY kind",
+        "SELECT seq, kind, name, created_at FROM turn_items WHERE turn_id = ? AND +thread_id = ? AND +kind IN ${WORK_KINDS_SQL} ORDER BY seq ASC",
         key.view_of(),
     )?
     let out: Option<DeferredTurnWork> = .None
+    let inline_seqs: Vec<i64> = []
     for r in rs.rows {
         let vals = r.vals.view_of()
-        let kind = val_text(vals[0])
-        let count = val_int(vals[1]).to_u64()
-        let part = DeferredTurnWork {
-            turn_id: turn_id.clone(),
-            first_seq: val_int(vals[2]),
-            last_seq: val_int(vals[3]),
-            tool_count: if kind == "tool_call" { count } else { 0u64 },
-            thinking_count: if kind == "thinking" { count } else { 0u64 },
-            started_at: val_int(vals[4]),
-            ended_at: val_int(vals[5]),
+        let seq = val_int(vals[0])
+        let kind = val_text(vals[1])
+        let name = val_text(vals[2])
+        let created_at = val_int(vals[3])
+        if !is_deferrable_work_item(kind, name) {
+            inline_seqs.push(seq)
+            continue
         }
+        let calls: u64 = if kind == "tool_call" { 1u64 } else { 0u64 }
+        let thoughts: u64 = if kind == "thinking" { 1u64 } else { 0u64 }
         out = if out is .Some(sum) {
             .Some(DeferredTurnWork {
                 turn_id: turn_id.clone(),
-                first_seq: std.num.min(sum.first_seq, part.first_seq),
-                last_seq: std.num.max(sum.last_seq, part.last_seq),
-                tool_count: sum.tool_count + part.tool_count,
-                thinking_count: sum.thinking_count + part.thinking_count,
-                started_at: std.num.min(sum.started_at, part.started_at),
-                ended_at: std.num.max(sum.ended_at, part.ended_at),
+                first_seq: std.num.min(sum.first_seq, seq),
+                last_seq: std.num.max(sum.last_seq, seq),
+                tool_count: sum.tool_count + calls,
+                thinking_count: sum.thinking_count + thoughts,
+                started_at: std.num.min(sum.started_at, created_at),
+                ended_at: std.num.max(sum.ended_at, created_at),
             })
         } else {
-            .Some(part)
+            .Some(DeferredTurnWork {
+                turn_id: turn_id.clone(),
+                first_seq: seq,
+                last_seq: seq,
+                tool_count: calls,
+                thinking_count: thoughts,
+                started_at: created_at,
+                ended_at: created_at,
+            })
         }
     }
-    out
+    (out, inline_seqs)
 }
 
 priv fn db_find_turn_item_seq(mut db: bsqlite.Database, thread_id: str, item_id: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {

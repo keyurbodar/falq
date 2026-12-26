@@ -1,5 +1,5 @@
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import { useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { PullRequestRef, PullRequestSummary } from "@t3tools/contracts/pullRequest";

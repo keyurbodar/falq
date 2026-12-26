@@ -2,7 +2,7 @@ import { type AtomCommandResult, runAtomCommand } from "@t3tools/client-runtime/
 import { AuthPreviewOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ClientSettings } from "@t3tools/contracts/settings";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import * as Atom from "effect/reactivity/Atom";
 
 import { environmentCatalog } from "~/connection/catalog";
 import {

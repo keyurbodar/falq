@@ -1,7 +1,7 @@
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { PreviewSessionSnapshot } from "@t3tools/contracts/preview";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import { AsyncResult } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import * as previewRuntime from "./browser/previewRuntime";

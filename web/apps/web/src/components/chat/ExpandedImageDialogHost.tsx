@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import { useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import type { AttachPreviewFile } from "../media/mediaContent";
 import { expandedImageKey, type ExpandedImagePreview } from "./ExpandedImagePreview";

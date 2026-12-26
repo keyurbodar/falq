@@ -76,6 +76,4 @@ export {
   isLocalFalqMachine,
 } from "./machines.ts";
 export { falqStoreOf } from "./registry.ts";
-export type { FalqFolderGitStatus, FalqStore } from "./store.ts";
-export type { FalqStreamingTail } from "./thread.ts";
-export * from "../reactive/index.ts";
+export type { FalqStore } from "./store.ts";

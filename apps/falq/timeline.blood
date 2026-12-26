@@ -165,7 +165,7 @@ priv fn record_turn_start(fx: FalqRuntime, job: agent.TurnJob, route: Option<Tur
 }
 
 /// The answer of a turn, or what ended it.
-priv fn record_turn_end(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs { std.sys.Fs, std.sys.Clock } {
+priv fn record_turn_end(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, ended_at: i64 = 0i64) needs { std.sys.Fs, std.sys.Clock } {
     let answered = turn_phase_ok(end.phase) || (end.phase == "cancelled" && !end.text.is_empty())
     append_items(fx.db, fx.telemetry.logs, [store.TurnItemRow {
         id: "${job.turn_id}:end",
@@ -174,14 +174,15 @@ priv fn record_turn_end(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) n
         kind: if answered { "assistant" } else { "error" },
         content: if answered { end.text.clone() } else if end.phase == "cancelled" { agent.CANCELLED_TOOL_OUTPUT } else { end.error.clone() },
         meta_json: "{\"phase\":${std.json.encode(end.phase)}}",
-        created_at: wall_ms(),
+        created_at: if ended_at > 0i64 { ended_at } else { wall_ms() },
     }])
 }
 
 /// The whole timeline of a turn that was cancelled before it ran.
 priv fn record_unstarted_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock } {
+    let began = if job.created_at > 0i64 { job.created_at } else { wall_ms() }
     record_turn_start(fx, job)
-    record_turn_end(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "cancelled", thread_id: job.thread_id.clone() })
+    record_turn_end(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "cancelled", thread_id: job.thread_id.clone() }, began)
 }
 
 /// Stores what a turn had thought and said when it ended and no item has yet. Call it before [[record_turn_end]], which

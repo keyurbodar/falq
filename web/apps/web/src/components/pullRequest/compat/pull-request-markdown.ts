@@ -35,7 +35,8 @@ function markdownFlowLineLookup(source: string): (line: number) => FlowLineKind 
   return (line: number) => kinds.get(line);
 }
 import { markdownLinkDestinationScanner } from "@t3tools/shared/markdownLinks";
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { sourceControlClients } from "./source-control-clients";
 export {
   githubEmojiAliases,

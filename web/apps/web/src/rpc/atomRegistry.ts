@@ -1,5 +1,6 @@
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
-import { type Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
+import { RegistryContext } from "@effect/atom-react";
+import type * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { createElement } from "react";
 
 export const appAtomRegistry = AtomRegistry.make();

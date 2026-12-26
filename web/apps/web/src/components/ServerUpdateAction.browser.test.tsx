@@ -1,9 +1,10 @@
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext } from "@effect/atom-react";
 import { AuthSessionState } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 

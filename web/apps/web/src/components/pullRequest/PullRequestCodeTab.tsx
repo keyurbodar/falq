@@ -51,8 +51,9 @@ import {
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
 } from "lucide-react";
-import { RegistryContext, useAtomRefresh, useAtomValue } from "@t3tools/client-runtime/reactive/react";
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import {
   memo,
   useContext,

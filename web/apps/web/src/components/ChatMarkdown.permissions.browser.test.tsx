@@ -2,7 +2,7 @@ import { AuthOrchestrationOperateScope, type AuthEnvironmentScope } from "@t3too
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { EditorId } from "@t3tools/contracts/editor";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
-import { AsyncResult } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -60,7 +60,7 @@ vi.mock(import("../state/session"), async (original) => {
 });
 vi.mock(import("../state/server"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   const config = Atom.make(() => serverConfig);
   return {
     ...actual,
@@ -115,7 +115,7 @@ vi.mock(import("../state/portForwards"), async (original) => ({
 }));
 vi.mock(import("../state/presentation"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   const environment = {
     connection: { phase: "connected" },
     entry: { target: { _tag: "BearerConnectionTarget", connectionId: "saved:remote" } },

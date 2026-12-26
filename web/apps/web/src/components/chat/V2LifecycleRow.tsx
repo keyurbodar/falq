@@ -12,8 +12,8 @@ import { useLinkedThreadOpener } from "../../state/linkedThreadView";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { BACKGROUND_WORK_TOOLTIP } from "./threadDetailsPanelStyles";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import { useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
 import { scopeThreadRef, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { environmentThreadDetails } from "../../state/threads";
 import {

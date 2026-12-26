@@ -16,7 +16,7 @@ const state = vi.hoisted(() => ({
   openRemoteEditorUrl: vi.fn(async (_url: string) => true),
 }));
 
-vi.mock("@t3tools/client-runtime/reactive/react", () => ({
+vi.mock("@effect/atom-react", () => ({
   useAtomValue: (_atom: unknown, select: (config: typeof state.config) => unknown) =>
     select(state.config),
 }));

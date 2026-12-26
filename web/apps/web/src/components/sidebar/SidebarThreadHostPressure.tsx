@@ -1,4 +1,4 @@
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { hostPressureCulprit, hostPressureRanking } from "@t3tools/contracts/resourceTelemetry";
 import { useGT } from "gt-react";

@@ -6,7 +6,7 @@ import {
   writeTextToClipboard,
 } from "../hooks/useCopyToClipboard";
 import * as Schema from "effect/Schema";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import * as Atom from "effect/reactivity/Atom";
 import { formatFilePathForClipboard } from "@t3tools/client-runtime/media-actions";
 import { readLocalApi } from "../localApi";
 import { stackedThreadToast, toastManager } from "./ui/toast";
@@ -29,7 +29,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   useComposerDraftStore,
   type ComposerThreadTarget,

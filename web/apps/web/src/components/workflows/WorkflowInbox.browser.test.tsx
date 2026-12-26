@@ -1,4 +1,5 @@
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import * as Cause from "effect/Cause";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {

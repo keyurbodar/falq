@@ -2,18 +2,18 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProjectReadFileResult } from "@t3tools/contracts/project";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
-import { AsyncResult } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const projectFile = vi.hoisted(async () => {
-  const { AsyncResult, Atom } = await import("@t3tools/client-runtime/reactive");
+  const { AsyncResult, Atom } = await import("effect/reactivity");
   return {
     query: Atom.make<AsyncResult.AsyncResult<ProjectReadFileResult, never>>(AsyncResult.initial()),
   };
 });
 
 vi.mock("~/state/projects", async () => {
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   const { query } = await projectFile;
   const optimistic = Atom.make<{ data: ProjectReadFileResult } | null>(null);
   return {

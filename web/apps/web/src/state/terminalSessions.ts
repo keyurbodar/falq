@@ -1,4 +1,4 @@
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   combineTerminalSessionState,
   EMPTY_TERMINAL_BUFFER_STATE,
@@ -13,7 +13,8 @@ import { TerminalAttachInput, type TerminalSummary } from "@t3tools/contracts/te
 
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { formatEnvironmentQueryError } from "./query";
 import { terminalEnvironment } from "./terminal";

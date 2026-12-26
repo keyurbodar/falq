@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
-import { useAtomMount, useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mSource, msg, T, useGT, useMessages, type M } from "gt-react";
 import {
   isAtomCommandInterrupted,
@@ -38,7 +38,7 @@ import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { TerminalProcessChangedError, type TerminalWriteInput } from "@t3tools/contracts/terminal";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
 import * as Schema from "effect/Schema";
-import { AsyncResult } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,

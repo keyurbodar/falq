@@ -1,7 +1,9 @@
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ReviewDiffPreviewSource } from "@t3tools/contracts/review";
-import { AsyncResult, Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Option from "effect/Option";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";

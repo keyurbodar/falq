@@ -26,11 +26,14 @@ describe("resolveT3McpSummaryAction", () => {
 });
 
 describe("resolveT3McpToolId", () => {
-  it("resolves falq-orchestrator and bare html_render tool names", () => {
+  it("resolves falq-orchestrator, ACP MCP Tool display titles, and bare html_render tool names", () => {
     expect(resolveT3McpToolId("mcp__falq-orchestrator__html_render")).toBe("html_render");
     expect(resolveT3McpToolId("mcp__falq_orchestrator__html_render")).toBe("html_render");
     expect(resolveT3McpToolId("mcp__falq__html_render")).toBe("html_render");
     expect(resolveT3McpToolId("falq-orchestrator:html_render")).toBe("html_render");
+    expect(resolveT3McpToolId("MCP Tool html_render")).toBe("html_render");
+    expect(resolveT3McpToolId("MCP Tool ask_user")).toBeNull();
+    expect(resolveT3McpToolId("MCP Tool delegate_task")).toBe("delegate_task");
     expect(resolveT3McpToolId("html_render")).toBe("html_render");
   });
 });

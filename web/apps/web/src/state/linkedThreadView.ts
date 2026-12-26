@@ -1,4 +1,4 @@
-import { useAtom, useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtom, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import {
@@ -9,7 +9,8 @@ import {
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useNavigate, useRouter } from "@tanstack/react-router";
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import type { TurnItemSource } from "../components/chat/timelineRowContext";
 import {

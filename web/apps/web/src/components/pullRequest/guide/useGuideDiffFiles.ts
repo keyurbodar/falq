@@ -2,8 +2,8 @@ import { useMessages } from "gt-react";
 import type { FileDiffMetadata } from "@pierre/diffs";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
-import { AsyncResult } from "@t3tools/client-runtime/reactive";
+import { RegistryContext } from "@effect/atom-react";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useContext, useState } from "react";
 
 import { getRenderablePatch, resolveFileDiffPath } from "~/lib/diffRendering";

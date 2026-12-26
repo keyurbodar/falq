@@ -1,7 +1,8 @@
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProjectEntry } from "@t3tools/contracts/project";

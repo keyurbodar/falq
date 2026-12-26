@@ -9,7 +9,7 @@ import type {
 } from "@t3tools/contracts/threadPullRequest";
 import { canonicalRepositoryPath } from "@t3tools/shared/git";
 import { resolveSelectableModel, type SelectableModelOption } from "@t3tools/shared/model";
-import type { AsyncResult } from "./reactive/index.ts";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import type {
   NewThreadLink,
   PromptLinkPullRequest,

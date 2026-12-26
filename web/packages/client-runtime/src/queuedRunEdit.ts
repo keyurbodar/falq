@@ -7,7 +7,8 @@ import type { M } from "gt-i18n";
  * owns the edit's save, because a save outlives the view that started it.
  */
 import type { RunId } from "@t3tools/contracts/baseSchemas";
-import { Atom, type AtomRegistry } from "./reactive/index.ts";
+import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 export interface QueuedRunStatus {
   readonly id: RunId;

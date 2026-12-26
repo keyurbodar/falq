@@ -6,7 +6,7 @@ import {
 } from "~/components/pullRequest/compat/pullRequestAnchor";
 import { PULL_REQUEST_ACTIVITY_STALE_TIME_MS } from "@t3tools/client-runtime/state/pull-requests";
 import { normalizeThreadPullRequestKey } from "~/components/pullRequest/compat/thread-pull-requests";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { usePullRequestStack } from "~/state/usePullRequestStack";
 import { pullRequestReferenceHostTarget } from "~/components/pullRequest/compat/change-request-links";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";

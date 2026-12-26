@@ -5,7 +5,7 @@ import {
   type ServerConfig,
   type ServerProvider,
 } from "@t3tools/contracts/server";
-import { Atom } from "../reactive/index.ts";
+import * as Atom from "effect/reactivity/Atom";
 
 export type ThreadListProvider = Pick<
   ServerProvider,

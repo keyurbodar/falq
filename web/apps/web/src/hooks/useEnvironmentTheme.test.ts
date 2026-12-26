@@ -2,10 +2,10 @@ import type { EnvironmentTheme } from "@t3tools/contracts/server";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 const publishedThemes = vi.hoisted(() => ({
-  atom: null as unknown as import("@t3tools/client-runtime/reactive").Atom.Writable<ReadonlyArray<EnvironmentTheme> | null>,
+  atom: null as unknown as import("effect/reactivity").Atom.Writable<ReadonlyArray<EnvironmentTheme> | null>,
 }));
 vi.mock(import("../state/server"), async () => {
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   publishedThemes.atom = Atom.make<ReadonlyArray<EnvironmentTheme> | null>([]);
   return { themeServerEnvironmentThemesAtom: publishedThemes.atom } as never;
 });

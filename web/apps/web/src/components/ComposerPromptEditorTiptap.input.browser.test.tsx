@@ -39,7 +39,7 @@ import {
 } from "./ComposerPromptEditorTiptap";
 
 vi.mock(import("../state/server"), async (original) => {
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   const { compileResolvedKeybindingsConfig, DEFAULT_KEYBINDINGS } =
     await import("@t3tools/shared/keybindings");
   return {

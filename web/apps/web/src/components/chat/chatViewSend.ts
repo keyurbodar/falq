@@ -6,7 +6,7 @@ import {
   wasBootstrapThreadDeleted,
   wasBootstrapThreadNotCreated,
 } from "@t3tools/client-runtime/errors";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import * as Atom from "effect/reactivity/Atom";
 import { type M, getMessages, msg, plural, part } from "gt-react";
 import {
   squashAtomCommandFailure,

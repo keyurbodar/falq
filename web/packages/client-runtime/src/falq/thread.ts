@@ -60,7 +60,6 @@ import {
   falqUserMessageId,
   isOpenRun,
 } from "./mapping.ts";
-import { batch, computed, type ReadableSignal, signal } from "../reactive/index.ts";
 import type { FalqAnswerInput } from "./client.ts";
 import {
   answerFalqRequest,
@@ -72,13 +71,15 @@ import {
   type FalqRequestPart,
   type FalqTurnPart,
   type FalqTurnState,
+  isAlwaysInlineCardTool,
   isFalqTurnEvent,
   isRequestPart,
   newFalqTurn,
   readFalqHistory,
   restoreFalqCards,
   steerFalqTurn,
-  turnBaseSeq,
+  turnMaxSeq,
+  turnMinSeq,
 } from "./turns.ts";
 import {
   type FalqDeferredTurnWork,
@@ -96,43 +97,33 @@ import {
 /** Prefix for Falq deferred-work cursors passed to `view=work`. */
 export const FALQ_DEFERRED_WORK_CURSOR_PREFIX = "falq-work:";
 
-export function encodeFalqDeferredWorkCursor(
-  turnOrdinal: number,
-  turnBaseSeqValue: number,
-  turnId: string,
-): string {
-  return `${FALQ_DEFERRED_WORK_CURSOR_PREFIX}${turnOrdinal}:${Math.max(0, turnBaseSeqValue)}:${turnId}`;
+export function encodeFalqDeferredWorkCursor(turnId: string): string {
+  return `${FALQ_DEFERRED_WORK_CURSOR_PREFIX}${turnId}`;
 }
 
 export function decodeFalqDeferredWorkCursor(
   cursor: string,
-): { readonly turnOrdinal: number; readonly turnBaseSeq: number; readonly turnId: string } | null {
+): { readonly turnId: string } | null {
   if (!cursor.startsWith(FALQ_DEFERRED_WORK_CURSOR_PREFIX)) return null;
   const rest = cursor.slice(FALQ_DEFERRED_WORK_CURSOR_PREFIX.length);
-  const sep = rest.indexOf(":");
-  if (sep <= 0) return null;
-  const turnOrdinal = Number(rest.slice(0, sep));
-  const afterOrdinal = rest.slice(sep + 1);
-  if (!Number.isInteger(turnOrdinal) || turnOrdinal < 1 || afterOrdinal === "") return null;
-  const seqSep = afterOrdinal.indexOf(":");
-  if (seqSep > 0) {
-    const maybeSeq = afterOrdinal.slice(0, seqSep);
-    const maybeTurnId = afterOrdinal.slice(seqSep + 1);
-    if (/^\d+$/.test(maybeSeq) && maybeTurnId !== "") {
-      return { turnOrdinal, turnBaseSeq: Number(maybeSeq), turnId: maybeTurnId };
-    }
+  if (rest === "") return null;
+  // Backward-compatible with legacy `falq-work:<ordinal>:<baseSeq>:<turnId>` cursors.
+  const legacyMatch = /^\d+:(?:\d+:)?(?<turnId>.+)$/.exec(rest);
+  if (legacyMatch?.groups?.turnId !== undefined && legacyMatch.groups.turnId !== "") {
+    return { turnId: legacyMatch.groups.turnId };
   }
-  return { turnOrdinal, turnBaseSeq: 0, turnId: afterOrdinal };
+  return { turnId: rest };
 }
 
-/** Room for every part of one turn, so later turns always sort after it. */
-const ORDINALS_PER_TURN = 100_000_000;
-/** Room after each part for the subagents it started. */
-const ORDINALS_PER_PART = 1_000;
-/** What comes after everything a turn did. */
-const INTERRUPT_OFFSET = ORDINALS_PER_TURN - 3;
-const ERROR_OFFSET = ORDINALS_PER_TURN - 2;
-const FORK_OFFSET = ORDINALS_PER_TURN - 1;
+/**
+ * Ordinal stride per persisted SQLite `turn_items.seq`.
+ * Every persisted item gets `seq * SEQ_STRIDE`, leaving `1..999` after each item for synthetic
+ * rows (subagents, error/interrupt/plan suffixes, fork dividers) so cross-page history, deferred
+ * work unfolds, and live turns can NEVER collide.
+ */
+const SEQ_STRIDE = 1_000;
+/** Stride per unpersisted live turn (or seq-less test turn). */
+const LIVE_TURN_STRIDE = 100_000;
 
 /** Drivers that support mid-turn active steering (others queue follow-ups cleanly). */
 const ACTIVE_STEERING_DRIVERS: ReadonlySet<string> = new Set([
@@ -410,13 +401,8 @@ interface ThreadContext {
 
 const providerTurnId = (turn: FalqTurnState) => ProviderTurnId.make(turn.id);
 const nodeId = (turn: FalqTurnState) => NodeId.make(turn.id);
-function partId(
-  turn: FalqTurnState,
-  part: FalqTurnPart,
-  index: number,
-  baseSeq: number = turnBaseSeq(turn),
-): string {
-  if (part.seq !== undefined && part.seq > 0 && baseSeq > 0) {
+function partId(turn: FalqTurnState, part: FalqTurnPart, index: number): string {
+  if (part.seq !== undefined && part.seq > 0) {
     return `${turn.id}:seq:${part.seq}`;
   }
   return `${turn.id}:${index}`;
@@ -643,13 +629,14 @@ export interface FalqSubagentState {
 /** Where among a thread's items the row of a subagent stands. */
 interface SubagentPlace {
   readonly turnId: string;
-  readonly offset: number;
+  readonly ordinal: number;
 }
 
 /** The place right after the part that delegated `task`, or null in a thread with no turns. */
 function placeSubagent(
   task: FalqSubagentState,
   turns: ReadonlyArray<FalqTurnState>,
+  liveFloorSeq: number,
   taken: Iterable<SubagentPlace>,
 ): SubagentPlace | null {
   // The call that delegated it answers with its id, before any that waits for it or asks of it.
@@ -666,15 +653,15 @@ function placeSubagent(
       : isOpenRun(turn.status)
         ? turn.parts.length - 1
         : turn.parts.findLastIndex(({ atMs }) => atMs <= task.startedAtMs);
-  let offset =
+  let ordinal =
     index === -1
-      ? leadingHandoffCount(turn) * ORDINALS_PER_PART
-      : partOffset(turn, turn.parts[index]!, index);
+      ? promptOrdinal(turn, liveFloorSeq)
+      : partOrdinal(turn, turn.parts[index]!, index, liveFloorSeq);
   const used = new Set<number>();
-  for (const place of taken) if (place.turnId === turn.id) used.add(place.offset);
-  do offset += 1;
-  while (used.has(offset));
-  return { turnId: turn.id, offset };
+  for (const place of taken) used.add(place.ordinal);
+  do ordinal += 1;
+  while (used.has(ordinal));
+  return { turnId: turn.id, ordinal };
 }
 
 function subagentOf(
@@ -721,13 +708,13 @@ function subagentTurnItem(
   task: FalqSubagentState,
   subagent: OrchestrationV2Subagent,
   turn: FalqTurnState | undefined,
-  offset: number,
+  ordinal: number,
 ): OrchestrationV2TurnItem {
   // Named after the task alone, so that its row stays one row wherever it is told of.
   const id = `falq:subagent:${task.id}`;
   const base =
     turn !== undefined
-      ? itemBase(context, turn, id, offset, task.startedAtMs)
+      ? itemBase(context, turn, id, ordinal, task.startedAtMs)
       : {
           id: TurnItemId.make(id),
           threadId: context.thread.id,
@@ -737,7 +724,7 @@ function subagentTurnItem(
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: offset,
+          ordinal,
           title: null,
           startedAt: at(task.startedAtMs),
           updatedAt: at(task.completedAtMs ?? task.startedAtMs),
@@ -785,7 +772,7 @@ function itemBase(
   { thread }: ThreadContext,
   turn: FalqTurnState,
   id: string,
-  offset: number,
+  ordinal: number,
   atMs: number,
 ) {
   return {
@@ -797,7 +784,7 @@ function itemBase(
     providerTurnId: providerTurnId(turn),
     nativeItemRef: null,
     parentItemId: null,
-    ordinal: turn.ordinal * ORDINALS_PER_TURN + offset,
+    ordinal,
     title: null,
     startedAt: at(atMs),
     updatedAt: at(atMs),
@@ -863,7 +850,7 @@ function promptEntities(
   context: ThreadContext,
   turn: FalqTurnState,
   prompt: FalqPrompt,
-  offset: number,
+  ordinal: number,
   intent: "turn_start" | "queued_turn" | "steer",
   modelSwitch?: OrchestrationV2ModelSwitch,
 ): PartEntities {
@@ -899,7 +886,7 @@ function promptEntities(
       updatedAt: at(prompt.atMs),
     },
     item: {
-      ...itemBase(context, turn, `${turn.id}:user:${prompt.messageId}`, offset, prompt.atMs),
+      ...itemBase(context, turn, `${turn.id}:user:${prompt.messageId}`, ordinal, prompt.atMs),
       ...author,
       ...body,
       ...(modelSwitch === undefined ? {} : { modelSwitch }),
@@ -1075,14 +1062,14 @@ function partEntities(
   turn: FalqTurnState,
   part: FalqTurnPart,
   index: number,
+  liveFloorSeq: number,
 ): PartEntities {
-  const baseSeq = turnBaseSeq(turn);
-  const offset = partOffset(turn, part, index, baseSeq);
-  const id = partId(turn, part, index, baseSeq);
-  const base = itemBase(context, turn, id, offset, part.atMs);
+  const ordinal = partOrdinal(turn, part, index, liveFloorSeq);
+  const id = partId(turn, part, index);
+  const base = itemBase(context, turn, id, ordinal, part.atMs);
   switch (part.kind) {
     case "steer":
-      return promptEntities(context, turn, part.prompt, offset, "steer");
+      return promptEntities(context, turn, part.prompt, ordinal, "steer");
     case "text": {
       const messageId = MessageId.make(id);
       return {
@@ -1253,11 +1240,15 @@ function partEntities(
 }
 
 /** Failures appear in the timeline as their own row, after everything the turn did. */
-function errorItem(context: ThreadContext, turn: FalqTurnState): OrchestrationV2TurnItem | null {
+function errorItem(
+  context: ThreadContext,
+  turn: FalqTurnState,
+  liveFloorSeq: number,
+): OrchestrationV2TurnItem | null {
   if (turn.error === null) return null;
   const atMs = turn.completedAtMs ?? turn.startedAtMs;
   return {
-    ...itemBase(context, turn, `${turn.id}:error`, ERROR_OFFSET, atMs),
+    ...itemBase(context, turn, `${turn.id}:error`, turnMaxOrdinal(turn, liveFloorSeq) + 2, atMs),
     type: "error",
     status: "failed",
     completedAt: at(atMs),
@@ -1274,11 +1265,18 @@ function errorItem(context: ThreadContext, turn: FalqTurnState): OrchestrationV2
 function interruptItem(
   context: ThreadContext,
   turn: FalqTurnState,
+  liveFloorSeq: number,
 ): OrchestrationV2TurnItem | null {
   if (turn.status !== "interrupted" && turn.status !== "cancelled") return null;
   const atMs = turn.completedAtMs ?? turn.startedAtMs;
   return {
-    ...itemBase(context, turn, `${turn.id}:interrupted`, INTERRUPT_OFFSET, atMs),
+    ...itemBase(
+      context,
+      turn,
+      `${turn.id}:interrupted`,
+      turnMaxOrdinal(turn, liveFloorSeq) + 1,
+      atMs,
+    ),
     type: "run_interrupt_result",
     // The app takes a cancelled one for a workspace that was never made.
     status: "interrupted",
@@ -1290,6 +1288,7 @@ function interruptItem(
 function proposedPlanItem(
   context: ThreadContext,
   turn: FalqTurnState,
+  liveFloorSeq: number,
 ): OrchestrationV2TurnItem | null {
   if (
     turn.status !== "completed" ||
@@ -1307,7 +1306,7 @@ function proposedPlanItem(
       context,
       turn,
       `${turn.id}:proposed_plan`,
-      (turn.parts.length + 1) * ORDINALS_PER_PART + 1,
+      turnMaxOrdinal(turn, liveFloorSeq) + 3,
       atMs,
     ),
     type: "proposed_plan",
@@ -1320,22 +1319,30 @@ function proposedPlanItem(
 }
 
 /** What the turn's end adds to the timeline. */
-const endItems = (context: ThreadContext, turn: FalqTurnState) =>
-  [interruptItem(context, turn), errorItem(context, turn), proposedPlanItem(context, turn)].filter(
-    (item) => item !== null,
-  );
+const endItems = (context: ThreadContext, turn: FalqTurnState, liveFloorSeq: number) =>
+  [
+    interruptItem(context, turn, liveFloorSeq),
+    errorItem(context, turn, liveFloorSeq),
+    proposedPlanItem(context, turn, liveFloorSeq),
+  ].filter((item) => item !== null);
 
 /** Marks where a fork leaves what it has from the thread it came from. */
 function forkItem(
   { thread }: ThreadContext,
   turns: ReadonlyArray<FalqTurnState>,
+  liveFloorSeq: number,
 ): OrchestrationV2TurnItem | null {
   const source = thread.forkedFrom;
   if (source === null) return null;
   const named = turns.findIndex(({ id }) => source.type === "run" && id === source.runId);
   const own = turns.findIndex(({ id }) => id.startsWith(`turn:${thread.id}:`));
   // Without the turn it was forked at, the fork's own turns say where they begin.
-  const inherited = named !== -1 ? named + 1 : own !== -1 ? own : turns.length;
+  const inheritedCount = named !== -1 ? named + 1 : own !== -1 ? own : turns.length;
+  const lastInherited = inheritedCount > 0 ? turns[inheritedCount - 1] : undefined;
+  const ordinal =
+    lastInherited !== undefined
+      ? turnMaxOrdinal(lastInherited, liveFloorSeq) + 500
+      : Math.max(0, liveFloorSeq * SEQ_STRIDE) + 500;
   return {
     id: TurnItemId.make(`falq:fork:${thread.id}`),
     threadId: thread.id,
@@ -1345,7 +1352,7 @@ function forkItem(
     providerTurnId: null,
     nativeItemRef: null,
     parentItemId: null,
-    ordinal: inherited * ORDINALS_PER_TURN + FORK_OFFSET,
+    ordinal,
     title: null,
     startedAt: thread.createdAt,
     updatedAt: thread.createdAt,
@@ -1395,41 +1402,63 @@ function leadingHandoffCount(turn: FalqTurnState): number {
   return count;
 }
 
-function seqOffset(seq: number, baseSeq: number): number {
-  const delta = Math.max(0, seq - baseSeq);
-  return delta === 0 ? 100 : Math.min(delta * ORDINALS_PER_PART, INTERRUPT_OFFSET - 1_100);
+/** Base ordinal for an unpersisted live turn (or legacy seq-less test turn). */
+function liveTurnBase(turn: FalqTurnState, liveFloorSeq: number): number {
+  const turnSlot = Math.max(0, turn.ordinal - 1);
+  const seqFloor = liveFloorSeq > 0 ? (liveFloorSeq + 1) * SEQ_STRIDE : SEQ_STRIDE;
+  return seqFloor + turnSlot * LIVE_TURN_STRIDE;
 }
 
-/** The prompt comes after the handoffs a turn begins with, and before all else. */
-function partOffset(
+function promptOrdinal(turn: FalqTurnState, liveFloorSeq: number): number {
+  if (turn.prompt?.seq !== undefined && turn.prompt.seq > 0) {
+    return turn.prompt.seq * SEQ_STRIDE;
+  }
+  const minSeq = turnMinSeq(turn);
+  if (minSeq > 0) {
+    return Math.max(1, minSeq * SEQ_STRIDE - 50);
+  }
+  return liveTurnBase(turn, liveFloorSeq) + leadingHandoffCount(turn) * SEQ_STRIDE;
+}
+
+/** Monotonic ordinal for one part of `turn` directly from Blood SQLite's `seq`. */
+function partOrdinal(
   turn: FalqTurnState,
   part: FalqTurnPart,
   index: number,
-  baseSeq: number = turnBaseSeq(turn),
+  liveFloorSeq: number,
 ): number {
-  if (part.seq !== undefined && part.seq > 0 && baseSeq > 0) {
-    return seqOffset(part.seq, baseSeq);
+  if (part.seq !== undefined && part.seq > 0) {
+    return part.seq * SEQ_STRIDE;
   }
-  const fallback = (index < leadingHandoffCount(turn) ? index : index + 1) * ORDINALS_PER_PART;
-  if (baseSeq > 0) {
-    let lastSeqIndex = -1;
-    let lastSeq = 0;
+  const minSeq = turnMinSeq(turn);
+  if (minSeq > 0) {
+    let lastSeq = turn.prompt?.seq && turn.prompt.seq > 0 ? turn.prompt.seq : minSeq;
+    let stepsAfter = index + 1;
     for (let i = 0; i < index; i += 1) {
       const candidateSeq = turn.parts[i]?.seq;
       if (candidateSeq !== undefined && candidateSeq > 0) {
-        lastSeqIndex = i;
         lastSeq = candidateSeq;
+        stepsAfter = index - i;
       }
     }
-    if (lastSeqIndex !== -1 && lastSeq > 0) {
-      const priorOffset = seqOffset(lastSeq, baseSeq);
-      return Math.min(
-        Math.max(fallback, priorOffset + (index - lastSeqIndex) * ORDINALS_PER_PART),
-        INTERRUPT_OFFSET - 100,
-      );
-    }
+    return lastSeq * SEQ_STRIDE + Math.min(stepsAfter * 10, SEQ_STRIDE - 10);
   }
-  return fallback;
+  return (
+    liveTurnBase(turn, liveFloorSeq) +
+    (index < leadingHandoffCount(turn) ? index : index + 1) * SEQ_STRIDE
+  );
+}
+
+function turnMaxOrdinal(turn: FalqTurnState, liveFloorSeq: number): number {
+  let max = turn.prompt !== null ? promptOrdinal(turn, liveFloorSeq) : 0;
+  if (turn.deferredWork != null && turn.deferredWork.last_seq > 0) {
+    max = Math.max(max, turn.deferredWork.last_seq * SEQ_STRIDE);
+  }
+  for (let i = 0; i < turn.parts.length; i += 1) {
+    max = Math.max(max, partOrdinal(turn, turn.parts[i]!, i, liveFloorSeq));
+  }
+  if (max === 0) return liveTurnBase(turn, liveFloorSeq);
+  return max;
 }
 
 function turnPromptEntities(
@@ -1437,43 +1466,45 @@ function turnPromptEntities(
   turn: FalqTurnState,
   prompt: FalqPrompt,
   previous: FalqTurnState | undefined,
+  liveFloorSeq: number,
 ): PartEntities {
   return promptEntities(
     context,
     turn,
     prompt,
-    leadingHandoffCount(turn) * ORDINALS_PER_PART,
+    promptOrdinal(turn, liveFloorSeq),
     turn.status === "queued" ? "queued_turn" : "turn_start",
     modelSwitchOf(context, turn, previous),
+  );
+}
+
+function hasDeferrableWorkParts(turn: FalqTurnState): boolean {
+  return turn.parts.some(
+    (part) =>
+      part.kind === "thinking" || (part.kind === "tool" && !isAlwaysInlineCardTool(part.name)),
   );
 }
 
 function deferredWorkAnchorEntity(
   context: ThreadContext,
   turn: FalqTurnState,
+  liveFloorSeq: number,
 ): PartEntities | null {
   const dw = turn.deferredWork;
   if (dw == null) return null;
   const itemCount = dw.tool_count + dw.thinking_count;
   if (itemCount < 1) return null;
-  if (turn.parts.some((part) => part.kind === "tool" || part.kind === "thinking")) {
-    return null;
-  }
+  if (hasDeferrableWorkParts(turn)) return null;
   const startedAtMs = dw.started_at > 0 ? dw.started_at : turn.startedAtMs;
   const endedAtMs =
     dw.ended_at >= startedAtMs && dw.ended_at > 0
       ? dw.ended_at
       : (turn.completedAtMs ?? startedAtMs);
-  const baseSeq = turnBaseSeq(turn);
-  const base = itemBase(context, turn, `${turn.id}:deferred-work`, 1, startedAtMs);
+  const anchorOrdinal =
+    dw.first_seq > 0 ? dw.first_seq * SEQ_STRIDE : promptOrdinal(turn, liveFloorSeq) + 1;
   const lastOrdinal =
-    baseSeq > 0 && dw.last_seq >= baseSeq
-      ? turn.ordinal * ORDINALS_PER_TURN +
-        Math.min(
-          (dw.last_seq - baseSeq) * ORDINALS_PER_PART + (ORDINALS_PER_PART - 1),
-          INTERRUPT_OFFSET - 200,
-        )
-      : turn.ordinal * ORDINALS_PER_TURN + INTERRUPT_OFFSET - 1;
+    dw.last_seq > 0 ? dw.last_seq * SEQ_STRIDE + (SEQ_STRIDE - 1) : anchorOrdinal + (SEQ_STRIDE - 1);
+  const base = itemBase(context, turn, `${turn.id}:deferred-work`, anchorOrdinal, startedAtMs);
   return {
     item: {
       ...base,
@@ -1484,7 +1515,7 @@ function deferredWorkAnchorEntity(
       text: "",
       streaming: false,
       deferredWork: {
-        cursor: encodeFalqDeferredWorkCursor(turn.ordinal, baseSeq, turn.id),
+        cursor: encodeFalqDeferredWorkCursor(turn.id),
         itemCount,
         lastOrdinal,
         deferredTurn: true,
@@ -1497,13 +1528,16 @@ function turnEntities(
   context: ThreadContext,
   turn: FalqTurnState,
   previous: FalqTurnState | undefined,
+  liveFloorSeq: number,
 ): ReadonlyArray<PartEntities> {
-  const deferredAnchor = deferredWorkAnchorEntity(context, turn);
+  const deferredAnchor = deferredWorkAnchorEntity(context, turn, liveFloorSeq);
   return [
-    ...(turn.prompt === null ? [] : [turnPromptEntities(context, turn, turn.prompt, previous)]),
+    ...(turn.prompt === null
+      ? []
+      : [turnPromptEntities(context, turn, turn.prompt, previous, liveFloorSeq)]),
     ...(deferredAnchor === null ? [] : [deferredAnchor]),
-    ...turn.parts.map((part, index) => partEntities(context, turn, part, index)),
-    ...endItems(context, turn).map((item) => ({ item })),
+    ...turn.parts.map((part, index) => partEntities(context, turn, part, index, liveFloorSeq)),
+    ...endItems(context, turn, liveFloorSeq).map((item) => ({ item })),
   ];
 }
 
@@ -1601,18 +1635,6 @@ export interface FalqThreadModelOptions {
   readonly onBtw?: (event: FalqBtwEvent, state: FalqBtwTurnState) => void;
 }
 
-/** The answer or thinking that is being written now, whose text only grows until it is done. */
-export interface FalqStreamingTail {
-  readonly turnId: string;
-  /** The message or turn item the text belongs to, as the projection names it. */
-  readonly id: string;
-  readonly kind: "text" | "thinking";
-  readonly text: string;
-}
-
-const sameTail = (a: FalqStreamingTail | null, b: FalqStreamingTail | null): boolean =>
-  a === b || (a !== null && b !== null && a.id === b.id && a.kind === b.kind && a.text === b.text);
-
 export interface FalqThreadHistory {
   readonly items: ReadonlyArray<FalqTurnItem>;
   /**
@@ -1628,6 +1650,21 @@ export interface FalqThreadHistory {
   /** Every event the channel sent, and those that came after the history was asked for. */
   readonly held: ReadonlyArray<FalqEvent>;
   readonly since: ReadonlyArray<FalqEvent>;
+  /** Optional metadata applied atomically before emitting the load snapshot. */
+  readonly deferredTurns?: ReadonlyArray<FalqDeferredTurnWork> | undefined;
+  readonly recentTurnFiles?: ReadonlyArray<{
+    readonly turn_id: string;
+    readonly ok: boolean;
+    readonly files: ReadonlyArray<{
+      readonly path: string;
+      readonly old_path: string;
+      readonly additions: number;
+      readonly deletions: number;
+    }>;
+  }> | undefined;
+  readonly contextTokens?: number | undefined;
+  readonly hasMoreHistory?: boolean | undefined;
+  readonly historyCursor?: string | null | undefined;
 }
 
 /**
@@ -1635,22 +1672,9 @@ export interface FalqThreadHistory {
  * events before that belong in `load`'s `held`.
  */
 export class FalqThreadModel {
-  readonly #loaded = signal(false);
-  readonly #turnsNow = signal<ReadonlyArray<FalqTurnState>>([]);
-  /** Every turn, oldest first. */
-  readonly turnsSignal: ReadableSignal<ReadonlyArray<FalqTurnState>> = this.#turnsNow;
-  /** What the running turn is writing; null while it does anything else, or none runs. */
-  readonly streamingTailSignal: ReadableSignal<FalqStreamingTail | null> = computed(
-    (): FalqStreamingTail | null => {
-      const turn = this.#active;
-      const part = turn?.parts.at(-1);
-      if (turn === undefined || part === undefined) return null;
-      if ((part.kind !== "text" && part.kind !== "thinking") || !part.open) return null;
-      const { kind, text } = part;
-      return { turnId: turn.id, id: partId(turn, part, turn.parts.length - 1), kind, text };
-    },
-    { equals: sameTail },
-  );
+  #loaded = false;
+  #turns: ReadonlyArray<FalqTurnState> = [];
+  #maxKnownSeq = 0;
   #context: ThreadContext;
   readonly #options: FalqThreadModelOptions;
   readonly #listeners = new Set<FalqThreadListener>();
@@ -1692,16 +1716,8 @@ export class FalqThreadModel {
     this.#context = { thread, cwd, contextWindow };
   }
 
-  get #turns(): ReadonlyArray<FalqTurnState> {
-    return this.#turnsNow.get();
-  }
-
-  set #turns(turns: ReadonlyArray<FalqTurnState>) {
-    this.#turnsNow.set(turns);
-  }
-
   get loaded(): boolean {
-    return this.#loaded.get();
+    return this.#loaded;
   }
 
   get staleFromCache(): boolean {
@@ -1774,6 +1790,22 @@ export class FalqThreadModel {
     this.#historyCursor = hasMore ? cursor : null;
   }
 
+  #recordMaxSeq(turns: ReadonlyArray<FalqTurnState>): void {
+    for (const turn of turns) {
+      const max = turnMaxSeq(turn);
+      if (max > this.#maxKnownSeq) this.#maxKnownSeq = max;
+    }
+  }
+
+  get #liveFloorSeq(): number {
+    let max = this.#maxKnownSeq;
+    for (const turn of this.#turns) {
+      const turnMax = turnMaxSeq(turn);
+      if (turnMax > max) max = turnMax;
+    }
+    return max;
+  }
+
   /**
    * Attaches Blood's `deferred_turns` metadata onto matching turns so older collapsed turns render
    * with exact tool/thinking counts and duration (`ended_at - started_at`) and expand verbatim.
@@ -1785,13 +1817,12 @@ export class FalqThreadModel {
     const next = this.#turns.map((turn) => {
       const dw = byTurnId.get(turn.id);
       if (dw === undefined) return turn;
-      const hasWorkParts = turn.parts.some(
-        (part) => part.kind === "tool" || part.kind === "thinking",
-      );
+      if (dw.last_seq > this.#maxKnownSeq) this.#maxKnownSeq = dw.last_seq;
+      const alreadyUnfolded = hasDeferrableWorkParts(turn);
       const hasValidTiming = dw.started_at > 0 && dw.ended_at >= dw.started_at;
       const startedAtMs = hasValidTiming ? dw.started_at : turn.startedAtMs;
       const completedAtMs = hasValidTiming ? dw.ended_at : turn.completedAtMs;
-      const nextDeferred = hasWorkParts ? null : dw;
+      const nextDeferred = alreadyUnfolded ? null : dw;
       if (
         turn.deferredWork === nextDeferred &&
         turn.startedAtMs === startedAtMs &&
@@ -1808,19 +1839,6 @@ export class FalqThreadModel {
       };
     });
     if (changed) this.#turns = next;
-  }
-
-  /** Shifts all turn ordinals to start at `baseOrdinal` (used for history/work page projection). */
-  rebaseTurnOrdinals(baseOrdinal: number, forcedBaseSeq?: number): void {
-    if (this.#turns.length === 0 || baseOrdinal < 1) return;
-    const validBaseSeq =
-      forcedBaseSeq !== undefined && forcedBaseSeq > 0 ? forcedBaseSeq : undefined;
-    if (baseOrdinal === 1 && validBaseSeq === undefined) return;
-    this.#turns = this.#turns.map((turn, index) => ({
-      ...turn,
-      ordinal: baseOrdinal + index,
-      ...(validBaseSeq === undefined ? {} : { forcedBaseSeq: validBaseSeq }),
-    }));
   }
 
   /** Merges unfolded `/turns/{id}/work` items into an existing turn so switching chats preserves them. */
@@ -1846,7 +1864,6 @@ export class FalqThreadModel {
       (part) => part.seq === undefined || part.seq <= 0 || !existingSeqs.has(part.seq),
     );
     if (added.length === 0 && existing.deferredWork == null) return;
-    const baseSeq = turnBaseSeq(existing);
     const mergedParts = [...existing.parts, ...added].toSorted((left, right) => {
       const leftSeq = left.seq ?? 0;
       const rightSeq = right.seq ?? 0;
@@ -1859,10 +1876,10 @@ export class FalqThreadModel {
             ...turn,
             parts: mergedParts,
             deferredWork: null,
-            ...(baseSeq > 0 ? { forcedBaseSeq: baseSeq } : {}),
           }
         : turn,
     );
+    this.#recordMaxSeq(this.#turns);
   }
 
   /** Adds a listener, which first gets the whole thread. */
@@ -1875,7 +1892,7 @@ export class FalqThreadModel {
 
   load(history: FalqThreadHistory): void {
     this.dispose();
-    batch(() => this.#load(history));
+    this.#load(history);
   }
 
   #load(history: FalqThreadHistory): void {
@@ -1927,13 +1944,14 @@ export class FalqThreadModel {
       ];
     }
     this.#turns = next;
+    this.#recordMaxSeq(next);
     // The history tells which call started each, which a live event does not.
     this.#subagentPlaces.clear();
     this.#unclaimed = [];
     this.#unknownTurnPending = false;
     this.#steers = [];
     this.#staleFromCache = false;
-    this.#loaded.set(true);
+    this.#loaded = true;
     for (const event of rest) this.#receive(event);
     for (const { id } of history.pending) {
       const cards = history.cards.filter((card) => card.turn_id === id);
@@ -1948,6 +1966,32 @@ export class FalqThreadModel {
       if (event.event === "todo_updated") this.#todos = event.data.todos;
       if (event.event === "btw_delta" || event.event === "btw_done") this.#applyBtw(event);
     }
+    // Apply recent files, context usage, deferred work, and pagination ATOMICALLY before emitting!
+    for (const { turn_id: turnId, ok, files } of history.recentTurnFiles ?? []) {
+      if (!ok) continue;
+      const mappedFiles: ReadonlyArray<OrchestrationV2CheckpointFileSummary> = files.map((file) => ({
+        path: file.path,
+        kind: file.old_path !== "" && file.old_path !== file.path ? "renamed" : "modified",
+        additions: file.additions,
+        deletions: file.deletions,
+      }));
+      this.#update(turnId, (turn) => ({ ...turn, files: mappedFiles }));
+    }
+    if (history.contextTokens !== undefined && history.contextTokens > 0) {
+      const last = this.#turns.at(-1);
+      if (last !== undefined && last.context === null) {
+        this.#update(last.id, (turn) => ({
+          ...turn,
+          context: { usedTokens: history.contextTokens!, atMs: turn.completedAtMs ?? nowMs },
+        }));
+      }
+    }
+    if (history.deferredTurns !== undefined && history.deferredTurns.length > 0) {
+      this.setDeferredTurns(history.deferredTurns);
+    }
+    if (history.hasMoreHistory !== undefined) {
+      this.setHistoryPagination(history.hasMoreHistory, history.historyCursor ?? null);
+    }
     this.#emitSnapshot();
   }
 
@@ -1955,7 +1999,15 @@ export class FalqThreadModel {
    * Adds the turns of `items`, which come before those the model holds. A turn it holds only the
    * end of is among them, and is then told in full.
    */
-  prepend(items: ReadonlyArray<FalqTurnItem>): void {
+  prepend(
+    items: ReadonlyArray<FalqTurnItem>,
+    options?: {
+      readonly deferredTurns?: ReadonlyArray<FalqDeferredTurnWork> | undefined;
+      readonly hasMoreHistory?: boolean | undefined;
+      readonly historyCursor?: string | null | undefined;
+      readonly silent?: boolean | undefined;
+    },
+  ): void {
     if (!this.loaded || items.length === 0) return;
     const known = new Map(this.#turns.map((turn) => [turn.id, turn]));
     const { turns } = readFalqHistory({
@@ -1981,7 +2033,14 @@ export class FalqThreadModel {
     });
     const added = new Set(older.map(({ id }) => id));
     this.#turns = numbered([...older, ...this.#turns.filter(({ id }) => !added.has(id))]);
-    this.#emitSnapshot();
+    this.#recordMaxSeq(this.#turns);
+    if (options?.deferredTurns !== undefined && options.deferredTurns.length > 0) {
+      this.setDeferredTurns(options.deferredTurns);
+    }
+    if (options?.hasMoreHistory !== undefined) {
+      this.setHistoryPagination(options.hasMoreHistory, options.historyCursor ?? null);
+    }
+    if (options?.silent !== true) this.#emitSnapshot();
   }
 
   /** One live event of the thread's channel. */
@@ -1996,10 +2055,8 @@ export class FalqThreadModel {
       this.#enqueueDelta(event);
       return;
     }
-    batch(() => {
-      this.#flushPendingDeltas();
-      this.#apply(event);
-    });
+    this.#flushPendingDeltas();
+    this.#apply(event);
   }
 
   #enqueueDelta(
@@ -2031,7 +2088,7 @@ export class FalqThreadModel {
     if (this.#deltaFrame === null) {
       this.#deltaFrame = globalThis.requestAnimationFrame(() => {
         this.#deltaFrame = null;
-        batch(() => this.#flushPendingDeltas());
+        this.#flushPendingDeltas();
       });
     }
   }
@@ -2264,10 +2321,8 @@ export class FalqThreadModel {
       this.#hasMoreHistory = pagination.hasMoreHistory;
       this.#historyCursor = pagination.hasMoreHistory ? pagination.historyCursor : null;
     }
-    batch(() => {
-      this.#turns = numbered(turns);
-      this.#loaded.set(true);
-    });
+    this.#turns = numbered(turns);
+    this.#loaded = true;
     this.#emitSnapshot();
   }
 
@@ -2279,10 +2334,8 @@ export class FalqThreadModel {
   }
 
   start(turnId: string, prompt: { readonly text: string; readonly atMs: number } | null): void {
-    batch(() => {
-      this.#flushPendingDeltas();
-      this.#start(turnId, prompt);
-    });
+    this.#flushPendingDeltas();
+    this.#start(turnId, prompt);
   }
 
   #start(turnId: string, prompt: { readonly text: string; readonly atMs: number } | null): void {
@@ -2432,10 +2485,11 @@ export class FalqThreadModel {
       );
     });
     if (this.#turns.length > 0) {
+      const liveFloorSeq = this.#liveFloorSeq;
       const handoffs = this.#turns.flatMap((turn) =>
         turn.parts.flatMap((part, index) =>
           part.kind === "handoff"
-            ? (partEntities(this.#context, turn, part, index).handoff ?? [])
+            ? (partEntities(this.#context, turn, part, index, liveFloorSeq).handoff ?? [])
             : [],
         ),
       );
@@ -2448,18 +2502,25 @@ export class FalqThreadModel {
   }
 
   #subagentEntities(context: ThreadContext, task: FalqSubagentState, index: number) {
+    const liveFloorSeq = this.#liveFloorSeq;
     let place = this.#subagentPlaces.get(task.id) ?? null;
     let turn = this.#turns.find(({ id }) => id === place?.turnId);
     if (turn === undefined) {
       this.#subagentPlaces.delete(task.id);
-      place = placeSubagent(task, this.#turns, this.#subagentPlaces.values());
+      place = placeSubagent(task, this.#turns, liveFloorSeq, this.#subagentPlaces.values());
       turn = this.#turns.find(({ id }) => id === place?.turnId);
       if (place !== null) this.#subagentPlaces.set(task.id, place);
     }
     const subagent = subagentOf(context, task, turn);
     return {
       subagent,
-      item: subagentTurnItem(context, task, subagent, turn, place?.offset ?? index + 1),
+      item: subagentTurnItem(
+        context,
+        task,
+        subagent,
+        turn,
+        place?.ordinal ?? (liveFloorSeq > 0 ? liveFloorSeq * SEQ_STRIDE : 0) + index + 1,
+      ),
     };
   }
 
@@ -2540,13 +2601,15 @@ export class FalqThreadModel {
     const effectiveContext = thread === context.thread ? context : { ...context, thread };
     const queued = this.#queuedTurns;
     const held = this.queueHeld;
+    const liveFloorSeq = this.#liveFloorSeq;
     const entities = [...this.#turns, ...queued.map(({ turn }) => turn)].flatMap(
-      (turn, index, turns) => turnEntities(effectiveContext, turn, turnBefore(turns, index)),
+      (turn, index, turns) =>
+        turnEntities(effectiveContext, turn, turnBefore(turns, index), liveFloorSeq),
     );
     const delegated = this.#subagents.map((task, index) =>
       this.#subagentEntities(effectiveContext, task, index),
     );
-    const fork = forkItem(effectiveContext, this.#turns);
+    const fork = forkItem(effectiveContext, this.#turns, liveFloorSeq);
     const items = [
       ...entities.flatMap(({ item }) => (item === null ? [] : [item])),
       ...delegated.map(({ item }) => item),
@@ -2650,6 +2713,7 @@ export class FalqThreadModel {
     }
     const events: Array<EventBody> = [];
     const context = this.#context;
+    const liveFloorSeq = this.#liveFloorSeq;
     let sessionChanged = false;
     for (const [position, turn] of this.#turns.entries()) {
       const old = previous.get(turn.id);
@@ -2675,13 +2739,19 @@ export class FalqThreadModel {
         );
       }
       const changed = turn.parts.flatMap((part, index) =>
-        old?.parts[index] === part ? [] : [partEntities(context, turn, part, index)],
+        old?.parts[index] === part ? [] : [partEntities(context, turn, part, index, liveFloorSeq)],
       );
       // A handoff that comes first moves the prompt down.
       const moved = old !== undefined && leadingHandoffCount(old) !== leadingHandoffCount(turn);
       if (turn.prompt !== null && (old?.prompt !== turn.prompt || moved)) {
         changed.unshift(
-          turnPromptEntities(context, turn, turn.prompt, turnBefore(this.#turns, position)),
+          turnPromptEntities(
+            context,
+            turn,
+            turn.prompt,
+            turnBefore(this.#turns, position),
+            liveFloorSeq,
+          ),
         );
       }
       for (const { item, message, request, handoff, transfer } of changed) {
@@ -2698,7 +2768,7 @@ export class FalqThreadModel {
         if (item !== null) events.push({ type: "turn-item.updated", payload: item });
       }
       if (turn.status !== old?.status || turn.error !== old.error) {
-        for (const item of endItems(context, turn)) {
+        for (const item of endItems(context, turn, liveFloorSeq)) {
           events.push({ type: "turn-item.updated", payload: item });
         }
       }
@@ -2706,7 +2776,9 @@ export class FalqThreadModel {
     if (sessionChanged) {
       const handoffs = this.#turns.flatMap((turn) =>
         turn.parts.flatMap((part, index) =>
-          part.kind === "handoff" ? (partEntities(context, turn, part, index).handoff ?? []) : [],
+          part.kind === "handoff"
+            ? (partEntities(context, turn, part, index, liveFloorSeq).handoff ?? [])
+            : [],
         ),
       );
       events.unshift(

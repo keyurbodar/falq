@@ -2,7 +2,7 @@ import { Tokens, type WorkspaceLayoutProps } from "@falq/sdk";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { projectScriptCwd } from "@t3tools/shared/projectScripts";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { T } from "gt-react";
 import { lazy, type ReactNode, Suspense, useId, useMemo, useRef, useState } from "react";
 

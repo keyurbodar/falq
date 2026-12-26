@@ -68,7 +68,16 @@ const loadFalqThread = (prepared: PreparedConnection, threadId: ThreadId) =>
   readFalqThread(prepared, threadId).pipe(
     Effect.timeout(DEFAULT_BOUNDED_THREAD_SNAPSHOT_TIMEOUT_MS),
     Effect.map((snapshot): ThreadSnapshotLoader.ThreadSnapshotLoadResult =>
-      snapshot === null ? { _tag: "missing" } : { _tag: "present", snapshot },
+      snapshot === null
+        ? { _tag: "missing" }
+        : {
+            _tag: "present",
+            snapshot,
+            history: {
+              hasMoreHistory: snapshot.hasMoreHistory === true,
+              historyCursor: snapshot.hasMoreHistory === true ? (snapshot.historyCursor ?? null) : null,
+            },
+          },
     ),
     Effect.catchCause((cause) =>
       Effect.logDebug("Could not read the Falq thread ahead of its subscription.").pipe(

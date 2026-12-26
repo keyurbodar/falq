@@ -1,5 +1,5 @@
 import { voiceMessageDuration } from "@t3tools/shared/speech";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { clientHostEnvironmentAtom } from "~/state/clientHostEnvironment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
@@ -9,7 +9,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { downloadWithRetry, readFilePreviewResponse } from "@t3tools/client-runtime/file-preview";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { AsyncResult } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
 import {
   type FilePreviewDecodeError,

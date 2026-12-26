@@ -5,7 +5,7 @@ import {
   pullRequestLinkProject,
   resolveLinkPullRequestInput,
 } from "~/components/pullRequest/compat/pull-request-link-input";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useRef, useState } from "react";

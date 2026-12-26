@@ -812,11 +812,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
   const assetPath = Effect.fnUntraced(function* (resource: AssetResource) {
     switch (resource._tag) {
       case "attachment": {
-        const path = falqBlobPath(resource.attachmentId);
-        if (yield* client.reachable(path)) return path;
-        return yield* new AssetAttachmentNotFoundError({
-          resource: { _tag: "attachment", attachmentId: resource.attachmentId },
-        });
+        return falqBlobPath(resource.attachmentId);
       }
       case "workspace-file":
       case "media-file":

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { MessageId } from "@t3tools/contracts/baseSchemas";
-import { AsyncResult } from "../reactive/index.ts";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import {
   codexFeedbackNotice,

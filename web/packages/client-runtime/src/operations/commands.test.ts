@@ -34,7 +34,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
-import { AsyncResult } from "../reactive/index.ts";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 
 import {

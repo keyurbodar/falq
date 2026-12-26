@@ -173,27 +173,12 @@ export function loadFalqThreadTail(
       todos: snapshot.todos,
       held: events.held(),
       since: events.held().slice(events.from),
+      recentTurnFiles: snapshot.recent_turn_files,
+      contextTokens: snapshot.context_tokens,
+      deferredTurns: snapshot.deferred_turns,
+      hasMoreHistory: tail.rest !== null,
+      historyCursor: tail.rest === null ? null : String(tail.rest.beforeSeq),
     });
-    for (const { turn_id: turnId, ok, files } of snapshot.recent_turn_files) {
-      if (!ok) continue;
-      model.setFiles(
-        turnId,
-        files.map((file) => ({
-          path: file.path,
-          kind: file.old_path !== "" && file.old_path !== file.path ? "renamed" : "modified",
-          additions: file.additions,
-          deletions: file.deletions,
-        })),
-      );
-    }
-    if (snapshot.context_tokens > 0) model.setContextUsage(snapshot.context_tokens);
-    if (snapshot.deferred_turns !== undefined && snapshot.deferred_turns.length > 0) {
-      model.setDeferredTurns(snapshot.deferred_turns);
-    }
-    model.setHistoryPagination(
-      tail.rest !== null,
-      tail.rest === null ? null : String(tail.rest.beforeSeq),
-    );
   });
 }
 
@@ -331,8 +316,6 @@ function projectHistoryItems(input: {
   readonly items: ReadonlyArray<FalqTurnItem>;
   readonly deferredTurns?: ReadonlyArray<FalqDeferredTurnWork> | undefined;
   readonly recentTurnFiles?: FalqThreadSnapshot["recent_turn_files"] | undefined;
-  readonly baseOrdinal?: number | undefined;
-  readonly forcedBaseSeq?: number | undefined;
   readonly snapshotSequence: number;
   readonly nextCursor: string | null;
   readonly hasMoreHistory: boolean;
@@ -351,30 +334,23 @@ function projectHistoryItems(input: {
       todos: [],
       held: [],
       since: [],
+      recentTurnFiles: input.recentTurnFiles,
+      deferredTurns: input.deferredTurns,
     });
-    for (const { turn_id: turnId, ok, files } of input.recentTurnFiles ?? []) {
-      if (!ok) continue;
-      model.setFiles(
-        turnId,
-        files.map((file) => ({
-          path: file.path,
-          kind: file.old_path !== "" && file.old_path !== file.path ? "renamed" : "modified",
-          additions: file.additions,
-          deletions: file.deletions,
-        })),
-      );
-    }
-    if (input.deferredTurns !== undefined && input.deferredTurns.length > 0) {
-      model.setDeferredTurns(input.deferredTurns);
-    }
-    if (input.baseOrdinal !== undefined || input.forcedBaseSeq !== undefined) {
-      model.rebaseTurnOrdinals(input.baseOrdinal ?? 1, input.forcedBaseSeq);
-    }
   });
   const projection = store.model(threadId)!.projection();
+  const visibleItems =
+    input.deferredTurn === true
+      ? projection.visibleTurnItems.filter(
+          ({ item }) =>
+            item.type !== "run_interrupt_result" &&
+            item.type !== "error" &&
+            item.type !== "proposed_plan",
+        )
+      : projection.visibleTurnItems;
   return {
     snapshotSequence: input.snapshotSequence,
-    items: projection.visibleTurnItems,
+    items: visibleItems,
     nextCursor: input.hasMoreHistory ? input.nextCursor : null,
     hasMoreHistory: input.hasMoreHistory,
     ...(projection.messages.length > 0 ? { messages: projection.messages } : {}),
@@ -412,7 +388,6 @@ export const readFalqThreadHistoryPage = Effect.fnUntraced(function* (
   if (input.view === "work") {
     const decoded = decodeFalqDeferredWorkCursor(input.cursor);
     const turnId = decoded?.turnId ?? input.cursor;
-    const baseOrdinal = decoded?.turnOrdinal ?? 1;
     const isMissingHistoryRoute = (
       error: { readonly _tag: string; readonly status?: number },
     ) =>
@@ -467,8 +442,6 @@ export const readFalqThreadHistoryPage = Effect.fnUntraced(function* (
       store: scratch,
       threadId: input.threadId,
       items,
-      baseOrdinal,
-      forcedBaseSeq: decoded?.turnBaseSeq,
       snapshotSequence,
       nextCursor: null,
       hasMoreHistory: false,
@@ -557,6 +530,16 @@ export const readFalqThreadHistoryPage = Effect.fnUntraced(function* (
     if (known !== undefined) noteFalqAttachments(known, history);
     const hasMore = history.has_more && history.items.length > 0 && history.oldest_seq > 0;
     const nextCursor = hasMore ? (history.next_cursor ?? String(history.oldest_seq)) : null;
+    if (known !== undefined && history.items.length > 0) {
+      known.updateModel(input.threadId, (model) =>
+        model.prepend(history.items, {
+          deferredTurns: history.deferred_turns,
+          hasMoreHistory: nextCursor !== null,
+          historyCursor: nextCursor,
+          silent: true,
+        }),
+      );
+    }
     return projectHistoryItems({
       store: scratch,
       threadId: input.threadId,

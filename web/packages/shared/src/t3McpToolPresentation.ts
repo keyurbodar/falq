@@ -514,6 +514,12 @@ function resolveT3McpToolName(value: string): string | null {
 // ACP tool prefixes vary; match loosely but require a known display-name entry.
 function parseT3McpToolName(value: string): string | null {
   const label = normalizeT3McpToolLabel(value);
+  const acpMcpToolMatch = /^mcp\s+tool\s+(?<tool>[^\s]+)$/i.exec(label);
+  if (acpMcpToolMatch?.groups?.tool !== undefined) {
+    const inner = parseT3McpToolName(acpMcpToolMatch.groups.tool);
+    if (inner !== null) return inner;
+  }
+
   const mcpMatch = /^mcp__(?<server>.+?)__(?<tool>.+)$/i.exec(label);
   if (mcpMatch?.groups) {
     const { server, tool } = mcpMatch.groups;

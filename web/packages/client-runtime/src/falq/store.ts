@@ -23,14 +23,6 @@ import type {
   ThreadPullRequestLink,
 } from "@t3tools/contracts/threadPullRequest";
 
-import {
-  type AtomFamily,
-  atomFamily,
-  batch,
-  computed,
-  type ReadableSignal,
-  SignalMap,
-} from "../reactive/index.ts";
 import type { FalqRequestCoalescer } from "./client.ts";
 import type { FalqClone } from "./clones.ts";
 import { FALQ_EDITOR_IDS } from "./editors.ts";
@@ -179,32 +171,6 @@ export class BoundedSet<T> extends Set<T> {
 
 const NO_PR_LINKS: ReadonlyArray<ThreadPullRequestLink> = [];
 
-/** What a folder last reported of its checkout; undefined for what it has not told. */
-export interface FalqFolderGitStatus {
-  readonly branch: string | null | undefined;
-  readonly pullRequest: ThreadLinkedPullRequest | null | undefined;
-}
-
-const sameGitStatus = (a: FalqFolderGitStatus, b: FalqFolderGitStatus): boolean =>
-  a.branch === b.branch && a.pullRequest === b.pullRequest;
-
-/** An open thread states its activity anew at every token, mostly without a difference. */
-function sameActivity(a: FalqThreadActivity | undefined, b: FalqThreadActivity | undefined) {
-  if (a === b) return true;
-  return (
-    a !== undefined &&
-    b !== undefined &&
-    a.turnId === b.turnId &&
-    a.status === b.status &&
-    a.requestedAtMs === b.requestedAtMs &&
-    a.completedAtMs === b.completedAtMs &&
-    a.error === b.error &&
-    a.request?.callId === b.request?.callId &&
-    a.request?.kind === b.request?.kind &&
-    a.request?.atMs === b.request?.atMs
-  );
-}
-
 const folderKey = (path: string) => path.replace(/[\\/]+$/, "") || path;
 
 export interface FalqBtwNotification {
@@ -249,22 +215,22 @@ export class FalqStore {
   );
 
   readonly #now: () => number;
-  readonly #projects = new SignalMap<string, FalqProject>();
+  readonly #projects = new Map<string, FalqProject>();
   readonly #projectIdentities = new Map<string, FalqProjectIdentity>();
-  readonly #threads = new SignalMap<string, FalqThread>();
-  readonly #activity = new SignalMap<string, FalqThreadActivity>();
+  readonly #threads = new Map<string, FalqThread>();
+  readonly #activity = new Map<string, FalqThreadActivity>();
   readonly #visitedAt = new Map<string, number>();
   readonly #explicitUnread = new Set<string>();
-  readonly #models = new SignalMap<string, FalqThreadModel>();
+  readonly #models = new Map<string, FalqThreadModel>();
   readonly #lineage = new Map<string, FalqLineage>();
   readonly #subagents = new Map<string, FalqSubagentState>();
   readonly #worktreeSetups = new Map<string, FalqWorktreeSetupState>();
   readonly #waitingThreads = new Set<string>();
-  readonly #threadPrLinks = new SignalMap<string, ReadonlyArray<ThreadPullRequestLink>>();
+  readonly #threadPrLinks = new Map<string, ReadonlyArray<ThreadPullRequestLink>>();
   /** The branch each folder last had checked out; null for none. */
-  readonly #branches = new SignalMap<string, string | null>();
+  readonly #branches = new Map<string, string | null>();
   /** The branch PR each folder last reported; null for none. */
-  readonly #branchPrs = new SignalMap<string, ThreadLinkedPullRequest | null>();
+  readonly #branchPrs = new Map<string, ThreadLinkedPullRequest | null>();
   /** Wire-format branch PRs retained for hot-snapshot export. */
   readonly #wireBranchPrs = new Map<string, FalqGitPr>();
   /** Cached raw `t3.json` contents by project id from bootstrap; invalidated on mutation/watch. */
@@ -315,53 +281,6 @@ export class FalqStore {
   /** App events that arrive while a bootstrap is being read; null when none is. */
   #held: Array<{ readonly event: FalqEvent; readonly cursor: FalqCursor }> | null = null;
 
-  // ---- signals ----
-
-  /** Every project, as `projects()` lists them. */
-  readonly projectsSignal: ReadableSignal<ReadonlyArray<FalqProject>> = this.#projects.all;
-  /** Every thread, as `threads()` lists them. For one of them, `threadSignal` changes far less. */
-  readonly threadsSignal: ReadableSignal<ReadonlyArray<FalqThread>> = this.#threads.all;
-  /** One thread's row, as `thread(id)` has it. */
-  readonly threadSignal: (id: string) => ReadableSignal<FalqThread | undefined> =
-    this.#threads.signal;
-  /** What one thread is doing, as `activity(id)` has it. */
-  readonly activitySignal: AtomFamily<string, ReadableSignal<FalqThreadActivity | undefined>> =
-    atomFamily(
-      (id: string) =>
-        computed(
-          () => {
-            const model = this.#models.signal(id).get();
-            return (
-              (model?.loaded ? model.activity() : undefined) ?? this.#activity.signal(id).get()
-            );
-          },
-          { equals: sameActivity },
-        ),
-      { maxEntries: MAX_CACHE_ENTRIES },
-    );
-  /** The pull requests linked to one thread, as `threadPullRequests(id)` has them. */
-  readonly prSignal: AtomFamily<string, ReadableSignal<ReadonlyArray<ThreadPullRequestLink>>> =
-    atomFamily(
-      (id: string) => computed(() => this.#threadPrLinks.signal(id).get() ?? NO_PR_LINKS),
-      {
-        maxEntries: MAX_CACHE_ENTRIES,
-      },
-    );
-  /** The branch and pull request of one folder. */
-  readonly gitStatusSignal: AtomFamily<string, ReadableSignal<FalqFolderGitStatus>> = atomFamily(
-    (dir: string) => {
-      const key = folderKey(dir);
-      return computed(
-        () => ({
-          branch: this.#branches.signal(key).get(),
-          pullRequest: this.#branchPrs.signal(key).get(),
-        }),
-        { equals: sameGitStatus },
-      );
-    },
-    { keyOf: folderKey, maxEntries: MAX_CACHE_ENTRIES },
-  );
-
   constructor(descriptor: ExecutionEnvironmentDescriptor, now: () => number = Date.now) {
     this.descriptor = descriptor;
     this.#now = now;
@@ -386,9 +305,7 @@ export class FalqStore {
   releaseEvents(): void {
     const held = this.#held ?? [];
     this.#held = null;
-    batch(() => {
-      for (const { event } of held) this.#apply(event);
-    });
+    for (const { event } of held) this.#apply(event);
   }
 
   setCoalescer(coalescer: FalqRequestCoalescer | null): void {
@@ -400,7 +317,7 @@ export class FalqStore {
    * arrives, preserving `epoch === ""` so the live `/api/v1/bootstrap` still runs and reconciles.
    */
   hydrateFromBootstrap(bootstrap: FalqBootstrap): void {
-    batch(() => this.#hydrate(bootstrap));
+    this.#hydrate(bootstrap);
   }
 
   #hydrate(bootstrap: FalqBootstrap): void {
@@ -553,7 +470,7 @@ export class FalqStore {
     pending: ReadonlyArray<FalqTurn> = [],
     pendingRequests: ReadonlyArray<FalqPendingCard> = [],
   ): void {
-    batch(() => this.#applyBootstrap(bootstrap, pending, pendingRequests));
+    this.#applyBootstrap(bootstrap, pending, pendingRequests);
   }
 
   #applyBootstrap(
@@ -594,7 +511,10 @@ export class FalqStore {
     if (serverSettings !== null) {
       this.#settings = serverSettings;
     }
-    this.#projects.replace(bootstrap.projects.map((project) => [project.id, project]));
+    this.#projects.clear();
+    for (const project of bootstrap.projects) {
+      this.#projects.set(project.id, project);
+    }
     this.#projectIdentities.clear();
     let nextProjectFields: Record<string, FalqProjectFields> | null = null;
     for (const project of bootstrap.projects) {
@@ -634,23 +554,32 @@ export class FalqStore {
           PERSISTED_RUN_STATUS[lastRunStatus] ??
           (lastRunCompletedAtMs > 0 ? "completed" : undefined);
         if (mappedStatus !== undefined) {
+          const requestedAtMs =
+            lastRunRequestedAtMs > 0
+              ? lastRunRequestedAtMs
+              : lastRunCompletedAtMs > 0
+                ? lastRunCompletedAtMs
+                : thread.updated_at;
           this.#activity.set(thread.id, {
             turnId: lastRunId,
             status: mappedStatus,
-            requestedAtMs: lastRunRequestedAtMs > 0 ? lastRunRequestedAtMs : thread.updated_at,
+            requestedAtMs,
             completedAtMs:
               lastRunCompletedAtMs > 0
                 ? lastRunCompletedAtMs
                 : isOpenRun(mappedStatus)
                   ? null
-                  : thread.updated_at,
+                  : requestedAtMs,
             error: mappedStatus === "failed" && lastRunError !== "" ? lastRunError : null,
             request: null,
           });
         }
       }
     }
-    this.#threads.replace(rows);
+    this.#threads.clear();
+    for (const [id, thread] of rows) {
+      this.#threads.set(id, thread);
+    }
     if (bootstrap.subagents.length > 0) {
       this.setSubagents(bootstrap.subagents);
     }
@@ -703,7 +632,10 @@ export class FalqStore {
       groupedPrLinks.set(rawLink.thread_id, list);
     }
     this.#wireThreadPrLinks = bootstrap.thread_pull_requests;
-    this.#threadPrLinks.replace(groupedPrLinks);
+    this.#threadPrLinks.clear();
+    for (const [threadId, links] of groupedPrLinks) {
+      this.#threadPrLinks.set(threadId, links);
+    }
     this.#bootstrapTerminals = bootstrap.terminals;
     this.#localServers = {
       servers: bootstrap.local_servers,
@@ -850,7 +782,7 @@ export class FalqStore {
   }
 
   #apply(event: FalqEvent): void {
-    batch(() => this.#absorb(event));
+    this.#absorb(event);
     for (const listener of this.#eventListeners) listener(event);
   }
 
@@ -1109,7 +1041,7 @@ export class FalqStore {
   }
 
   setThread(row: FalqThread): void {
-    batch(() => this.#setThread(row));
+    this.#setThread(row);
   }
 
   #setThread(row: FalqThread): void {
@@ -1156,7 +1088,7 @@ export class FalqStore {
   }
 
   removeThread(id: string): void {
-    batch(() => this.#removeThread(id));
+    this.#removeThread(id);
   }
 
   #removeThread(id: string): void {
@@ -1582,7 +1514,8 @@ export class FalqStore {
     const existing = this.#models.get(id);
     if (existing !== undefined) {
       // Moves it to the end, so the least recently opened is dropped first.
-      this.#models.touch(id);
+      this.#models.delete(id);
+      this.#models.set(id, existing);
       return existing;
     }
     const row = this.#threads.get(id);
@@ -1625,7 +1558,7 @@ export class FalqStore {
 
   /** Runs `change` on an open thread and reports its new status to the sidebar. */
   updateModel(id: string, change: (model: FalqThreadModel) => void): void {
-    batch(() => this.#updateModel(id, change));
+    this.#updateModel(id, change);
   }
 
   #updateModel(id: string, change: (model: FalqThreadModel) => void): void {

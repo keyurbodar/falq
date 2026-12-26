@@ -259,3 +259,12 @@ for line in sys.stdin:
         assert saw_resume_tok2
     }
 }
+
+test "acp_canonical_tool_name unwraps MCP Tool display titles across ACP harnesses" {
+    assert acp_canonical_tool_name("MCP Tool html_render") == "html_render"
+    assert acp_canonical_tool_name("mcp tool ask_user") == "ask_user"
+    assert acp_canonical_tool_name("  MCP Tool   delegate_task  ") == "delegate_task"
+    assert acp_canonical_tool_name("MCP Tool not a single id") == "MCP Tool not a single id"
+    assert acp_canonical_tool_name("bash") == "bash"
+    assert acp_canonical_tool_name("") == "tool"
+}

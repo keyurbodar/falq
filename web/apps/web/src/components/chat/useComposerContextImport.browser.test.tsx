@@ -7,7 +7,7 @@ import {
   makeThreadRequestsResolvedAnnouncer,
   type PendingThreadRequests,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import * as Atom from "effect/reactivity/Atom";
 import { useEffect } from "react";
 import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";

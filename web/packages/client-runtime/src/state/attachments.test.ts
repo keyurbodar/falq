@@ -7,7 +7,7 @@ import type {
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import { AtomRegistry } from "../reactive/index.ts";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import type { AtomCommand } from "./runtime.ts";
 import { previewFileMimeType, runAttachmentUploadCycle } from "./attachments.ts";

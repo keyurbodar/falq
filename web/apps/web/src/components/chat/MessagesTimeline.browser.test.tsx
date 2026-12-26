@@ -1,6 +1,6 @@
 import { AudioPreview } from "../files/AudioPreview";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext } from "@effect/atom-react";
 import {
   CheckpointId,
   CheckpointRef,
@@ -29,7 +29,9 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import * as DateTime from "effect/DateTime";
-import { AsyncResult, Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
+import * as Atom from "effect/reactivity/Atom";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import "~/index.css";
@@ -85,7 +87,7 @@ vi.mock(import("~/state/orchestration"), async (original) => {
 });
 vi.mock(import("~/state/presentation"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   const paired = Atom.make({ connection: { phase: "connected" } });
   return {
     ...actual,

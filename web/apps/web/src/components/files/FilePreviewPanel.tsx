@@ -34,8 +34,8 @@ import {
   officePreviewKind,
   binaryPreviewKind,
 } from "@t3tools/shared/filePreview";
-import { useAtomMount, useAtomValue } from "@t3tools/client-runtime/reactive/react";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
 import {
   uniformLineEndings,
   VirtualizedFile,

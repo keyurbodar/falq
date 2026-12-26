@@ -515,6 +515,7 @@ export function falqServerConfig(input: {
     shellResumeCompletionMarker: true,
     shellThreadFamilies: true,
     threadResumeCompletionMarker: true,
+    threadSnapshotPagination: true,
     threadLinkMetadata: true,
     ...(input.bootstrap.server_time_ms > 0
       ? { serverTime: iso(input.bootstrap.server_time_ms) }

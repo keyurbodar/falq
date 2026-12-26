@@ -1,5 +1,5 @@
 import { WS_METHODS } from "@t3tools/contracts/rpc";
-import { Atom } from "../reactive/index.ts";
+import * as Atom from "effect/reactivity/Atom";
 
 import {
   createAtomCommandScheduler,

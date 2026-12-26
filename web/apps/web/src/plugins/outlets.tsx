@@ -217,10 +217,13 @@ class HostSlot {
     const { container } = this;
     if (this.#closed || !container.isConnected) return;
     this.#restoreView = rememberView(container);
-    // A node that leaves the page loses its state, so it waits in the page. Nothing is painted
-    // before the microtask.
+    // Preserve the host's last rendered box while moving between extension anchors so virtualized
+    // ResizeObservers do not receive bogus full-window dimensions.
+    const rect = container.parentElement?.getBoundingClientRect();
+    const widthCss = rect && rect.width > 0 ? `width:${Math.round(rect.width)}px;` : "";
+    const heightCss = rect && rect.height > 0 ? `height:${Math.round(rect.height)}px;` : "";
     const parking = container.ownerDocument.createElement("div");
-    parking.style.cssText = "position:fixed;inset:0;overflow:hidden;contain:strict";
+    parking.style.cssText = `position:fixed;top:-99999px;left:-99999px;visibility:hidden;pointer-events:none;overflow:hidden;contain:strict;${widthCss}${heightCss}`;
     container.ownerDocument.body.append(parking);
     moveInto(parking, container);
     queueMicrotask(() => {
@@ -365,7 +368,7 @@ export interface StableOutletProps<Id extends TokenId> {
   readonly layers: (draw: (props: TokenPropsMap[Id]) => ReactNode) => ReactNode;
 }
 
-/** An outlet that never mounts Falq's own surface again when extensions come, go or reload. */
+/** An outlet that renders directly with zero detached portals when unextended, and preserves DOM state across extension layers when extended. */
 export function StableOutlet<Id extends TokenId>({
   token,
   tokenKey,
@@ -374,27 +377,46 @@ export function StableOutlet<Id extends TokenId>({
 }: StableOutletProps<Id>) {
   const chain = useTokenChain(token, tokenKey);
   const extended = chain !== null && chain.layers.length > 0;
-  const [slot] = useState(() => new HostSlot(token.id, !extended));
+  const renderHost = render as unknown as RenderHost;
+  // Fast path: when no active extension wraps or replaces this token (e.g. ChatTranscript),
+  // render directly in React's tree so LegendList and ResizeObservers never mount in a detached portal.
+  if (!extended) {
+    return (
+      <HostErrorBoundary>
+        <Inline draw={() => renderHost(null)} />
+      </HostErrorBoundary>
+    );
+  }
+  return <ExtendedStableOutlet token={token} chain={chain} renderHost={renderHost} layers={layers} />;
+}
+
+function ExtendedStableOutlet<Id extends TokenId>({
+  token,
+  chain,
+  renderHost,
+  layers,
+}: {
+  readonly token: Token<Id>;
+  readonly chain: TokenChain;
+  readonly renderHost: RenderHost;
+  readonly layers: StableOutletProps<Id>["layers"];
+}) {
+  const [slot] = useState(() => new HostSlot(token.id, false));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the slot when its outlet goes, so its DOM is not kept for a next anchor
   useLayoutEffect(slot.open, [slot]);
-  const renderHost = render as unknown as RenderHost;
   // The anchor comes first: the surface is in the page before its own layout effects run.
   return (
     <>
       <slot.RenderContext value={renderHost}>
-        {extended ? (
-          layers((props) => (
-            <TokenLayerView
-              chain={chain}
-              index={0}
-              props={props as unknown as AnyProps}
-              host={slot}
-              pristine
-            />
-          ))
-        ) : (
-          <HostSlotAnchor slot={slot} props={NO_PROPS} pristine />
-        )}
+        {layers((props) => (
+          <TokenLayerView
+            chain={chain}
+            index={0}
+            props={props as unknown as AnyProps}
+            host={slot}
+            pristine
+          />
+        ))}
       </slot.RenderContext>
       <StableHostPortal slot={slot} render={renderHost} />
     </>

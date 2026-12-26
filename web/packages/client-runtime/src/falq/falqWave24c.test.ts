@@ -116,7 +116,7 @@ describe("Wave 24C — history pagination, git fast-paths, PR view/checks, alway
       expect(anchor?.item.deferredWork?.itemCount).toBe(4);
       expect(anchor?.item.deferredWork?.deferredTurn).toBe(true);
       expect(anchor?.item.deferredWork?.cursor).toBe(
-        encodeFalqDeferredWorkCursor(1, 10, "turn:t1:older"),
+        encodeFalqDeferredWorkCursor("turn:t1:older"),
       );
 
       // 2. Unfold deferred work via view="work"

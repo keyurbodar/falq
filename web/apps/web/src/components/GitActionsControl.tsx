@@ -5,7 +5,7 @@ import type { MessageResolver } from "../i18n/messages";
 import { changeRequestTermKind } from "./git/changeRequestTerm";
 import { useDiffTotalFormat } from "./chat/DiffStatLabel";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
-import { useAtomMount, useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,

@@ -21,7 +21,7 @@ vi.mock(import("../localApi"), async (original) => ({
 
 const SIDE_CHAT_TITLE = "مراجعة صفحة الإعدادات قبل إطلاق النسخة الجديدة (v2)";
 vi.mock(import("../state/threads"), async (original) => {
-  const { Atom: EffectAtom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom: EffectAtom } = await import("effect/reactivity");
   const sideChatShellAtom = EffectAtom.make(() => ({
     title: SIDE_CHAT_TITLE,
     lineage: { sideChat: true },

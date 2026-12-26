@@ -201,7 +201,7 @@ import { useThreadFindPositionReader } from "./useThreadFindPositionReader";
 import { ThreadActivityAnnouncer } from "./ThreadActivityAnnouncer";
 import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from "./useTimelineRows";
 import { useClientSettings } from "../../hooks/useSettings";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { serverEnvironment } from "../../state/server";
 
 function timelineListStateFor(identity: string): {
@@ -1381,11 +1381,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
       syncHistoryAutoLoadStable,
     ],
   );
-  // Idle 1-page lookahead after initial thread paint so the first upward flick is 0 ms.
+  // Auto-fill short viewports (when scrollHeight <= clientHeight so no scroll event can fire)
+  // and schedule one idle 1-page lookahead per thread open after initial paint.
   const idlePrefetchedThreadKeyRef = useRef<string | null>(null);
   const triggerIdleHistoryPrefetchStable = useStableCallback(() => {
     if (
-      idlePrefetchedThreadKeyRef.current === listIdentityKey ||
       !historyControls?.hasMoreHistory ||
       historyControls.loading ||
       historyControls.error !== null ||
@@ -1393,13 +1393,20 @@ const ConversationTimeline = memo(function ConversationTimeline({
     ) {
       return;
     }
+    const viewport = listRef.current?.getScrollableNode();
+    const shortViewport =
+      viewport instanceof HTMLElement &&
+      viewport.clientHeight > 0 &&
+      viewport.scrollHeight <= viewport.clientHeight + 120;
+    if (!shortViewport && idlePrefetchedThreadKeyRef.current === listIdentityKey) {
+      return;
+    }
     idlePrefetchedThreadKeyRef.current = listIdentityKey;
     historyControls.onLoadEarlier();
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Schedules one idle 1-page lookahead per thread open after initial paint.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fills short viewports and schedules one idle 1-page lookahead after initial paint.
   useEffect(() => {
     if (
-      idlePrefetchedThreadKeyRef.current === listIdentityKey ||
       !historyHasMore ||
       historyLoading ||
       historyError !== null ||
@@ -1413,13 +1420,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
     };
     if (typeof win.requestIdleCallback === "function") {
       const id = win.requestIdleCallback(() => triggerIdleHistoryPrefetchStable(), {
-        timeout: 150,
+        timeout: 120,
       });
       return () => {
         win.cancelIdleCallback?.(id);
       };
     }
-    const timer = window.setTimeout(() => triggerIdleHistoryPrefetchStable(), 150);
+    const timer = window.setTimeout(() => triggerIdleHistoryPrefetchStable(), 120);
     return () => {
       window.clearTimeout(timer);
     };
@@ -1427,6 +1434,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     historyAutoLoadSuppressed,
     historyError,
     historyHasMore,
+    historyLeadingItemId,
     historyLoading,
     listIdentityKey,
     triggerIdleHistoryPrefetchStable,
@@ -2152,6 +2160,21 @@ function TimelineHistoryControl(props: MessagesTimelineHistoryControls) {
   }
 
   if (!showLoading) {
+    if (!props.loading && props.hasMoreHistory) {
+      return (
+        <div className="messages-timeline-row-frame">
+          <div className="chat-content-lane pb-2">
+            <TimelineHistoryDivider
+              dashed={false}
+              disabled={false}
+              onClick={() => props.onLoadEarlier()}
+            >
+              {gt`Load earlier turns`}
+            </TimelineHistoryDivider>
+          </div>
+        </div>
+      );
+    }
     return null;
   }
 

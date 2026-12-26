@@ -44,7 +44,9 @@ import { persistPullRequestStats } from "./pullRequestStatsPersistence.ts";
 import { persistQuery, type QueryPersistence } from "./queryPersistence.ts";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom, AtomRegistry } from "../reactive/index.ts";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import {
   type AtomCommand,
@@ -242,7 +244,7 @@ export function pullRequestPendingEditsFor(
 }
 
 function loadedValue<A>(registry: AtomRegistry.AtomRegistry, atom: Atom.Atom<unknown>) {
-  return Option.flatMap(registry.peek(atom), (result) =>
+  return Option.flatMap(registry.getNodes().get(atom)?.valueOption() ?? Option.none(), (result) =>
     AsyncResult.value(result as AsyncResult.AsyncResult<A, unknown>),
   );
 }
@@ -815,9 +817,9 @@ function actionPatchedQuery<Input, A, E>(
       });
     }
     const pendingRead = (registry: AtomRegistry.AtomRegistry) => {
-      const result = Option.getOrUndefined(registry.peek(query)) as
-        | AsyncResult.AsyncResult<A, E>
-        | undefined;
+      const result = Option.getOrUndefined(
+        registry.getNodes().get(query)?.valueOption() ?? Option.none(),
+      ) as AsyncResult.AsyncResult<A, E> | undefined;
       return result?.waiting === true ? result : undefined;
     };
     actionReplyPatches.set(atom, {
@@ -838,7 +840,7 @@ function actionPatchedQuery<Input, A, E>(
             return options.rereadWithoutReply === true ? reread() : undefined;
           }
           const shown = Option.flatMap(
-            registry.peek(atom),
+            registry.getNodes().get(atom)?.valueOption() ?? Option.none(),
             (current: AsyncResult.AsyncResult<A, E>) => AsyncResult.value(current),
           );
           if (Option.isNone(shown)) return reread();
@@ -855,7 +857,9 @@ function actionPatchedQuery<Input, A, E>(
           if (next === shown.value)
             return lacking || (unrefreshed && pending !== undefined) ? reread() : undefined;
           yield* options.onAnswer?.(target, next, registry) ?? Effect.void;
-          const mounted = [atom, reader].some((shownBy) => registry.isMounted(shownBy));
+          const mounted = [atom, reader].some(
+            (shownBy) => (registry.getNodes().get(shownBy)?.listeners.size ?? 0) > 0,
+          );
           if (!freshRead && (pending !== undefined || lacking || (unrefreshed && mounted)))
             registry.refresh(atom);
           registry.update(
@@ -2063,7 +2067,7 @@ export function createPullRequestEnvironmentAtoms<R, E>(
             yield* acceptEdit(registry, environmentId, actionEdit(input), true);
           if (input.action !== "approve-workflows") return;
           const query = checks({ environmentId, input: reference });
-          if (!registry.isMounted(query)) return;
+          if (!registry.getNodes().get(query)?.listeners.size) return;
           if (
             Option.getOrUndefined(loadedValue<PullRequestChecks | null>(registry, query)) === null
           )

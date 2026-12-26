@@ -1032,14 +1032,34 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
         envId.toLowerCase() !== "default";
       if (known !== undefined || hasKnownEnvId) {
         const token = yield* savedKey;
-        const descriptor =
-          known !== undefined
-            ? { ...known.store.descriptor, environmentId: target.environmentId }
-            : {
-                ...falqDescriptor(httpBaseUrl, { status: "ok", engine: "blood", version: "" }),
-                environmentId: target.environmentId,
-                ...(target.label.trim() !== "" ? { label: target.label.trim() } : {}),
-              };
+        let descriptor: ExecutionEnvironmentDescriptor;
+        if (known !== undefined) {
+          descriptor = { ...known.store.descriptor, environmentId: target.environmentId };
+        } else {
+          const inlinedRaw = options.serverInlinedBoot?.({
+            httpBaseUrl,
+            environmentId: target.environmentId,
+          });
+          const inlined =
+            inlinedRaw !== null && inlinedRaw !== undefined
+              ? tryDecode(parseFalqBootstrap, inlinedRaw)
+              : null;
+          descriptor = {
+            ...falqDescriptor(httpBaseUrl, {
+              status: "ok",
+              engine: "blood",
+              version: inlined?.version ?? "",
+              ...(inlined?.hostname ? { hostname: inlined.hostname } : {}),
+              ...(inlined?.os ? { os: inlined.os } : {}),
+            }),
+            environmentId: target.environmentId,
+            ...(inlined?.hostname
+              ? { label: inlined.hostname.trim() }
+              : target.label.trim() !== ""
+                ? { label: target.label.trim() }
+                : {}),
+          };
+        }
         return {
           transport: "falq",
           environmentId: target.environmentId,

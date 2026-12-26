@@ -3,7 +3,7 @@ import { T, useGT } from "gt-react";
 import { memo } from "react";
 import { Link, useLocation, useRouter } from "@tanstack/react-router";
 
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { isHomeDraftOpen } from "../../homeDraft";
 import { shortcutLabelForCommand } from "../../keybindings";

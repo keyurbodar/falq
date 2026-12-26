@@ -15,7 +15,7 @@ import {
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   ChevronDownIcon,
   ChevronRightIcon,

@@ -1,7 +1,7 @@
 import { type SidebarProps, Slots, Tokens } from "@falq/sdk";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { useRouter } from "@tanstack/react-router";
 import { type ReactNode, use, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 

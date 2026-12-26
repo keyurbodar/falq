@@ -1,5 +1,5 @@
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import { useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
 import { useId, useState } from "react";
 import {
   resolveOfficialAcpRegistryIconUrl,

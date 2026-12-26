@@ -1,8 +1,10 @@
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
 import { RunId } from "@t3tools/contracts/baseSchemas";
 import * as Option from "effect/Option";
-import { AsyncResult, type Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { createRef, Profiler, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
@@ -44,7 +46,7 @@ vi.mock(import("../../state/query"), async (importOriginal) => ({
 // Model mention chips read the environment's provider models from its server config.
 vi.mock(import("../../state/server"), async (importOriginal) => {
   const actual = await importOriginal();
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   const config = Atom.make({
     environment: { platform: { os: "linux" }, capabilities: {} },
     availableEditors: [],
@@ -71,7 +73,7 @@ vi.mock(import("../../state/server"), async (importOriginal) => {
 vi.mock(import("../../state/threads"), async (importOriginal) => {
   const { createEnvironmentThreadDetailAtoms, EMPTY_ENVIRONMENT_THREAD_STATE } =
     await import("@t3tools/client-runtime/state/threads");
-  const { AsyncResult, Atom } = await import("@t3tools/client-runtime/reactive");
+  const { AsyncResult, Atom } = await import("effect/reactivity");
   const Option = await import("effect/Option");
   const { makeThreadProjectionFixture } = await import("../../test-fixtures");
   state.threadState = Atom.make<AsyncResult.AsyncResult<EnvironmentThreadState>>(

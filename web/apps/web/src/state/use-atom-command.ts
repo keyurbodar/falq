@@ -1,4 +1,4 @@
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext } from "@effect/atom-react";
 import {
   type AtomCommand,
   type AtomCommandOptions,

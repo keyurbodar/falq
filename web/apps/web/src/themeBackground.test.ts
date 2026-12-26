@@ -10,17 +10,17 @@ vi.mock(
     }) as never,
 );
 vi.mock(import("./state/primaryEnvironment"), async () => {
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   return { localEnvironmentIdAtom: Atom.make(EnvironmentId.make("host")) } as never;
 });
 vi.mock(import("./state/server"), async () => {
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   return {
     themeServerEnvironmentThemesAtom: Atom.make([{ id: "nightfall", background: "revision-1" }]),
   } as never;
 });
 vi.mock(import("./state/session"), async () => {
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   return {
     environmentSession: {
       preparedConnectionValueAtom: Atom.family(() =>

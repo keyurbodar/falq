@@ -2633,6 +2633,21 @@ priv fn AcpTurn.on_state(mut turn: AcpTurn, body: std.json.Value) {
     }
 }
 
+/// Extracts the canonical tool identifier when an ACP agent wraps an MCP tool name in a human display prefix
+/// such as Antigravity's `"MCP Tool html_render"` or `"MCP Tool ask_user"`.
+priv fn acp_canonical_tool_name(title: str) -> str {
+    let trimmed = title.trim()
+    if trimmed.is_empty() { return "tool" }
+    let lower = trimmed.lower()
+    if lower.starts_with("mcp tool ") {
+        let rest = trimmed[9u64..trimmed.len()].trim()
+        if !rest.is_empty() && !rest.contains(" ") && !rest.contains("\t") && !rest.contains("\n") {
+            return rest.clone()
+        }
+    }
+    trimmed.clone()
+}
+
 /// A `tool_call`, or an update of one. In version 2 there are only updates, and the first starts the call.
 priv fn AcpSession.on_tool(mut s: AcpSession, u: AcpUpdate, mut text: str) needs { EventSink } {
     let known = s.running.get_cloned(u.call_id)
@@ -2641,7 +2656,7 @@ priv fn AcpSession.on_tool(mut s: AcpSession, u: AcpUpdate, mut text: str) needs
         .None => u.kind == "tool_call" || s.agent.protocol_version >= ACP_PROTOCOL_V2
     }
     let tool = if is_start {
-        AcpTool { name: if u.title.is_empty() { "tool" } else { u.title.clone() } }
+        AcpTool { name: acp_canonical_tool_name(u.title) }
     } else {
         let .Some(t) = known else { return }
         if t.done {

@@ -8,7 +8,7 @@ vi.mock(import("../../state/session"), async (importOriginal) => ({
   useEnvironmentScope: () => state.allowed,
   readEnvironmentScope: () => state.allowed,
 }));
-vi.mock(import("@t3tools/client-runtime/reactive/react"), async (importOriginal) => ({
+vi.mock(import("@effect/atom-react"), async (importOriginal) => ({
   ...(await importOriginal()),
   useAtomValue: (() => state.allowed) as never,
 }));

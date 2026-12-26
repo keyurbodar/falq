@@ -1,4 +1,4 @@
-import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -11,7 +11,9 @@ import {
   type SupervisorConnectionState,
 } from "@t3tools/client-runtime/connection";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -33,7 +35,7 @@ const state = vi.hoisted(() => ({
 
 vi.mock(import("~/connection/catalog"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("@t3tools/client-runtime/reactive");
+  const { Atom } = await import("effect/reactivity");
   state.catalog = Atom.keepAlive(
     Atom.make<{ readonly isReady: boolean; readonly entries: ReadonlyMap<string, unknown> }>({
       isReady: true,

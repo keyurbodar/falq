@@ -29,7 +29,9 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom, AtomRegistry } from "../reactive/index.ts";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import type { ConnectionAttemptError } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
@@ -615,9 +617,11 @@ const refreshOnSignalWhileRead =
         const cacheAtom = self.initialValueTarget ?? self;
         // The held value, without building: an idle query can be stale already, and building it
         // here to refresh it right after would start two reads.
-        const held = get.registry.peek(cacheAtom);
+        const held = get.registry.getNodes().get(cacheAtom)?.valueOption() as
+          | Option.Option<A>
+          | undefined;
         const changed =
-          Option.isSome(held) &&
+          held !== undefined &&
           readUnder.has(get.registry) &&
           !signal.equals(readUnder.get(get.registry), current);
         readUnder.set(get.registry, current);
@@ -677,9 +681,9 @@ export const revalidateOnMount =
           });
           // Deferred out of the build, which runs while React renders. A plain read drops this
           // node before the task runs, so only a mount refetches.
-          get.registry.defer(() => {
+          get.registry.schedulerAsync.makeDispatcher().scheduleTask(() => {
             if (active && isStale(get.once(self), staleTimeMs)) get.refresh(self);
-          });
+          }, 0);
         }
         return current;
       },

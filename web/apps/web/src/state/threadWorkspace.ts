@@ -4,7 +4,7 @@ import { threadCanChangeProject } from "@t3tools/client-runtime/state/peerLinks"
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ThreadWorkspaceDestination } from "@t3tools/contracts/rpc";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import * as Atom from "effect/reactivity/Atom";
 
 import {
   dispatchCommandPalette,

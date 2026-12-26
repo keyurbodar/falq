@@ -5,7 +5,7 @@ import {
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
@@ -18,7 +18,7 @@ vi.mock("gt-react", async (importOriginal) => {
   return { ...gt, useMessages: () => gt.mSource };
 });
 vi.mock("react", () => ({ useCallback: (callback: unknown) => callback }));
-vi.mock("@t3tools/client-runtime/reactive/react", () => ({
+vi.mock("@effect/atom-react", () => ({
   useAtomValue: () => ({ operation: null, error: null, isRunning: false }),
 }));
 vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: {} }));

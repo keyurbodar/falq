@@ -170,7 +170,7 @@ vi.mock("../rpc/atomRegistry", () => ({
   },
 }));
 
-vi.mock("@t3tools/client-runtime/reactive/react", () => ({
+vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) =>
     atom === "primary-settings"
       ? { newWorktreesStartFromOrigin: !testState.targetSettings.newWorktreesStartFromOrigin }

@@ -8,7 +8,7 @@ import {
   agentWorkingDirectories,
 } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
-import { lazy, Suspense, use, useCallback, useState } from "react";
+import { use, useCallback, useState } from "react";
 import { type ChatMessage } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
 import { GitForkIcon, LayoutGridIcon, ReplyIcon } from "lucide-react";
@@ -16,16 +16,9 @@ import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
 import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
-
-const LazyProposedPlanCard = lazy(() =>
-  import("./ProposedPlanCard").then((mod) => ({ default: mod.ProposedPlanCard })),
-);
-const LazyHtmlRenderFrame = lazy(() =>
-  import("./HtmlRenderFrame").then((mod) => ({ default: mod.HtmlRenderFrame })),
-);
-const LazyMcpAppFrame = lazy(() =>
-  import("./McpAppFrame").then((mod) => ({ default: mod.McpAppFrame })),
-);
+import { ProposedPlanCard } from "./ProposedPlanCard";
+import { HtmlRenderFrame } from "./HtmlRenderFrame";
+import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
 import {
   ChatMessageFooterOutlet,
@@ -463,23 +456,21 @@ export function ProposedPlanTimelineRow({
 
   return (
     <div className="min-w-0 px-1 py-0.5">
-      <Suspense fallback={null}>
-        <LazyProposedPlanCard
-          planMarkdown={row.proposedPlan.planMarkdown}
-          environmentId={ctx.activeThreadEnvironmentId}
-          threadRef={ctx.threadRef ?? undefined}
-          cwd={ctx.markdownCwd}
-          workspaceRoot={ctx.workspaceRoot}
-          findActive={ctx.findActive}
-          citationSource={{
-            messageId: MessageId.make(row.id),
-            ...(ctx.threadRef ? { threadRef: ctx.threadRef } : {}),
-            itemKey: row.id,
-            request: ctx.citationRequest,
-            listRef: ctx.listRef,
-          }}
-        />
-      </Suspense>
+      <ProposedPlanCard
+        planMarkdown={row.proposedPlan.planMarkdown}
+        environmentId={ctx.activeThreadEnvironmentId}
+        threadRef={ctx.threadRef ?? undefined}
+        cwd={ctx.markdownCwd}
+        workspaceRoot={ctx.workspaceRoot}
+        findActive={ctx.findActive}
+        citationSource={{
+          messageId: MessageId.make(row.id),
+          ...(ctx.threadRef ? { threadRef: ctx.threadRef } : {}),
+          itemKey: row.id,
+          request: ctx.citationRequest,
+          listRef: ctx.listRef,
+        }}
+      />
     </div>
   );
 }
@@ -499,15 +490,13 @@ export function HtmlRenderTimelineRow({
   }
   return (
     <div className="html-preview-lane relative min-w-0 px-1">
-      <Suspense fallback={null}>
-        <LazyHtmlRenderFrame
-          key={row.htmlRender.attachmentId}
-          environmentId={ctx.activeThreadEnvironmentId}
-          htmlRender={row.htmlRender}
-          threadRef={ctx.threadRef ?? undefined}
-          onFullscreenChange={onFullscreenChange}
-        />
-      </Suspense>
+      <HtmlRenderFrame
+        key={row.htmlRender.attachmentId}
+        environmentId={ctx.activeThreadEnvironmentId}
+        htmlRender={row.htmlRender}
+        threadRef={ctx.threadRef ?? undefined}
+        onFullscreenChange={onFullscreenChange}
+      />
       {/* The highlight observer needs a data-thread-find-text node to notice this row mounting. */}
       <span
         aria-hidden
@@ -529,20 +518,18 @@ export function McpAppTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
 
   return (
     <div className="min-w-0 px-1">
-      <Suspense fallback={null}>
-        <LazyMcpAppFrame
-          key={row.mcpApp.attachmentId}
-          environmentId={ctx.activeThreadEnvironmentId}
-          threadId={row.sourceThreadId}
-          conversationThreadId={ctx.threadRef?.threadId ?? row.sourceThreadId}
-          itemId={row.itemId}
-          revision={row.revision}
-          app={row.mcpApp}
-          onSendMessage={ctx.onSendAppMessage}
-          awaitingUser={awaitingUser}
-          onFullscreenChange={(fullscreen) => ctx.onAppFullscreenChange(row.id, fullscreen)}
-        />
-      </Suspense>
+      <McpAppFrame
+        key={row.mcpApp.attachmentId}
+        environmentId={ctx.activeThreadEnvironmentId}
+        threadId={row.sourceThreadId}
+        conversationThreadId={ctx.threadRef?.threadId ?? row.sourceThreadId}
+        itemId={row.itemId}
+        revision={row.revision}
+        app={row.mcpApp}
+        onSendMessage={ctx.onSendAppMessage}
+        awaitingUser={awaitingUser}
+        onFullscreenChange={(fullscreen) => ctx.onAppFullscreenChange(row.id, fullscreen)}
+      />
     </div>
   );
 }

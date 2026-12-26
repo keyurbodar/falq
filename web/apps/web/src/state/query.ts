@@ -1,9 +1,10 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { RegistryContext, useAtomRefresh, useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useMessages, msg } from "gt-react";
 import { useContext } from "react";
 

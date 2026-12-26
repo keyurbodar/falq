@@ -4,7 +4,8 @@ import type { OrchestrationV2ArchivedShellSnapshot } from "@t3tools/contracts/or
 import * as Arr from "effect/Array";
 import * as Function from "effect/Function";
 import * as Order from "effect/Order";
-import { AsyncResult, Atom } from "../reactive/index.ts";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { threadKey } from "./entities.ts";
 import { hiddenThreadKeys, type TagFilteredEnvironment } from "./threadTagFilter.ts";

@@ -5,7 +5,9 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestrationSearchThreadsResult } from "@t3tools/contracts/threadSearch";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom, AtomRegistry } from "../reactive/index.ts";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vite-plus/test";
 
 import { searchThreadList } from "./threadList.ts";

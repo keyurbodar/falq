@@ -4,7 +4,7 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProjectWriteFileError } from "@t3tools/contracts/project";
 import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -21,7 +21,7 @@ vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
 // would keep vi.runAllTimersAsync from ever draining once its timers are faked.
 vi.mock(import("~/state/session"), async (original) => {
   const actual = await original();
-  const reactivity = await import("@t3tools/client-runtime/reactive");
+  const reactivity = await import("effect/reactivity");
   const sessionAtom = reactivity.Atom.make(reactivity.AsyncResult.initial<AuthSessionState>());
   sessionState.atom = sessionAtom;
   return {
@@ -33,7 +33,7 @@ vi.mock(import("~/state/session"), async (original) => {
 // The same goes for a real file read, so this one answers at once.
 vi.mock(import("~/state/projects"), async (original) => {
   const actual = await original();
-  const { AsyncResult: Result, Atom } = await import("@t3tools/client-runtime/reactive");
+  const { AsyncResult: Result, Atom } = await import("effect/reactivity");
   return {
     ...actual,
     projectEnvironment: {

@@ -1,7 +1,8 @@
 import * as Schema from "effect/Schema";
 import type * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import { Atom, AtomRegistry } from "../reactive/index.ts";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { MarkedText } from "../errors/translatable.ts";
 

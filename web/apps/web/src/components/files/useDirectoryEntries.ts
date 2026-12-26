@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProjectEntry } from "@t3tools/contracts/project";
-import { useAtomMount, useAtomSubscribe } from "@t3tools/client-runtime/reactive/react";
+import { useAtomMount, useAtomSubscribe } from "@effect/atom-react";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -20,8 +20,11 @@ function readCachedDirectoryEntries(
   directoryPath: string,
 ): readonly ProjectEntry[] | null {
   const atom = projectEnvironment.listEntries({ environmentId, input: { cwd, directoryPath } });
-  const result = appAtomRegistry.peek(atom.initialValueTarget ?? atom);
-  if (Option.isNone(result) || result.value._tag !== "Success") return null;
+  const result = appAtomRegistry
+    .getNodes()
+    .get(atom.initialValueTarget ?? atom)
+    ?.valueOption();
+  if (!result || Option.isNone(result) || result.value._tag !== "Success") return null;
   const entries = result.value.value.entries as readonly ProjectEntry[];
   return entries.filter(
     (entry) => entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))) === directoryPath,
@@ -87,7 +90,10 @@ export function useDirectoryEntries(
         !refresh &&
         active.current &&
         Option.exists(
-          appAtomRegistry.peek(atom.initialValueTarget ?? atom),
+          appAtomRegistry
+            .getNodes()
+            .get(atom.initialValueTarget ?? atom)
+            ?.valueOption() ?? Option.none(),
           (result) => result.waiting,
         );
       const result = active.current

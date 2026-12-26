@@ -273,3 +273,35 @@ test "the write-ahead log is emptied over its limit, and a busy one is left for 
         assert !memory.maybe_checkpoint_wal(0i64)?
     }
 }
+
+test "inline html_render and interactive card tools stay visible in older turns and are never duplicated by unfold" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer { st.close() }
+        for row in [
+            TurnItemRow { id: "t1:u", thread_id: "t", turn_id: "t1", kind: "user", content: "visualize", created_at: 10i64 },
+            TurnItemRow { id: "t1:th", thread_id: "t", turn_id: "t1", kind: "thinking", content: "plan", created_at: 11i64 },
+            TurnItemRow { id: "t1:bash:c", thread_id: "t", turn_id: "t1", kind: "tool_call", call_id: "c1", name: "bash", content: "{}", created_at: 12i64 },
+            TurnItemRow { id: "t1:bash:r", thread_id: "t", turn_id: "t1", kind: "tool_result", call_id: "c1", name: "bash", content: "ok", created_at: 13i64 },
+            TurnItemRow { id: "t1:viz:c", thread_id: "t", turn_id: "t1", kind: "tool_call", call_id: "c2", name: "MCP Tool html_render", content: "{}", created_at: 14i64 },
+            TurnItemRow { id: "t1:viz:r", thread_id: "t", turn_id: "t1", kind: "tool_result", call_id: "c2", name: "MCP Tool html_render", content: "{\"htmlRender\":{\"attachmentId\":\"b1\",\"title\":\"Chart\",\"height\":400}}", created_at: 15i64 },
+            TurnItemRow { id: "t1:ask:c", thread_id: "t", turn_id: "t1", kind: "tool_call", call_id: "c3", name: "mcp__falq__ask_user", content: "{}", created_at: 16i64 },
+            TurnItemRow { id: "t1:ask:r", thread_id: "t", turn_id: "t1", kind: "tool_result", call_id: "c3", name: "mcp__falq__ask_user", content: "yes", created_at: 17i64 },
+            TurnItemRow { id: "t1:a", thread_id: "t", turn_id: "t1", kind: "assistant", content: "done", created_at: 18i64 },
+            TurnItemRow { id: "t2:u", thread_id: "t", turn_id: "t2", kind: "user", content: "next", created_at: 20i64 },
+            TurnItemRow { id: "t2:a", thread_id: "t", turn_id: "t2", kind: "assistant", content: "ok", created_at: 21i64 },
+        ] {
+            let _ = st.append_turn_item(row)?
+        }
+        let page = st.list_turn_items_by_turns("t", 10i64)?
+        // t1's html_render and ask_user stay inline while bash + thinking are deferred.
+        assert page.items.any({ r => r.id == "t1:viz:c" }) && page.items.any({ r => r.id == "t1:viz:r" })
+        assert page.items.any({ r => r.id == "t1:ask:c" }) && page.items.any({ r => r.id == "t1:ask:r" })
+        assert !page.items.any({ r => r.id == "t1:bash:c" }) && !page.items.any({ r => r.id == "t1:th" })
+        assert page.deferred_turns.len() == 1u64
+        assert page.deferred_turns[0].turn_id == "t1" && page.deferred_turns[0].tool_count == 1u64 && page.deferred_turns[0].thinking_count == 1u64
+        // Unfolding t1 returns ONLY deferred bash + thinking, never duplicating html_render or ask_user.
+        let work = st.list_turn_work_items("t", "t1")?
+        assert [r.id.clone() for r in work] == ["t1:th", "t1:bash:c", "t1:bash:r"]
+    }
+}

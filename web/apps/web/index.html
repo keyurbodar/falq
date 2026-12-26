@@ -392,128 +392,6 @@
         }
       })();
     </script>
-    <script>
-      // Asks the server for what the app needs first, while the app itself still downloads.
-      // src/connection/falqHotSnapshot.ts writes the snapshot and takes these replies.
-      (() => {
-        try {
-          if (!/^https?:$/.test(location.protocol) || window.desktopBridge) return;
-          const read = (key) => {
-            try {
-              return JSON.parse(localStorage.getItem(key) ?? "null");
-            } catch {
-              return null;
-            }
-          };
-          const savedKey = read("falq:access-key");
-          const token = typeof savedKey === "string" && savedKey !== "" ? savedKey : null;
-          const isHere = (url) =>
-            typeof url === "string" && url.replace(/\/+$/, "") === location.origin;
-          const saved = read("falq:hot-snapshot:v2");
-          const age = Date.now() - saved?.savedAtMs;
-          const snapshot =
-            saved?.v === 1 && isHere(saved.httpBaseUrl) && age >= 0 && age <= 604_800_000
-              ? saved
-              : null;
-          // Without a key or a sign that none is needed, every request would only be refused.
-          if ((token === null && snapshot === null) || /^\/pair(?:\/|$)/.test(location.pathname))
-            return;
-          const safe = new URLSearchParams(location.search).get("safe") === "1";
-
-          let hash = 0x811c9dc5;
-          for (const char of token ?? "") hash = Math.imul(hash ^ char.charCodeAt(0), 0x01000193);
-          const tokenHash = (hash >>> 0).toString(16).padStart(8, "0");
-          const headers = {
-            accept: "application/json",
-            ...(token === null ? {} : { authorization: `Bearer ${token}` }),
-          };
-          const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
-          if (abortController) {
-            window.addEventListener("pagehide", () => abortController.abort(), { once: true });
-          }
-          const entries = new Map();
-          const ask = (path) => {
-            const promise = fetch(path, {
-              headers,
-              credentials: "same-origin",
-              ...(abortController ? { signal: abortController.signal } : {}),
-            }).then(async (response) => ({
-              status: response.status,
-              ok: response.ok,
-              json: await response.json().catch(() => null),
-            }));
-            // Whoever takes the entry handles this; nobody may.
-            promise.catch(() => {});
-            entries.set(path, { promise, startedAtMs: Date.now() });
-            return promise;
-          };
-          window.__falqPreload = {
-            tokenHash,
-            consume(path, expectedTokenHash) {
-              const entry = entries.get(path);
-              if (!entry || expectedTokenHash !== tokenHash) return null;
-              entries.delete(path);
-              return Date.now() - entry.startedAtMs > 15_000 ? null : entry;
-            },
-          };
-
-          const descriptor = read("falq:primary-descriptor");
-          const known = isHere(descriptor?.httpBaseUrl) ? descriptor : null;
-          const hasHotEpoch =
-            snapshot !== null &&
-            typeof snapshot.epoch === "string" &&
-            snapshot.epoch.trim() !== "";
-          if (!hasHotEpoch) {
-            ask("/api/v1/bootstrap")
-              .then(({ ok, json }) => {
-                if (!ok || !json) return;
-                if (token !== null) sessionStorage.setItem("falq:cookie-minted", "1");
-                // The app trusts this without asking again, so a server that changed must clear it.
-                const { environment_id: id, hostname } = json;
-                if (
-                  known &&
-                  ((id && id !== known.environmentId) || (hostname && hostname !== known.label))
-                ) {
-                  localStorage.removeItem("falq:primary-descriptor");
-                }
-              })
-              .catch(() => {});
-          }
-          const [, environmentId, threadId] =
-            /^\/([^/]+)\/([^/]+)\/?$/.exec(location.pathname) ?? [];
-          if (
-            threadId &&
-            !["draft", "p", "app", "pair", "settings", "linked", "threads"].includes(
-              environmentId,
-            ) &&
-            (!known || decodeURIComponent(environmentId) === known.environmentId)
-          ) {
-            const id = encodeURIComponent(decodeURIComponent(threadId));
-            ask(`/api/v1/threads/${id}/snapshot`);
-          }
-          if (safe) return;
-          ask("/api/v1/extensions");
-
-          const extensions = snapshot?.extensions?.extensions;
-          for (const extension of Array.isArray(extensions) ? extensions : []) {
-            const { id, hash: version, has_css: hasCss, enabled } = extension ?? {};
-            if (enabled !== true || !/^\w[\w.-]*$/.test(id) || !/^[\w-]+$/.test(version)) continue;
-            const preload = (props) =>
-              document.head.append(Object.assign(document.createElement("link"), props));
-            const base = `/extensions/ui/${id}/${version}`;
-            preload({
-              rel: "modulepreload",
-              crossOrigin: "use-credentials",
-              href: `${base}/index.js`,
-            });
-            if (hasCss === true)
-              preload({ rel: "preload", as: "style", href: `${base}/style.css` });
-          }
-        } catch {
-          // The app asks for all of this itself.
-        }
-      })();
-    </script>
     <style>
       html,
       body,
@@ -860,6 +738,101 @@
     <title>T3 Code</title>
   </head>
   <body>
+    <script>
+      // Preloads the active thread snapshot (and bootstrap only when Blood did not inline __FALQ_BOOT__ before </head>).
+      (() => {
+        try {
+          localStorage.removeItem("falq:hot-snapshot:v2");
+          if (!/^https?:$/.test(location.protocol) || window.desktopBridge) return;
+          if (/^\/pair(?:\/|$)/.test(location.pathname)) return;
+          const read = (key) => {
+            try {
+              return JSON.parse(localStorage.getItem(key) ?? "null");
+            } catch {
+              return null;
+            }
+          };
+          const savedKey = read("falq:access-key");
+          const token = typeof savedKey === "string" && savedKey !== "" ? savedKey : null;
+          const isHere = (url) =>
+            typeof url === "string" && url.replace(/\/+$/, "") === location.origin;
+          const hasInlinedBoot = document.getElementById("__FALQ_BOOT__") !== null;
+          if (token === null && !hasInlinedBoot) return;
+          const safe = new URLSearchParams(location.search).get("safe") === "1";
+
+          let hash = 0x811c9dc5;
+          for (const char of token ?? "") hash = Math.imul(hash ^ char.charCodeAt(0), 0x01000193);
+          const tokenHash = (hash >>> 0).toString(16).padStart(8, "0");
+          const headers = {
+            accept: "application/json",
+            ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+          };
+          const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
+          if (abortController) {
+            window.addEventListener("pagehide", () => abortController.abort(), { once: true });
+          }
+          const entries = new Map();
+          const ask = (path) => {
+            const promise = fetch(path, {
+              headers,
+              credentials: "same-origin",
+              ...(abortController ? { signal: abortController.signal } : {}),
+            }).then(async (response) => ({
+              status: response.status,
+              ok: response.ok,
+              json: await response.json().catch(() => null),
+            }));
+            promise.catch(() => {});
+            entries.set(path, { promise, startedAtMs: Date.now() });
+            return promise;
+          };
+          window.__falqPreload = {
+            tokenHash,
+            consume(path, expectedTokenHash) {
+              const entry = entries.get(path);
+              if (!entry || expectedTokenHash !== tokenHash) return null;
+              entries.delete(path);
+              return Date.now() - entry.startedAtMs > 15_000 ? null : entry;
+            },
+          };
+
+          const descriptor = read("falq:primary-descriptor");
+          const known = isHere(descriptor?.httpBaseUrl) ? descriptor : null;
+          if (!hasInlinedBoot) {
+            ask("/api/v1/bootstrap")
+              .then(({ ok, json }) => {
+                if (!ok || !json) return;
+                if (token !== null) sessionStorage.setItem("falq:cookie-minted", "1");
+                const { environment_id: id, hostname } = json;
+                if (
+                  known &&
+                  ((id && id !== known.environmentId) || (hostname && hostname !== known.label))
+                ) {
+                  localStorage.removeItem("falq:primary-descriptor");
+                }
+              })
+              .catch(() => {});
+          }
+          const [, environmentId, threadId] =
+            /^\/([^/]+)\/([^/]+)\/?$/.exec(location.pathname) ?? [];
+          if (
+            threadId &&
+            !["draft", "p", "app", "pair", "settings", "linked", "threads"].includes(
+              environmentId,
+            ) &&
+            (!known || decodeURIComponent(environmentId) === known.environmentId)
+          ) {
+            const id = encodeURIComponent(decodeURIComponent(threadId));
+            ask(`/api/v1/threads/${id}/snapshot`);
+          }
+          if (!safe && !hasInlinedBoot) {
+            ask("/api/v1/extensions");
+          }
+        } catch {
+          // The app asks for all of this itself.
+        }
+      })();
+    </script>
     <div id="root">
       <div id="boot-shell">
         <div id="boot-shell-card" aria-label="T3 Code splash screen">

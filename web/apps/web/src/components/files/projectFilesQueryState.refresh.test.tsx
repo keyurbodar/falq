@@ -3,7 +3,9 @@ import { AuthFilesystemReadScope, type AuthSessionState } from "@t3tools/contrac
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProjectReadFileError, type ProjectReadFileResult } from "@t3tools/contracts/project";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const authorizationMocks = vi.hoisted(() => ({
@@ -70,7 +72,7 @@ const reactHooks = vi.hoisted(() => {
   };
 });
 
-vi.mock("@t3tools/client-runtime/reactive/react", () => ({
+vi.mock("@effect/atom-react", () => ({
   useAtomRefresh: (atom: object) => () => {
     atomHooks.registry?.refresh(atom);
   },

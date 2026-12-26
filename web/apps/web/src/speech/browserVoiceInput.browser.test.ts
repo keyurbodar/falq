@@ -14,7 +14,7 @@ import { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
 
 vi.mock("../connection/runtime", async () => {
   const [{ Atom }, { layerRemoteHttpClient }] = await Promise.all([
-    import("@t3tools/client-runtime/reactive"),
+    import("effect/reactivity"),
     import("@t3tools/client-runtime/rpc"),
   ]);
   return {

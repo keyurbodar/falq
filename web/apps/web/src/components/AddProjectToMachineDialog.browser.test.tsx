@@ -69,7 +69,7 @@ vi.mock(import("../state/environments"), async (original) => ({
   })) as never,
 }));
 vi.mock(import("../state/projects"), async (original) => {
-  const { AsyncResult, Atom } = await import("@t3tools/client-runtime/reactive");
+  const { AsyncResult, Atom } = await import("effect/reactivity");
   const actual = await original();
   const listing = Atom.make(
     AsyncResult.success({ files: [{ path: ".env", byteLength: 12 }], truncated: true }),

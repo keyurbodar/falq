@@ -1,4 +1,4 @@
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { useAtomValue } from "@effect/atom-react";
 import { type EnvironmentPullRequestEntry } from "~/components/pullRequest/compat/pull-request-list-merge";
 import { allowedPullRequestMergeMethods } from "@t3tools/client-runtime/pull-request-actions";
 import type { PullRequestAction, PullRequestSummary } from "@t3tools/contracts/pullRequest";

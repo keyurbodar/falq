@@ -14,8 +14,8 @@ import {
   visibleThreadPullRequests,
 } from "~/components/pullRequest/compat/thread-pull-requests";
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
-import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
-import { Atom } from "@t3tools/client-runtime/reactive";
+import { useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
 import { useMessages, msg } from "gt-react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";

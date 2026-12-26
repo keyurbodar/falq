@@ -109,11 +109,24 @@ priv fn latest_items(mut s: store.Store, id: str, tail: Option<i64>) -> store.Tu
     }
     let page = s.list_turn_items_by_turns(id)?
     fit_turn_page(mut page, 0i64, SNAPSHOT_TEXT_BYTES)
-    // One turn alone may say more than fits. Its items before these come with `before_seq` like all others.
+    // One turn alone may say more than fits. Keep any tool_call paired with a kept tool_result and prune stale deferred_turns.
     let (items, is_cut) = newest_that_fit(page.items)
     if is_cut {
+        let kept_calls: Set<str> = Set.new()
+        let missing_calls: Set<str> = Set.new()
+        for i in items {
+            if i.kind == "tool_call" && !i.call_id.is_empty() { let _ = kept_calls.insert(i.call_id.clone()) }
+            if i.kind == "tool_result" && !i.call_id.is_empty() && !kept_calls.contains(i.call_id) { let _ = missing_calls.insert(i.call_id.clone()) }
+        }
+        if !missing_calls.is_empty() {
+            let cut_seq = first_seq(items)
+            let paired: Vec<store.TurnItemRow> = [i.clone() for i in page.items if i.seq < cut_seq && i.kind == "tool_call" && missing_calls.contains(i.call_id)]
+            paired.append_move(items)
+            items = paired
+        }
         page.oldest_seq = first_seq(items)
         page.items = items
+        page.deferred_turns = [d.clone() for d in page.deferred_turns if d.last_seq >= page.oldest_seq]
         page.has_more = true
     }
     page

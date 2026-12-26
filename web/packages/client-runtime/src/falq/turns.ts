@@ -177,18 +177,13 @@ export interface FalqTurnState {
   readonly hasProposedPlan: boolean;
   /** Deferred work metadata when Blood omitted older turn tool/thinking items until unfolded. */
   readonly deferredWork?: FalqDeferredTurnWork | null;
-  /** Optional base sequence forced from a deferred-work cursor so unfolded items match snapshot offsets. */
-  readonly forcedBaseSeq?: number | null;
 }
 
 /**
- * Minimum positive sequence number belonging to `turn` across its prompt, deferred work range,
+ * Minimum positive SQLite sequence number belonging to `turn` across its prompt, deferred work,
  * and parts (or `0` when the turn has no stored sequence numbers yet).
  */
-export function turnBaseSeq(turn: FalqTurnState): number {
-  if (turn.forcedBaseSeq !== undefined && turn.forcedBaseSeq !== null && turn.forcedBaseSeq > 0) {
-    return turn.forcedBaseSeq;
-  }
+export function turnMinSeq(turn: FalqTurnState): number {
   let min = 0;
   const consider = (seq: number | undefined) => {
     if (seq !== undefined && seq > 0 && (min === 0 || seq < min)) min = seq;
@@ -197,6 +192,21 @@ export function turnBaseSeq(turn: FalqTurnState): number {
   consider(turn.deferredWork?.first_seq);
   for (const part of turn.parts) consider(part.seq);
   return min;
+}
+
+/**
+ * Maximum positive SQLite sequence number belonging to `turn` across its prompt, deferred work,
+ * and parts (or `0` when the turn has no stored sequence numbers yet).
+ */
+export function turnMaxSeq(turn: FalqTurnState): number {
+  let max = 0;
+  const consider = (seq: number | undefined) => {
+    if (seq !== undefined && seq > max) max = seq;
+  };
+  consider(turn.prompt?.seq);
+  consider(turn.deferredWork?.last_seq);
+  for (const part of turn.parts) consider(part.seq);
+  return max;
 }
 
 export const newFalqTurn = (
@@ -640,6 +650,9 @@ const INTERACTIVE_SECRET_TOOLS = new Set(["ask_secret", "request_secret"]);
 export function canonicalInteractiveToolName(name: string): "ask_user" | "ask_secret" | null {
   let base = name.trim().toLowerCase();
   if (base === "") return null;
+  if (base.startsWith("mcp tool ")) {
+    base = base.slice(9).trim();
+  }
   const doubleUnderscore = base.lastIndexOf("__");
   if (doubleUnderscore !== -1 && doubleUnderscore + 2 < base.length) {
     base = base.slice(doubleUnderscore + 2);
@@ -653,6 +666,20 @@ export function canonicalInteractiveToolName(name: string): "ask_user" | "ask_se
   if (INTERACTIVE_ASK_TOOLS.has(base)) return "ask_user";
   if (INTERACTIVE_SECRET_TOOLS.has(base)) return "ask_secret";
   return null;
+}
+
+/** Whether `name` is an inline visualization or interactive card tool never deferred by Blood. */
+export function isAlwaysInlineCardTool(name: string): boolean {
+  if (canonicalInteractiveToolName(name) !== null) return true;
+  let base = name.trim().toLowerCase();
+  if (base.startsWith("mcp tool ")) base = base.slice(9).trim();
+  const du = base.lastIndexOf("__");
+  if (du !== -1 && du + 2 < base.length) base = base.slice(du + 2);
+  for (const sep of [":", ".", "/"] as const) {
+    const idx = base.lastIndexOf(sep);
+    if (idx !== -1 && idx + 1 < base.length) base = base.slice(idx + 1);
+  }
+  return base === "html_render";
 }
 
 export const FALQ_QUESTION_ID = "answer";

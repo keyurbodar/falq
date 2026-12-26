@@ -42,9 +42,9 @@ priv const TURN_WORK_KEPT_BYTES: u64 = 33_554_432u64
 
 // ---- the size of a page ----
 
-/// Whether `i` is a row that a page may defer.
+/// Whether `i` is a row that a page may defer (excludes always-inline visualizations and interactive cards).
 priv fn is_turn_work(i: store.TurnItemRow) -> bool {
-    !i.turn_id.is_empty() && (i.kind == "tool_call" || i.kind == "tool_result" || i.kind == "thinking")
+    !i.turn_id.is_empty() && store.is_deferrable_work_item(i.kind, i.name)
 }
 
 priv fn text_bytes(i: store.TurnItemRow) -> u64 { i.content.len() + i.meta_json.len() }

@@ -50,7 +50,7 @@ self.addEventListener("fetch", (event) => {
   // Immutable content-hashed assets: cache-first.
   const isImmutableAsset =
     url.pathname.startsWith("/assets/") ||
-    /^\/extensions\/ui\/[^/]+\/[^/]+\/.+/.test(url.pathname);
+    /^\\/extensions\\/ui\\/[^/]+\\/[^/]+\\/.+/.test(url.pathname);
   if (isImmutableAsset) {
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>

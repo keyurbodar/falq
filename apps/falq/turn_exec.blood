@@ -627,7 +627,22 @@ pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAns
     }
 }
 
-/// Seals a human-supplied secret into AES-256-GCM Vault and resumes the waiting `ask_secret` turn.
+priv fn card_payload_str(payload_json: str, field: str) -> str {
+    let v = (try std.json.Value.parse(payload_json)).ok() ?? return ""
+    json_str(v, field)
+}
+
+/// Keeps the saved vault key names (never secret values) so `run_request_secret` can report exact keys saved.
+priv fn record_saved_secret_keys(fx: FalqRuntime, turn_id: str, call_id: str, saved_keys: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.json.encode(saved_keys)
+    let _ = note_turn(fx, turn_id, secret_keys_topic(call_id), raw)
+    let now_ns = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Vec<KeptAnswer>, ()>(fx.card_answers) { mut kept =>
+        keep_answer(mut kept, secret_keys_kept_key(turn_id, call_id), raw, now_ns)
+    }
+}
+
+/// Seals a human-supplied secret (single value or atomic multi-field values) into AES-256-GCM Vault and resumes the waiting turn.
 pub fn answer_secret_thread(
     fx: FalqRuntime,
     vault_key: [u8],
@@ -638,22 +653,129 @@ pub fn answer_secret_thread(
         return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
     }
     let card = waiting_card(fx, thread_id, "secret", body.call_id)
-    let ok = if card is .Some(c) && is_mcp_card(c.call_id) {
-        let sealed = body.value.is_empty() || seal_secret(fx.db, vault_key, body.key, body.value).ok
-        sealed && answer_mcp_card(fx, c, agent.secret_topic(c.call_id), if body.value.is_empty() { agent.SECRET_DENIED } else { agent.SECRET_SAVED })
-    } else if body.value.is_empty() {
-        agent.decline_secret(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, body.call_id), wall_ms())
+    let named_call_id = if card is .Some(c) && body.call_id.is_empty() { c.call_id.clone() } else { body.call_id.clone() }
+    let base_key = if !body.key.is_empty() {
+        body.key.clone()
+    } else if card is .Some(c) {
+        card_payload_str(c.payload_json, "key")
     } else {
-        agent.deliver_secret_value(fx.turns, fx.db, vault_key, agent.parked_call(thread_id, turn_id, body.call_id), body.key, body.value, wall_ms())
+        ""
+    }
+    let is_declined = body.declined || (body.value.is_empty() && body.values.is_empty())
+    let ok = if is_declined {
+        if card is .Some(c) && is_mcp_card(c.call_id) {
+            answer_mcp_card(fx, c, agent.secret_topic(c.call_id), agent.SECRET_DENIED)
+        } else {
+            agent.decline_secret(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, named_call_id), wall_ms())
+        }
+    } else if !body.values.is_empty() {
+        let entries: Vec<(str, str)> = []
+        let saved_keys: Vec<str> = []
+        for field_name in body.values.keys_view() {
+            let secret_val = body.values.get_cloned(field_name) ?? ""
+            if secret_val.is_empty() { continue }
+            let vault_name = if base_key.is_empty() || field_name == base_key { field_name.clone() } else { "${base_key}.${field_name}" }
+            entries.push((vault_name.clone(), secret_val))
+            saved_keys.push(vault_name)
+        }
+        record_saved_secret_keys(fx, turn_id, named_call_id, saved_keys)
+        if card is .Some(c) && is_mcp_card(c.call_id) {
+            let all_sealed = for (k, v) in entries {
+                if !seal_secret(fx.db, vault_key, k, v).ok { break false }
+            } else {
+                true
+            }
+            all_sealed && answer_mcp_card(fx, c, agent.secret_topic(c.call_id), agent.SECRET_SAVED)
+        } else {
+            agent.deliver_secret_values(fx.turns, fx.db, vault_key, agent.parked_call(thread_id, turn_id, named_call_id), entries.view_of(), wall_ms())
+        }
+    } else {
+        if !base_key.is_empty() { record_saved_secret_keys(fx, turn_id, named_call_id, [base_key.clone()]) }
+        if card is .Some(c) && is_mcp_card(c.call_id) {
+            seal_secret(fx.db, vault_key, base_key, body.value).ok
+                && answer_mcp_card(fx, c, agent.secret_topic(c.call_id), agent.SECRET_SAVED)
+        } else {
+            agent.deliver_secret_value(fx.turns, fx.db, vault_key, agent.parked_call(thread_id, turn_id, named_call_id), base_key, body.value, wall_ms())
+        }
     }
     if ok {
-        drop_card(fx.db, turn_id, body.call_id)
-        if card is .Some(c) { record_answered_card(fx, c, CardOutcome { decision: if body.value.is_empty() { "declined" } else { "saved" } }) }
-        publish_resolved(fx, thread_id, turn_id, card, body.call_id, "secret")
+        drop_card(fx.db, turn_id, named_call_id)
+        if card is .Some(c) { record_answered_card(fx, c, CardOutcome { decision: if is_declined { "declined" } else { "saved" } }) }
+        publish_resolved(fx, thread_id, turn_id, card, named_call_id, "secret")
         OkReply { ok: true }
     } else {
         OkReply { ok: false, error: "no matching secret request is waiting" }
     }
+}
+
+/// Records the outcome of a `request_machine_link` card and resumes the waiting call.
+pub fn answer_link_thread(fx: FalqRuntime, thread_id: str, body: LinkAnswerRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if body.status != "linked" && body.status != "declined" && body.status != "cancelled" && body.status != "failed" {
+        return OkReply { ok: false, error: "status must be linked, declined, cancelled or failed" }
+    }
+    let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
+        return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
+    }
+    let card = waiting_card(fx, thread_id, "link", body.call_id)
+    let named_call_id = if card is .Some(c) && body.call_id.is_empty() { c.call_id.clone() } else { body.call_id.clone() }
+    let outcome_json = "{\"ok\":${body.status == "linked"},\"status\":${std.json.encode(body.status)},\"linked_environment_id\":${std.json.encode(body.linked_environment_id)},\"linked_label\":${std.json.encode(body.linked_label)},\"linked_access\":${std.json.encode(body.linked_access)},\"failure\":${std.json.encode(body.failure)}}"
+    let ok = if card is .Some(c) && is_mcp_card(c.call_id) {
+        answer_mcp_card(fx, c, agent.link_topic(c.call_id), outcome_json)
+    } else {
+        agent.deliver_parked_card(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, named_call_id), agent.link_topic(named_call_id), outcome_json, wall_ms())
+    }
+    if !ok {
+        return OkReply { ok: false, error: "no matching link request is waiting" }
+    }
+    drop_card(fx.db, turn_id, named_call_id)
+    let req_payload = if card is .Some(c) { redact_json(fx, c.payload_json) } else { "{}" }
+    let meta = "{\"status\":${std.json.encode(body.status)},\"decision\":${std.json.encode(body.status)},\"linked_environment_id\":${std.json.encode(body.linked_environment_id)},\"linked_label\":${std.json.encode(body.linked_label)},\"linked_access\":${std.json.encode(body.linked_access)},\"failure\":${std.json.encode(body.failure)},\"payload_json\":${std.json.encode(req_payload)}}"
+    upsert_card_item(fx, store.TurnItemRow {
+        id: "${turn_id}:link:${named_call_id}",
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        kind: "link_request",
+        call_id: named_call_id.clone(),
+        meta_json: meta,
+        created_at: wall_ms(),
+    })
+    publish_card_resolved(fx, thread_id, turn_id, card, CardResolution { call_id: named_call_id, kind: "link", status: body.status.clone(), outcome_json: outcome_json })
+    OkReply { ok: true }
+}
+
+/// Records the outcome of a `request_thread_handoff` card and resumes the waiting call.
+pub fn answer_handoff_thread(fx: FalqRuntime, thread_id: str, body: HandoffAnswerRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if body.status != "accepted" && body.status != "declined" && body.status != "cancelled" {
+        return OkReply { ok: false, error: "status must be accepted, declined or cancelled" }
+    }
+    let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
+        return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
+    }
+    let card = waiting_card(fx, thread_id, "handoff", body.call_id)
+    let named_call_id = if card is .Some(c) && body.call_id.is_empty() { c.call_id.clone() } else { body.call_id.clone() }
+    let outcome_json = "{\"ok\":${body.status == "accepted"},\"status\":${std.json.encode(body.status)},\"accepted_environment_id\":${std.json.encode(body.accepted_environment_id)},\"accepted_label\":${std.json.encode(body.accepted_label)},\"accepted_handoff_id\":${std.json.encode(body.accepted_handoff_id)},\"failure\":${std.json.encode(body.failure)}}"
+    let ok = if card is .Some(c) && is_mcp_card(c.call_id) {
+        answer_mcp_card(fx, c, agent.handoff_topic(c.call_id), outcome_json)
+    } else {
+        agent.deliver_parked_card(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, named_call_id), agent.handoff_topic(named_call_id), outcome_json, wall_ms())
+    }
+    if !ok {
+        return OkReply { ok: false, error: "no matching handoff request is waiting" }
+    }
+    drop_card(fx.db, turn_id, named_call_id)
+    let req_payload = if card is .Some(c) { redact_json(fx, c.payload_json) } else { "{}" }
+    let meta = "{\"status\":${std.json.encode(body.status)},\"decision\":${std.json.encode(body.status)},\"accepted_environment_id\":${std.json.encode(body.accepted_environment_id)},\"accepted_label\":${std.json.encode(body.accepted_label)},\"accepted_handoff_id\":${std.json.encode(body.accepted_handoff_id)},\"failure\":${std.json.encode(body.failure)},\"payload_json\":${std.json.encode(req_payload)}}"
+    upsert_card_item(fx, store.TurnItemRow {
+        id: "${turn_id}:handoff_req:${named_call_id}",
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        kind: "handoff_request",
+        call_id: named_call_id.clone(),
+        meta_json: meta,
+        created_at: wall_ms(),
+    })
+    publish_card_resolved(fx, thread_id, turn_id, card, CardResolution { call_id: named_call_id, kind: "handoff", status: body.status.clone(), outcome_json: outcome_json })
+    OkReply { ok: true }
 }
 
 /// [[confirm_thread]] on behalf of a person: what a refusal says to do instead reaches the turn as a message, and a
@@ -1117,6 +1239,13 @@ priv fn leave_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, is_done: bool) 
     if merged.is_empty() || left_behind.is_empty() { "${merged}${left_behind}" } else { "${merged}. ${left_behind}" }
 }
 
+/// Whether `turn_id` already emitted a `proposed_plan` timeline item (e.g. via `propose_plan`).
+priv fn turn_has_proposed_plan(mut s: store.Store, turn_id: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [db_text(turn_id)]
+    let found = (try s.db.query_params("SELECT 1 FROM turn_items WHERE turn_id = ? AND kind = 'proposed_plan' LIMIT 1", params.view_of())).ok()
+    found is .Some(rs) && !rs.rows.is_empty()
+}
+
 /// `plan` is what the turn proposed with a tool; one in plan mode proposes its answer.
 priv fn commit_result(
     fx: FalqRuntime,
@@ -1131,8 +1260,9 @@ priv fn commit_result(
     let phase = if cancelled { "cancelled" } else if result.is_ok() { "done" } else { "failed" }
     let text = if result is .Ok(o) { with_note(o.text, note) } else { "" }
     let error = if cancelled { "" } else if result is .Err(e) { with_note(e.message, note) } else { "" }
-    let proposes_answer = plan.is_empty() && store.InteractionMode.parse(job.options.interaction_mode) == .Some(.Plan) && result is .Ok(o) && !o.text.trim().is_empty()
-    let has_plan = phase == "done" && (proposes_answer || !plan.is_empty())
+    let has_tool_plan = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => turn_has_proposed_plan(mut s, job.turn_id) }
+    let proposes_answer = plan.is_empty() && !has_tool_plan && store.InteractionMode.parse(job.options.interaction_mode) == .Some(.Plan) && result is .Ok(o) && !o.text.trim().is_empty()
+    let has_plan = phase == "done" && (proposes_answer || !plan.is_empty() || has_tool_plan)
     let events: Vec<store.EventRow> = []
     // A turn that failed or was cut short is billed for the steps it took.
     let used = if result is .Ok(o) { o.usage } else { spent }

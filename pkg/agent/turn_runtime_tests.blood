@@ -317,10 +317,22 @@ test "parked call events keep their JSON shape" {
             "stream_reset {}",
             "tool_started {\"call_id\":\"c\\\"1\",\"name\":\"bash\",\"args_json\":\"{}\"}",
             "tool_finished {\"call_id\":\"c1\",\"name\":\"bash\",\"blocked\":true}",
-            "confirm_requested {\"call_id\":\"c1\",\"tool\":\"bash\",\"args_json\":\"{\\\"a\\\":1}\"}",
+            "confirm_requested {\"call_id\":\"c1\",\"tool\":\"bash\",\"args_json\":\"{\\\"a\\\":1}\",\"args\":\"{\\\"a\\\":1}\",\"request_kind\":\"command\"}",
             "turn_finished {\"steps\":2,\"input_tokens\":3,\"output_tokens\":4,\"cache_read_tokens\":5,\"cost_micro_usd\":6}",
             "turn_cancelled {\"steps\":7}",
         ]
+        assert approval_request_kind("bash", "{\"command\":\"ls\"}") == "command"
+        assert approval_request_kind("exec_command", "{}") == "command"
+        assert approval_request_kind("write_file", "{}") == "file-change"
+        assert approval_request_kind("edit_file", "{}") == "file-change"
+        assert approval_request_kind("apply_patch", "{}") == "file-change"
+        assert approval_request_kind("delete_file", "{}") == "file-change"
+        assert approval_request_kind("read_file", "{}") == "file-read"
+        assert approval_request_kind("glob", "{}") == "file-read"
+        assert approval_request_kind("grep", "{}") == "file-read"
+        assert approval_request_kind("bash", "{\"command\":\"git push --no-verify\"}") == "push-hooks"
+        assert approval_request_kind("push_hooks", "{}") == "push-hooks"
+        assert approval_request_kind("custom_tool", "{}") == ""
     }
 }
 

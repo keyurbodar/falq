@@ -54,6 +54,21 @@ priv fn publish_resolved(fx: FalqRuntime, thread_id: str, turn_id: str, card: Op
     publish_thread_event(fx, thread_id, "request_resolved", std.json.encode(RequestResolvedWire { thread_id: thread_id.clone(), turn_id: turn_id.clone(), call_id: named, kind: kind.clone() }))
 }
 
+priv struct CardResolution {
+    pub call_id: str
+    pub kind: str
+    pub status: str
+    pub outcome_json: str
+}
+
+/// Announces that a structured interactive card (`link`, `handoff`) resolved with `res.outcome_json`.
+priv fn publish_card_resolved(fx: FalqRuntime, thread_id: str, turn_id: str, card: Option<PendingCard>, res: CardResolution) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let named = if card is .Some(c) && res.call_id.is_empty() { c.call_id.clone() } else { res.call_id.clone() }
+    let frame = "{\"thread_id\":${std.json.encode(thread_id)},\"turn_id\":${std.json.encode(turn_id)},\"call_id\":${std.json.encode(named)},\"kind\":${std.json.encode(res.kind)},\"status\":${std.json.encode(res.status)},\"outcome\":${res.outcome_json}}"
+    publish_thread_event(fx, thread_id, "card_resolved", frame)
+    publish_resolved(fx, thread_id, turn_id, card, named, res.kind)
+}
+
 // ---- threads ----
 
 /// The frame of `thread_updated`. A member that is `.None` is left out, and clients then keep what they have.

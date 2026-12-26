@@ -500,10 +500,15 @@ priv fn publish_agent_event(
             "turn_finished"
         }
         .ConfirmRequested { call_id, tool, args_json } => {
+            let rk = approval_request_kind(tool, args_json)
             w.object { w =>
                 w.field_str("call_id", call_id)
                 w.field_str("tool", tool)
                 w.field_str("args_json", args_json)
+                w.field_str("args", args_json)
+                if !rk.is_empty() {
+                    w.field_str("request_kind", rk)
+                }
             }
             "confirm_requested"
         }
@@ -517,6 +522,29 @@ priv fn publish_agent_event(
 
 priv fn hub_cancelled(hub: std.sync.Shared<std.sync.Mutex<EventHubState>>, thread_id: str) -> bool {
     std.sync.Shared.with_mutex<EventHubState, bool>(hub) { mut st => st.is_cancelled(thread_id) }
+}
+
+/// Derives the UI request kind for an approval card from the tool name and its JSON arguments.
+pub fn approval_request_kind(tool: str, args_json: str = "") -> str {
+    let low = std.text.ascii_lower_str(tool)
+    let args_low = std.text.ascii_lower_str(args_json)
+    let is_cmd = low == "bash" || low == "exec" || low == "shell" || low == "run_command" || low == "exec_command" || low == "execute" || low == "terminal" || low == "commandexecution" || low.contains("bash") || low.contains("shell") || low.contains("exec")
+    if low == "push_hooks" || low == "push-hooks" || low == "git_push_hooks" || low.contains("push_hook") || low.contains("push-hook") {
+        return "push-hooks"
+    }
+    if (is_cmd || low == "git_push") && args_low.contains("git push") && (args_low.contains("hook") || args_low.contains("pre-push") || args_low.contains("--no-verify")) {
+        return "push-hooks"
+    }
+    if is_cmd {
+        return "command"
+    }
+    if low.contains("write") || low.contains("edit") || low.contains("patch") || low.contains("delete") || low.contains("remove") || low.contains("unlink") || low == "file-change" || low == "file_change" {
+        return "file-change"
+    }
+    if low.contains("read") || low == "glob" || low == "grep" || low == "fuzzy_find" || low == "syntax_search" || low == "find" || low == "ls" || low == "list_dir" || low == "file-read" || low == "file_read" {
+        return "file-read"
+    }
+    ""
 }
 
 pub layer HubEventSink(

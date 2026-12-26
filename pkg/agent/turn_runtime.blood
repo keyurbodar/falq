@@ -519,10 +519,15 @@ pub layer RuntimeTurnControl(
                     tool: tool.clone(),
                     args_json: args_json.clone(),
                 })
+                let rk = approval_request_kind(tool, args_json)
                 let w = std.json.Writer.new()
                 w.object { w =>
                     write_call_ids(mut w, thread_id, turn_id, call_id)
                     w.field_str("tool", tool)
+                    w.field_str("args", args_json)
+                    if !rk.is_empty() {
+                        w.field_str("request_kind", rk)
+                    }
                 }
                 publish_live(hub, APP_EVENTS_TOPIC, "approval_pending", w.finish())
             }
@@ -565,6 +570,43 @@ pub fn question_topic(call_id: str) -> str {
 
 pub fn secret_topic(call_id: str) -> str {
     "secret:${call_id}"
+}
+
+pub fn link_topic(call_id: str) -> str {
+    "link:${call_id}"
+}
+
+pub fn handoff_topic(call_id: str) -> str {
+    "handoff:${call_id}"
+}
+
+/// Parks a built-in turn on `call` until mail arrives on `topic`, announcing `event` with `wire` once.
+pub fn await_parked_card(
+    rt: TurnRuntime,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    call: ParkedCall,
+    topic: str,
+    event: str,
+    wire: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
+    await_human_mail(rt, db_ref, hub, call, HumanAsk { topic: topic.clone(), event: event.clone(), wire: wire.clone() })
+}
+
+/// Delivers `payload` to a parked card on `topic` and wakes the turn.
+pub fn deliver_parked_card(
+    turns: TurnRuntime,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    call: ParkedCall,
+    topic: str,
+    payload: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        post_human_mail(mut s, call, topic, payload, now_ms)
+    }
+    if posted { turns.wake(call.thread_id) }
+    posted
 }
 
 /// The tool call a turn is parked on while a human answers it.
@@ -723,6 +765,32 @@ pub fn deliver_secret_value(
 priv fn sealed_in_vault(mut s: store.Store, vault_key: [u8], key: str, value: str, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Random } {
     let sealed: Option<()> = try s.vault_set_secure(vault_key, key, value, now_ms)
     sealed.is_some()
+}
+
+/// Seals every `(key, value)` pair into the vault atomically under one lock, then notifies the parked turn with
+/// [[SECRET_SAVED]]. Plaintext values never reach `workflow_mail`, the event hub, or the model.
+pub fn deliver_secret_values(
+    turns: TurnRuntime,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vault_key: [u8],
+    call: ParkedCall,
+    entries: [(str, str)],
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        if waiting_row(mut s, call) is .None {
+            false
+        } else {
+            let all_ok = for (k, v) in entries {
+                if !sealed_in_vault(mut s, vault_key, k, v, now_ms) { break false }
+            } else {
+                true
+            }
+            all_ok && post_human_mail(mut s, call, secret_topic(call.call_id), SECRET_SAVED, now_ms)
+        }
+    }
+    if posted { turns.wake(call.thread_id) }
+    posted
 }
 
 /// Tells the parked turn the human declined to give the secret.

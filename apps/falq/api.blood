@@ -79,6 +79,12 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/threads/{id}/secret", body_plan: .Worker)
     fn answer_secret(id: str, body: SecretAnswerRequest) -> OkReply
 
+    @http.post(path: "/api/v1/threads/{id}/link-answer", body_plan: .Worker)
+    fn answer_link(id: str, body: LinkAnswerRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/handoff-answer", body_plan: .Worker)
+    fn answer_handoff(id: str, body: HandoffAnswerRequest) -> OkReply
+
     @http.get(path: "/api/v1/turns/pending", body_plan: .Worker)
     fn pending_turns() -> PendingTurnsReply
 
@@ -173,6 +179,9 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/mcp/prompts/get", body_plan: .Worker)
     fn get_mcp_prompt(body: McpGetPromptRequest) -> McpTextReply
 
+    @http.get(path: "/api/v1/mcp/gateway", body_plan: .Worker)
+    fn mcp_gateway() -> McpGatewayReply
+
     /// Begins an OAuth login to an HTTP MCP server; the user opens the `authorize_url` it answers.
     @http.post(path: "/api/v1/mcp/{server}/oauth/start", body_plan: .Worker)
     fn start_mcp_oauth(server: str, body: McpOAuthStartBody) -> McpOAuthStartReply
@@ -181,6 +190,10 @@ pub shareable service FalqApi {
     @http.get(path: "/api/v1/mcp/{server}/oauth/callback", body_plan: .Worker)
     @http.query_params(code: "code", state: "state")
     fn finish_mcp_oauth(server: str, code: str, state: str) -> OkReply
+
+    /// Completes an MCP OAuth login from a pasted/forwarded callback URL and seals the token in the vault.
+    @http.post(path: "/api/v1/mcp/{server}/oauth/complete", body_plan: .Worker)
+    fn complete_mcp_oauth_callback(server: str, body: McpOAuthCompleteRequest) -> OkReply
 
     @http.get(path: "/api/v1/plugins", body_plan: .Worker)
     fn list_plugins() -> PluginsReply
@@ -620,6 +633,18 @@ pub layer FalqApiLive(
         answer_secret_thread(fx, vault_key.view_of(), id, body)
     }
 
+    fn answer_link(id: str, body: LinkAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_link_thread(fx, id, body)
+    }
+
+    fn answer_handoff(id: str, body: HandoffAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_handoff_thread(fx, id, body)
+    }
+
     fn pending_turns() -> PendingTurnsReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -840,12 +865,25 @@ pub layer FalqApiLive(
         }
     }
 
+    fn mcp_gateway() -> McpGatewayReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let specs = fallback_mcp_specs(fx.home_dir)
+        build_mcp_gateway_reply(db_ref, vault_key.view_of(), specs.view_of())
+    }
+
     fn start_mcp_oauth(_server: str, _body: McpOAuthStartBody) -> McpOAuthStartReply {
         McpOAuthStartReply { ok: false, error: "oauth logins are not set up here" }
     }
 
     fn finish_mcp_oauth(_server: str, _code: str, _state: str) -> OkReply {
         OkReply { ok: false, error: "oauth logins are not set up here" }
+    }
+
+    fn complete_mcp_oauth_callback(server: str, body: McpOAuthCompleteRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        complete_mcp_oauth_from_url(fx, vault_key.view_of(), server, body, OAuthRoute { public_url: "", fetch_cfg: http.ClientFetchConfig {} })
     }
 
     fn list_plugins() -> PluginsReply {

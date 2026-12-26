@@ -899,15 +899,29 @@ priv fn is_web_tool(name: str) -> bool {
     name == "web_fetch" || name == "web_search"
 }
 
+priv struct McpCallInput {
+    pub call_id: str
+    pub server: str
+    pub name: str
+    pub args_json: str
+}
+
 /// Runs an MCP call with its turn on record. An MCP client asks its questions on the thread that made
-/// the call, which is how [[FalqMcpInteraction]] finds the turn to ask.
-priv fn call_mcp(fx: FalqRuntime, job: agent.TurnJob, server: str, name: str, args_json: str) -> str needs { agent.McpTools } fails { agent.ToolError } {
+/// the call, which is how [[FalqMcpInteraction]] finds the turn to ask. On HTTP 401 / auth-required errors,
+/// publishes `mcp_sign_in_requested` and persists a `mcp_sign_in` timeline item so the sign-in card renders inline.
+priv fn call_mcp(fx: FalqRuntime, job: agent.TurnJob, req: McpCallInput) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.McpTools } fails { agent.ToolError } {
     let caller = std.perf.thread_id()
     std.sync.Shared.with_mutex<Map<u64, (str, str)>, ()>(fx.mcp_callers) { mut m => m.insert(caller, (job.thread_id.clone(), job.turn_id.clone())) }
     defer {
         let _ = std.sync.Shared.with_mutex<Map<u64, (str, str)>, Option<(str, str)>>(fx.mcp_callers) { mut m => m.remove(caller) }
     }
-    agent.McpTools.call(server, name, args_json)?
+    match try agent.McpTools.call(req.server, req.name, req.args_json) {
+        .Ok(out) => out
+        .Err(e) => {
+            maybe_emit_mcp_sign_in(fx, job, McpCallFailure { call_id: req.call_id.clone(), server: req.server.clone(), tool_name: req.name.clone(), err_message: e.message.clone() })
+            fail e
+        }
+    }
 }
 
 /// Whether a tool answers with one JSON document, whose strings are redacted one by one.
@@ -974,7 +988,7 @@ priv fn run_shared_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCal
         }
         "mcp_tool_call" => {
             let a = tool_args(call)?
-            .Some(redact_json(fx, call_mcp(fx, job, agent.arg_str(a, "server")?, agent.arg_str(a, "name")?, agent.arg_raw_json(a, "arguments", "{}")?)?))
+            .Some(redact_json(fx, call_mcp(fx, job, McpCallInput { call_id: call.id.clone(), server: agent.arg_str(a, "server")?, name: agent.arg_str(a, "name")?, args_json: agent.arg_raw_json(a, "arguments", "{}")? })?))
         }
         _ => .None
     }
@@ -1714,7 +1728,7 @@ priv fn run_server_tool(
         return redact_json(fx, agent.McpTools.read_resource(agent.arg_req_str(a, "server")?, agent.arg_req_str(a, "uri")?)?)
     }
     if agent.parse_direct_mcp_tool_name(call.name) is .Some((srv, tool)) {
-        return redact_json(fx, call_mcp(fx, job, srv, tool, call.args_json)?)
+        return redact_json(fx, call_mcp(fx, job, McpCallInput { call_id: call.id.clone(), server: srv, name: tool, args_json: call.args_json.clone() })?)
     }
     if agent.parse_plugin_tool_name(call.name) is .Some((pid, tname)) {
         return redact_json(fx, run_plugin_tool(fx, job, work_root, active.plugins.view_of(), pid, tname, call.args_json)?)

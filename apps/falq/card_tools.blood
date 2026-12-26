@@ -6,7 +6,7 @@ namespace falq
 /// may be asked.
 priv fn is_card_tool(name: str) -> bool {
     match name {
-        "request_secret" | "ask_secret" | "ask_user" | "todo_write" | "todo_read" => true
+        "request_secret" | "ask_secret" | "ask_user" | "todo_write" | "todo_read" | "propose_plan" | "request_machine_link" | "request_thread_handoff" => true
         _ => false
     }
 }
@@ -23,16 +23,37 @@ priv struct SecretField {
     pub name: str
     pub label: str = ""
     pub placeholder: str = ""
+    pub secret: bool = true
     pub optional: bool = false
 }
 
+/// One option of a multi-question `ask_user` wizard step.
+@derive(std.Json)
+priv struct AskUserOption {
+    pub label: str
+    pub description: str = ""
+}
+
+/// One question of a multi-question `ask_user` wizard.
+@derive(std.Json)
+priv struct AskUserQuestion {
+    pub id: str
+    pub header: str = ""
+    pub question: str
+    pub options: Vec<AskUserOption> = []
+    pub multiSelect: bool = false
+}
+
 /// Runs the tool here that `call` names, and is `.None` for any other.
-priv fn run_card_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { agent.TurnControl, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_card_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, mcp_since_ns: Option<u64> = .None) -> Option<str> needs { agent.TurnControl, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     match call.name {
         "todo_write" => .Some(run_todo_write(fx, job, call)?)
         "todo_read" => .Some(std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos(job.thread_id) ?? [] }))
         "ask_user" => .Some(run_ask_user(fx, job, call)?)
-        "request_secret" | "ask_secret" => .Some(run_request_secret(fx, job, call)?)
+        "request_secret" | "ask_secret" => .Some(run_request_secret(fx, job, call, mcp_since_ns)?)
+        "propose_plan" => .Some(run_propose_plan(fx, job, call)?)
+        "request_machine_link" => .Some(run_request_machine_link(fx, job, call, mcp_since_ns)?)
+        "request_thread_handoff" => .Some(run_request_thread_handoff(fx, job, call, mcp_since_ns)?)
         _ => .None
     }
 }
@@ -48,6 +69,31 @@ priv fn run_todo_write(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall
 
 priv fn run_ask_user(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { agent.TurnControl, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
+    let raw_questions = agent.arg_raw_json(a, "questions", "")?
+    if !raw_questions.is_empty() && raw_questions != "null" {
+        let parsed_list = try { std.json.decode<Vec<AskUserQuestion>>(raw_questions)? } catch {
+            std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'questions' must be an array of {id, question, ...}")
+        }
+        if !parsed_list.is_empty() {
+            for q in parsed_list {
+                if q.id.trim().is_empty() { fail tool_error(call.name, "each question needs a non-empty 'id'") }
+                if q.question.trim().is_empty() { fail tool_error(call.name, "each question needs a non-empty 'question'") }
+                for opt in q.options {
+                    if opt.label.trim().is_empty() { fail tool_error(call.name, "each question option needs a non-empty 'label'") }
+                }
+            }
+            let compact = (try std.json.Value.parse(raw_questions)).ok() ?? fail tool_error(call.name, "invalid json args: 'questions'")
+            let form_json = "{\"questions\":${compact.encode()}}"
+            let answer = agent.TurnControl.request_question(call.id, form_json, [])
+            let .Some(said) = answer else {
+                fail unanswered(fx, job, call, "question", call.id, "the user closed the question without answering it")
+            }
+            return said
+        }
+        if agent.arg_str(a, "question")?.is_empty() {
+            fail tool_error(call.name, "invalid json args: 'questions' must be a non-empty array or 'question' must be set")
+        }
+    }
     let answer = agent.TurnControl.request_question(call.id, agent.arg_req_str(a, "question")?, agent.arg_str_vec(a, "options")?)
     let .Some(said) = answer else {
         fail unanswered(fx, job, call, "question", call.id, "the user closed the question without answering it")
@@ -55,35 +101,160 @@ priv fn run_ask_user(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) 
     said
 }
 
-/// Asks for one secret, or for each of the `fields` in turn. The reply names where in the vault they are. A value itself
-/// never gets into a conversation, which is kept and sent to a model.
-priv fn run_request_secret(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { agent.TurnControl, std.sys.Fs } fails { agent.ToolError } {
+/// Topic holding the list of vault key names saved for an atomic secret card. Never stores secret values.
+priv fn secret_keys_topic(call_id: str) -> str { "secret_keys:${call_id}" }
+
+priv fn secret_keys_kept_key(turn_id: str, call_id: str) -> str { "keys:${mcp_card_key(turn_id, call_id)}" }
+
+/// Reads the saved vault key names recorded when an atomic secret card was answered.
+priv fn saved_secret_keys(fx: FalqRuntime, turn_id: str, call_id: str, mcp_since_ns: Option<u64>) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
+    let raw: Option<str> = if mcp_since_ns is .Some(since_ns) {
+        let now_ns = std.sys.Clock.now()
+        let kept = std.sync.Shared.with_mutex<Vec<KeptAnswer>, Option<str>>(fx.card_answers) { mut k => kept_answer(mut k, secret_keys_kept_key(turn_id, call_id), since_ns, now_ns) }
+        if kept is .Some(_) { kept } else { turn_note(fx, turn_id, secret_keys_topic(call_id)) }
+    } else {
+        turn_note(fx, turn_id, secret_keys_topic(call_id))
+    }
+    let .Some(json_str) = raw else { return .None }
+    (try std.json.decode<Vec<str>>(json_str)).ok()
+}
+
+/// Emits one atomic secret card (single-value or multi-field) and waits until the user submits or declines it.
+/// Secret values go straight into AES-256-GCM Vault and never enter the transcript, mail, or model reply.
+priv fn run_request_secret(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, mcp_since_ns: Option<u64>) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let key = agent.arg_req_str(a, "key")?
-    let about: Vec<str> = [agent.arg_req_str(a, "prompt")?]
-    for more in [agent.arg_str(a, "description")?, agent.arg_str(a, "url")?] { if !more.is_empty() { about.push(more.clone()) } }
-    let prompt = std.text.join(about, "\n")
+    let raw_prompt = agent.arg_req_str(a, "prompt")?
+    let description = agent.arg_str(a, "description")?
+    let url = agent.arg_str(a, "url")?
+    let placeholder = agent.arg_str(a, "placeholder")?
+    let delivery = agent.arg_str(a, "delivery")?
+    if !delivery.is_empty() && delivery != "vault" && delivery != "env" && delivery != "file" {
+        fail tool_error(call.name, "invalid json args: 'delivery' must be vault, env or file")
+    }
+    let prompt = if description.is_empty() { raw_prompt } else { "${raw_prompt}\n${description}" }
     let fields = try { std.json.decode<Vec<SecretField>>(agent.arg_raw_json(a, "fields", "[]")?)? } catch {
-        std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'fields' must be an array of {name, label}")
+        std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'fields' must be an array of {name, label?, placeholder?, secret?, optional?}")
         agent.ToolError { tool, message } => fail agent.ToolError { tool: tool, message: message }
     }
-    if fields.is_empty() {
-        if !agent.TurnControl.request_secret(call.id, key, prompt) { fail unanswered(fx, job, call, "secret", call.id, "secret '${key}' was declined or cancelled") }
-        return "{\"ok\":true,\"saved_to_vault\":${std.json.encode(key)}}"
-    }
-    let saved: Vec<str> = []
     for f in fields {
         if f.name.trim().is_empty() { fail tool_error(call.name, "a field needs a name") }
-        let (id, at) = ("${call.id}:${f.name}", "${key}.${f.name}")
-        let label = if f.label.is_empty() { f.name.clone() } else { f.label.clone() }
-        let hint = if f.placeholder.is_empty() { "" } else { " (${f.placeholder})" }
-        if agent.TurnControl.request_secret(id, at, "${prompt}\n${label}${hint}${if f.optional { ", optional" } else { "" }}") {
-            saved.push(at)
-        } else if !f.optional || waiting_card(fx, job.thread_id, "secret", id) is .Some(_) || fx.turns.is_cancelled(job.thread_id) {
-            fail unanswered(fx, job, call, "secret", id, "secret '${at}' was declined or cancelled")
+    }
+    let members = "\"key\":${std.json.encode(key)},\"prompt\":${std.json.encode(prompt)},\"url\":${std.json.encode(url)},\"placeholder\":${std.json.encode(placeholder)},\"delivery\":${std.json.encode(delivery)},\"fields\":${std.json.encode(fields)}"
+    let reply = await_card(fx, job, call.id, McpCard { kind: "secret", topic: agent.secret_topic(call.id), event: "secret_requested", members: members }, mcp_since_ns)
+    if reply != .Some(agent.SECRET_SAVED) {
+        fail unanswered(fx, job, call, "secret", call.id, "secret '${key}' was declined or cancelled")
+    }
+    if fields.is_empty() {
+        return "{\"ok\":true,\"saved_to_vault\":${std.json.encode(key)}}"
+    }
+    let recorded = saved_secret_keys(fx, job.turn_id, call.id, mcp_since_ns) ?? [if f.name == key { key.clone() } else { "${key}.${f.name}" } for f in fields]
+    let ordered: Vec<str> = []
+    for f in fields {
+        let vault_name = if f.name == key { key.clone() } else { "${key}.${f.name}" }
+        if recorded.contains(vault_name) && !ordered.contains(vault_name) {
+            ordered.push(vault_name)
         }
     }
-    "{\"ok\":true,\"saved_to_vault\":${std.json.encode(saved)}}"
+    for extra in recorded {
+        if !ordered.contains(extra) { ordered.push(extra.clone()) }
+    }
+    "{\"ok\":true,\"saved_to_vault\":${std.json.encode(ordered)}}"
+}
+
+/// Persists a `proposed_plan` timeline item, flags `threads.has_proposed_plan`, and publishes a live `proposed_plan` event.
+priv fn run_propose_plan(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let markdown = agent.arg_req_str(a, "markdown")?
+    if markdown.trim().is_empty() {
+        fail tool_error(call.name, "'markdown' must not be empty")
+    }
+    let raw_title = agent.arg_str(a, "title")?
+    let clean_md = redact(fx, markdown)
+    let clean_title = redact(fx, if raw_title.trim().is_empty() { extract_md_title(clean_md) } else { raw_title.trim() })
+    let plan_id = call.id.clone()
+    let now_ms = wall_ms()
+    let meta = "{\"plan_id\":${std.json.encode(plan_id)},\"title\":${std.json.encode(clean_title)},\"open\":false}"
+    append_items(fx.db, fx.telemetry.logs, [store.TurnItemRow {
+        id: "${job.turn_id}:plan:${plan_id}",
+        thread_id: job.thread_id.clone(),
+        turn_id: job.turn_id.clone(),
+        kind: "proposed_plan",
+        call_id: call.id.clone(),
+        content: clip_item(clean_md),
+        meta_json: meta,
+        created_at: now_ms,
+    }])
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        if (try s.update_thread_meta(job.thread_id, store.ThreadPatch { has_proposed_plan: .Some(true) })) is .Ok(.Some(row)) {
+            publish_whole_thread(fx.hub, mut s, row)
+        }
+    }
+    let frame = "{\"thread_id\":${std.json.encode(job.thread_id)},\"turn_id\":${std.json.encode(job.turn_id)},\"plan_id\":${std.json.encode(plan_id)},\"markdown\":${std.json.encode(clean_md)},\"title\":${std.json.encode(clean_title)},\"open\":false}"
+    publish_thread_event(fx, job.thread_id, "proposed_plan", frame)
+    "{\"ok\":true,\"plan_id\":${std.json.encode(plan_id)}}"
+}
+
+/// Emits a machine link request card (`link_requested`), persists a `link_request` item, and waits for `/link-answer`.
+priv fn run_request_machine_link(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, mcp_since_ns: Option<u64>) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let reason = agent.arg_req_str(a, "reason")?
+    let url = agent.arg_str(a, "url")?
+    let environment_id = agent.arg_str(a, "environment_id")?
+    let label = agent.arg_str(a, "label")?
+    let hint = agent.arg_str(a, "hint")?
+    let requested_access = agent.arg_str(a, "requested_access")?
+    let members = "\"url\":${std.json.encode(url)},\"reason\":${std.json.encode(reason)},\"environment_id\":${std.json.encode(environment_id)},\"label\":${std.json.encode(label)},\"hint\":${std.json.encode(hint)},\"requested_access\":${std.json.encode(requested_access)}"
+    append_items(fx.db, fx.telemetry.logs, [store.TurnItemRow {
+        id: "${job.turn_id}:link:${call.id}",
+        thread_id: job.thread_id.clone(),
+        turn_id: job.turn_id.clone(),
+        kind: "link_request",
+        call_id: call.id.clone(),
+        meta_json: "{\"status\":\"pending\",${members}}",
+        created_at: wall_ms(),
+    }])
+    let answer = await_card(fx, job, call.id, McpCard { kind: "link", topic: agent.link_topic(call.id), event: "link_requested", members: members }, mcp_since_ns)
+    let .Some(outcome) = answer else {
+        fail unanswered(fx, job, call, "link", call.id, "machine link request was declined or cancelled")
+    }
+    outcome
+}
+
+/// Emits a thread handoff request card (`handoff_requested`), persists a `handoff_request` item, and waits for `/handoff-answer`.
+priv fn run_request_thread_handoff(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, mcp_since_ns: Option<u64>) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let environment_id = agent.arg_str(a, "environment_id")?
+    let label = agent.arg_str(a, "label")?
+    let project_id = agent.arg_str(a, "project_id")?
+    let continuation_prompt = agent.arg_str(a, "continuation_prompt")?
+    let members = "\"environment_id\":${std.json.encode(environment_id)},\"label\":${std.json.encode(label)},\"project_id\":${std.json.encode(project_id)},\"continuation_prompt\":${std.json.encode(continuation_prompt)}"
+    append_items(fx.db, fx.telemetry.logs, [store.TurnItemRow {
+        id: "${job.turn_id}:handoff_req:${call.id}",
+        thread_id: job.thread_id.clone(),
+        turn_id: job.turn_id.clone(),
+        kind: "handoff_request",
+        call_id: call.id.clone(),
+        meta_json: "{\"status\":\"pending\",${members}}",
+        created_at: wall_ms(),
+    }])
+    let answer = await_card(fx, job, call.id, McpCard { kind: "handoff", topic: agent.handoff_topic(call.id), event: "handoff_requested", members: members }, mcp_since_ns)
+    let .Some(outcome) = answer else {
+        fail unanswered(fx, job, call, "handoff", call.id, "thread handoff request was declined or cancelled")
+    }
+    outcome
+}
+
+/// Waits for a card answer in either a built-in turn (`mcp_since_ns == .None`) or an MCP call (`mcp_since_ns == .Some(_)`).
+priv fn await_card(fx: FalqRuntime, job: agent.TurnJob, call_id: str, card: McpCard, mcp_since_ns: Option<u64>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if mcp_since_ns is .Some(since_ns) {
+        return await_mcp_card(fx, job, since_ns, call_id, card)
+    }
+    let wire = "{\"thread_id\":${std.json.encode(job.thread_id)},\"turn_id\":${std.json.encode(job.turn_id)},\"call_id\":${std.json.encode(call_id)},${card.members}}"
+    keep_card(fx.db, PendingCard { thread_id: job.thread_id.clone(), turn_id: job.turn_id.clone(), call_id: call_id.clone(), kind: card.kind.clone(), payload_json: wire.clone(), created_at: wall_ms() })
+    let reply = agent.await_parked_card(fx.turns, fx.db, fx.hub, agent.parked_call(job.thread_id, job.turn_id, call_id), card.topic, card.event, wire)
+    drop_card(fx.db, job.turn_id, call_id)
+    reply
 }
 
 /// Why a card brought no answer: the turn was cancelled, nobody got to it yet, or else `refused`.
@@ -182,12 +353,12 @@ priv struct McpCard {
 /// The answer to `card`, which is shown unless it is already. `.None` when there is none after [[MAX_MCP_WAIT_MS]] or once
 /// the turn is over.
 priv fn await_mcp_card(fx: FalqRuntime, job: agent.TurnJob, since_ns: u64, call_id: str, card: McpCard) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let ids = "\"call_id\":${std.json.encode(call_id)}"
+    let wire = "{\"thread_id\":${std.json.encode(job.thread_id)},\"turn_id\":${std.json.encode(job.turn_id)},\"call_id\":${std.json.encode(call_id)},${card.members}}"
     // In this order: an answer is there before its card is gone.
     let is_new = waiting_card(fx, job.thread_id, card.kind, call_id) is .None && card_answer(fx, job.turn_id, call_id, card.topic, since_ns) is .None
     if is_new {
-        keep_card(fx.db, PendingCard { thread_id: job.thread_id.clone(), turn_id: job.turn_id.clone(), call_id: call_id.clone(), kind: card.kind.clone(), payload_json: "{${ids},${card.members}}", created_at: wall_ms() })
-        publish_thread_event(fx, job.thread_id, card.event, "{\"thread_id\":${std.json.encode(job.thread_id)},\"turn_id\":${std.json.encode(job.turn_id)},${ids},${card.members}}")
+        keep_card(fx.db, PendingCard { thread_id: job.thread_id.clone(), turn_id: job.turn_id.clone(), call_id: call_id.clone(), kind: card.kind.clone(), payload_json: wire.clone(), created_at: wall_ms() })
+        publish_thread_event(fx, job.thread_id, card.event, wire)
     }
     let begun = begin_wait(fx, CallWait { owner: job.thread_id.clone(), key: mcp_card_key(job.turn_id, call_id), over_mcp: true })
     let .Ok(id) = begun else { return card_answer(fx, job.turn_id, call_id, card.topic, since_ns) }
@@ -230,7 +401,7 @@ priv fn run_mcp_card_tool(fx: FalqRuntime, cell: std.sync.Shared<std.sync.Mutex<
     if !is_card_tool(call.name) { return .None }
     let id = "${MCP_CARD_PREFIX}${agent.hash_watch_content("${call.name}\0${call.args_json}")}"
     let since_ns = std.sys.Clock.now()
-    let ran: Result<Option<str>, agent.ToolError> = provide { McpCardControl(cell, job, since_ns) } { try run_card_tool(fx, job, agent.ToolCall { id: id.clone(), ..call.clone() }) }
+    let ran: Result<Option<str>, agent.ToolError> = provide { McpCardControl(cell, job, since_ns) } { try run_card_tool(fx, job, agent.ToolCall { id: id.clone(), ..call.clone() }, .Some(since_ns)) }
     let is_waiting = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => pending_cards(mut s, job.thread_id).any({ c => c.call_id.starts_with(id) }) }
     // Done with, so that the same question asked later in the turn is a new one.
     if !is_waiting { forget_answers(fx, job.turn_id, id) }

@@ -1,5 +1,4 @@
 import { scriptNumber } from "@t3tools/shared/scriptNumber";
-import * as Function from "effect/Function";
 import { IMAGE_DIMENSIONS_HEADER_BYTES } from "@t3tools/shared/imageDimensions";
 import {
   RTF_CHARACTERS,
@@ -232,14 +231,11 @@ async function odfHtml(
       ))
   )
     return "";
-  if (node.name === "#text" || slideField !== undefined)
-    return Function.pipe(
-      slideField ?? (symbol ? symbolText(text(node)) : text(node)),
-      escape,
-      (value) => (value ? decorate(value) : value),
-      (value) => (script && value ? `<${script}>${value}</${script}>` : value),
-      boundedMarkup,
-    );
+  if (node.name === "#text" || slideField !== undefined) {
+    const escaped = escape(slideField ?? (symbol ? symbolText(text(node)) : text(node)));
+    const decorated = escaped ? decorate(escaped) : escaped;
+    return boundedMarkup(script && decorated ? `<${script}>${decorated}</${script}>` : decorated);
+  }
   if (node.name === "text:s" || node.name === "text:tab") {
     const space =
       node.name === "text:tab" ? "&#9;" : " ".repeat(repeat(node.attrs["text:c"], 100, 0));
@@ -251,7 +247,7 @@ async function odfHtml(
     const fieldHidden = odfFieldHidden(node);
     if (fieldHidden) return "";
     if (fieldHidden === false && value !== undefined)
-      return hidden ? "" : Function.pipe(value, escape, decorate, boundedMarkup);
+      return hidden ? "" : boundedMarkup(decorate(escape(value)));
   }
   if (node.name === "text:p" || node.name === "text:h") {
     // A frame or note anchored here holds its own paragraphs, whose fields do not hide this one.

@@ -30,7 +30,6 @@
     "@t3tools/contracts": "workspace:*",
     "@t3tools/shared": "workspace:*",
     "@t3tools/terminal-ghostty": "workspace:*",
-    "@tanstack/react-pacer": "^0.19.4",
     "@tanstack/react-router": "^1.160.2",
     "@tiptap/core": "^3.31.3",
     "@tiptap/extension-paragraph": "^3.31.3",

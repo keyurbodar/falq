@@ -228,7 +228,7 @@ priv fn join_primary(opts: NodeArgs, port: u16) -> Option<u8> needs { std.sys.Fs
 priv fn serve_node(opts: NodeArgs, port: u16) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict, NodeTlsError } {
     let root = std.sys.Env.var("FALQ_NODE_ROOT") ?? ""
     let jwt_secret = std.sys.Env.var("FALQ_JWT_SECRET") ?? ""
-    provide { NodeApiLive(root, agent.sanitized_child_env()), NodeApi.App } {
+    provide { NodeApiLive(root, agent.sanitized_child_env()), NodeApi.Http.App } {
         provide { NodeAuthMiddlewareApp.ForMachine(jwt_secret, opts.insecure_no_auth, resolve_machine_id(opts)) } {
             match opts.tls {
                 .None => http.serve(port)?

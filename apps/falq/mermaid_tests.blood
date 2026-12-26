@@ -1,0 +1,48 @@
+/// The diagrams the Mermaid route draws, and that no label can put markup of its own into one.
+namespace falq
+
+/// Each kind of diagram with a label that tries to break out of its text.
+priv const HOSTILE: str = "<script>alert(1)</script>"
+
+priv fn drawn_svg(diagram: str) -> str needs { std.test.Asserts } {
+    match draw_mermaid(diagram) {
+        .Ok(reply) => {
+            assert reply.ok
+            reply.svg
+        }
+        .Err(why) => {
+            assert why == ""
+            ""
+        }
+    }
+}
+
+/// True when `svg` is one SVG 1.1 document that runs nothing and loads nothing.
+priv fn is_safe_svg(svg: str) -> bool {
+    let low = std.text.ascii_lower_str(svg)
+    let is_whole = svg.trim().starts_with("<svg") && svg.trim().ends_with("</svg>") && svg.contains("xmlns=\"http://www.w3.org/2000/svg\"")
+    // `<foreignObject>` holds HTML, which is where SVG 1.1 renderers and sanitizers disagree.
+    for bad in ["<script", "<foreignobject", "<iframe", "<image", "<style", "javascript:", " onload=", " onclick=", " onerror=", "href="] {
+        if low.contains(bad) { return false }
+    }
+    is_whole && low.split("<svg").len() == 2u64
+}
+
+test "flowcharts, sequence diagrams and state diagrams are drawn as safe SVG 1.1" {
+    for (diagram, labels) in [
+        ("flowchart TD\n  A[Start] -->|go| B[\"${HOSTILE}\"]", ["Start", "go"]),
+        ("sequenceDiagram\n  participant U as User\n  participant S as Server\n  U->>S: Ask ${HOSTILE}\n  S-->>U: Answer", ["Server", "Answer"]),
+        ("stateDiagram-v2\n  [*] --> Idle\n  Idle --> Running: begin ${HOSTILE}\n  Running --> [*]", ["Idle", "Running"]),
+        ("stateDiagram\n  [*] --> Idle\n  Idle --> [*]: stop", ["Idle", "stop"]),
+    ] {
+        let svg = drawn_svg(diagram)
+        assert is_safe_svg(svg)
+        for label in labels { assert svg.contains(label) }
+    }
+}
+
+test "a diagram that is not supported or malformed is refused with the reason" {
+    for (diagram, why) in [("gantt\n  title Plan", "not supported"), ("sequenceDiagram\n  A->>", "line 2"), ("stateDiagram-v2\n  A -->", "line 2")] {
+        assert draw_mermaid(diagram) is .Err(said) && said.contains(why)
+    }
+}

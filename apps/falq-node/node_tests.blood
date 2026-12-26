@@ -1,7 +1,7 @@
 namespace falq_node
 
 test "falq-node serves health, diff, and remote tool execution (bash) over zero-socket Loopback" {
-    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App, http.Call.Loopback } {
+    provide { std.sys.Host, NodeApiLive("", []), NodeApi.Http.App, http.Call.Loopback } {
         let h_resp = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
         assert h_resp.status == 200u16
         let h = std.json.decode<NodeHealth>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?
@@ -37,7 +37,7 @@ test "NodeAuthMiddlewareApp rejects unauthenticated tool/exec (401) and accepts 
         let secret = "node-test-hs256-secret-32-bytes!"
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let valid_jwt = store.mint_falq_jwt(secret, "falq-primary", "node", now_sec, 300i64)?
-        provide { NodeApiLive("", agent.sanitized_child_env()), NodeApi.App } {
+        provide { NodeApiLive("", agent.sanitized_child_env()), NodeApi.Http.App } {
             provide { NodeAuthMiddlewareApp(secret, true) } {
                 provide { http.Call.Loopback } {
                     let h = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
@@ -78,7 +78,7 @@ priv fn statuses(token: str) -> (u16, u16, u16) needs { http.Call } fails { http
 }
 
 test "NodeAuthMiddlewareApp fails closed without a secret unless --insecure-no-auth is given" {
-    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App } {
+    provide { std.sys.Host, NodeApiLive("", []), NodeApi.Http.App } {
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let forged = store.mint_falq_jwt("some-other-secret-32-bytes-long!", "falq-primary", "node", now_sec, 300i64)?
         provide { NodeAuthMiddlewareApp("", false) } {
@@ -194,7 +194,7 @@ test "resolve_node_token prefers --token-file, then FALQ_NODE_TOKEN, then argv" 
 }
 
 test "NodeAuthMiddlewareApp accepts only node-scoped tokens of the primary or this machine" {
-    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App } {
+    provide { std.sys.Host, NodeApiLive("", []), NodeApi.Http.App } {
         let secret = "node-test-hs256-secret-32-bytes!"
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         // Subject, scope, status on a node named vps-1, status on a node without a machine id.
@@ -323,7 +323,7 @@ test "falq-node serves its authenticated API over TLS 1.3 to a client that trust
                 }
                 (trusted.0, trusted.1, trusted.2, untrusted)
             }
-            let ran: Option<()> = provide { NodeApiLive("", []), NodeApi.App } {
+            let ran: Option<()> = provide { NodeApiLive("", []), NodeApi.Http.App } {
                 provide { NodeAuthMiddlewareApp(secret, false) } { try serve_node_tls(move bound, move server) }
             }
             (std.tasks.Task.join_ok(move client), ran.is_some())

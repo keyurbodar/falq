@@ -555,15 +555,15 @@ pub fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, std.sys.Proces
 
 test "every API route runs on a worker, and exactly the calls that unblock a turn take the control lane" {
     let control: Vec<str> = []
-    for ep in FalqApi.contract().endpoints {
+    for ep in FalqApi.Http.contract().endpoints {
         assert ep.body_plan is .Worker { .. }
         if is_control_route(ep.method, ep.path) { control.push(ep.operation.clone()) }
     }
-    for ep in FalqOpsApi.contract().endpoints {
+    for ep in FalqOpsApi.Http.contract().endpoints {
         assert ep.body_plan is .Worker { .. }
         if is_control_route(ep.method, ep.path) { control.push(ep.operation.clone()) }
     }
-    for ep in FalqWebApi.contract().endpoints {
+    for ep in FalqWebApi.Http.contract().endpoints {
         assert ep.body_plan is .Worker { .. }
         if is_control_route(ep.method, ep.path) { control.push(ep.operation.clone()) }
     }

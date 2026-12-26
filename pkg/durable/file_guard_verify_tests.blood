@@ -262,13 +262,12 @@ test "content_hash64 is XXH64 with seed 0: deterministic and sensitive to every 
     }
 }
 
-// DPOR check of the real `FileGuardState`: two turns each add one to the same two files, in opposite
-// orders, with every step interleaved. The guard's entry for a file and that file on disk are one shared
-// object, so steps on different files commute and the explorer can skip their reorderings.
+// Check of callers of the real `FileGuardState`: two turns each add one to the same two files, in opposite
+// orders, with every step interleaved.
 
 priv const EDIT_TRIES: u64 = 2u64
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv enum EditPc { Read, Stamp, Begin, Write, Commit }
 
 /// A mistake in how the caller drives the real guard.
@@ -283,7 +282,7 @@ priv enum EditBug {
     IgnoreRefusal
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv struct Editor {
     pub pc: EditPc
     /// Files finished so far.
@@ -343,75 +342,78 @@ priv fn Editor.advance(mut e: Editor, turn: u64, bug: EditBug, mut g: FileGuardS
     }
 }
 
-priv fn edit_run(bug: EditBug, prefix: Vec<u16>) -> verify.ConcRunResult {
+/// The guard's content, both files and both turns.
+@derive(Eq, Hash)
+priv struct EditState {
+    pub leases: Vec<WriteLease>
+    pub read_stamps: Vec<ReadStamp>
+    /// The guard's latest hash of each file.
+    pub latest: Vec<Option<u64>>
+    pub disk: Vec<u64>
+    pub commits: Vec<u64>
+    pub editors: Vec<Editor>
+}
+
+priv fn EditState.guard(s: EditState) -> FileGuardState {
     let g = FileGuardState.new()
-    let disk: Vec<u64> = [0u64, 0u64]
-    let commits: Vec<u64> = [0u64, 0u64]
-    let start = Editor { pc: .Read, at: 0u64, tries: 0u64, local: 0u64 }
-    let editors: Vec<Editor> = [start, start]
-    let events: Vec<verify.ConcEvent> = []
-    let choices: Vec<u16> = []
-    let enabled_at: Vec<Vec<u16>> = []
-    loop {
-        let enabled: Vec<u16> = []
-        for t in 0u64..2u64 {
-            if editors[t].at < 2u64 {
-                enabled.push(t.to_u16())
-            }
-        }
-        if enabled.is_empty() {
-            break
-        }
-        let n = choices.len()
-        let actor = if n < prefix.len() && enabled.contains(prefix[n]) {
-            prefix[n]
-        } else if n > 0u64 && enabled.contains(choices[n - 1u64]) {
-            choices[n - 1u64]
-        } else {
-            enabled[0]
-        }
-        let turn = actor.to_u64()
-        let e = editors[turn]
-        events.push(verify.ConcEvent {
-            actor: actor,
-            obj: 1u64 + edit_file_of(turn, e.at),
-            access: if e.pc == .Read { .Read } else { .Rmw },
-            site: 0u32,
-            value: e.local,
-            progress: 0u64,
-        })
-        choices.push(actor)
-        enabled_at.push(enabled)
-        e.advance(turn, bug, mut g, mut disk, mut commits)
-        editors[turn] = e
+    g.leases = s.leases.clone()
+    g.read_stamps = s.read_stamps.clone()
+    for f in 0u64..2u64 {
+        if s.latest[f] is .Some(h) { g.latest_hash.insert(guard_path(f), h) }
     }
-    let end: verify.ConcRunEnd = if disk != commits {
-        .Failed { tag: "lost_update", message: "disk ${disk} after ${commits} commits" }
-    } else if commits.contains(0u64) {
-        .Failed { tag: "no_progress", message: "both turns gave up on one file" }
-    } else if g.lease_count() != 0u64 {
-        .Failed { tag: "lease_leak", message: "${g.lease_count()} leases left" }
-    } else {
-        .Ok
+    g
+}
+
+@derive(Copy)
+priv struct EditModel { bug: EditBug }
+
+impl verify.Named<u64> for EditModel {
+    fn action_name(_m: EditModel, turn: u64) -> str { guard_turn(turn) }
+}
+
+impl verify.Model<EditState, u64> for EditModel {
+    fn init(_m: EditModel, mut out: Vec<EditState>) {
+        let start = Editor { pc: .Read, at: 0u64, tries: 0u64, local: 0u64 }
+        out.push(EditState { leases: [], read_stamps: [], latest: [.None, .None], disk: [0u64, 0u64], commits: [0u64, 0u64], editors: [start, start] })
     }
-    verify.ConcRunResult { events: events, choices: choices, enabled_at: enabled_at, end: end }
+
+    fn actions(_m: EditModel, s: EditState, mut out: Vec<u64>) {
+        for t in 0u64..2u64 { if s.editors[t].at < 2u64 { out.push(t) } }
+    }
+
+    fn step(m: EditModel, s: EditState, turn: u64) -> Option<EditState> {
+        let g = s.guard()
+        let n = s.clone()
+        let e = n.editors[turn]
+        e.advance(turn, m.bug, mut g, mut n.disk, mut n.commits)
+        n.editors[turn] = e
+        n.leases = g.leases.clone()
+        n.read_stamps = g.read_stamps.clone()
+        n.latest = [g.latest(guard_path(0u64)), g.latest(guard_path(1u64))]
+        .Some(n)
+    }
+
+    fn check(_m: EditModel, s: EditState, mut bad: Vec<verify.FailureId>) {
+        if s.editors[0].at < 2u64 || s.editors[1].at < 2u64 { return }
+        if s.disk != s.commits { bad.push(verify.FailureId.invariant("edit", .Custom("lost_update"))) }
+        if s.commits.contains(0u64) { bad.push(verify.FailureId.invariant("edit", .Custom("no_progress"))) }
+        if !s.leases.is_empty() { bad.push(verify.FailureId.invariant("edit", .Custom("lease_leak"))) }
+    }
 }
 
-priv fn edit_config() -> verify.ConcConfig {
-    verify.ConcConfig { max_actors: 2u16, max_preemptions: 64u32, max_schedules: 100000u64, max_steps: 64u64 }
+test "pkg/verify proves two concurrent turns never lose an update, leak a lease or both give up" {
+    let sp = verify.spec<EditModel, EditState, u64>(EditModel { bug: .None })
+    let space = sp.explore(verify.ExploreOptions { name: "edits", max_states: .Some(20000u64) })
+    assert space.is_exhausted() && space.states_len() > 100u64
 }
 
-test "pkg/verify DPOR proves two concurrent turns never lose an update, leak a lease or both give up" {
-    let v = verify.explore_dpor(edit_config(), { p => edit_run(.None, p) })
-    assert v is .Proved { schedules, .. } && schedules > 10u64
-}
-
-test "the DPOR harness finds the lost update when a caller misuses the guard" {
+test "the edit model finds the lost update when a caller misuses the guard" {
     let bugs: Vec<EditBug> = [.SkipStamp, .HashEarly, .IgnoreRefusal]
-    for bug in bugs {
-        let v = verify.explore_dpor(edit_config(), { p => edit_run(bug, p) })
-        assert v is .Failed { failure } && failure.tag == "lost_update"
-    }
+    verify.assert_all_break(bugs.map { bug =>
+        let sp = verify.spec<EditModel, EditState, u64>(EditModel { bug: bug })
+        let found = sp.try_explore(verify.ExploreOptions { name: "edits", max_states: .Some(20000u64) })
+        verify.breaks(std.text.show(bug), found.verdict, kind: .Some(.Custom("lost_update")))
+    })
 }
 
 test "begin_write fails WriteLocked while another turn holds the lease" {

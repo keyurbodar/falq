@@ -8,7 +8,7 @@ priv fn started_shells(path: str, want: u64) -> Vec<str> needs { std.sys.Fs, std
     pids
 }
 
-test "prewarming for another directory closes the standby shell of the last one" {
+test "each directory keeps its standby shell until a fifth one needs the place" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("falq-standby")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -21,16 +21,27 @@ test "prewarming for another directory closes the standby shell of the last one"
         hub.prewarm_standby("/tmp")
         let first = started_shells(started, 1u64)?[0].clone()
         hub.prewarm_standby("/tmp")
-        assert is_running(first) && hub.standby is .Some(s) && s.cwd == "/tmp"
+        assert is_running(first) && [s.cwd.clone() for s in hub.standby] == ["/tmp"]
 
         hub.prewarm_standby("/")
         // Only one more shell started, so the second call for the same directory kept the first.
         let second = started_shells(started, 2u64)?[1].clone()
-        assert wait_until_gone([first]) && is_running(second)
-        assert hub.standby is .Some(s) && s.cwd == "/"
-        assert "${hub.open("t", "/", 24u64, 80u64)?.pid}" == second && hub.standby.is_none()
+        assert is_running(first) && is_running(second)
+        assert "${hub.open("t", "/", 24u64, 80u64)?.pid}" == second && [s.cwd.clone() for s in hub.standby] == ["/tmp"]
+
+        for cwd in ["/usr", "/etc", "/var", "/dev"] { hub.prewarm_standby(cwd) }
+        let all = started_shells(started, 6u64)?
+        assert wait_until_gone([first]) && hub.standby.len() == agent.MAX_STANDBY_SHELLS && all[2..6].all({ pid => is_running(pid) })
+        // A spelling of `/usr` other than the one it was started for claims it, and only it.
+        assert "${hub.open("u", "/usr/", 24u64, 80u64)?.pid}" == all[2] && hub.standby.len() == 3u64
+        // A shell that died is replaced.
+        let _ = agent.run_bash("kill -9 ${all[3]}", "", 5000u64)?
+        assert wait_until_gone([all[3].clone()])
+        hub.prewarm_standby("/etc")
+        let again = started_shells(started, 7u64)?
+        assert is_running(again[6]) && hub.standby.len() == 3u64
         agent.TerminalHubState.close_all(move hub)
-        assert wait_until_gone([second])
+        assert wait_until_gone(again)
     }
 }
 

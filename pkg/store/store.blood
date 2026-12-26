@@ -9,6 +9,15 @@ priv fn sql_text(s: str) -> bsqlite.OwnedVal {
     .Text(std.bytes.of_str(s))
 }
 
+/// Runs `body` in the transaction the caller has open, or else in one of its own.
+priv fn db_atomically(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> () fails E) needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    if db.is_in_transaction() {
+        body(mut db)?
+    } else {
+        db.transaction_immediate { mut tx => body(mut tx)? }?
+    }
+}
+
 /// Executes a PRAGMA or maintenance statement that may be unsupported on this engine or DB mode.
 /// Returns `true` if applied, `false` if `bsqlite.Error.Unsupported`; propagates all other errors.
 priv fn exec_optional_pragma(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -263,7 +272,7 @@ priv fn db_delete_turn_journal(mut db: bsqlite.Database, turns_sql: str, params:
 pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     s.db.transaction_immediate { mut db =>
-        let _ = db.exec_params("DELETE FROM session_events WHERE thread_id = ?", params.view_of())?
+        db_delete_events(mut db, "thread_id = ?", params.view_of())?
         // These are found through the turns, so they go first.
         db_delete_turn_journal(mut db, "SELECT id FROM durable_turns WHERE thread_id = ?", params.view_of())?
         // Notes on a task are mail to its thread.
@@ -298,10 +307,13 @@ pub fn Store.append_event(mut s: Store, ev: EventRow) needs { std.sys.Fs } fails
         sql_text(ev.text),
         .Int(ev.created_at),
     ]
-    let _ = s.db.exec_params(
-        "INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)",
-        params.view_of(),
-    )?
+    db_atomically(mut s.db) { mut db =>
+        let _ = db.exec_params(
+            "INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+        db_index_new_events(mut db)?
+    }?
 }
 
 pub fn Store.list_events(mut s: Store, thread_id: str, limit: i64) -> Vec<EventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -538,6 +550,7 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
                 "INSERT INTO session_events (id, thread_id, author, text, created_at, attachment_ids_json) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, author, text, created_at, attachment_ids_json FROM (SELECT seq, author, text, created_at, attachment_ids_json FROM session_events WHERE thread_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
                 copy.view_of(),
             )?
+            db_index_new_events(mut db)?
             db_fork_turn_items(mut db, req)?
             db_fork_compactions(mut db, req, through, copied)?
         }?
@@ -1040,20 +1053,23 @@ pub fn Store.upsert_document(mut s: Store, doc: DocumentRow, now_ms: i64) -> Doc
         .Int(created),
         .Int(now_ms),
     ]
-    let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO documents (id, project_id, thread_id, title, content, kind, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params.view_of(),
-    )?
     let rev_params: Vec<bsqlite.OwnedVal> = [
         sql_text(doc.id),
         .Int(next_ver),
         sql_text(doc.content),
         .Int(now_ms),
     ]
-    let _ = s.db.exec_params(
-        "INSERT INTO document_revisions (doc_id, version, content, created_at) VALUES (?, ?, ?, ?)",
-        rev_params.view_of(),
-    )?
+    db_atomically(mut s.db) { mut db =>
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO documents (id, project_id, thread_id, title, content, kind, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO document_revisions (doc_id, version, content, created_at) VALUES (?, ?, ?, ?)",
+            rev_params.view_of(),
+        )?
+        db_index_document(mut db, doc.id, doc.title, doc.content)?
+    }?
     DocumentRow {
         id: doc.id.clone(),
         project_id: doc.project_id.clone(),
@@ -1128,8 +1144,41 @@ pub fn Store.list_document_revisions(mut s: Store, doc_id: str, limit: i64) -> V
 
 pub fn Store.delete_document(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-    let _ = s.db.exec_params("DELETE FROM document_revisions WHERE doc_id = ?", params.view_of())?
-    let _ = s.db.exec_params("DELETE FROM documents WHERE id = ?", params.view_of())?
+    db_atomically(mut s.db) { mut db =>
+        db_unindex_document(mut db, id)?
+        let _ = db.exec_params("DELETE FROM document_revisions WHERE doc_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM documents WHERE id = ?", params.view_of())?
+    }?
+}
+
+/// Documents with every word of `query` in their title or text, last updated first. An empty query lists the newest.
+pub fn Store.search_documents(mut s: Store, query: str, limit: i64 = 20i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_search_documents(mut s.db, query, limit)?
+}
+
+/// Falls back to a substring scan for the same queries as [[db_search_threads]].
+priv fn db_search_documents(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 || limit > 100i64 { 20i64 } else { limit }
+    if fts_match_query(query) is .Some(words) {
+        let found = db_documents_where(
+            mut db,
+            "id IN (SELECT m.doc_id FROM documents_fts f JOIN documents_fts_map m ON m.id = f.rowid WHERE documents_fts MATCH ?)",
+            [sql_text(words), .Int(lim)],
+        )?
+        if !found.is_empty() || !may_be_unspaced(query) {
+            return found
+        }
+    }
+    let like = sql_text("%${query.trim()}%")
+    db_documents_where(mut db, "title LIKE ? OR content LIKE ?", [like.clone(), like, .Int(lim)])?
+}
+
+priv fn db_documents_where(mut db: bsqlite.Database, filter: str, params: [bsqlite.OwnedVal]) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents WHERE ${filter} ORDER BY updated_at DESC LIMIT ?",
+        params,
+    )?
+    [decode_document_row(r.vals.view_of()) for r in rs.rows]
 }
 
 priv fn decode_document_row(vals: [bsqlite.OwnedVal]) -> DocumentRow {
@@ -1202,21 +1251,37 @@ pub fn Store.search_threads(mut s: Store, query: str, limit: i64) -> Vec<ThreadR
     db_search_threads(mut s.db, query, limit)?
 }
 
-/// Threads whose title, brief or any event contains `query`, newest first. `EXISTS` stops at a thread's first
-/// matching event through `idx_events_thread`, where joining would read and deduplicate every event.
+/// Threads whose title or brief contains `query`, or that have an event with all its words, newest first. Events are
+/// searched as plain text, so formatting never splits a match and hidden link targets never make one. Only a query
+/// the index cannot answer (`***`, the middle of an unspaced CJK run) reads the events themselves.
 priv fn db_search_threads(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 100i64 { 25i64 } else { limit }
     let like = sql_text("%${query.trim()}%")
-    let params: Vec<bsqlite.OwnedVal> = [like.clone(), like.clone(), like, .Int(lim)]
-    let rs = db.query_params(
-        "SELECT t.id, t.title, t.cwd, t.model, t.harness, t.machine_id, t.interaction_mode, t.runtime_mode, t.status, t.brief, t.provider_session_ids_json, t.created_at, t.updated_at, t.pinned, t.archived, t.settled, t.snoozed_until_ms, t.unread, t.tags_json, t.last_visited_at_ms, t.last_run_id, t.last_run_status, t.last_run_requested_at_ms, t.last_run_completed_at_ms, t.last_run_error, t.has_proposed_plan FROM threads t WHERE t.title LIKE ? OR t.brief LIKE ? OR EXISTS (SELECT 1 FROM session_events e WHERE e.thread_id = t.id AND e.text LIKE ?) ORDER BY t.updated_at DESC LIMIT ?",
-        params.view_of(),
-    )?
-    let out: Vec<ThreadRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        out.push(decode_thread_row(r.vals.view_of()))
+    if fts_match_query(query) is .Some(words) {
+        let found = db_threads_where(
+            mut db,
+            "id IN (SELECT e.thread_id FROM session_events_fts f JOIN session_events e ON e.seq = f.rowid WHERE session_events_fts MATCH ?)",
+            [like.clone(), like.clone(), sql_text(words), .Int(lim)],
+        )?
+        if !found.is_empty() || !may_be_unspaced(query) {
+            return found
+        }
     }
-    out
+    // `EXISTS` stops at a thread's first matching event, where joining would read them all.
+    db_threads_where(
+        mut db,
+        "EXISTS (SELECT 1 FROM session_events e WHERE e.thread_id = threads.id AND e.text LIKE ?)",
+        [like.clone(), like.clone(), like, .Int(lim)],
+    )?
+}
+
+/// Threads whose title or brief is `LIKE` the first two of `params`, or whose events pass `event_test`.
+priv fn db_threads_where(mut db: bsqlite.Database, event_test: str, params: [bsqlite.OwnedVal]) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT ${THREAD_SELECT_COLUMNS} FROM threads WHERE title LIKE ? OR brief LIKE ? OR ${event_test} ORDER BY updated_at DESC LIMIT ?",
+        params,
+    )?
+    [decode_thread_row(r.vals.view_of()) for r in rs.rows]
 }
 
 /// The worktree before and after one turn, as refs of [[capture_vcs_checkpoint]].

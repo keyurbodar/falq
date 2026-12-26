@@ -104,6 +104,11 @@ pub fn ReaderPool.search_threads(p: ReaderPool, query: str, limit: i64) -> Vec<T
     std.sync.Shared.with_mutex<bsqlite.Database, Vec<ThreadRow>>(p.next_reader()) { mut db => db_search_threads(mut db, query, limit)? }
 }
 
+/// Lock-free twin of [[Store.search_documents]].
+pub fn ReaderPool.search_documents(p: ReaderPool, query: str, limit: i64 = 20i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<DocumentRow>>(p.next_reader()) { mut db => db_search_documents(mut db, query, limit)? }
+}
+
 /// Lock-free twin of [[Store.search_archival_memory]].
 pub fn ReaderPool.search_archival_lexical(p: ReaderPool, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     std.sync.Shared.with_mutex<bsqlite.Database, Vec<ArchivalMemoryRow>>(p.next_reader()) { mut db => db_search_archival_lexical(mut db, query, limit)? }

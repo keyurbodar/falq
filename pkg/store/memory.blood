@@ -196,8 +196,8 @@ pub fn fuse_rrf_hits(lex_rows: [ArchivalMemoryRow], vec_hits: [ScoredVector], li
     out
 }
 
-/// Stores or updates a memory. An upsert, because `INSERT OR REPLACE` deletes the old row without firing the
-/// trigger that keeps `archival_memory_fts` in step.
+/// Stores or updates a memory and indexes its plain text. An upsert, because `INSERT OR REPLACE` deletes the old row
+/// without firing the trigger that drops its entry from `archival_memory_fts`.
 pub fn Store.archive_memory(mut s: Store, row: ArchivalMemoryRow) needs { std.sys.Fs } fails { bsqlite.Error } {
     let emb_json = if row.embedding.is_empty() { "" } else { std.json.encode(row.embedding) }
     let params: Vec<bsqlite.OwnedVal> = [
@@ -207,10 +207,16 @@ pub fn Store.archive_memory(mut s: Store, row: ArchivalMemoryRow) needs { std.sy
         .Int(row.created_at),
         sql_text(emb_json),
     ]
-    let _ = s.db.exec_params(
-        "INSERT INTO archival_memory (id, tags, content, created_at, embedding_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET tags = excluded.tags, content = excluded.content, created_at = excluded.created_at, embedding_json = excluded.embedding_json",
-        params.view_of(),
-    )?
+    db_atomically(mut s.db) { mut db =>
+        let _ = db.exec_params(
+            "INSERT INTO archival_memory (id, tags, content, created_at, embedding_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET tags = excluded.tags, content = excluded.content, created_at = excluded.created_at, embedding_json = excluded.embedding_json",
+            params.view_of(),
+        )?
+        let key: Vec<bsqlite.OwnedVal> = [sql_text(row.id)]
+        for r in db.query_params("SELECT rowid FROM archival_memory WHERE id = ?", key.view_of())?.rows {
+            db_index_memory(mut db, val_int(r.vals[0]))?
+        }
+    }?
 }
 
 /// 4-wide unrolled float32 cosine similarity in [-1.0, 1.0]; returns 0.0 on empty or mismatched dimensions.
@@ -319,8 +325,9 @@ priv fn is_edge_punct(b: u8) -> bool {
     }
 }
 
-/// `term` as an FTS5 phrase prefix, or `.None` when it holds nothing the index stores. Quoting makes every
-/// other character literal, so `foo-bar`, `a/b:c` or `NOT` cannot become query syntax.
+/// `term` as an FTS5 phrase, or `.None` when it holds nothing the index stores. Quoting makes every other character
+/// literal, so `foo-bar`, `a/b:c` or `NOT` cannot become query syntax. The phrase is a prefix unless punctuation has
+/// ended its last word: `c++` does not mean every word with a `c` in front.
 priv fn fts_phrase(term: str) -> Option<str> {
     let b: [u8] = term
     let has_word = for c in b {
@@ -330,11 +337,13 @@ priv fn fts_phrase(term: str) -> Option<str> {
     } else {
         false
     }
-    if has_word { .Some("\"${term}\"*") } else { .None }
+    if !has_word { return .None }
+    .Some(if is_word_byte(b[b.len() - 1u64]) { "\"${term}\"*" } else { "\"${term}\"" })
 }
 
 priv fn lexical_score(terms: [str], row: ArchivalMemoryRow) -> f64 {
-    let lc = row.content.lower()
+    // Scored as it is indexed, so the target of a link counts for nothing here either.
+    let lc = md_to_search_text(row.content, 0u64).body.lower()
     let lt = row.tags.lower()
     let score: f64 = 0.0
     for t in terms {

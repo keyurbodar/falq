@@ -1,0 +1,280 @@
+/// Markdown text extraction, and the FTS5 indexes over events, documents and memories that hold it.
+namespace store
+
+/// Four spellings a reader sees as "auth flow".
+priv fn auth_flow_forms() -> Vec<str> {
+    ["`auth` flow", "**auth** flow", "[auth](https://x.test/noise) flow", "auth &amp; flow"]
+}
+
+priv fn add_event(mut s: Store, thread_id: str, id: str, text: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    s.upsert_thread(plain_thread(thread_id, 1i64))?
+    s.append_event(EventRow { id: id.clone(), thread_id: thread_id.clone(), author: "user", text: text.clone(), created_at: 1i64 })?
+}
+
+priv fn found_threads(mut s: Store, query: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = [t.id.clone() for t in s.search_threads(query, 50i64)?]
+    ids.sort()
+    std.text.join(ids, " ")
+}
+
+priv fn found_documents(mut s: Store, query: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = [d.id.clone() for d in s.search_documents(query)?]
+    ids.sort()
+    std.text.join(ids, " ")
+}
+
+/// Index entries without a row, plus rows without an index entry.
+priv fn index_drift(mut s: Store) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total = 0i64
+    for sql in [
+        "SELECT COUNT(*) FROM session_events_fts_docsize WHERE id NOT IN (SELECT seq FROM session_events)",
+        "SELECT COUNT(*) FROM session_events WHERE seq NOT IN (SELECT id FROM session_events_fts_docsize)",
+        "SELECT COUNT(*) FROM documents_fts_docsize WHERE id NOT IN (SELECT id FROM documents_fts_map)",
+        "SELECT COUNT(*) FROM documents_fts_map WHERE id NOT IN (SELECT id FROM documents_fts_docsize)",
+        "SELECT COUNT(*) FROM documents_fts_map WHERE doc_id NOT IN (SELECT id FROM documents)",
+        "SELECT COUNT(*) FROM documents WHERE id NOT IN (SELECT doc_id FROM documents_fts_map)",
+        "SELECT COUNT(*) FROM archival_memory_fts_docsize WHERE id NOT IN (SELECT rowid FROM archival_memory)",
+        "SELECT COUNT(*) FROM archival_memory WHERE rowid NOT IN (SELECT id FROM archival_memory_fts_docsize)",
+    ] {
+        total += query_single_int(mut s.db, sql)?
+    }
+    total
+}
+
+test "md_to_search_text gives the words a reader sees" {
+    assert md_to_search_text("`auth` flow").body == "auth flow\n"
+    assert md_to_search_text("**auth** flow").body == "auth flow\n"
+    assert md_to_search_text("[auth](https://example.com/noisy-url) flow").body == "auth flow\n"
+    assert md_to_search_text("auth &amp; flow").body == "auth & flow\n"
+    assert md_to_search_text("[auth][r] flow\n\n[r]: https://example.com/noisy-url").body == "auth flow\n"
+    assert md_to_search_text("one\ntwo  \nthree<br>four <b>f</b>ive").body == "one two three four five\n"
+
+    // A target shows only when nothing else would.
+    assert md_to_search_text("[](https://a.test/x)").body == "https://a.test/x\n"
+    assert md_to_search_text("![a *cat*](/cat.png) ![](/dog.png)").body == "a cat /dog.png\n"
+    assert md_to_search_text("[![logo](/l.png)](https://a.test) [![](/m.png)](https://b.test)").body == "logo /m.png\n"
+    assert md_to_search_text("see https://a.test/x").body == "see https://a.test/x\n"
+
+    assert md_to_search_text("<div>\nhidden\n</div>\n\nshown").body == "shown\n"
+    assert md_to_search_text("").body == "" && md_to_search_text("").excerpt == ""
+}
+
+test "md_to_search_text collects headings, lists, tables and code" {
+    let t = md_to_search_text("# The `auth` *flow*\n\nIntro\n\nSub\n---\n\n> - quoted item\n\n```rust title\nlet a_b = **1**\n```\n")
+    assert t.headings == "The auth flow\nSub\n"
+    assert t.body == "The auth flow\nIntro\nSub\nquoted item\nlet a_b = **1**\n\n"
+
+    let table = md_to_search_text("| Name | [Link](https://x.test/noise) |\n| --- | :-: |\n| `a|b` | p\\|q |\n| **c** | &lt;d&gt; |\n")
+    assert table.body == "Name Link \na|b p|q \nc <d> \n"
+}
+
+test "md_to_search_text excerpts are one clean line cut between characters" {
+    let t = md_to_search_text("### Plan\n\n**Bold** [docs](https://x.test/noise) a &amp; b\n\n- item\n")
+    assert t.excerpt == "Plan Bold docs a & b item"
+    let src = "日本語 🌿 é"
+    let full = src.len()
+    for max in 0u64..full + 2u64 {
+        let cut = md_to_search_text(src, max).excerpt
+        assert cut.len() <= max && src.starts_with(cut) && !cut.ends_with(" ")
+    }
+    assert md_to_search_text(src, 8u64).excerpt == "日本" && md_to_search_text(src, full).excerpt == src
+    let long: Vec<str> = ["word" for _ in 0u64..200u64]
+    assert md_to_search_text(std.text.join(long, " ")).excerpt.len() == 239u64
+}
+
+test "thread and document search see through Markdown and not into link targets" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        let forms = auth_flow_forms()
+        for i in 0u64..forms.len() {
+            let form = forms[i].clone()
+            add_event(mut db, "t${i}", "e${i}", form)?
+            let _ = db.upsert_document(DocumentRow { id: "d${i}", title: "Doc", content: form }, 1i64)?
+        }
+        add_event(mut db, "other", "o", "flow of authority")?
+        let _ = db.upsert_document(DocumentRow { id: "titled", title: "Auth flow", content: "" }, 1i64)?
+
+        // Words match as prefixes, in any order.
+        assert found_threads(mut db, "auth flow")? == "other t0 t1 t2 t3"
+        assert found_threads(mut db, "authority")? == "other"
+        assert found_documents(mut db, "auth flow")? == "d0 d1 d2 d3 titled"
+        for hidden in ["noise", "x.test"] {
+            assert found_threads(mut db, hidden)? == "" && found_documents(mut db, hidden)? == ""
+        }
+
+        // Titles and briefs still match by substring.
+        let named = plain_thread("named", 1i64)
+        named.title = "Refactoring"
+        named.brief = "50% done"
+        db.upsert_thread(named)?
+        assert found_threads(mut db, "factor")? == "named" && found_threads(mut db, "50% done")? == "named"
+
+        // The middle of an unspaced run is no word of the index.
+        add_event(mut db, "cjk", "c", "東京に行く")?
+        assert found_threads(mut db, "東京")? == "cjk" && found_threads(mut db, "行く")? == "cjk"
+        let _ = db.upsert_document(DocumentRow { id: "cjk", title: "x", content: "東京に行く" }, 1i64)?
+        assert found_documents(mut db, "行く")? == "cjk"
+    }
+}
+
+test "searches take any query without an FTS5 syntax error" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        add_event(mut db, "t", "e", "see a/b/c.ts:42 for foo-bar, c++ and NOT OR AND near *** end")?
+        let _ = db.upsert_document(DocumentRow { id: "d", title: "T", content: "see a/b/c.ts:42 for foo-bar, c++ and NOT OR AND near *** end" }, 1i64)?
+        for q in ["", "***", "foo-bar", "\"unclosed", "NOT OR AND", "a/b/c.ts:42", "foo.bar", "c++", "-flag", "NEAR(a b)", "body:x", "^a", "(", "'", "\0", "a\0b", "\u{2014}", "\u{1f33f}", "%", "_", "* *", "{a} : b", "\"\""] {
+            assert (try db.search_threads(q, 5i64)).is_ok() && (try db.search_documents(q)).is_ok()
+        }
+        for q in ["", "foo-bar", "\"foo-bar\"", "NOT OR AND", "a/b/c.ts:42", "c++"] {
+            assert found_threads(mut db, q)? == "t" && found_documents(mut db, q)? == "d"
+        }
+        assert found_documents(mut db, "***")? == "d"
+        for q in ["-flag", "bar-foo", "\"unclosed"] {
+            assert found_threads(mut db, q)? == "" && found_documents(mut db, q)? == ""
+        }
+        let words = std.text.join(["w${i}" for i in 0u64..2000u64], " ")
+        assert db.search_threads(words, 5i64)?.is_empty() && db.search_documents(words)?.is_empty()
+    }
+}
+
+test "opening an older database indexes what it holds, once" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-fts-upgrade")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/old.db"
+        {
+            let db = Store.open(path)?
+            defer { db.close() }
+            db.upsert_thread(plain_thread("t", 1i64))?
+            // As the release before the indexes left it.
+            for sql in [
+                "DROP TABLE session_events_fts",
+                "DROP TABLE documents_fts",
+                "DROP TABLE documents_fts_map",
+                "DROP TRIGGER archival_memory_fts_ad",
+                "DROP TRIGGER archival_memory_fts_au",
+                "DROP TABLE archival_memory_fts",
+                "CREATE VIRTUAL TABLE archival_memory_fts USING fts5(content, tags, content='archival_memory', content_rowid='rowid')",
+                "CREATE TRIGGER archival_memory_fts_ai AFTER INSERT ON archival_memory BEGIN INSERT INTO archival_memory_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags); END",
+                "CREATE TRIGGER archival_memory_fts_ad AFTER DELETE ON archival_memory BEGIN INSERT INTO archival_memory_fts(archival_memory_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags); END",
+                "CREATE TRIGGER archival_memory_fts_au AFTER UPDATE ON archival_memory BEGIN INSERT INTO archival_memory_fts(archival_memory_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags); INSERT INTO archival_memory_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags); END",
+                "INSERT INTO archival_memory (id, tags, content, created_at) VALUES ('m', 'ops', '[auth](https://x.test/noise) flow', 1)",
+                "INSERT INTO documents (id, title, content, created_at, updated_at) VALUES ('d', 'Guide', '# The `auth` flow', 1, 1)",
+            ] {
+                let _ = db.db.exec(sql)?
+            }
+            // More than one page of events.
+            for i in 0i64..INDEX_PAGE * 2i64 + 1i64 {
+                let _ = db.db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('e${i}', 't', 'user', '**item** n${i}', 1)")?
+            }
+        }
+        for round in 0u64..3u64 {
+            let db = Store.open(path)?
+            defer { db.close() }
+            assert index_drift(mut db)? == 0i64
+            assert found_threads(mut db, "item n0")? == "t" && found_threads(mut db, "item n400")? == "t"
+            assert found_documents(mut db, "auth flow")? == "d" && found_documents(mut db, "guide")? == "d"
+            assert ids_of(db.search_archival_memory("auth", 5i64)?) == "m" && db.search_archival_memory("noise", 5i64)?.is_empty()
+            // An older release that opens the file again adds rows the index does not see.
+            let _ = db.db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('late${round}', 't', 'user', 'late${round}', 1)")?
+            let _ = db.db.exec("INSERT INTO documents (id, title, content, created_at, updated_at) VALUES ('late${round}', 'x', 'y', 1, 1)")?
+            let _ = db.db.exec("INSERT INTO archival_memory (id, content, created_at) VALUES ('late${round}', 'z', 1)")?
+        }
+    }
+}
+
+test "every write and delete keeps the indexes in step" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        for turn in ["t1", "t2", "t3"] {
+            add_event(mut db, "a", "${turn}:u", "asked ${turn}")?
+        }
+        add_event(mut db, "b", "b:u", "asked elsewhere")?
+        assert index_drift(mut db)? == 0i64
+
+        let _ = db.fork_thread(ForkThreadInput { source_id: "a", new_id: "f", now_ms: 2i64 })?
+        assert index_drift(mut db)? == 0i64 && found_threads(mut db, "asked t3")? == "a f"
+
+        let _ = db.commit_turn(TurnCommit {
+            turn_id: "none",
+            phase: "done",
+            result_text: "",
+            events: [EventRow { id: "c:a", thread_id: "b", author: "model", text: "`committed` answer", created_at: 2i64 }],
+            now_ms: 2i64,
+        })?
+        assert index_drift(mut db)? == 0i64 && found_threads(mut db, "committed answer")? == "b"
+
+        assert db.rewind_thread_after_turn("a", "t1")? is .Ok { .. }
+        assert index_drift(mut db)? == 0i64
+        assert found_threads(mut db, "asked t3")? == "f" && found_threads(mut db, "asked t1")? == "a f"
+
+        // A failed append leaves nothing behind.
+        assert (try db.append_event(EventRow { id: "t1:u", thread_id: "b", author: "user", text: "twice", created_at: 1i64 })).is_err()
+        assert index_drift(mut db)? == 0i64 && found_threads(mut db, "twice")? == ""
+
+        for id in ["a", "b", "f"] {
+            db.delete_thread(id)?
+        }
+        assert query_single_int(mut db.db, "SELECT COUNT(*) FROM session_events_fts_docsize")? == 0i64
+        assert query_single_int(mut db.db, "SELECT COUNT(*) FROM session_events_fts WHERE session_events_fts MATCH '\"asked\"'")? == 0i64
+
+        let _ = db.upsert_document(DocumentRow { id: "d", title: "One", content: "first draft" }, 1i64)?
+        let _ = db.upsert_document(DocumentRow { id: "d", title: "Two", content: "second draft" }, 2i64)?
+        assert index_drift(mut db)? == 0i64
+        assert found_documents(mut db, "first")? == "" && found_documents(mut db, "one")? == "" && found_documents(mut db, "two second")? == "d"
+        db.delete_document("d")?
+        db.delete_document("never")?
+        assert found_documents(mut db, "draft")? == "" && index_drift(mut db)? == 0i64
+        assert query_single_int(mut db.db, "SELECT COUNT(*) FROM documents_fts_docsize")? == 0i64
+
+        db.archive_memory(ArchivalMemoryRow { id: "m", content: "[auth](https://x.test/noise) flow", created_at: 1i64 })?
+        assert db.search_archival_memory("noise", 5i64)?.is_empty() && ids_of(db.search_archival_memory("auth flow", 5i64)?) == "m"
+        db.archive_memory(ArchivalMemoryRow { id: "m", content: "**rotated**", created_at: 2i64 })?
+        assert index_drift(mut db)? == 0i64
+        assert db.search_archival_memory("auth", 5i64)?.is_empty() && ids_of(db.search_archival_memory("rotated", 5i64)?) == "m"
+    }
+}
+
+test "writes join a transaction the caller has open" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        for end in ["ROLLBACK", "COMMIT"] {
+            let _ = db.db.exec("BEGIN IMMEDIATE")?
+            add_event(mut db, "t", "e", "batched")?
+            let _ = db.upsert_document(DocumentRow { id: "gone", title: "x", content: "y" }, 1i64)?
+            db.delete_document("gone")?
+            let _ = db.upsert_document(DocumentRow { id: "d", title: "x", content: "batched" }, 1i64)?
+            db.archive_memory(ArchivalMemoryRow { id: "m", content: "batched", created_at: 1i64 })?
+            assert db.db.is_in_transaction()
+            let _ = db.db.exec(end)?
+            let kept = end == "COMMIT"
+            assert index_drift(mut db)? == 0i64
+            assert found_threads(mut db, "batched")? == (if kept { "t" } else { "" })
+            assert found_documents(mut db, "batched")? == (if kept { "d" } else { "" })
+            assert db.search_archival_memory("batched", 5i64)?.is_empty() != kept
+        }
+    }
+}
+
+test "ReaderPool searches documents as Store does" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-fts-pool")?
+        defer { td.close() ?? () }
+        let db = Store.open("${td.path()}/p.db")?
+        defer { db.close() }
+        for i in 0i64..5i64 {
+            let _ = db.upsert_document(DocumentRow { id: "d${i}", title: "Doc", content: "`auth` flow ${i}" }, i)?
+        }
+        let pool = ReaderPool.open("${td.path()}/p.db", 1u64)?
+        defer { pool.close() }
+        for q in ["auth flow", "flow 3", "nothing", ""] {
+            assert pool.search_documents(q)? == db.search_documents(q)?
+        }
+        let newest = pool.search_documents("auth", 2i64)?
+        assert newest.len() == 2u64 && newest[0].id == "d4" && newest[1].id == "d3"
+    }
+}

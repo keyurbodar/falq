@@ -454,10 +454,7 @@ pub fn Store.rewind_thread_after_turn(
 
         if effective_event_seq > 0i64 {
             let ev_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(effective_event_seq)]
-            let _ = db.exec_params(
-                "DELETE FROM session_events WHERE thread_id = ? AND seq > ?",
-                ev_del.view_of(),
-            )?
+            db_delete_events(mut db, "thread_id = ? AND seq > ?", ev_del.view_of())?
             let comp_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(effective_event_seq)]
             let _ = db.exec_params(
                 "DELETE FROM thread_compactions WHERE thread_id = ? AND through_seq > ?",
@@ -465,10 +462,7 @@ pub fn Store.rewind_thread_after_turn(
             )?
         } else if cutoff_at > 0i64 {
             let ev_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
-            let _ = db.exec_params(
-                "DELETE FROM session_events WHERE thread_id = ? AND created_at > ?",
-                ev_at.view_of(),
-            )?
+            db_delete_events(mut db, "thread_id = ? AND created_at > ?", ev_at.view_of())?
             let comp_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
             let _ = db.exec_params(
                 "DELETE FROM thread_compactions WHERE thread_id = ? AND created_at > ?",

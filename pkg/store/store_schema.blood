@@ -54,6 +54,7 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     ensure_text_column(mut db, "durable_turns", "options_json", "{}")?
     ensure_text_column(mut db, "archival_memory", "embedding_json", "")?
     ensure_archival_fts(mut db)?
+    ensure_search_fts(mut db)?
 }
 
 /// `idx_turns_op` serves the lookups by `op_id` alone, which the key on `(thread_id, op_id)` cannot.
@@ -67,28 +68,41 @@ priv fn has_rows(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs 
     !db.query(sql)?.rows.is_empty()
 }
 
-/// Converges the `archival_memory_fts` index: creates it with its sync triggers, and backfills it when the
-/// table already holds rows the index has never seen. Everything commits together or not at all.
+/// Converges the `archival_memory_fts` index: creates it, replaces the one of an older release, which held raw Markdown,
+/// and indexes the memories it has never seen. Everything commits together or not at all. [[Store.archive_memory]]
+/// fills the index; the triggers drop the entry of a row that is deleted or about to be indexed again.
 priv fn ensure_archival_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let has_index = has_rows(mut db, "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'archival_memory_fts_au' LIMIT 1")?
-    if has_index && !archival_fts_unfilled(mut db)? {
+    let ready = has_rows(mut db, "SELECT 1 FROM sqlite_schema WHERE name = 'archival_memory_fts' AND sql LIKE '%contentless_delete%' LIMIT 1")?
+    if ready && !archival_fts_behind(mut db)? {
         return
     }
     db.transaction_immediate { mut tx =>
-        let _ = tx.exec("CREATE VIRTUAL TABLE IF NOT EXISTS archival_memory_fts USING fts5(content, tags, content='archival_memory', content_rowid='rowid')")?
-        let _ = tx.exec("CREATE TRIGGER IF NOT EXISTS archival_memory_fts_ai AFTER INSERT ON archival_memory BEGIN INSERT INTO archival_memory_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags); END")?
-        let _ = tx.exec("CREATE TRIGGER IF NOT EXISTS archival_memory_fts_ad AFTER DELETE ON archival_memory BEGIN INSERT INTO archival_memory_fts(archival_memory_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags); END")?
-        let _ = tx.exec("CREATE TRIGGER IF NOT EXISTS archival_memory_fts_au AFTER UPDATE ON archival_memory BEGIN INSERT INTO archival_memory_fts(archival_memory_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags); INSERT INTO archival_memory_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags); END")?
-        if archival_fts_unfilled(mut tx)? {
-            let _ = tx.exec("INSERT INTO archival_memory_fts(rowid, content, tags) SELECT rowid, content, tags FROM archival_memory")?
+        if has_rows(mut tx, "SELECT 1 FROM sqlite_schema WHERE name = 'archival_memory_fts' AND sql NOT LIKE '%contentless_delete%' LIMIT 1")? {
+            for name in ["ai", "ad", "au"] {
+                let _ = tx.exec("DROP TRIGGER IF EXISTS archival_memory_fts_${name}")?
+            }
+            let _ = tx.exec("DROP TABLE archival_memory_fts")?
+        }
+        let _ = tx.exec("CREATE VIRTUAL TABLE IF NOT EXISTS archival_memory_fts USING fts5(content, tags, content='', contentless_delete=1)")?
+        let _ = tx.exec("CREATE TRIGGER IF NOT EXISTS archival_memory_fts_ad AFTER DELETE ON archival_memory BEGIN DELETE FROM archival_memory_fts WHERE rowid = old.rowid; END")?
+        let _ = tx.exec("CREATE TRIGGER IF NOT EXISTS archival_memory_fts_au AFTER UPDATE OF content, tags ON archival_memory BEGIN DELETE FROM archival_memory_fts WHERE rowid = old.rowid; END")?
+        for r in tx.query("SELECT rowid FROM archival_memory WHERE rowid NOT IN (SELECT id FROM archival_memory_fts_docsize)")?.rows {
+            db_index_memory(mut tx, val_int(r.vals[0]))?
         }
     }?
 }
 
-/// True when `archival_memory` has rows but its index has none. An external-content table answers plain
-/// reads from its base table, so only the `_docsize` shadow shows what is really indexed.
-priv fn archival_fts_unfilled(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    has_rows(mut db, "SELECT 1 FROM archival_memory LIMIT 1")? && !has_rows(mut db, "SELECT id FROM archival_memory_fts_docsize LIMIT 1")?
+priv fn archival_fts_behind(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    has_rows(mut db, "SELECT 1 FROM archival_memory WHERE rowid NOT IN (SELECT id FROM archival_memory_fts_docsize) LIMIT 1")?
+}
+
+/// Indexes the plain text and tags of the memory at `rowid`, which must not be in the index.
+priv fn db_index_memory(mut db: bsqlite.Database, rowid: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key: Vec<bsqlite.OwnedVal> = [.Int(rowid)]
+    for r in db.query_params("SELECT content, tags FROM archival_memory WHERE rowid = ?", key.view_of())?.rows {
+        let params: Vec<bsqlite.OwnedVal> = [.Int(rowid), sql_text(md_to_search_text(val_text(r.vals[0]), 0u64).body), r.vals[1].clone()]
+        let _ = db.exec_params("INSERT INTO archival_memory_fts (rowid, content, tags) VALUES (?, ?, ?)", params.view_of())?
+    }
 }
 
 /// Converges a table created by an older release: adds `column` when the table cannot select it.

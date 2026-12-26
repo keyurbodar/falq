@@ -1,7 +1,7 @@
 import type { BrowserSearchEngine } from "@t3tools/contracts/settings";
-import * as Schema from "effect/Schema";
 
 import { isLocalLoopbackHost, isWildcardHost, normalizeHostname } from "./hostClassification.ts";
+import { TaggedError } from "./taggedError.ts";
 
 const TAB_ID_PREFIX = "tab_";
 let nextPreviewTabSequence = 0;
@@ -57,22 +57,32 @@ export function isLoopbackHost(host: string): boolean {
   return false;
 }
 
-export class PreviewUrlNormalizationError extends Schema.TaggedError<PreviewUrlNormalizationError>()(
-  "PreviewUrlNormalizationError",
-  {
-    inputLength: Schema.Number,
-    reason: Schema.Literals(["empty", "parse", "unsupported-protocol"]),
-    protocol: Schema.optional(Schema.String),
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
+export class PreviewUrlNormalizationError extends TaggedError<"PreviewUrlNormalizationError"> {
+  readonly inputLength: number;
+  readonly reason: "empty" | "parse" | "unsupported-protocol";
+  readonly protocol: string | undefined;
+
+  constructor(fields: {
+    readonly inputLength: number;
+    readonly reason: "empty" | "parse" | "unsupported-protocol";
+    readonly protocol?: string | undefined;
+    readonly cause?: unknown;
+  }) {
+    super("PreviewUrlNormalizationError", fields.cause);
+    this.inputLength = fields.inputLength;
+    this.reason = fields.reason;
+    this.protocol = fields.protocol;
+  }
+
   override get message(): string {
     const protocol = this.protocol === undefined ? "" : `: ${this.protocol}`;
     return `Invalid preview URL (${this.reason}${protocol}; input length ${this.inputLength}). Use an http(s) URL or a schemeless host such as localhost:5173. With preview_open, omit url when creating a new tab to open a blank tab.`;
   }
 }
 
-export const isPreviewUrlNormalizationError = Schema.is(PreviewUrlNormalizationError);
+export const isPreviewUrlNormalizationError = (
+  error: unknown,
+): error is PreviewUrlNormalizationError => error instanceof PreviewUrlNormalizationError;
 
 function previewUrlProtocol(rawUrl: string): string | undefined {
   return /^([A-Za-z][A-Za-z\d+.-]*):/.exec(rawUrl)?.[1]?.toLowerCase().concat(":");

@@ -5,20 +5,17 @@ export const BROWSER_PROFILE_NAME_MAX_LENGTH = 48;
 export const BROWSER_PROFILE_MAX_COUNT = 24;
 
 /** Control characters could collide with client cache-key delimiters and select another partition. */
-export const BrowserProfileId = TrimmedNonEmptyString.check(
-  Schema.isMaxLength(64),
-  Schema.isPattern(/^[^\p{Cc}]+$/u),
-);
+export const BrowserProfileId = /* @__PURE__ */ (() =>
+  TrimmedNonEmptyString.check(Schema.isMaxLength(64), Schema.isPattern(/^[^\p{Cc}]+$/u)))();
 export type BrowserProfileId = typeof BrowserProfileId.Type;
 
-export const BrowserProfileName = TrimmedNonEmptyString.check(
-  Schema.isMaxLength(BROWSER_PROFILE_NAME_MAX_LENGTH),
-);
+export const BrowserProfileName = /* @__PURE__ */ (() =>
+  TrimmedNonEmptyString.check(Schema.isMaxLength(BROWSER_PROFILE_NAME_MAX_LENGTH)))();
 
-export const BrowserProfileKind = Schema.Literals(["persistent", "incognito"]);
+export const BrowserProfileKind = /* @__PURE__ */ Schema.Literals(["persistent", "incognito"]);
 export type BrowserProfileKind = typeof BrowserProfileKind.Type;
 
-export const BrowserProfile = Schema.Struct({
+export const BrowserProfile = /* @__PURE__ */ Schema.Struct({
   id: BrowserProfileId,
   name: BrowserProfileName,
   kind: BrowserProfileKind,

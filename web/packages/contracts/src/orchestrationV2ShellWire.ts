@@ -181,13 +181,13 @@ function compilePolicyDefaults(
   return { nullKeys, valueDefaults, emptyArrayKeys, policyByKey };
 }
 
-const THREAD_SHELL_DEFAULTS = compilePolicyDefaults(THREAD_SHELL_WIRE_POLICY);
-const PROJECT_SHELL_DEFAULTS = compilePolicyDefaults(PROJECT_SHELL_WIRE_POLICY);
+const THREAD_SHELL_DEFAULTS = /* @__PURE__ */ compilePolicyDefaults(THREAD_SHELL_WIRE_POLICY);
+const PROJECT_SHELL_DEFAULTS = /* @__PURE__ */ compilePolicyDefaults(PROJECT_SHELL_WIRE_POLICY);
 const LINEAGE_NULL_KEYS: ReadonlyArray<keyof ThreadLineageEncoded> = [
   "parentThreadId",
   "relationshipToParent",
 ];
-const LINEAGE_NULL_KEY_SET: ReadonlySet<string> = new Set(LINEAGE_NULL_KEYS);
+const LINEAGE_NULL_KEY_SET: ReadonlySet<string> = /* @__PURE__ */ new Set(LINEAGE_NULL_KEYS);
 
 function isDefaultCompactedValue(
   key: string,
@@ -571,7 +571,7 @@ function expandSnapshotStrings(container: JsonObject, ids: ReadonlyArray<unknown
 
 // `toCodecJson` turns `Schema.Unknown` into a recursive JSON check of the whole
 // tree. The input is parsed JSON and the inner codec validates it anyway.
-const ParsedJson = Schema.declare((_: unknown): _ is unknown => true, {
+const ParsedJson = /* @__PURE__ */ Schema.declare((_: unknown): _ is unknown => true, {
   toCodecJson: () => undefined,
 });
 

@@ -1,6 +1,7 @@
 {
   "name": "@t3tools/shared",
   "private": true,
+  "sideEffects": false,
   "type": "module",
   "scripts": {
     "typecheck": "effect-tsgo tsc --noEmit",

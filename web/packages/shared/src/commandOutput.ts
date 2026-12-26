@@ -1,24 +1,29 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
-import * as DateTime from "effect/DateTime";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
+
+import { isObject } from "./isObject.ts";
 
 type CommandExecutionItem = Extract<OrchestrationV2TurnItem, { type: "command_execution" }>;
 
 // Only nightlies 20261003.2610 to 20261004.2644 stored raw Claude Bash envelopes; rows carry no
 // build stamp, so start time is the only discriminator. The cutoff leaves nightly laggards four days.
-const CLAUDE_RAW_BASH_RESULT_CUTOFF = DateTime.makeUnsafe("2026-10-08T00:00:00Z");
+const CLAUDE_RAW_BASH_RESULT_CUTOFF = Date.parse("2026-10-08T00:00:00Z");
 
-const decodeClaudeBashResult = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({ stdout: Schema.String, stderr: Schema.String, interrupted: Schema.Boolean }),
-  ),
-);
+function decodeClaudeBashResult(output: string): { stdout: string; stderr: string } | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(output);
+  } catch {
+    return null;
+  }
+  if (!isObject(value) || typeof value.interrupted !== "boolean") return null;
+  const { stdout, stderr } = value;
+  return typeof stdout === "string" && typeof stderr === "string" ? { stdout, stderr } : null;
+}
 
 function storesRawClaudeBashResult(item: CommandExecutionItem): boolean {
   return (
     item.nativeItemRef?.driver === "claudeAgent" &&
-    DateTime.isLessThan(item.startedAt ?? item.updatedAt, CLAUDE_RAW_BASH_RESULT_CUTOFF)
+    (item.startedAt ?? item.updatedAt).epochMilliseconds < CLAUDE_RAW_BASH_RESULT_CUTOFF
   );
 }
 
@@ -28,8 +33,8 @@ export function commandItemOutput(item: CommandExecutionItem): string | undefine
   if (output === undefined || !storesRawClaudeBashResult(item)) return output;
   if (!output.trimStart().startsWith('{"stdout"')) return output;
   const parsed = decodeClaudeBashResult(output);
-  if (Option.isNone(parsed)) return output;
-  const out = parsed.value.stdout.trim().length > 0 ? parsed.value.stdout : "";
-  const err = parsed.value.stderr.trim().length > 0 ? parsed.value.stderr : "";
+  if (parsed === null) return output;
+  const out = parsed.stdout.trim().length > 0 ? parsed.stdout : "";
+  const err = parsed.stderr.trim().length > 0 ? parsed.stderr : "";
   return out.length > 0 && err.length > 0 && !out.endsWith("\n") ? `${out}\n${err}` : out + err;
 }

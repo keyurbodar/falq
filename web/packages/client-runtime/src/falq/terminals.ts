@@ -2,6 +2,8 @@
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   retainedTerminalHistory,
+  TERMINAL_SEQUENCE_GROUND,
+  terminalSequenceStateAfter,
   type TerminalAttachStreamEvent,
   type TerminalMetadataStreamEvent,
   type TerminalSessionSnapshot,
@@ -81,12 +83,64 @@ const UNKNOWN_PROCESS: TerminalProcess = {
 
 type Status = TerminalSessionSnapshot["status"];
 
+const HISTORY_CHUNK_LENGTH = 16 * 1024;
+
+/**
+ * The newest `maxBytes` of a terminal's output. It lets output pile up past that and then drops whole
+ * old chunks, so a write costs its own length; only `read` cuts to the exact size.
+ */
+export class FalqTerminalHistory {
+  readonly #maxBytes: number;
+  #chunks: Array<string> = [];
+  /** UTF-16 units in `#chunks`. Each encodes to at least one byte, so this never overstates bytes. */
+  #length = 0;
+  /** The parser state that dropped output left the first chunk in. */
+  #sequenceState = TERMINAL_SEQUENCE_GROUND;
+
+  constructor(maxBytes: number = DEFAULT_MAX_TERMINAL_BUFFER_BYTES) {
+    this.#maxBytes = maxBytes;
+  }
+
+  write(text: string): void {
+    const last = this.#chunks.length - 1;
+    if (last >= 0 && this.#chunks[last]!.length + text.length <= HISTORY_CHUNK_LENGTH) {
+      this.#chunks[last] += text;
+    } else {
+      this.#chunks.push(text);
+    }
+    this.#length += text.length;
+    if (this.#length > this.#maxBytes * 1.5) this.#dropOldest();
+  }
+
+  read(): string {
+    return retainedTerminalHistory(this.#chunks.join(""), this.#maxBytes, this.#sequenceState);
+  }
+
+  clear(): void {
+    this.#chunks = [];
+    this.#length = 0;
+    this.#sequenceState = TERMINAL_SEQUENCE_GROUND;
+  }
+
+  #dropOldest(): void {
+    let dropped = 0;
+    // Keeping more than `maxBytes` leaves the cut in `read` inside a chunk that is still here.
+    while (this.#length - this.#chunks[dropped]!.length > this.#maxBytes) {
+      const chunk = this.#chunks[dropped]!;
+      this.#sequenceState = terminalSequenceStateAfter(this.#sequenceState, chunk);
+      this.#length -= chunk.length;
+      dropped += 1;
+    }
+    this.#chunks.splice(0, dropped);
+  }
+}
+
 interface OpenTerminal {
   readonly key: FalqTerminalKey;
   readonly socket: FalqTerminalSocket;
   readonly listeners: Set<(event: TerminalAttachStreamEvent) => void>;
   readonly cwd: string;
-  history: string;
+  readonly history: FalqTerminalHistory;
   status: Status;
   rows: number;
   cols: number;
@@ -287,7 +341,7 @@ export class FalqTerminals {
   clear(key: FalqTerminalKey): void {
     const terminal = this.#open.get(falqTerminalId(key));
     if (terminal === undefined) return;
-    terminal.history = "";
+    terminal.history.clear();
     this.#emit(terminal, { type: "cleared", ...key });
   }
 
@@ -466,11 +520,9 @@ export class FalqTerminals {
           }
           this.#emitMetadata({ type: "upsert", terminal: this.summary(key, terminal.cwd) });
         },
+        // Events carry text, so the socket's one decode of each frame is the only one.
         onOutput: (data) => {
-          terminal.history = retainedTerminalHistory(
-            terminal.history + data,
-            DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
-          );
+          terminal.history.write(data);
           this.#emit(terminal, { type: "output", ...key, data });
         },
         onExit: () => end("exited", null),
@@ -487,7 +539,7 @@ export class FalqTerminals {
       socket,
       listeners,
       cwd: size.cwd,
-      history: "",
+      history: new FalqTerminalHistory(),
       // The socket holds input until it opens, so the panel can take keys at once.
       status: "running",
       rows,
@@ -509,7 +561,7 @@ export class FalqTerminals {
       worktreePath: null,
       status: terminal.status,
       pid: proc.pid,
-      history: terminal.history,
+      history: terminal.history.read(),
       exitCode: proc.exitCode,
       exitSignal: proc.exitSignal,
       label: proc.label || terminal.key.terminalId,

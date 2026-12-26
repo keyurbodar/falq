@@ -16,16 +16,19 @@ import {
   RelayEnvironmentMintResponse,
 } from "./relay.ts";
 
-export class EnvironmentScopeRequiredError extends Schema.TaggedError<EnvironmentScopeRequiredError>()(
-  "EnvironmentScopeRequiredError",
-  {
-    code: Schema.Literal("insufficient_scope"),
-    requiredScope: AuthEnvironmentScope,
-    requiredPermission: Schema.optionalKey(Schema.String),
-    traceId: TrimmedNonEmptyString,
-  },
-  { httpApiStatus: 403 },
-) {
+export class EnvironmentScopeRequiredError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<EnvironmentScopeRequiredError>()(
+      "EnvironmentScopeRequiredError",
+      {
+        code: Schema.Literal("insufficient_scope"),
+        requiredScope: AuthEnvironmentScope,
+        requiredPermission: Schema.optionalKey(Schema.String),
+        traceId: TrimmedNonEmptyString,
+      },
+      { httpApiStatus: 403 },
+    ))()
+{
   [HttpServerRespondable.symbol]() {
     return HttpServerResponse.schemaJson(EnvironmentScopeRequiredError)(this, { status: 403 });
   }
@@ -35,61 +38,76 @@ export class EnvironmentScopeRequiredError extends Schema.TaggedError<Environmen
   }
 }
 
-export class EnvironmentHttpBadRequestError extends Schema.TaggedError<EnvironmentHttpBadRequestError>()(
-  "EnvironmentHttpBadRequestError",
-  {
-    message: Schema.String,
-  },
-  { httpApiStatus: 400 },
-) {
+export class EnvironmentHttpBadRequestError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<EnvironmentHttpBadRequestError>()(
+      "EnvironmentHttpBadRequestError",
+      {
+        message: Schema.String,
+      },
+      { httpApiStatus: 400 },
+    ))()
+{
   [HttpServerRespondable.symbol]() {
     return HttpServerResponse.schemaJson(EnvironmentHttpBadRequestError)(this, { status: 400 });
   }
 }
 
-export class EnvironmentHttpUnauthorizedError extends Schema.TaggedError<EnvironmentHttpUnauthorizedError>()(
-  "EnvironmentHttpUnauthorizedError",
-  {
-    message: Schema.String,
-  },
-  { httpApiStatus: 401 },
-) {
+export class EnvironmentHttpUnauthorizedError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<EnvironmentHttpUnauthorizedError>()(
+      "EnvironmentHttpUnauthorizedError",
+      {
+        message: Schema.String,
+      },
+      { httpApiStatus: 401 },
+    ))()
+{
   [HttpServerRespondable.symbol]() {
     return HttpServerResponse.schemaJson(EnvironmentHttpUnauthorizedError)(this, { status: 401 });
   }
 }
 
-export class EnvironmentHttpForbiddenError extends Schema.TaggedError<EnvironmentHttpForbiddenError>()(
-  "EnvironmentHttpForbiddenError",
-  {
-    message: Schema.String,
-  },
-  { httpApiStatus: 403 },
-) {
+export class EnvironmentHttpForbiddenError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<EnvironmentHttpForbiddenError>()(
+      "EnvironmentHttpForbiddenError",
+      {
+        message: Schema.String,
+      },
+      { httpApiStatus: 403 },
+    ))()
+{
   [HttpServerRespondable.symbol]() {
     return HttpServerResponse.schemaJson(EnvironmentHttpForbiddenError)(this, { status: 403 });
   }
 }
 
-export class EnvironmentHttpInternalServerError extends Schema.TaggedError<EnvironmentHttpInternalServerError>()(
-  "EnvironmentHttpInternalServerError",
-  {
-    message: Schema.String,
-  },
-  { httpApiStatus: 500 },
-) {
+export class EnvironmentHttpInternalServerError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<EnvironmentHttpInternalServerError>()(
+      "EnvironmentHttpInternalServerError",
+      {
+        message: Schema.String,
+      },
+      { httpApiStatus: 500 },
+    ))()
+{
   [HttpServerRespondable.symbol]() {
     return HttpServerResponse.schemaJson(EnvironmentHttpInternalServerError)(this, { status: 500 });
   }
 }
 
-export class EnvironmentHttpConflictError extends Schema.TaggedError<EnvironmentHttpConflictError>()(
-  "EnvironmentHttpConflictError",
-  {
-    message: Schema.String,
-  },
-  { httpApiStatus: 409 },
-) {
+export class EnvironmentHttpConflictError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<EnvironmentHttpConflictError>()(
+      "EnvironmentHttpConflictError",
+      {
+        message: Schema.String,
+      },
+      { httpApiStatus: 409 },
+    ))()
+{
   [HttpServerRespondable.symbol]() {
     return HttpServerResponse.schemaJson(EnvironmentHttpConflictError)(this, { status: 409 });
   }
@@ -104,7 +122,7 @@ export const EnvironmentHttpCloudErrors = [
   EnvironmentScopeRequiredError,
 ] as const;
 
-export const EnvironmentConnectHealthEndpoint = HttpApiEndpoint.post(
+export const EnvironmentConnectHealthEndpoint = /* @__PURE__ */ HttpApiEndpoint.post(
   "health",
   "/api/t3-connect/health",
   {
@@ -114,7 +132,7 @@ export const EnvironmentConnectHealthEndpoint = HttpApiEndpoint.post(
   },
 );
 
-export const EnvironmentConnectMintCredentialEndpoint = HttpApiEndpoint.post(
+export const EnvironmentConnectMintCredentialEndpoint = /* @__PURE__ */ HttpApiEndpoint.post(
   "t3MintCredential",
   "/api/t3-connect/mint-credential",
   {
@@ -125,8 +143,10 @@ export const EnvironmentConnectMintCredentialEndpoint = HttpApiEndpoint.post(
 );
 
 /** The client view of those endpoints; servers implement them through `EnvironmentHttpApi`. */
-export class EnvironmentConnectHttpClientApi extends HttpApi.make("environment").add(
-  HttpApiGroup.make("connect")
-    .add(EnvironmentConnectHealthEndpoint)
-    .add(EnvironmentConnectMintCredentialEndpoint),
-) {}
+export class EnvironmentConnectHttpClientApi
+  extends /* @__PURE__ */ (() =>
+    HttpApi.make("environment").add(
+      HttpApiGroup.make("connect")
+        .add(EnvironmentConnectHealthEndpoint)
+        .add(EnvironmentConnectMintCredentialEndpoint),
+    ))() {}

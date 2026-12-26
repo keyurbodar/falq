@@ -1,4 +1,4 @@
-import * as Schema from "effect/Schema";
+import { TaggedError } from "./taggedError.ts";
 
 const PAIRING_TOKEN_PARAM = "token";
 const HOSTED_PAIRING_HOST_PARAM = "host";
@@ -9,66 +9,80 @@ const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "w
 export const readHashParams = (url: URL): URLSearchParams =>
   new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
 
-export class RemoteBackendUrlMissingError extends Schema.TaggedError<RemoteBackendUrlMissingError>()(
-  "RemoteBackendUrlMissingError",
-  {},
-) {
+export class RemoteBackendUrlMissingError extends TaggedError<"RemoteBackendUrlMissingError"> {
+  constructor() {
+    super("RemoteBackendUrlMissingError");
+  }
+
   override get message(): string {
     return "Enter a backend URL.";
   }
 }
 
-export class RemotePairingUrlInvalidError extends Schema.TaggedError<RemotePairingUrlInvalidError>()(
-  "RemotePairingUrlInvalidError",
-  {
-    cause: Schema.optional(Schema.Defect()),
-    protocol: Schema.optional(Schema.String),
-  },
-) {
+export class RemotePairingUrlInvalidError extends TaggedError<"RemotePairingUrlInvalidError"> {
+  readonly protocol: string | undefined;
+
+  constructor(fields: { readonly cause?: unknown; readonly protocol?: string | undefined }) {
+    super("RemotePairingUrlInvalidError", fields.cause);
+    this.protocol = fields.protocol;
+  }
+
   override get message(): string {
     return "Pairing URL is invalid.";
   }
 }
 
-export class RemoteBackendUrlInvalidError extends Schema.TaggedError<RemoteBackendUrlInvalidError>()(
-  "RemoteBackendUrlInvalidError",
-  {
-    source: Schema.Literals(["direct-host", "hosted-pairing-host"]),
-    cause: Schema.optional(Schema.Defect()),
-    protocol: Schema.optional(Schema.String),
-  },
-) {
+export class RemoteBackendUrlInvalidError extends TaggedError<"RemoteBackendUrlInvalidError"> {
+  readonly source: "direct-host" | "hosted-pairing-host";
+  readonly protocol: string | undefined;
+
+  constructor(fields: {
+    readonly source: "direct-host" | "hosted-pairing-host";
+    readonly cause?: unknown;
+    readonly protocol?: string | undefined;
+  }) {
+    super("RemoteBackendUrlInvalidError", fields.cause);
+    this.source = fields.source;
+    this.protocol = fields.protocol;
+  }
+
   override get message(): string {
     return "Backend URL is invalid.";
   }
 }
 
-export class RemotePairingTokenMissingError extends Schema.TaggedError<RemotePairingTokenMissingError>()(
-  "RemotePairingTokenMissingError",
-  { host: Schema.String },
-) {
+export class RemotePairingTokenMissingError extends TaggedError<"RemotePairingTokenMissingError"> {
+  readonly host: string;
+
+  constructor(fields: { readonly host: string }) {
+    super("RemotePairingTokenMissingError");
+    this.host = fields.host;
+  }
+
   override get message(): string {
     return "Pairing URL is missing its token.";
   }
 }
 
-export class RemotePairingCodeMissingError extends Schema.TaggedError<RemotePairingCodeMissingError>()(
-  "RemotePairingCodeMissingError",
-  { host: Schema.String },
-) {
+export class RemotePairingCodeMissingError extends TaggedError<"RemotePairingCodeMissingError"> {
+  readonly host: string;
+
+  constructor(fields: { readonly host: string }) {
+    super("RemotePairingCodeMissingError");
+    this.host = fields.host;
+  }
+
   override get message(): string {
     return "Enter a pairing code.";
   }
 }
 
-export const RemotePairingTargetError = Schema.Union([
-  RemoteBackendUrlMissingError,
-  RemotePairingUrlInvalidError,
-  RemoteBackendUrlInvalidError,
-  RemotePairingTokenMissingError,
-  RemotePairingCodeMissingError,
-]);
-export type RemotePairingTargetError = typeof RemotePairingTargetError.Type;
+export type RemotePairingTargetError =
+  | RemoteBackendUrlMissingError
+  | RemotePairingUrlInvalidError
+  | RemoteBackendUrlInvalidError
+  | RemotePairingTokenMissingError
+  | RemotePairingCodeMissingError;
 
 const hasSupportedRemoteBackendProtocol = (url: URL): boolean =>
   SUPPORTED_REMOTE_BACKEND_PROTOCOLS.has(url.protocol);

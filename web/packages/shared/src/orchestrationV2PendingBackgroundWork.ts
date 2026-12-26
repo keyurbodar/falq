@@ -8,9 +8,9 @@ import {
   isOrchestrationV2WorkActive,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
-import * as Predicate from "effect/Predicate";
 
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
+import { isObject } from "./isObject.ts";
 
 const BACKGROUND_TURN_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
   "command_execution",
@@ -66,7 +66,7 @@ export function deriveBlockedOnThreadWait(input: {
       tool !== "t3_thread_wait" &&
       !(
         tool === "delegate_task" &&
-        Predicate.isObject(item.input) &&
+        isObject(item.input) &&
         Reflect.get(item.input, "mode") === "wait"
       )
     ) {

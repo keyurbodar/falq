@@ -1,4 +1,4 @@
-import * as Predicate from "effect/Predicate";
+import { isObject } from "./isObject.ts";
 
 export const MCP_APP_PROTOCOL_VERSION = "2026-01-26";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
@@ -58,7 +58,7 @@ function readDomains(value: unknown): ReadonlyArray<string> | undefined {
 }
 
 export function readMcpAppCsp(value: unknown): McpAppCsp | undefined {
-  if (!Predicate.isObject(value)) return undefined;
+  if (!isObject(value)) return undefined;
   const csp: {
     connectDomains?: ReadonlyArray<string>;
     resourceDomains?: ReadonlyArray<string>;
@@ -80,10 +80,10 @@ export function readMcpAppCsp(value: unknown): McpAppCsp | undefined {
 const PERMISSION_KEYS = ["camera", "microphone", "geolocation", "clipboardWrite"] as const;
 
 export function readMcpAppPermissions(value: unknown): McpAppPermissions | undefined {
-  if (!Predicate.isObject(value)) return undefined;
+  if (!isObject(value)) return undefined;
   const permissions: Partial<Record<(typeof PERMISSION_KEYS)[number], Record<string, never>>> = {};
   for (const key of PERMISSION_KEYS) {
-    if (Predicate.isObject(value[key])) permissions[key] = {};
+    if (isObject(value[key])) permissions[key] = {};
   }
   return Object.keys(permissions).length === 0 ? undefined : permissions;
 }
@@ -94,7 +94,7 @@ const boundedName = (value: unknown) =>
     : undefined;
 
 export function readMcpAppReference(value: unknown): McpAppReference | undefined {
-  if (!Predicate.isObject(value)) return undefined;
+  if (!isObject(value)) return undefined;
   const attachmentId = boundedName(value.attachmentId);
   const server = boundedName(value.server);
   const tool = boundedName(value.tool);
@@ -135,9 +135,8 @@ export function mcpAppReferencesEqual(left: McpAppReference, right: McpAppRefere
 
 /** Reads a tool's `_meta.ui.resourceUri`, or the deprecated flat `ui/resourceUri`. */
 export function mcpAppToolResourceUri(meta: unknown): string | undefined {
-  if (!Predicate.isObject(meta)) return undefined;
-  const uri =
-    (Predicate.isObject(meta.ui) ? meta.ui.resourceUri : undefined) ?? meta["ui/resourceUri"];
+  if (!isObject(meta)) return undefined;
+  const uri = (isObject(meta.ui) ? meta.ui.resourceUri : undefined) ?? meta["ui/resourceUri"];
   return typeof uri === "string" &&
     uri.length <= MAX_RESOURCE_URI_LENGTH &&
     uri.startsWith(MCP_APP_RESOURCE_SCHEME)
@@ -159,8 +158,7 @@ export function claudeMcpToolName(server: string, tool: string): string {
 }
 
 export function mcpAppToolCallableByApp(meta: unknown): boolean {
-  const visibility =
-    Predicate.isObject(meta) && Predicate.isObject(meta.ui) ? meta.ui.visibility : undefined;
+  const visibility = isObject(meta) && isObject(meta.ui) ? meta.ui.visibility : undefined;
   return !Array.isArray(visibility) || visibility.includes("app");
 }
 

@@ -27,18 +27,19 @@ const MCP_SERVER_NAME_MAX_CHARS = 48;
 /** T3's own server, which every session already gets. */
 const T3_MCP_SERVER_NAME = "t3-code";
 /** Reserved for T3's own servers: Codex also gets a direct-only `t3-code-direct`. */
-const RESERVED_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
+const RESERVED_MCP_SERVER_NAMES: ReadonlySet<string> = /* @__PURE__ */ new Set([
   T3_MCP_SERVER_NAME,
   "t3-code-direct",
 ]);
 
-export const McpServerName = TrimmedNonEmptyString.check(
-  Schema.isMaxLength(MCP_SERVER_NAME_MAX_CHARS),
-  Schema.isPattern(MCP_SERVER_NAME_PATTERN),
-  Schema.makeFilter((name: string) =>
-    RESERVED_MCP_SERVER_NAMES.has(name) ? `"${name}" is reserved for T3 Code.` : true,
-  ),
-);
+export const McpServerName = /* @__PURE__ */ (() =>
+  TrimmedNonEmptyString.check(
+    Schema.isMaxLength(MCP_SERVER_NAME_MAX_CHARS),
+    Schema.isPattern(MCP_SERVER_NAME_PATTERN),
+    Schema.makeFilter((name: string) =>
+      RESERVED_MCP_SERVER_NAMES.has(name) ? `"${name}" is reserved for T3 Code.` : true,
+    ),
+  ))();
 export type McpServerName = typeof McpServerName.Type;
 
 /**
@@ -46,68 +47,76 @@ export type McpServerName = typeof McpServerName.Type;
  * clients see it empty with `valueRedacted`, and sending that back keeps it. After a rename
  * the client sends `storedAs`, the names it was saved under, so the save moves the secret.
  */
-export const McpServerVariable = Schema.Struct({
-  name: TrimmedNonEmptyString,
-  value: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  sensitive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  valueRedacted: Schema.optionalKey(Schema.Boolean),
-  storedAs: Schema.optionalKey(
-    Schema.Struct({ server: TrimmedNonEmptyString, variable: TrimmedNonEmptyString }),
-  ),
-});
+export const McpServerVariable = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    name: TrimmedNonEmptyString,
+    value: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+    sensitive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+    valueRedacted: Schema.optionalKey(Schema.Boolean),
+    storedAs: Schema.optionalKey(
+      Schema.Struct({ server: TrimmedNonEmptyString, variable: TrimmedNonEmptyString }),
+    ),
+  }))();
 export type McpServerVariable = typeof McpServerVariable.Type;
 
-export const McpStdioTransport = Schema.Struct({
-  type: Schema.Literal("stdio"),
-  command: TrimmedNonEmptyString,
-  args: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-  env: Schema.Array(McpServerVariable).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-});
+export const McpStdioTransport = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    type: Schema.Literal("stdio"),
+    command: TrimmedNonEmptyString,
+    args: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+    env: Schema.Array(McpServerVariable).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  }))();
 export type McpStdioTransport = typeof McpStdioTransport.Type;
 
 /**
  * A client the user registered with the server's OAuth provider, for servers such as Google's
  * that don't let a client register itself. Its secret is kept like a variable's value.
  */
-export const McpServerOAuth = Schema.Struct({
-  clientId: TrimmedNonEmptyString,
-  /**
-   * The authorization server this client belongs to. Without it, a client with a secret signs in
-   * only at the MCP server's own origin, so a discovery document can't send the secret elsewhere.
-   */
-  issuer: Schema.optionalKey(TrimmedNonEmptyString),
-  /**
-   * The token endpoint, when it isn't on the issuer's origin. A client secret set here goes only
-   * to the issuer's origin or to this exact address.
-   */
-  tokenEndpoint: Schema.optionalKey(TrimmedNonEmptyString),
-  clientSecret: Schema.optionalKey(
-    Schema.Struct({
-      value: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-      sensitive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-      valueRedacted: Schema.optionalKey(Schema.Boolean),
-      /** The server it was saved under, after a rename. */
-      storedAs: Schema.optionalKey(Schema.Struct({ server: TrimmedNonEmptyString })),
-    }),
-  ),
-});
+export const McpServerOAuth = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    clientId: TrimmedNonEmptyString,
+    /**
+     * The authorization server this client belongs to. Without it, a client with a secret signs in
+     * only at the MCP server's own origin, so a discovery document can't send the secret elsewhere.
+     */
+    issuer: Schema.optionalKey(TrimmedNonEmptyString),
+    /**
+     * The token endpoint, when it isn't on the issuer's origin. A client secret set here goes only
+     * to the issuer's origin or to this exact address.
+     */
+    tokenEndpoint: Schema.optionalKey(TrimmedNonEmptyString),
+    clientSecret: Schema.optionalKey(
+      Schema.Struct({
+        value: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+        sensitive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+        valueRedacted: Schema.optionalKey(Schema.Boolean),
+        /** The server it was saved under, after a rename. */
+        storedAs: Schema.optionalKey(Schema.Struct({ server: TrimmedNonEmptyString })),
+      }),
+    ),
+  }))();
 export type McpServerOAuth = typeof McpServerOAuth.Type;
 
-export const McpHttpTransport = Schema.Struct({
-  type: Schema.Literal("http"),
-  url: TrimmedNonEmptyString,
-  headers: Schema.Array(McpServerVariable).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-  oauth: Schema.optionalKey(McpServerOAuth),
-});
+export const McpHttpTransport = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    type: Schema.Literal("http"),
+    url: TrimmedNonEmptyString,
+    headers: Schema.Array(McpServerVariable).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+    oauth: Schema.optionalKey(McpServerOAuth),
+  }))();
 export type McpHttpTransport = typeof McpHttpTransport.Type;
 
-export const McpServerTransport = Schema.Union([McpStdioTransport, McpHttpTransport]);
+export const McpServerTransport = /* @__PURE__ */ Schema.Union([
+  McpStdioTransport,
+  McpHttpTransport,
+]);
 export type McpServerTransport = typeof McpServerTransport.Type;
 
-export const McpServerConfig = Schema.Struct({
-  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  transport: McpServerTransport,
-});
+export const McpServerConfig = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+    transport: McpServerTransport,
+  }))();
 export type McpServerConfig = typeof McpServerConfig.Type;
 
 /**
@@ -115,18 +124,22 @@ export type McpServerConfig = typeof McpServerConfig.Type;
  * the project, or replaces the environment's server of the same name. Without
  * one it only switches the inherited server on or off for the project.
  */
-export const McpServerProjectOverride = Schema.Struct({
-  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  transport: Schema.optionalKey(McpServerTransport),
-  /** Whether the project's own command server starts with every session. Unset follows `eagerMcpServers`. */
-  eager: Schema.optionalKey(Schema.Boolean),
-});
+export const McpServerProjectOverride = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+    transport: Schema.optionalKey(McpServerTransport),
+    /** Whether the project's own command server starts with every session. Unset follows `eagerMcpServers`. */
+    eager: Schema.optionalKey(Schema.Boolean),
+  }))();
 export type McpServerProjectOverride = typeof McpServerProjectOverride.Type;
 
-export const McpServers = Schema.Record(McpServerName, McpServerConfig);
+export const McpServers = /* @__PURE__ */ Schema.Record(McpServerName, McpServerConfig);
 export type McpServers = typeof McpServers.Type;
 
-export const McpServerProjectOverrides = Schema.Record(McpServerName, McpServerProjectOverride);
+export const McpServerProjectOverrides = /* @__PURE__ */ Schema.Record(
+  McpServerName,
+  McpServerProjectOverride,
+);
 export type McpServerProjectOverrides = typeof McpServerProjectOverrides.Type;
 
 /**
@@ -135,7 +148,7 @@ export type McpServerProjectOverrides = typeof McpServerProjectOverrides.Type;
  * folders (symlinked into each provider's directory, or a worktree's copy of
  * the repo), and a provider only ever sees one of them.
  */
-export const DisabledSkills = ForwardCompatibleArray(TrimmedNonEmptyString);
+export const DisabledSkills = /* @__PURE__ */ ForwardCompatibleArray(TrimmedNonEmptyString);
 export type DisabledSkills = typeof DisabledSkills.Type;
 
 /**
@@ -143,7 +156,10 @@ export type DisabledSkills = typeof DisabledSkills.Type;
  * off for the project; `false` turns one the environment disabled back on.
  * An absent name inherits.
  */
-export const DisabledSkillsProjectOverride = Schema.Record(TrimmedNonEmptyString, Schema.Boolean);
+export const DisabledSkillsProjectOverride = /* @__PURE__ */ Schema.Record(
+  TrimmedNonEmptyString,
+  Schema.Boolean,
+);
 export type DisabledSkillsProjectOverride = typeof DisabledSkillsProjectOverride.Type;
 
 /**
@@ -152,10 +168,11 @@ export type DisabledSkillsProjectOverride = typeof DisabledSkillsProjectOverride
  * name follows settings, and a name this environment doesn't define is
  * skipped: a thread switches servers, it never defines one.
  */
-export const ThreadToolOverrides = Schema.Struct({
-  mcpServers: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, Schema.Boolean)),
-  skills: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, Schema.Boolean)),
-});
+export const ThreadToolOverrides = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    mcpServers: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, Schema.Boolean)),
+    skills: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, Schema.Boolean)),
+  }))();
 export type ThreadToolOverrides = typeof ThreadToolOverrides.Type;
 
 /** An MCP server as a provider session receives it: secrets materialized, enabled only. */
@@ -187,65 +204,69 @@ export function mcpServerTransportSummary(transport: McpServerTransport): string
 
 // ── Listing ──────────────────────────────────────────────────────────
 
-export const AgentToolsListInput = Schema.Struct({
-  /** Report what this thread's sessions get, its overrides included. */
-  threadId: Schema.optional(ThreadId),
-  /** Without a thread: what a new thread in this project gets. */
-  projectId: Schema.optional(ProjectId),
-});
+export const AgentToolsListInput = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    /** Report what this thread's sessions get, its overrides included. */
+    threadId: Schema.optional(ThreadId),
+    /** Without a thread: what a new thread in this project gets. */
+    projectId: Schema.optional(ProjectId),
+  }))();
 export type AgentToolsListInput = typeof AgentToolsListInput.Type;
 
-export const AgentToolsMcpServer = Schema.Struct({
-  name: McpServerName,
-  /** Its command line or URL, never a secret. */
-  summary: Schema.String,
-  definedBy: Schema.Literals(["settings", "project"]),
-  /** On before the thread's overrides apply. */
-  settingsEnabled: Schema.Boolean,
-  /** On for the thread's sessions. */
-  enabled: Schema.Boolean,
-});
+export const AgentToolsMcpServer = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    name: McpServerName,
+    /** Its command line or URL, never a secret. */
+    summary: Schema.String,
+    definedBy: Schema.Literals(["settings", "project"]),
+    /** On before the thread's overrides apply. */
+    settingsEnabled: Schema.Boolean,
+    /** On for the thread's sessions. */
+    enabled: Schema.Boolean,
+  }))();
 export type AgentToolsMcpServer = typeof AgentToolsMcpServer.Type;
 
-export const AgentToolsSkill = Schema.Struct({
-  name: Schema.String,
-  description: Schema.optionalKey(Schema.String),
-  /** The provider instances whose agents can load it. */
-  providers: Schema.Array(ProviderInstanceId),
-  settingsEnabled: Schema.Boolean,
-  enabled: Schema.Boolean,
-});
+export const AgentToolsSkill = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    name: Schema.String,
+    description: Schema.optionalKey(Schema.String),
+    /** The provider instances whose agents can load it. */
+    providers: Schema.Array(ProviderInstanceId),
+    settingsEnabled: Schema.Boolean,
+    enabled: Schema.Boolean,
+  }))();
 export type AgentToolsSkill = typeof AgentToolsSkill.Type;
 
-export const AgentToolsList = Schema.Struct({
-  mcpServers: Schema.Array(AgentToolsMcpServer),
-  skills: Schema.Array(AgentToolsSkill),
-});
+export const AgentToolsList = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    mcpServers: Schema.Array(AgentToolsMcpServer),
+    skills: Schema.Array(AgentToolsSkill),
+  }))();
 export type AgentToolsList = typeof AgentToolsList.Type;
 
-export class AgentToolsListError extends Schema.TaggedError<AgentToolsListError>()(
-  "AgentToolsListError",
-  {
-    message: TrimmedNonEmptyString,
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {}
+export class AgentToolsListError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<AgentToolsListError>()("AgentToolsListError", {
+      message: TrimmedNonEmptyString,
+      cause: Schema.optional(Schema.Defect()),
+    }))() {}
 
 // ── Servers agents configure themselves ─────────────────────────────
 
 /** Where an agent's own config names a server. */
-export const AgentMcpServerSource = Schema.Struct({
-  /** The agent, as the user knows it: "Claude", "Codex", "Grok Build". */
-  agent: Schema.String,
-  /** The provider driver that runs that agent, for its icon. */
-  driver: ProviderDriverKind,
-  /** The config file, with the home folder written as `~`. */
-  file: Schema.String,
-  /** The folder of the one project the agent loads it in. */
-  project: Schema.optionalKey(Schema.String),
-  /** Switched off in that agent's config. */
-  disabled: Schema.optionalKey(Schema.Boolean),
-});
+export const AgentMcpServerSource = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    /** The agent, as the user knows it: "Claude", "Codex", "Grok Build". */
+    agent: Schema.String,
+    /** The provider driver that runs that agent, for its icon. */
+    driver: ProviderDriverKind,
+    /** The config file, with the home folder written as `~`. */
+    file: Schema.String,
+    /** The folder of the one project the agent loads it in. */
+    project: Schema.optionalKey(Schema.String),
+    /** Switched off in that agent's config. */
+    disabled: Schema.optionalKey(Schema.Boolean),
+  }))();
 export type AgentMcpServerSource = typeof AgentMcpServerSource.Type;
 
 /**
@@ -253,23 +274,25 @@ export type AgentMcpServerSource = typeof AgentMcpServerSource.Type;
  * header values stay behind: they are left empty and sensitive for the user to enter, while
  * `${NAME}` references come along as they are.
  */
-export const AgentMcpServer = Schema.Struct({
-  /** The agent's name for it, which T3 may not accept as is. */
-  name: Schema.String,
-  /** Absent when T3 can't run it: `sse` servers predate the HTTP transport T3 speaks. */
-  transport: Schema.optionalKey(McpServerTransport),
-  unsupported: Schema.optionalKey(Schema.Literal("sse")),
-  /** Variables and headers whose written values the user enters again. */
-  valuesToEnter: Schema.Array(Schema.String),
-  /** Settings T3 keeps no place for, such as a working folder or timeouts. */
-  dropped: Schema.Array(Schema.String),
-  sources: Schema.Array(AgentMcpServerSource),
-  /** Its icon as a small data URL: the one it advertises, else its site's favicon. */
-  icon: Schema.optionalKey(Schema.String),
-});
+export const AgentMcpServer = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    /** The agent's name for it, which T3 may not accept as is. */
+    name: Schema.String,
+    /** Absent when T3 can't run it: `sse` servers predate the HTTP transport T3 speaks. */
+    transport: Schema.optionalKey(McpServerTransport),
+    unsupported: Schema.optionalKey(Schema.Literal("sse")),
+    /** Variables and headers whose written values the user enters again. */
+    valuesToEnter: Schema.Array(Schema.String),
+    /** Settings T3 keeps no place for, such as a working folder or timeouts. */
+    dropped: Schema.Array(Schema.String),
+    sources: Schema.Array(AgentMcpServerSource),
+    /** Its icon as a small data URL: the one it advertises, else its site's favicon. */
+    icon: Schema.optionalKey(Schema.String),
+  }))();
 export type AgentMcpServer = typeof AgentMcpServer.Type;
 
-export const AgentMcpServers = Schema.Struct({ servers: Schema.Array(AgentMcpServer) });
+export const AgentMcpServers = /* @__PURE__ */ (() =>
+  Schema.Struct({ servers: Schema.Array(AgentMcpServer) }))();
 export type AgentMcpServers = typeof AgentMcpServers.Type;
 
 const mcpServerNameBase = (name: string) =>

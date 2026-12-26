@@ -49,7 +49,6 @@ import {
   TagIcon,
   UsersIcon,
 } from "lucide-react";
-import * as Schema from "effect/Schema";
 import { msg, T, useGT, useMessages, Var, plural, part, select, type Msg } from "gt-react";
 import {
   memo,
@@ -64,7 +63,7 @@ import {
 import { type MessageResolver } from "~/i18n/messages";
 
 import { pullRequestEnvironment } from "~/state/pullRequests";
-import { useLocalStorage } from "~/hooks/useLocalStorage";
+import { jsonCodec, useLocalStorage } from "~/hooks/useLocalStorage";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
 import { LRUCache } from "~/lib/lruCache";
@@ -547,8 +546,21 @@ interface SummaryView {
 const summaryViewByScopeKey = new Map<string, SummaryView>();
 
 const COMMENT_FILTER_STORAGE_KEY = "t3code:pull-request-comment-filter:v1";
-const CommentFilterSchema = Schema.Struct({ bots: Schema.Boolean, resolved: Schema.Boolean });
-const DEFAULT_COMMENT_FILTER: typeof CommentFilterSchema.Type = { bots: false, resolved: false };
+interface CommentFilter {
+  readonly bots: boolean;
+  readonly resolved: boolean;
+}
+const CommentFilterSchema = jsonCodec<CommentFilter>((raw) => {
+  if (typeof raw !== "object" || raw === null) {
+    throw new TypeError("Expected CommentFilter object");
+  }
+  const { bots, resolved } = raw as { bots?: unknown; resolved?: unknown };
+  if (typeof bots !== "boolean" || typeof resolved !== "boolean") {
+    throw new TypeError("Expected boolean bots and resolved fields");
+  }
+  return { bots, resolved };
+});
+const DEFAULT_COMMENT_FILTER: CommentFilter = { bots: false, resolved: false };
 
 // Memoized: it renders every comment, and the panel re-renders on each query state change.
 export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({

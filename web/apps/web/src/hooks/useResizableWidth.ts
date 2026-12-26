@@ -1,12 +1,16 @@
-import * as Schema from "effect/Schema";
 import { type PointerEvent as ReactPointerEvent, useLayoutEffect } from "react";
 
-import { useLocalStorage, writeLocalStorageValue } from "./useLocalStorage";
+import {
+  nullableCodec,
+  numberCodec,
+  useLocalStorage,
+  writeLocalStorageValue,
+} from "./useLocalStorage";
 import { useResizeDrag } from "./useResizeDrag";
 import { useStableCallback } from "./useStableCallback";
 
 // Null while no width is saved, so an unsaved width survives a responsive default changing.
-const StoredWidthSchema = Schema.NullOr(Schema.Finite);
+const StoredWidthSchema = nullableCodec(numberCodec);
 
 /** The host must size itself from this custom property. */
 export const RESIZABLE_WIDTH_PROPERTY = "--resizable-width";

@@ -4,13 +4,16 @@ import type { EditorId } from "@t3tools/contracts/editor";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { useNavigate } from "@tanstack/react-router";
-import * as Schema from "effect/Schema";
 import { T } from "gt-react";
 import { PanelRightIcon } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, Suspense, useState } from "react";
 
 import type { DraftId } from "../../composerDraftStore";
-import { readLocalStorageValue, writeLocalStorageValue } from "../../hooks/useLocalStorage";
+import {
+  booleanCodec,
+  readLocalStorageValue,
+  writeLocalStorageValue,
+} from "../../hooks/useLocalStorage";
 import { getClientSettings } from "../../hooks/useSettings";
 import { resolveShortcutCommand } from "../../keybindings";
 import { lazyPanel } from "../../lib/lazyPanel";
@@ -172,9 +175,9 @@ export function FilePreviewDialogHost(props: {
     if (line === undefined && isMarkdownPreviewFile(relativePath)) {
       writeLocalStorageValue(
         RENDER_MARKDOWN_STORAGE_KEY,
-        readLocalStorageValue(RENDER_MARKDOWN_IN_DIALOG_STORAGE_KEY, true, Schema.Boolean),
+        readLocalStorageValue(RENDER_MARKDOWN_IN_DIALOG_STORAGE_KEY, true, booleanCodec),
         false,
-        Schema.Boolean,
+        booleanCodec,
       );
     }
     openPanelFile(relativePath, line);

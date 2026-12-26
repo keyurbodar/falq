@@ -18,9 +18,8 @@ import {
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import * as Schema from "effect/Schema";
 import { useLayoutEffect, useState } from "react";
-import { useLocalStorage } from "../../hooks/useLocalStorage";
+import { jsonCodec, useLocalStorage } from "../../hooks/useLocalStorage";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { observeResize } from "~/lib/observeResize";
 import { useUiStateStore } from "../../uiStateStore";
@@ -185,7 +184,12 @@ function sidebarOutlines(
 }
 
 const COLLAPSED_GROUPS_KEY = "t3code:sidebar:collapsed-groups";
-const CollapsedGroupIds = Schema.Array(Schema.String);
+const CollapsedGroupIds = jsonCodec<readonly string[]>((raw) => {
+  if (!Array.isArray(raw) || !raw.every((item): item is string => typeof item === "string")) {
+    throw new TypeError("Expected string array");
+  }
+  return raw;
+});
 const MAX_COLLAPSED_GROUPS = 200;
 const NO_COLLAPSED_GROUPS: ReadonlyArray<string> = [];
 

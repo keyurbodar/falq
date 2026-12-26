@@ -1,18 +1,114 @@
 import * as Schema from "effect/Schema";
-import * as Record from "effect/Record";
 import { useSyncExternalStore } from "react";
 
-export class LocalStorageOperationError extends Schema.TaggedError<LocalStorageOperationError>()(
-  "LocalStorageOperationError",
-  {
-    operation: Schema.Literals(["read", "decode", "encode", "update", "write", "remove", "notify"]),
-    storageKey: Schema.String,
-    cause: Schema.Defect(),
-  },
-) {
-  override get message(): string {
-    return `Failed to ${this.operation} local storage item ${this.storageKey}.`;
+export type LocalStorageOperation =
+  | "read"
+  | "decode"
+  | "encode"
+  | "update"
+  | "write"
+  | "remove"
+  | "notify";
+
+export class LocalStorageOperationError extends Error {
+  readonly _tag = "LocalStorageOperationError";
+  readonly operation: LocalStorageOperation;
+  readonly storageKey: string;
+  override readonly cause: unknown;
+
+  constructor(options: {
+    readonly operation: LocalStorageOperation;
+    readonly storageKey: string;
+    readonly cause?: unknown;
+  }) {
+    super(`Failed to ${options.operation} local storage item ${options.storageKey}.`, {
+      cause: options.cause,
+    });
+    this.name = "LocalStorageOperationError";
+    this.operation = options.operation;
+    this.storageKey = options.storageKey;
+    this.cause = options.cause;
   }
+}
+
+export interface LocalStorageCodec<T> {
+  decode(raw: unknown): T;
+  encode?(value: T): unknown;
+}
+
+export type LocalStorageSchema<T, E = unknown> = LocalStorageCodec<T> | Schema.Codec<T, E>;
+
+export const stringCodec: LocalStorageCodec<string> = {
+  decode(raw: unknown): string {
+    if (typeof raw !== "string") {
+      throw new TypeError("Expected string");
+    }
+    return raw;
+  },
+};
+
+export const booleanCodec: LocalStorageCodec<boolean> = {
+  decode(raw: unknown): boolean {
+    if (typeof raw !== "boolean") {
+      throw new TypeError("Expected boolean");
+    }
+    return raw;
+  },
+};
+
+export const numberCodec: LocalStorageCodec<number> = {
+  decode(raw: unknown): number {
+    if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      throw new TypeError("Expected finite number");
+    }
+    return raw;
+  },
+};
+
+export function nullableCodec<T>(inner: LocalStorageCodec<T>): LocalStorageCodec<T | null> {
+  return {
+    decode(raw: unknown): T | null {
+      return raw === null ? null : inner.decode(raw);
+    },
+    ...(inner.encode
+      ? {
+          encode(value: T | null): unknown {
+            return value === null ? null : inner.encode!(value);
+          },
+        }
+      : {}),
+  };
+}
+
+export function literalCodec<const T extends readonly (string | number | boolean)[]>(
+  values: T,
+): LocalStorageCodec<T[number]> {
+  return {
+    decode(raw: unknown): T[number] {
+      if ((values as readonly unknown[]).includes(raw)) {
+        return raw as T[number];
+      }
+      throw new TypeError(`Expected one of: ${values.join(", ")}`);
+    },
+  };
+}
+
+export function jsonCodec<T>(
+  decode: (raw: unknown) => T,
+  encode?: (value: T) => unknown,
+): LocalStorageCodec<T> {
+  return encode ? { decode, encode } : { decode };
+}
+
+function isLocalStorageCodec<T, E>(
+  schema: LocalStorageSchema<T, E>,
+): schema is LocalStorageCodec<T> {
+  return (
+    typeof schema === "object" &&
+    schema !== null &&
+    "decode" in schema &&
+    typeof (schema as LocalStorageCodec<T>).decode === "function"
+  );
 }
 
 const fallbackStorage: Storage = (() => {
@@ -20,7 +116,7 @@ const fallbackStorage: Storage = (() => {
   return {
     clear: () => store.clear(),
     getItem: (_) => store.get(_) ?? null,
-    key: (_) => Record.keys(store).at(_) ?? null,
+    key: (index) => Array.from(store.keys()).at(index) ?? null,
     get length() {
       return store.size;
     },
@@ -61,23 +157,37 @@ const read = (key: string) => {
   }
 };
 
-const decode = <T, E>(key: string, schema: Schema.Codec<T, E>, value: string) => {
+const decode = <T, E>(key: string, schema: LocalStorageSchema<T, E>, value: string): T => {
   try {
+    if (isLocalStorageCodec(schema)) {
+      return schema.decode(JSON.parse(value));
+    }
     return Schema.decodeSync(Schema.fromJsonString(schema))(value);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "decode", storageKey: key, cause });
   }
 };
 
-const encode = <T, E>(key: string, schema: Schema.Codec<T, E>, value: T) => {
+const encode = <T, E>(key: string, schema: LocalStorageSchema<T, E>, value: T): string => {
   try {
+    if (isLocalStorageCodec(schema)) {
+      const encoded = schema.encode ? schema.encode(value) : value;
+      const serialized = JSON.stringify(encoded);
+      if (serialized === undefined) {
+        throw new TypeError("Encoded value is not JSON-serializable");
+      }
+      return serialized;
+    }
     return Schema.encodeSync(Schema.fromJsonString(schema))(value);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "encode", storageKey: key, cause });
   }
 };
 
-export const getLocalStorageItem = <T, E>(key: string, schema: Schema.Codec<T, E>): T | null => {
+export const getLocalStorageItem = <T, E = unknown>(
+  key: string,
+  schema: LocalStorageSchema<T, E>,
+): T | null => {
   const item = read(key);
   return item === null ? null : decode(key, schema, item);
 };
@@ -93,8 +203,11 @@ const writeItem = (key: string, value: string, keepRejected: boolean) => {
   }
 };
 
-export const setLocalStorageItem = <T, E>(key: string, value: T, schema: Schema.Codec<T, E>) =>
-  writeItem(key, encode(key, schema, value), false);
+export const setLocalStorageItem = <T, E = unknown>(
+  key: string,
+  value: T,
+  schema: LocalStorageSchema<T, E>,
+) => writeItem(key, encode(key, schema, value), false);
 
 export const removeLocalStorageItem = (key: string) => {
   unsavedValues.delete(key);
@@ -135,7 +248,7 @@ function readSerializedValue(key: string): string | null {
 
 function decodeOrInitial<T, E>(
   key: string,
-  schema: Schema.Codec<T, E>,
+  schema: LocalStorageSchema<T, E>,
   serializedValue: string | null,
   initialValue: T,
 ): T {
@@ -150,10 +263,10 @@ function decodeOrInitial<T, E>(
   }
 }
 
-export function readLocalStorageValue<T, E>(
+export function readLocalStorageValue<T, E = unknown>(
   key: string,
   initialValue: T,
-  schema: Schema.Codec<T, E>,
+  schema: LocalStorageSchema<T, E>,
 ): T {
   return decodeOrInitial(key, schema, readSerializedValue(key), initialValue);
 }
@@ -179,11 +292,11 @@ export function subscribeLocalStorageKey(key: string, onChange: () => void): () 
   };
 }
 
-export function writeLocalStorageValue<T, E>(
+export function writeLocalStorageValue<T, E = unknown>(
   key: string,
   value: T | ((val: T) => T),
   initialValue: T,
-  schema: Schema.Codec<T, E>,
+  schema: LocalStorageSchema<T, E>,
   options?: { readonly keepRejected?: boolean },
 ): void {
   const hadUnsaved = unsavedValues.has(key);
@@ -226,10 +339,10 @@ export function writeLocalStorageValue<T, E>(
   }
 }
 
-export function useLocalStorage<T, E>(
+export function useLocalStorage<T, E = unknown>(
   key: string,
   initialValue: T,
-  schema: Schema.Codec<T, E>,
+  schema: LocalStorageSchema<T, E>,
 ): [T, (value: T | ((val: T) => T)) => void] {
   const getSnapshot = () => readSerializedValue(key);
 

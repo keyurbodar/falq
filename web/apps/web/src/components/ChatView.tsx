@@ -140,7 +140,6 @@ import { canMoveThreadWorkspaceAtom } from "../state/threadWorkspace";
 import { MissingWorkspaceWarning } from "./chat/ThreadWorkspaceDialog";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import {
   canResumeThread,
   deriveProviderExtensionStatuses,
@@ -465,7 +464,7 @@ import {
   shouldRefocusComposerOnWindowFocus,
   hasCompactableConversation,
 } from "./ChatView.logic";
-import { useLocalStorage } from "~/hooks/useLocalStorage";
+import { booleanCodec, nullableCodec, stringCodec, useLocalStorage } from "~/hooks/useLocalStorage";
 import { useComposerHandleContext } from "../composerHandleContext";
 import { usePaneScope } from "../plugins/paneScope";
 import { useShownThread } from "../plugins/sealedPrompts";
@@ -564,7 +563,7 @@ type ChatViewProps =
       draftId: DraftId;
     };
 
-const DismissedFallbackWindowSchema = Schema.NullOr(Schema.String);
+const DismissedFallbackWindowSchema = nullableCodec(stringCodec);
 
 const ignoreComposerFocus = () => {};
 
@@ -2106,7 +2105,7 @@ export default function ChatView(props: ChatViewProps) {
     useLocalStorage(
       `t3code:resume-compaction-dismissed:${environmentId}:${activeProviderInstanceId ?? "claudeAgent"}`,
       false,
-      Schema.Boolean,
+      booleanCodec,
     );
   const nativeResumeCompactionDismissed = hasDismissedResumeCompaction(
     (serverProjection?.runtimeRequests ?? [])

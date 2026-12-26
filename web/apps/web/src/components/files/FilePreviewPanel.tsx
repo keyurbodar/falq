@@ -60,7 +60,6 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { mediaFileReference } from "@t3tools/client-runtime/media-reference";
 import { FolderTree, Globe2, WrapTextIcon } from "lucide-react";
-import * as Schema from "effect/Schema";
 import {
   lazy,
   Suspense,
@@ -86,7 +85,12 @@ import { useRemoteOpenState } from "~/remoteOpen";
 import { useClientSettings } from "~/hooks/useSettings";
 import { useTheme } from "~/hooks/useTheme";
 import { useStableCallback } from "~/hooks/useStableCallback";
-import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "~/hooks/useLocalStorage";
+import {
+  booleanCodec,
+  getLocalStorageItem,
+  setLocalStorageItem,
+  useLocalStorage,
+} from "~/hooks/useLocalStorage";
 import { useDiffThemeName } from "~/lib/diffRendering";
 import { observeResize } from "~/lib/observeResize";
 import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
@@ -1505,7 +1509,7 @@ function renderedToggleLabel(
 
 function initialExplorerOpen(): boolean {
   try {
-    return getLocalStorageItem(FILE_EXPLORER_STORAGE_KEY, Schema.Boolean) ?? true;
+    return getLocalStorageItem(FILE_EXPLORER_STORAGE_KEY, booleanCodec) ?? true;
   } catch (error) {
     console.error(error);
     return true;
@@ -1732,17 +1736,17 @@ function FilePreviewPanelContent({
   const [renderMarkdownPreferred, setRenderMarkdownPreferred] = useLocalStorage(
     dialog ? RENDER_MARKDOWN_IN_DIALOG_STORAGE_KEY : RENDER_MARKDOWN_STORAGE_KEY,
     dialog,
-    Schema.Boolean,
+    booleanCodec,
   );
   const [renderBrowserFilePreferred, setRenderBrowserFilePreferred] = useLocalStorage(
     RENDER_BROWSER_FILE_STORAGE_KEY,
     true,
-    Schema.Boolean,
+    booleanCodec,
   );
   const [renderTablePreferred, setRenderTablePreferred] = useLocalStorage(
     RENDER_TABLE_STORAGE_KEY,
     true,
-    Schema.Boolean,
+    booleanCodec,
   );
   // Reveal ids restart at one per file; pair with the path so dismissal cannot swallow another file's reveal.
   const [handledReveal, setHandledReveal] = useState<{ path: string; requestId: number } | null>(
@@ -1754,7 +1758,7 @@ function FilePreviewPanelContent({
   const [renderMermaidPreferred, setRenderMermaidPreferred] = useLocalStorage(
     "t3code.renderMermaid",
     true,
-    Schema.Boolean,
+    booleanCodec,
   );
   const tableDelimiter =
     previewPath && attachment === undefined ? filePreviewDelimiter({ name: previewPath }) : null;
@@ -1974,7 +1978,7 @@ function FilePreviewPanelContent({
       const next = !current;
       if (dialog) return next;
       try {
-        setLocalStorageItem(FILE_EXPLORER_STORAGE_KEY, next, Schema.Boolean);
+        setLocalStorageItem(FILE_EXPLORER_STORAGE_KEY, next, booleanCodec);
       } catch (error) {
         console.error(error);
       }

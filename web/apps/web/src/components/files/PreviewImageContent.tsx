@@ -1,8 +1,13 @@
 import { useMessages, useGT } from "gt-react";
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { MaximizeIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-react";
-import { ExpandedImageDialog } from "~/components/chat/ExpandedImageDialog";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
+
+const LazyExpandedImageDialog = lazy(() =>
+  import("~/components/chat/ExpandedImageDialog").then((mod) => ({
+    default: mod.ExpandedImageDialog,
+  })),
+);
 import { observeResize } from "~/lib/observeResize";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { cancelDetachedImage } from "../media/cancelDetachedImage";
@@ -207,25 +212,27 @@ export default function PreviewImageContent(props: {
         </div>
       </div>
       {expanded ? (
-        <ExpandedImageDialog
-          preview={{
-            images: [
-              {
-                src: natural.src,
-                name: props.name,
-                ...(props.mimeType ? { mimeType: props.mimeType } : {}),
-                actionsSource: {
-                  kind: "image",
+        <Suspense fallback={null}>
+          <LazyExpandedImageDialog
+            preview={{
+              images: [
+                {
+                  src: natural.src,
                   name: props.name,
-                  src: props.src,
-                  copyImageSrc: natural.src,
+                  ...(props.mimeType ? { mimeType: props.mimeType } : {}),
+                  actionsSource: {
+                    kind: "image",
+                    name: props.name,
+                    src: props.src,
+                    copyImageSrc: natural.src,
+                  },
                 },
-              },
-            ],
-            index: 0,
-          }}
-          onClose={() => setExpanded(false)}
-        />
+              ],
+              index: 0,
+            }}
+            onClose={() => setExpanded(false)}
+          />
+        </Suspense>
       ) : null}
     </>
   );

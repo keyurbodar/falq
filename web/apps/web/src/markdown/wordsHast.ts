@@ -93,6 +93,7 @@ export interface WordsHastOptions {
 const CODEX_DIRECTIVES = ["codex-file-citation", "codex-followup", "artifact-template"];
 
 const RAW_HEADING = /<h[12][\s/>]/i;
+const ESCAPED_HEADING_TAG = /<(h[12])[\s>]/gi;
 const HEADING = /^h[1-6]$/;
 const VOID = new Set("area base br col embed hr img input link meta source track wbr".split(" "));
 
@@ -472,22 +473,36 @@ function tokenize(
 const positionKey = (node: Element) =>
   `${node.tagName.toLowerCase()}:${node.position!.start.offset}-${node.position!.end.offset}`;
 
+function collectH12(root: Root): string {
+  const found: string[] = [];
+  const pending: Array<Root | Element> = [root];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node.type === "element" && (node.tagName === "h1" || node.tagName === "h2")) {
+      found.push(node.tagName);
+      continue;
+    }
+    for (let index = node.children.length - 1; index >= 0; index--) {
+      const child = node.children[index]!;
+      if (child.type === "element") pending.push(child);
+    }
+  }
+  return found.join();
+}
+
 /**
  * Words marks neither an underlined heading nor a raw HTML one, so a raw one shows as a heading
  * that escaping the source's HTML takes away or changes.
  */
-function hasRawHeading(source: string, options: RenderOptions): boolean {
+function hasRawHeading(tree: Root, source: string, options: RenderOptions): boolean {
   if (options.escapeHtml || options.skipHtml || !RAW_HEADING.test(source)) return false;
-  const headings = (node: Root | Element): string[] =>
-    node.children.flatMap((child) =>
-      child.type !== "element"
-        ? []
-        : child.tagName === "h1" || child.tagName === "h2"
-          ? [child.tagName]
-          : headings(child),
-    );
-  const raw = headings(parse(source, options)).join();
-  return raw !== headings(parse(source, { ...options, escapeHtml: true })).join();
+  const raw = collectH12(tree);
+  if (raw.length === 0) return false;
+  const escapedHtml = decoder.decode(renderToHtml(source, { ...options, escapeHtml: true }));
+  const escapedHeadings: string[] = [];
+  for (const match of escapedHtml.matchAll(ESCAPED_HEADING_TAG)) {
+    escapedHeadings.push(match[1]!.toLowerCase());
+  }
+  return raw !== escapedHeadings.join();
 }
 
 /**
@@ -1945,7 +1960,7 @@ export function wordsHast(markdown: string, options: WordsHastOptions): Root {
     mathEntries: [],
     mathKey: `t3-math-${Math.random().toString(36).slice(2)}`,
     insightMarker: insights?.marker ?? null,
-    breakHeadings: options.breaks && !hasRawHeading(source, renderOptions),
+    breakHeadings: options.breaks && !hasRawHeading(tree, source, renderOptions),
   };
   transform(tree, walk, false, false);
   if (walk.mathEntries.length > 0) populateMathSearchText(walk);

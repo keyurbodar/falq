@@ -51,8 +51,12 @@ import { environmentServerConfigsAtom } from "../state/server";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import { getClientSettings, useClientSettings } from "./useSettings";
-import { getLocalStorageItem, useLocalStorage } from "./useLocalStorage";
-import * as Schema from "effect/Schema";
+import {
+  getLocalStorageItem,
+  nullableCodec,
+  stringCodec,
+  useLocalStorage,
+} from "./useLocalStorage";
 import { useAtomValue } from "@effect/atom-react";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
 import { useThreadRouteTarget } from "./useThreadRouteTarget";
@@ -61,7 +65,7 @@ import { resolveProjectDefaultProviderModelSelection } from "../providerInstance
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 
 export const LAST_USED_PROJECT_STORAGE_KEY = "t3code:last-used-project:v1";
-export const lastUsedProjectKeySchema = Schema.NullOr(Schema.String);
+export const lastUsedProjectKeySchema = nullableCodec(stringCodec);
 
 export function readLastUsedProjectKey(): string | null {
   try {

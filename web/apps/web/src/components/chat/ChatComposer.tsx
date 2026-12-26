@@ -3,7 +3,6 @@ import { composerRequiresModifier } from "@t3tools/client-runtime/composer-short
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { recordingFile } from "../files/voiceWaveform";
 import { readVoiceRecording, saveVoiceRecording } from "../../lib/voiceRecordingStore";
-import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import type { ComposerAttachmentInsertion } from "@t3tools/client-runtime/composer-editor/attachment-insertion";
@@ -108,7 +107,9 @@ import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
 import {
+  lazy,
   memo,
+  Suspense,
   use,
   useEffect,
   useEffectEvent,
@@ -232,8 +233,12 @@ import {
 import {
   type ComposerCitationCommentRequest,
   type ComposerPromptEditorHandle,
-  ComposerPromptEditorTiptap as ComposerPromptEditor,
-} from "../ComposerPromptEditorTiptap";
+  ComposerPromptEditor,
+} from "../ComposerPromptEditor";
+
+const LazyVoiceInputSetup = lazy(() =>
+  import("./VoiceInputSetup").then((mod) => ({ default: mod.VoiceInputSetup })),
+);
 import {
   ComposerContextActionsContext,
   composerContextRecordsFromDraft,
@@ -5631,21 +5636,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         onToggleKeepFullHistory={props.onToggleKeepFullHistory}
                       >
                         {speechControls}
-                        <VoiceInputSetup
-                          environmentId={speechInput.transcriptionEnvironmentId}
-                          open={speechInput.setup.open}
-                          step={speechInput.setup.step}
-                          status={speechInput.status}
-                          model={speechInput.setup.model}
-                          language={speechInput.setup.language}
-                          downloading={speechInput.setup.downloading}
-                          error={speechInput.setup.error}
-                          onOpenChange={speechInput.setup.setOpen}
-                          onRetryCatalog={speechInput.setup.retryCatalog}
-                          onDownload={downloadSpeechModel}
-                          onCancelDownload={cancelSpeechModelDownload}
-                          onStartRecording={startSetupRecording}
-                        />
+                        {speechInput.setup.open ? (
+                          <Suspense fallback={null}>
+                            <LazyVoiceInputSetup
+                              environmentId={speechInput.transcriptionEnvironmentId}
+                              open={speechInput.setup.open}
+                              step={speechInput.setup.step}
+                              status={speechInput.status}
+                              model={speechInput.setup.model}
+                              language={speechInput.setup.language}
+                              downloading={speechInput.setup.downloading}
+                              error={speechInput.setup.error}
+                              onOpenChange={speechInput.setup.setOpen}
+                              onRetryCatalog={speechInput.setup.retryCatalog}
+                              onDownload={downloadSpeechModel}
+                              onCancelDownload={cancelSpeechModelDownload}
+                              onStartRecording={startSetupRecording}
+                            />
+                          </Suspense>
+                        ) : null}
                       </ComposerFooterPrimaryActions>
                     </div>
                   </div>

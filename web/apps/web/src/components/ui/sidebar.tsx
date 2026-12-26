@@ -22,12 +22,13 @@ import { useResizeDrag } from "~/hooks/useResizeDrag";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { useClientSettings } from "~/hooks/useSettings";
 import {
+  booleanCodec,
   getLocalStorageItem,
+  numberCodec,
   setLocalStorageItem,
   writeLocalStorageValue,
 } from "~/hooks/useLocalStorage";
 import { resolveSidebarState, type ResponsiveSidebarState } from "./sidebarState";
-import * as Schema from "effect/Schema";
 import { announceSidebarVisibility } from "~/lib/accessibilityAnnouncements";
 
 const SIDEBAR_WIDTH = "16rem";
@@ -133,7 +134,7 @@ function isMobileViewport(): boolean {
 function readStoredSidebarOpen(storageKey: string | undefined): boolean | null {
   if (!storageKey) return null;
   try {
-    return getLocalStorageItem(storageKey, Schema.Boolean);
+    return getLocalStorageItem(storageKey, booleanCodec);
   } catch (error) {
     console.error("Could not restore persisted sidebar state.", error);
     return null;
@@ -179,7 +180,7 @@ function createSidebarOpenStore(defaultOpen: boolean, storageKey: string | undef
       if (!isMobileViewport()) announceSidebarVisibility(open, m);
       publish({ ...state, open });
     }
-    if (storageKey) writeLocalStorageValue(storageKey, open, defaultOpen, Schema.Boolean);
+    if (storageKey) writeLocalStorageValue(storageKey, open, defaultOpen, booleanCodec);
   };
   const setOpenMobile = (openMobile: boolean) => {
     if (openMobile !== state.openMobile) publish({ ...state, openMobile });
@@ -487,7 +488,7 @@ function commitSidebarWidth(
   wrapper.style.setProperty("--sidebar-width", `${width}px`);
   if (options.storageKey) {
     try {
-      setLocalStorageItem(options.storageKey, width, Schema.Finite);
+      setLocalStorageItem(options.storageKey, width, numberCodec);
     } catch (error) {
       console.error("Could not persist sidebar width.", error);
     }

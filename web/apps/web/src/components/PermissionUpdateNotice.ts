@@ -1,10 +1,9 @@
 import { sessionHasLegacyPermissions } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { msg } from "gt-react";
-import * as Schema from "effect/Schema";
 import * as Atom from "effect/reactivity/Atom";
 
-import { getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
+import { booleanCodec, getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
 import type { MessageResolver } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSummaries } from "../state/presentation";
@@ -49,7 +48,7 @@ function showPermissionNotice(
   const persistDismissal = () => {
     if (withdrawn) return;
     try {
-      setLocalStorageItem(key, true, Schema.Boolean);
+      setLocalStorageItem(key, true, booleanCodec);
     } catch {}
   };
   const dismiss = () => {
@@ -85,7 +84,7 @@ export function startPermissionUpdateNotices(m: MessageResolver): () => void {
       for (const environment of environments) {
         if (shown.has(environment.environmentId)) continue;
         try {
-          if (getLocalStorageItem(dismissalKey(environment.environmentId), Schema.Boolean))
+          if (getLocalStorageItem(dismissalKey(environment.environmentId), booleanCodec))
             continue;
         } catch {}
         shown.set(environment.environmentId, showPermissionNotice(environment, m));

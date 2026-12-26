@@ -8,10 +8,13 @@ import type {
   DesktopPreviewAnnotationVoiceEvent,
 } from "@t3tools/contracts/ipc";
 import { useGT, useMessages } from "gt-react";
-import { useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 
 import { resolveSpeechPresentation } from "~/components/chat/ComposerSpeechButton";
-import { VoiceInputSetup } from "~/components/chat/VoiceInputSetup";
+
+const LazyVoiceInputSetup = lazy(() =>
+  import("~/components/chat/VoiceInputSetup").then((mod) => ({ default: mod.VoiceInputSetup })),
+);
 import { toastManager } from "~/components/ui/toast";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { useStableCallback } from "~/hooks/useStableCallback";
@@ -177,21 +180,24 @@ export function PreviewAnnotationSpeech({
       ),
     [tabId, config.sessionId, publish],
   );
+  if (!speech.setup.open) return null;
   return (
-    <VoiceInputSetup
-      environmentId={speech.transcriptionEnvironmentId}
-      open={speech.setup.open}
-      step={speech.setup.step}
-      status={speech.status}
-      model={speech.setup.model}
-      language={speech.setup.language}
-      downloading={speech.setup.downloading}
-      error={speech.setup.error}
-      onOpenChange={speech.setup.setOpen}
-      onRetryCatalog={speech.setup.retryCatalog}
-      onDownload={() => void speech.setup.download()}
-      onCancelDownload={() => void speech.setup.cancelDownload()}
-      onStartRecording={() => void speech.setup.startRecording()}
-    />
+    <Suspense fallback={null}>
+      <LazyVoiceInputSetup
+        environmentId={speech.transcriptionEnvironmentId}
+        open={speech.setup.open}
+        step={speech.setup.step}
+        status={speech.status}
+        model={speech.setup.model}
+        language={speech.setup.language}
+        downloading={speech.setup.downloading}
+        error={speech.setup.error}
+        onOpenChange={speech.setup.setOpen}
+        onRetryCatalog={speech.setup.retryCatalog}
+        onDownload={() => void speech.setup.download()}
+        onCancelDownload={() => void speech.setup.cancelDownload()}
+        onStartRecording={() => void speech.setup.startRecording()}
+      />
+    </Suspense>
   );
 }

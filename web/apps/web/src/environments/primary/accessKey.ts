@@ -1,6 +1,4 @@
-import * as Schema from "effect/Schema";
-
-import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";
+import { getLocalStorageItem, setLocalStorageItem, stringCodec } from "../../hooks/useLocalStorage";
 import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 
 const ACCESS_KEY_STORAGE_KEY = "falq:access-key";
@@ -8,7 +6,7 @@ const ACCESS_KEY_STORAGE_KEY = "falq:access-key";
 export function readStoredAccessKey(): string | null {
   if (typeof window === "undefined") return null;
   try {
-    return getLocalStorageItem(ACCESS_KEY_STORAGE_KEY, Schema.String);
+    return getLocalStorageItem(ACCESS_KEY_STORAGE_KEY, stringCodec);
   } catch {
     // With storage blocked there is no saved key, and a server without one needs none.
     return null;
@@ -24,7 +22,7 @@ export function onAccessKeyStored(listener: () => void): () => void {
 }
 
 export function storeAccessKey(key: string): void {
-  setLocalStorageItem(ACCESS_KEY_STORAGE_KEY, key, Schema.String);
+  setLocalStorageItem(ACCESS_KEY_STORAGE_KEY, key, stringCodec);
   for (const listener of keyListeners) listener();
 }
 

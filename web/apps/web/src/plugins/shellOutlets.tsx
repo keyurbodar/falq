@@ -3,7 +3,7 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { useRouter } from "@tanstack/react-router";
-import { type ReactNode, use, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { type ReactNode, use, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
 import { useSidebar, useSidebarVisibility } from "~/components/ui/sidebar";
 import { useHandleNewThread } from "~/hooks/useHandleNewThread";
@@ -15,6 +15,7 @@ import { useEnvironmentConnection } from "~/state/presentation";
 import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "~/threadRoutes";
 
+import { setSidebarController } from "./coreCommands";
 import {
   connectionSummary,
   projectSummary,
@@ -52,6 +53,18 @@ export function useOpenPublicThread(): (threadId: string) => void {
 
 /** The sidebar's content. Its width, resizing and mobile sheet stay Falq's. */
 export function SidebarOutlet({ children }: { readonly children: ReactNode }) {
+  const topics = use(PluginRuntimeContext)?.topics;
+  const { isMobile, setOpen, setOpenMobile } = useSidebar();
+  const open = useSidebarVisibility();
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- exposes sidebar collapse control to `core:sidebar.setCollapsed`
+  useEffect(
+    () => setSidebarController((collapsed) => (isMobile ? setOpenMobile : setOpen)(!collapsed)),
+    [isMobile, setOpen, setOpenMobile],
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes live sidebar/mobile layout state to the topic store
+  useEffect(() => {
+    topics?.publish("layout", { sidebarCollapsed: !open, isMobile });
+  }, [topics, open, isMobile]);
   return (
     <StableOutlet
       token={Tokens.Sidebar}

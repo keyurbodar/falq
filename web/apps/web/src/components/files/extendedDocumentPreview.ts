@@ -22,7 +22,7 @@ import {
   notebookPlainText,
   notebookStreamText,
 } from "@t3tools/shared/notebookOutput";
-import { decodeHTMLAttribute } from "entities";
+import { decodeHtmlAttribute as decodeHTMLAttribute } from "@t3tools/shared/htmlEntities";
 
 import { base64Bytes } from "../../lib/base64";
 import { type OfficeWorkerResult, type NotebookCell } from "./officePreviewProtocol";

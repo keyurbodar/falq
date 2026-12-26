@@ -3,9 +3,11 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { decodeFilePreviewText, filePreviewKind } from "@t3tools/shared/filePreview";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import {
+  fetchFalqWorkspaceArchiveEntryPreview,
   fetchFalqWorkspaceArchivePreview,
   resolveFalqEnvironmentTarget,
 } from "~/state/falqClient";
+import { base64Bytes } from "../../lib/base64";
 import { ChevronLeftIcon, FileIcon, FolderIcon } from "lucide-react";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
@@ -132,6 +134,13 @@ export default function BinaryViewer(props: {
   const [error, setError] = useState<string | null>(null);
   const [downloadTooLarge, setDownloadTooLarge] = useState<PreviewFailure | null>(null);
   const workerRef = useRef<Worker | null>(null);
+  const falqArchiveRef = useRef<{
+    readonly httpBaseUrl: string;
+    readonly token: string | null;
+    readonly projectId: string;
+    readonly path: string;
+    readonly cwd?: string | undefined;
+  } | null>(null);
   const startWorkerFallbackRef = useRef<((pendingEntry?: BinaryWorkerRequest) => void) | null>(null);
   const pendingWorkerEntryRef = useRef<BinaryWorkerRequest | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -143,6 +152,38 @@ export default function BinaryViewer(props: {
   const send = (request: BinaryWorkerRequest) => {
     setBusy(true);
     setError(null);
+    if (workerRef.current === null && request.type === "entry" && falqArchiveRef.current !== null) {
+      const target = falqArchiveRef.current;
+      void fetchFalqWorkspaceArchiveEntryPreview({
+        httpBaseUrl: target.httpBaseUrl,
+        token: target.token,
+        projectId: target.projectId,
+        path: target.path,
+        entry: request.path,
+        cwd: target.cwd,
+      })
+        .then((reply) => {
+          if (activeEntryIdRef.current !== request.id) return;
+          if (reply.ok && (reply.text !== null || reply.base64 !== null)) {
+            const raw =
+              reply.text !== null
+                ? new TextEncoder().encode(reply.text)
+                : base64Bytes(reply.base64!);
+            const bytes = new Uint8Array(new ArrayBuffer(raw.byteLength));
+            bytes.set(raw);
+            activeEntryIdRef.current = null;
+            setBusy(false);
+            setEntry({ type: "entry", id: request.id, path: request.path, bytes });
+            return;
+          }
+          startWorkerFallbackRef.current?.(request);
+        })
+        .catch(() => {
+          if (activeEntryIdRef.current !== request.id) return;
+          startWorkerFallbackRef.current?.(request);
+        });
+      return;
+    }
     if (workerRef.current === null && startWorkerFallbackRef.current !== null) {
       startWorkerFallbackRef.current(request);
       return;
@@ -262,6 +303,13 @@ export default function BinaryViewer(props: {
             });
             if (controller.signal.aborted) return;
             if (reply.ok && (reply.entries.length > 0 || reply.total_entries === 0)) {
+              falqArchiveRef.current = {
+                httpBaseUrl: target.httpBaseUrl,
+                token: target.token,
+                projectId: workspaceRef.projectId,
+                path: workspaceRef.path,
+                cwd: workspaceRef.cwd,
+              };
               setArchive({
                 type: "archive",
                 entries: reply.entries.map((e) => ({
@@ -287,6 +335,7 @@ export default function BinaryViewer(props: {
 
     return () => {
       controller.abort();
+      falqArchiveRef.current = null;
       startWorkerFallbackRef.current = null;
       pendingWorkerEntryRef.current = null;
       workerRef.current?.terminate();

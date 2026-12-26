@@ -1411,6 +1411,31 @@ export const parseFalqThreadSearchReply: FalqParser<FalqThreadSearchReply> = (ra
   };
 };
 
+export interface FalqThreadEventMatch {
+  readonly event_id: string;
+  readonly role: string;
+  readonly snippet: string;
+  readonly created_at: number;
+}
+
+export interface FalqThreadEventSearchReply {
+  readonly matches: ReadonlyArray<FalqThreadEventMatch>;
+}
+
+export const parseFalqThreadEventMatch: FalqParser<FalqThreadEventMatch> = (raw) => {
+  const o = obj(raw);
+  return {
+    event_id: str(o, "event_id"),
+    role: str(o, "role"),
+    snippet: str(o, "snippet"),
+    created_at: num(o, "created_at"),
+  };
+};
+
+export const parseFalqThreadEventSearchReply: FalqParser<FalqThreadEventSearchReply> = (raw) => ({
+  matches: arr(obj(raw), "matches", parseFalqThreadEventMatch),
+});
+
 export interface FalqModelsReply {
   readonly models: ReadonlyArray<FalqModel>;
 }
@@ -1766,6 +1791,35 @@ export const parseFalqWorkspaceArchivePreview: FalqParser<FalqWorkspaceArchivePr
     total_entries: num(o, "total_entries"),
     total_uncompressed_bytes: num(o, "total_uncompressed_bytes"),
     truncated: flag(o, "truncated"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqWorkspaceArchiveEntryPreview {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly entry: string;
+  readonly mime: string;
+  readonly truncated: boolean;
+  readonly size_bytes: number;
+  readonly text: string | null;
+  readonly base64: string | null;
+  readonly error: string;
+}
+
+export const parseFalqWorkspaceArchiveEntryPreview: FalqParser<FalqWorkspaceArchiveEntryPreview> = (
+  raw,
+) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    path: str(o, "path"),
+    entry: str(o, "entry"),
+    mime: str(o, "mime"),
+    truncated: flag(o, "truncated"),
+    size_bytes: num(o, "size_bytes"),
+    text: typeof o.text === "string" ? o.text : null,
+    base64: typeof o.base64 === "string" ? o.base64 : null,
     error: str(o, "error"),
   };
 };

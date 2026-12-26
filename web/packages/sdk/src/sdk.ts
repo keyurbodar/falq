@@ -74,13 +74,27 @@ export interface CommandDefinition {
   readonly run: (context: CommandContext) => unknown;
 }
 
+/** Built-in context flags available in keybinding `when` expressions (e.g. `view:chat && !focus:composer`). */
+export type WhenContextFlag = "view:chat" | "focus:thread" | "focus:composer" | "terminal:active";
+
+/** Built-in `core:*` commands callable via `sdk.commands.exec(...)` or bound in keybindings. */
+export type CoreCommandId =
+  | "core:navigate"
+  | "core:thread.next"
+  | "core:thread.prev"
+  | "core:palette.open"
+  | "core:sidebar.setCollapsed"
+  | "core:toast"
+  | "core:panel.openTab"
+  | "core:thread.new";
+
 export interface KeybindingDefinition {
   /** Space-separated steps, such as `g n`, `space k` or `Ctrl+w v`. `Mod` is Cmd on a Mac. */
   readonly keys: string;
-  /** A command id. One without a namespace is this extension's own. */
+  /** A command id (including any {@link CoreCommandId}). One without a namespace is this extension's own. */
   readonly command: string;
   readonly args?: JsonValue;
-  /** Such as `view:chat && !focus:composer`. */
+  /** Boolean expression over {@link WhenContextFlag} values, such as `view:chat && !focus:composer`. */
   readonly when?: string;
 }
 
@@ -119,6 +133,8 @@ export interface TopicMap {
   readonly activeThreadId: string | null;
   readonly connection: "connecting" | "online" | "offline";
   readonly theme: { readonly id: string | null; readonly appearance: "light" | "dark" };
+  readonly route: { readonly path: string };
+  readonly layout: { readonly sidebarCollapsed: boolean; readonly isMobile: boolean };
 }
 
 export interface UseTopic {

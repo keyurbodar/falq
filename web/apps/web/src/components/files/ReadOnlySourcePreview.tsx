@@ -1,5 +1,7 @@
 import type { CodeViewItem, File as FileInstance, FileDiff, PostRenderPhase } from "@pierre/diffs";
 import type { FileOptions } from "@pierre/diffs/react";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { FalqWorkspaceSyntaxTokens } from "@t3tools/client-runtime/falq";
 import { type ClipboardEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";
@@ -8,6 +10,10 @@ import { useRenderedAppearance } from "~/hooks/useTheme";
 import { useDiffThemeName } from "~/lib/diffRendering";
 import { isElementOfAnyWindow } from "~/lib/ownerWindow";
 import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
+import {
+  fetchFalqWorkspaceSyntaxTokens,
+  resolveFalqEnvironmentTarget,
+} from "~/state/falqClient";
 
 import readOnlySourceCss from "./readOnlySourcePreview.css?inline";
 import { FILE_LINK_REVEAL_UNSAFE_CSS, isScopedSelectAllEvent } from "./fileSurfaceChrome";
@@ -49,7 +55,157 @@ function isEditableOrSearchTarget(event: Event) {
 
 const READ_ONLY_SOURCE_UNSAFE_CSS = FILE_LINK_REVEAL_UNSAFE_CSS + "\n" + readOnlySourceCss;
 
+const BLOOD_SYNTAX_MAX_BYTES = 524_288;
+
+const BLOOD_SYNTAX_EXTENSIONS = new Set([
+  "blood",
+  "rs",
+  "swift",
+  "kt",
+  "kts",
+  "ts",
+  "mts",
+  "cts",
+  "tsx",
+  "js",
+  "mjs",
+  "cjs",
+  "jsx",
+  "py",
+  "pyi",
+  "sh",
+  "bash",
+  "zsh",
+  "json",
+  "jsonl",
+  "c",
+  "h",
+  "cc",
+  "cpp",
+  "cxx",
+  "c++",
+  "hpp",
+  "hxx",
+  "hh",
+  "m",
+  "mm",
+  "sql",
+  "toml",
+  "yaml",
+  "yml",
+  "diff",
+  "patch",
+]);
+
+/** Returns true when Blood's `POST /api/v1/projects/{id}/workspace/syntax` supports `name`. */
+export function isBloodSyntaxSupportedPath(name: string): boolean {
+  const file = name.split(/[\\/]/).at(-1)?.toLowerCase() ?? "";
+  const dot = file.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return BLOOD_SYNTAX_EXTENSIONS.has(file.slice(dot + 1));
+}
+
+const BLOOD_TOKEN_COLOR_DARK: Readonly<Record<string, string>> = {
+  keyword: "text-[#c678dd]",
+  string: "text-[#98c379]",
+  comment: "text-[#7f848e] italic",
+  number: "text-[#d19a66]",
+  type: "text-[#e5c07b]",
+  function: "text-[#61afef]",
+  property: "text-[#e06c75]",
+  parameter: "text-[#d19a66]",
+  constant: "text-[#d19a66]",
+  operator: "text-[#56b6c2]",
+  punctuation: "text-muted-foreground",
+  addition: "text-[#98c379]",
+  deletion: "text-[#e06c75]",
+  info: "text-[#61afef]",
+};
+
+const BLOOD_TOKEN_COLOR_LIGHT: Readonly<Record<string, string>> = {
+  keyword: "text-[#a626a4]",
+  string: "text-[#50a14f]",
+  comment: "text-[#a0a1a7] italic",
+  number: "text-[#986801]",
+  type: "text-[#c18401]",
+  function: "text-[#4078f2]",
+  property: "text-[#e45649]",
+  parameter: "text-[#986801]",
+  constant: "text-[#986801]",
+  operator: "text-[#0184bc]",
+  punctuation: "text-muted-foreground",
+  addition: "text-[#50a14f]",
+  deletion: "text-[#e45649]",
+  info: "text-[#4078f2]",
+};
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+function sliceUtf8Line(line: string, startByte: number, endByte: number, isAscii: boolean): string {
+  if (isAscii) return line.slice(startByte, endByte);
+  const bytes = utf8Encoder.encode(line);
+  return utf8Decoder.decode(bytes.subarray(startByte, endByte));
+}
+
+function BloodSyntaxCodeView(props: {
+  readonly text: string;
+  readonly tokens: FalqWorkspaceSyntaxTokens;
+  readonly wordWrap: boolean;
+  readonly resolvedTheme: "light" | "dark";
+}) {
+  const palette = props.resolvedTheme === "dark" ? BLOOD_TOKEN_COLOR_DARK : BLOOD_TOKEN_COLOR_LIGHT;
+  const rawLines = props.text.split("\n");
+  return (
+    <div
+      data-blood-syntax={props.tokens.lang}
+      tabIndex={-1}
+      className="file-preview-virtualizer scrollbar-gutter-both min-h-0 flex-1 overflow-auto font-mono text-[12px] leading-[1.6] outline-none"
+    >
+      <table className="w-full border-collapse">
+        <tbody>
+          {rawLines.map((rawLine, lineIdx) => {
+            const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+            const lineTokens = props.tokens.lines[lineIdx];
+            const isAscii = !/[^\x00-\x7f]/.test(line);
+            return (
+              <tr key={lineIdx} data-line={lineIdx + 1}>
+                <td className="w-[1%] select-none px-3 text-right align-top text-muted-foreground/60 tabular-nums">
+                  {lineIdx + 1}
+                </td>
+                <td
+                  className={
+                    props.wordWrap
+                      ? "pr-4 align-top whitespace-pre-wrap break-words"
+                      : "pr-4 align-top whitespace-pre"
+                  }
+                >
+                  {lineTokens && lineTokens.length > 0
+                    ? lineTokens.map((tok, tokIdx) => {
+                        const chunk = sliceUtf8Line(line, tok.start, tok.end, isAscii);
+                        const cls = palette[tok.kind];
+                        return cls ? (
+                          <span key={tokIdx} className={cls}>
+                            {chunk}
+                          </span>
+                        ) : (
+                          <span key={tokIdx}>{chunk}</span>
+                        );
+                      })
+                    : line || "\u200b"}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export default function ReadOnlySourcePreview(props: {
+  readonly environmentId?: EnvironmentId | null;
+  readonly projectId?: ProjectId | undefined;
   readonly name: string;
   readonly text: string;
   readonly cacheKey?: string;
@@ -65,6 +221,46 @@ export default function ReadOnlySourcePreview(props: {
   const defaultWordWrap = useClientSettings((settings) => settings.wordWrap);
   const wordWrap = props.wordWrap ?? defaultWordWrap;
   const { text, onPostRender, onQuoteSelection } = props;
+  const [bloodTokens, setBloodTokens] = useState<{
+    readonly key: string;
+    readonly data: FalqWorkspaceSyntaxTokens;
+  } | null>(null);
+  const bloodSyntaxKey =
+    props.projectId &&
+    isBloodSyntaxSupportedPath(props.name) &&
+    text.length <= BLOOD_SYNTAX_MAX_BYTES
+      ? `${props.projectId}:${props.name}:${text.length}:${text.slice(0, 64)}`
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch server-side Blood syntax tokens for supported languages, with fallback to Pierre.
+  useEffect(() => {
+    if (bloodSyntaxKey === null || !props.projectId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const target = await resolveFalqEnvironmentTarget(props.environmentId);
+        if (cancelled || target === null) return;
+        const reply = await fetchFalqWorkspaceSyntaxTokens({
+          httpBaseUrl: target.httpBaseUrl,
+          token: target.token,
+          projectId: props.projectId!,
+          path: props.name,
+          code: text,
+        });
+        if (!cancelled && reply.ok && reply.supported && reply.lines.length > 0) {
+          setBloodTokens({ key: bloodSyntaxKey, data: reply });
+        }
+      } catch {
+        // Gracefully fall back to existing Pierre renderer.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [bloodSyntaxKey, props.environmentId, props.projectId, props.name, text]);
+
+  const activeBloodTokens =
+    bloodSyntaxKey !== null && bloodTokens?.key === bloodSyntaxKey ? bloodTokens.data : null;
   const wrapper = useRef<HTMLDivElement>(null);
   const [scrollContainer, setScrollContainer] = useState<HTMLElement | null>(null);
   const [selection] = useState(() => new SourceSelection());
@@ -179,6 +375,16 @@ export default function ReadOnlySourcePreview(props: {
       placement ?? resolveMountedLineSelectionPlacement(shadowRoot, bounds, range);
     return resolvedPlacement ? { range, placement: resolvedPlacement } : null;
   };
+  if (activeBloodTokens !== null) {
+    return (
+      <BloodSyntaxCodeView
+        text={text}
+        tokens={activeBloodTokens}
+        wordWrap={wordWrap}
+        resolvedTheme={resolvedTheme}
+      />
+    );
+  }
   return (
     <div
       ref={wrapper}

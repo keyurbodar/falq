@@ -131,7 +131,11 @@ import { FileBreadcrumbs } from "./FileBreadcrumbs";
 import { breadcrumbPathOf, retainedBreadcrumbTrail, trailChildOf } from "./filePath";
 import { ChunkedMarkdown } from "./ChunkedMarkdown";
 import { createPositionMemory, PreviewPositionKey, previewPositionKey } from "./previewPosition";
-import { splitMarkdown } from "@t3tools/shared/markdownChunks";
+import { type MarkdownChunk, splitMarkdown } from "@t3tools/shared/markdownChunks";
+import {
+  fetchFalqWorkspaceMarkdownChunks,
+  resolveFalqEnvironmentTarget,
+} from "~/state/falqClient";
 import {
   type FileCommentAnnotationEntry,
   type FileCommentAnnotationGroup,
@@ -1472,8 +1476,11 @@ function EditableFileSurface({
   );
 }
 
+const LARGE_MARKDOWN_SERVER_CHUNKS_BYTES = 16_384;
+
 function RenderedMarkdownSurface({
   environmentId,
+  projectId,
   cwd,
   relativePath,
   contents,
@@ -1498,6 +1505,51 @@ function RenderedMarkdownSurface({
   const saveTarget = { environmentId, cwd, relativePath };
   useFileSaveSession(saveTarget, onPendingChange);
   const math = useClientSettings((settings) => settings.mathRenderingEnabled);
+  const [serverChunks, setServerChunks] = useState<{
+    readonly key: string;
+    readonly chunks: readonly MarkdownChunk[];
+    readonly definitions: string;
+  } | null>(null);
+  const serverChunksKey =
+    projectId && contents.length >= LARGE_MARKDOWN_SERVER_CHUNKS_BYTES
+      ? `${projectId}:${cwd}:${relativePath}:${contents.length}:${workspaceMutationId ?? ""}`
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch server-side Blood markdown chunks for large files, falling back to client-side splitMarkdown.
+  useEffect(() => {
+    if (serverChunksKey === null || !projectId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const target = await resolveFalqEnvironmentTarget(environmentId);
+        if (cancelled || target === null) return;
+        const reply = await fetchFalqWorkspaceMarkdownChunks({
+          httpBaseUrl: target.httpBaseUrl,
+          token: target.token,
+          projectId,
+          path: relativePath,
+          cwd,
+          targetChars: 4_096,
+        });
+        if (!cancelled && reply.chunks.length > 0) {
+          setServerChunks({
+            key: serverChunksKey,
+            chunks: reply.chunks.map((chunk) => ({
+              text: chunk.text,
+              lines: Math.max(1, chunk.end_line - chunk.start_line + 1),
+            })),
+            definitions: reply.definitions,
+          });
+        }
+      } catch {
+        // Gracefully fall back to client-side splitMarkdown.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [serverChunksKey, environmentId, projectId, relativePath, cwd]);
+
   const onTaskListChange = readOnly
     ? undefined
     : ({ markerOffset, checked }: { readonly markerOffset: number; readonly checked: boolean }) => {
@@ -1509,9 +1561,16 @@ function RenderedMarkdownSurface({
         changeFileSaveSession(saveTarget, nextContents);
       };
 
+  const activeServerChunks =
+    serverChunksKey !== null && serverChunks?.key === serverChunksKey ? serverChunks : null;
+  const split =
+    activeServerChunks !== null
+      ? { chunks: activeServerChunks.chunks, definitions: activeServerChunks.definitions }
+      : splitMarkdown(contents, undefined, { math, mathHtmlBlocks: true });
+
   return (
     <ChunkedMarkdown
-      {...splitMarkdown(contents, undefined, { math, mathHtmlBlocks: true })}
+      {...split}
       cwd={cwd}
       relativePath={relativePath}
       threadRef={threadRef}
@@ -2418,6 +2477,7 @@ function FilePreviewPanelContent({
                     <RenderedMarkdownSurface
                       key={relativePath}
                       environmentId={environmentId}
+                      projectId={projectId}
                       cwd={cwd}
                       relativePath={relativePath}
                       threadRef={threadRef}
@@ -2469,6 +2529,8 @@ function FilePreviewPanelContent({
                     ) : (
                       <WorkspaceSourcePreview
                         key={`${threadRef.threadId}:${relativePath}`}
+                        environmentId={environmentId}
+                        projectId={projectId}
                         cwd={cwd}
                         name={relativePath}
                         text={file.data.contents}

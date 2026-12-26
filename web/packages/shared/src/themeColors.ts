@@ -1,7 +1,7 @@
 import { mSource, msg } from "gt-i18n";
 import type { M, Msg } from "gt-i18n";
-import "culori/css";
-import { converter, parse } from "culori/fn";
+
+import { parseCssColorToOklch } from "./colorMath.ts";
 
 import {
   T3_CHAT_THEME,
@@ -44,25 +44,17 @@ const THEME_DARK_FOREGROUND: ThemeRgbColor = { r: 36, g: 21, b: 35 };
 export const THEME_WHITE_FOREGROUND: ThemeRgbColor = { r: 255, g: 255, b: 255 };
 export const THEME_BLACK_FOREGROUND: ThemeRgbColor = { r: 0, g: 0, b: 0 };
 
-const convertToOklch = converter("oklch");
-
 export function parseThemeColor(value: unknown): ParsedThemeColor | null {
   if (typeof value !== "string") return null;
-  const input = value.trim();
-  const parsed = parse(input);
+  const parsed = parseCssColorToOklch(value);
   if (!parsed) return null;
-  const color = convertToOklch(parsed);
-  const lightness = color.l ?? 0;
-  const chroma = color.c ?? 0;
-  const hue = color.h ?? 0;
-  // Missing CSS components are zero; Culori omits none alpha, so distinguish it from absent alpha.
-  const alpha = /\/\s*none\s*\)$/i.test(input) ? 0 : (color.alpha ?? 1);
-  if (![lightness, chroma, hue, alpha].every(Number.isFinite)) return null;
+  const { L, C, h, alpha } = parsed;
+  if (![L, C, h, alpha].every(Number.isFinite)) return null;
   return {
     color: {
-      L: Math.min(1, Math.max(0, lightness)),
-      C: Math.max(0, chroma),
-      h: hue,
+      L: Math.min(1, Math.max(0, L)),
+      C: Math.max(0, C),
+      h,
     },
     alpha: Math.min(1, Math.max(0, alpha)),
   };

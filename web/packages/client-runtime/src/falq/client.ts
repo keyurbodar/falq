@@ -854,6 +854,27 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           },
         ),
       ),
+    /** Reads a single entry of a `.zip`/`.tar`/`.tar.gz`/`.gz` archive server-side without downloading the archive. */
+    workspaceArchiveEntryPreview: (
+      projectId: string,
+      path: string,
+      entry: string,
+      cwd?: string,
+    ) =>
+      optional(
+        "previewing an archive entry",
+        request(
+          Wire.parseFalqWorkspaceArchiveEntryPreview,
+          `/api/v1/projects/${segment(projectId)}/workspace/preview/archive-entry`,
+          {
+            query: {
+              path,
+              entry,
+              ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
+            },
+          },
+        ),
+      ),
     /** Previews paginated rows of a CSV/TSV file server-side without downloading the raw blob. */
     workspaceCsvPreview: (
       projectId: string,
@@ -1070,6 +1091,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         method: "POST",
         json: { query, limit },
       }),
+    /** Searches all events in a single thread via Blood FTS5 (`POST /api/v1/threads/{id}/search`). */
+    searchThreadEvents: (id: string, query: string, limit = 50) =>
+      optional(
+        "searching thread events",
+        request(Wire.parseFalqThreadEventSearchReply, thread(id, "/search"), {
+          method: "POST",
+          json: { query, limit },
+        }),
+      ),
 
     send: (id: string, input: FalqSendInput) =>
       accepted(Wire.parseFalqSendReply, thread(id, "/send"), {

@@ -120,6 +120,62 @@ export function fetchFalqWorkspaceArchivePreview(input: {
   );
 }
 
+export function fetchFalqWorkspaceArchiveEntryPreview(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly entry: string;
+  readonly cwd?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({
+      httpBaseUrl: input.httpBaseUrl,
+      token: input.token,
+    }).workspaceArchiveEntryPreview(input.projectId, input.path, input.entry, input.cwd),
+  );
+}
+
+export function fetchFalqWorkspaceSyntaxTokens(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path?: string | undefined;
+  readonly lang?: string | undefined;
+  readonly code: string;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token }).workspaceSyntaxTokens(
+      input.projectId,
+      {
+        ...(input.path !== undefined ? { path: input.path } : {}),
+        ...(input.lang !== undefined ? { lang: input.lang } : {}),
+        code: input.code,
+      },
+    ),
+  );
+}
+
+export function fetchFalqWorkspaceMarkdownChunks(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly targetChars?: number | undefined;
+  readonly cwd?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token }).workspaceMarkdownChunks(
+      input.projectId,
+      input.path,
+      {
+        ...(input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {}),
+        ...(input.targetChars !== undefined ? { target_chars: input.targetChars } : {}),
+      },
+    ),
+  );
+}
+
 export function fetchFalqWorkspaceCsvPreview(input: {
   readonly httpBaseUrl: string;
   readonly token: string | null;

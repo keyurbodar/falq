@@ -1,4 +1,4 @@
-import { decodeHTMLStrict as decodeEntities } from "entities";
+import { decodeHtmlStrict as decodeEntities } from "@t3tools/shared/htmlEntities";
 
 // `text` and `attrs` hold decoded values: escaped text is decoded once, CDATA stays literal.
 export type XmlNode = {

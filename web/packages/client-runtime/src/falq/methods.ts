@@ -271,32 +271,19 @@ function countSubstringOccurrences(haystack: string, needleLower: string): numbe
   return count;
 }
 
-function searchTurnItems(
-  items: ReadonlyArray<OrchestrationV2TurnItem>,
+interface SearchMatchEntry {
+  readonly entryId: string;
+  readonly runId: RunId | null;
+  readonly startIndex: number;
+  readonly count: number;
+}
+
+function buildSearchThreadResult(
+  entries: ReadonlyArray<SearchMatchEntry>,
+  totalMatches: number,
   input: OrchestrationV2SearchThreadInput,
   snapshotSequence: number,
 ): OrchestrationV2SearchThreadResult {
-  const needleLower = input.query.trim().toLowerCase();
-  const entries: Array<{
-    readonly entryId: string;
-    readonly runId: RunId | null;
-    readonly startIndex: number;
-    readonly count: number;
-  }> = [];
-  let totalMatches = 0;
-  for (const item of items) {
-    const entry = searchableEntryOf(item);
-    if (entry === null) continue;
-    const count = countSubstringOccurrences(entry.text, needleLower);
-    if (count === 0) continue;
-    entries.push({
-      entryId: entry.entryId,
-      runId: entry.runId,
-      startIndex: totalMatches,
-      count,
-    });
-    totalMatches += count;
-  }
   if (totalMatches === 0) {
     return {
       complete: true,
@@ -329,7 +316,6 @@ function searchTurnItems(
       Math.max(0, activeEntryPos) - Math.floor(MAX_SEARCH_NAVIGATION_ENTRIES / 2),
     ),
   );
-  const navigation = entries.slice(navStart, navStart + MAX_SEARCH_NAVIGATION_ENTRIES);
   return {
     complete: true,
     snapshotSequence,
@@ -340,8 +326,32 @@ function searchTurnItems(
       runId: activeEntry.runId,
       occurrence: activeIndex - activeEntry.startIndex,
     },
-    navigation,
+    navigation: entries.slice(navStart, navStart + MAX_SEARCH_NAVIGATION_ENTRIES),
   };
+}
+
+function searchTurnItems(
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  input: OrchestrationV2SearchThreadInput,
+  snapshotSequence: number,
+): OrchestrationV2SearchThreadResult {
+  const needleLower = input.query.trim().toLowerCase();
+  const entries: Array<SearchMatchEntry> = [];
+  let totalMatches = 0;
+  for (const item of items) {
+    const entry = searchableEntryOf(item);
+    if (entry === null) continue;
+    const count = countSubstringOccurrences(entry.text, needleLower);
+    if (count === 0) continue;
+    entries.push({
+      entryId: entry.entryId,
+      runId: entry.runId,
+      startIndex: totalMatches,
+      count,
+    });
+    totalMatches += count;
+  }
+  return buildSearchThreadResult(entries, totalMatches, input, snapshotSequence);
 }
 
 /** The model and agent a project's new threads start with, which "" leaves to Falq. */
@@ -532,6 +542,81 @@ const runGitAction = Effect.fnUntraced(function* (
 
 export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient {
   const { client, store, terminals, openThread } = context;
+
+  /**
+   * Searches a thread's history: uses in-memory turn items when the entire thread is loaded,
+   * and queries Blood's FTS5 endpoint (`POST /api/v1/threads/{id}/search`) when the thread has
+   * unloaded history (`hasMoreHistory`), with graceful fallback to in-memory or `client.thread`.
+   */
+  const searchThreadImpl = Effect.fnUntraced(function* (input: OrchestrationV2SearchThreadInput) {
+    let model = store.model(input.threadId);
+    if (model === undefined || !model.loaded) {
+      yield* openThread(input.threadId).pipe(
+        Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })),
+      );
+      model = store.model(input.threadId);
+    }
+    const trimmed = input.query.trim();
+    if (trimmed === "") {
+      return buildSearchThreadResult([], 0, input, store.sequence);
+    }
+    if (model !== undefined && model.loaded && !model.hasMoreHistory) {
+      return searchTurnItems(model.projection().turnItems, input, store.sequence);
+    }
+    const serverReply = yield* client.searchThreadEvents(input.threadId, trimmed, 200).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    );
+    if (serverReply !== null) {
+      const needleLower = trimmed.toLowerCase();
+      const loadedTextById = new Map<string, { readonly text: string; readonly runId: RunId | null }>();
+      if (model !== undefined && model.loaded) {
+        for (const item of model.projection().turnItems) {
+          const entry = searchableEntryOf(item);
+          if (entry !== null) {
+            loadedTextById.set(entry.entryId, { text: entry.text, runId: entry.runId });
+          }
+        }
+      }
+      const entries: Array<SearchMatchEntry> = [];
+      let totalMatches = 0;
+      for (const hit of serverReply.matches) {
+        const loaded = loadedTextById.get(hit.event_id);
+        const count =
+          loaded !== undefined
+            ? Math.max(1, countSubstringOccurrences(loaded.text, needleLower))
+            : Math.max(1, countSubstringOccurrences(hit.snippet, needleLower));
+        entries.push({
+          entryId: hit.event_id,
+          runId: loaded?.runId ?? null,
+          startIndex: totalMatches,
+          count,
+        });
+        totalMatches += count;
+      }
+      return buildSearchThreadResult(entries, totalMatches, input, store.sequence);
+    }
+    if (model !== undefined && model.loaded) {
+      return searchTurnItems(model.projection().turnItems, input, store.sequence);
+    }
+    const detail = yield* client
+      .thread(input.threadId)
+      .pipe(Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })));
+    const needleLower = trimmed.toLowerCase();
+    const entries: Array<SearchMatchEntry> = [];
+    let totalMatches = 0;
+    for (const ev of detail.events) {
+      const count = countSubstringOccurrences(ev.text, needleLower);
+      if (count === 0) continue;
+      entries.push({
+        entryId: ev.id,
+        runId: null,
+        startIndex: totalMatches,
+        count,
+      });
+      totalMatches += count;
+    }
+    return buildSearchThreadResult(entries, totalMatches, input, store.sequence);
+  });
 
   /** The checkouts that folders outside every project belong to, by folder. */
   const checkouts = new Map<string, { readonly project: FalqProject; readonly cwd: string }>();
@@ -1109,108 +1194,10 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           .map(({ id }) => ThreadId.make(id)),
       })),
     [ORCHESTRATION_V2_WS_METHODS.searchThread]: Effect.fnUntraced(function* (input) {
-      let model = store.model(input.threadId);
-      if (model === undefined || !model.loaded) {
-        yield* openThread(input.threadId).pipe(
-          Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })),
-        );
-        model = store.model(input.threadId);
-      }
-      if (model !== undefined && model.loaded) {
-        const proj = model.projection();
-        return searchTurnItems(proj.turnItems, input, store.sequence);
-      }
-      // Fallback if openThread could not load into store: fetch raw thread events directly.
-      const detail = yield* client
-        .thread(input.threadId)
-        .pipe(Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })));
-      const needleLower = input.query.trim().toLowerCase();
-      const entries: Array<{
-        readonly entryId: string;
-        readonly runId: RunId | null;
-        readonly startIndex: number;
-        readonly count: number;
-      }> = [];
-      let totalMatches = 0;
-      for (const ev of detail.events) {
-        const count = countSubstringOccurrences(ev.text, needleLower);
-        if (count === 0) continue;
-        entries.push({
-          entryId: ev.id,
-          runId: null,
-          startIndex: totalMatches,
-          count,
-        });
-        totalMatches += count;
-      }
-      if (totalMatches === 0) {
-        return {
-          complete: true,
-          snapshotSequence: store.sequence,
-          totalMatches: 0,
-          activeIndex: 0,
-          match: null,
-          navigation: [],
-        };
-      }
-      let baseIndex = 0;
-      if (input.start !== undefined) {
-        const found = entries.find((entry) => entry.entryId === input.start!.entryId);
-        if (found !== undefined) {
-          baseIndex = found.startIndex + Math.min(input.start.occurrence, found.count - 1);
-        }
-      } else if (input.index !== undefined) {
-        baseIndex = Math.min(Math.max(0, input.index), totalMatches - 1);
-      }
-      const delta = input.offset ?? 0;
-      const activeIndex = (((baseIndex + delta) % totalMatches) + totalMatches) % totalMatches;
-      const activeEntryPos = entries.findIndex(
-        (entry) => activeIndex >= entry.startIndex && activeIndex < entry.startIndex + entry.count,
-      );
-      const activeEntry = entries[activeEntryPos >= 0 ? activeEntryPos : 0]!;
-      const navStart = Math.max(
-        0,
-        Math.min(
-          Math.max(0, entries.length - MAX_SEARCH_NAVIGATION_ENTRIES),
-          Math.max(0, activeEntryPos) - Math.floor(MAX_SEARCH_NAVIGATION_ENTRIES / 2),
-        ),
-      );
-      return {
-        complete: true,
-        snapshotSequence: store.sequence,
-        totalMatches,
-        activeIndex,
-        match: {
-          entryId: activeEntry.entryId,
-          runId: activeEntry.runId,
-          occurrence: activeIndex - activeEntry.startIndex,
-        },
-        navigation: entries.slice(navStart, navStart + MAX_SEARCH_NAVIGATION_ENTRIES),
-      };
+      return yield* searchThreadImpl(input);
     }),
     [ORCHESTRATION_V2_WS_METHODS.searchThreadStream]: (input) =>
-      Stream.fromEffect(
-        Effect.gen(function* () {
-          let model = store.model(input.threadId);
-          if (model === undefined || !model.loaded) {
-            yield* openThread(input.threadId).pipe(
-              Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })),
-            );
-            model = store.model(input.threadId);
-          }
-          if (model !== undefined && model.loaded) {
-            return searchTurnItems(model.projection().turnItems, input, store.sequence);
-          }
-          return {
-            complete: true,
-            snapshotSequence: store.sequence,
-            totalMatches: 0,
-            activeIndex: 0,
-            match: null,
-            navigation: [],
-          };
-        }),
-      ),
+      Stream.fromEffect(searchThreadImpl(input)),
     [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: (input) =>
       Effect.sync(() => {
         const wanted = input.projectIds === undefined ? null : new Set<string>(input.projectIds);

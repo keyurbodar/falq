@@ -256,3 +256,156 @@ test "a freed, stale or invented handle is refused" {
     assert falq_vt_feed(next, none) == 1u32
     let _ = falq_vt_free(next)
 }
+
+priv struct Runs {
+    priv count: i32
+    priv words: Vec<u32>
+    priv text: Vec<u8>
+}
+
+priv fn runs_of(h: u32, row: u32) -> Runs {
+    let words = Vec.filled<u32>(64u64 * RUN_WORDS, 0u32)
+    let text = Vec.filled<u8>(1024u64, 0u8)
+    let raw = unpack_handle(h)
+    let state = std.hot.box_take<VtHandle>(raw)
+    let count = read_runs(mut state, row.to_u64(), mut words, mut text)
+    std.hot.box_put<VtHandle>(raw, move state)
+    Runs { count, words, text }
+}
+
+/// `start+len kind "text"` of every run.
+priv fn show_runs(r: Runs) -> str {
+    let out = ""
+    for i in 0u64..r.count.to_u64() {
+        let at = i * RUN_WORDS
+        let off = r.words[at + 5u64].to_u64()
+        let text = std.text.from_utf8_slice(r.text.view_of()[off..off + r.words[at + 6u64].to_u64()]) ?? "?"
+        out = "${out}${r.words[at]}+${r.words[at + 1u64]} ${(r.words[at + 4u64] >> RUN_KIND_SHIFT) & 7u32} ${text}|"
+    }
+    out
+}
+
+test "runs merge same-style cells and keep wide glyphs, clusters and blanks apart" {
+    let h = falq_vt_new(16u32, 2u32)
+    let no_words: Vec<u32> = []
+    let no_text: Vec<u8> = []
+    assert falq_vt_read_runs(h, 0u32, mut no_words, mut no_text) == 0i32
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[1;31mab c\x1b[0md界é\x1b[7me\u{301}\x1b[0m")) == 1u32
+    let f = frame(h, grid(16u64, 2u64))
+    assert f.changed == 2i32
+    let r = runs_of(h, 0u32)
+    assert show_runs(r) == "0+4 0 ab c|4+1 0 d|5+2 2 界|7+1 0 é|8+1 3 e\u{301}|9+7 1 |"
+    assert r.words[2u64] == 0x0100_0001u32 && r.words[4u64] == vt.ATTR_BOLD.to_u32() | RUN_ASCII
+    assert r.words[3u64 * RUN_WORDS + 4u64] & RUN_ASCII == 0u32
+    assert r.words[4u64 * RUN_WORDS + 4u64] & vt.ATTR_REVERSE.to_u32() != 0u32
+    assert show_runs(runs_of(h, 1u32)) == "0+16 1 |"
+    assert falq_vt_read_runs(h, 2u32, mut no_words, mut no_text) == 0i32
+    let words = Vec.filled<u32>(64u64 * RUN_WORDS, 0u32)
+    assert falq_vt_read_runs(h, 0u32, mut words, mut no_text) == -1i32
+    let text = Vec.filled<u8>(64u64, 0u8)
+    assert falq_vt_read_runs(h, 0u32, mut no_words, mut text) == -1i32
+    let _ = falq_vt_free(h)
+    assert falq_vt_read_runs(h, 0u32, mut words, mut text) == -3i32
+}
+
+test "runs rebuild every cell of the frame for any output" {
+    let pieces: Vec<str> = [
+        "abc", "  ", "\r\n", "\x1b[31m", "\x1b[0m", "\x1b[H", "\x1b[K", "\x1b[2;4H", "界", "🙂", "e\u{301}", "👩\u{200d}💻",
+        "\x1b[44m", "\x1b[7m", "\x1b[4mx\x1b[24m", "\x1b[X", "\x1b[P", "\x1b[@", "\x1b[D", "─━", "\x1b[?1049h", "\x1b[?1049l",
+    ]
+    let seed = 0x1234_5678u64
+    let h = falq_vt_new(9u32, 4u32)
+    let mirror = grid(9u64, 4u64)
+    for _step in 0u64..1500u64 {
+        for _n in 0u64..3u64 {
+            seed = (seed * 1_103_515_245u64 + 12_345u64) % 0x8000_0000u64
+            assert falq_vt_feed(h, std.bytes.of_str(pieces[(seed >> 8u64) % pieces.len()])) == 1u32
+        }
+        let f = frame(h, move mirror)
+        for y in 0u64..4u64 {
+            let r = runs_of(h, y.to_u32())
+            let next = 0u64
+            for i in 0u64..r.count.to_u64() {
+                let at = i * RUN_WORDS
+                let start = r.words[at].to_u64()
+                let len = r.words[at + 1u64].to_u64()
+                let kind = (r.words[at + 4u64] >> RUN_KIND_SHIFT) & 7u32
+                let off = r.words[at + 5u64].to_u64()
+                let text = std.text.from_utf8_slice(r.text.view_of()[off..off + r.words[at + 6u64].to_u64()]) ?? "?"
+                assert start == next && len > 0u64
+                next = start + len
+                for col in start..next {
+                    let cell = (y * 9u64 + col) * CELL_WORDS
+                    assert f.cells[cell + 1u64] == r.words[at + 2u64] && f.cells[cell + 2u64] == r.words[at + 3u64]
+                    assert f.cells[cell + 3u64] & 0xFFFFu32 == r.words[at + 4u64] & 0xFFFFu32
+                }
+                let scalars: Vec<u32> = []
+                let pos = 0u64
+                while pos < text.len() {
+                    let c = std.text.scalar_at(text, pos)
+                    scalars.push(c)
+                    pos += std.text.from_scalar(c).len()
+                }
+                if kind == RUN_TEXT {
+                    assert scalars.len() == len
+                    for n in 0u64..len { assert scalars[n] == f.cells[(y * 9u64 + start + n) * CELL_WORDS] }
+                } else if kind == RUN_WIDE || kind == RUN_CLUSTER {
+                    assert scalars[0u64] == f.cells[(y * 9u64 + start) * CELL_WORDS]
+                } else {
+                    assert scalars.len() == 0u64
+                }
+            }
+            assert next == 9u64
+        }
+        mirror = f.cells.clone()
+    }
+    let _ = falq_vt_free(h)
+}
+
+test "clipboard writes, prompt marks and progress are taken once" {
+    let h = falq_vt_new(8u32, 2u32)
+    let out = Vec.filled<u8>(256u64, 0u8)
+    assert falq_vt_take_osc_events(h, mut out) == 0i32
+    let input = "\x1b]52;c;aGk=\x07\x1b]52;p;aGk=\x07\x1b]52;c;?\x07\x1b]52;c;!!\x07\x1b]133;A\x07\x1b]133;D;-2\x07\x1b]9;4;1;40\x07\x1b[6n\x1b]9;4;2\x07"
+    assert falq_vt_feed(h, std.bytes.of_str(input)) == 1u32
+    // Replies and events do not consume each other.
+    let reply = falq_vt_take_replies(h, mut out)
+    assert text_of(out, reply.to_i64()) == "\x1b[1;1R"
+    let want: Vec<u8> = [
+        1u8, 1u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 104u8, 105u8,
+        1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 104u8, 105u8,
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        2u8, 3u8, 1u8, 0u8, 4u8, 0u8, 0u8, 0u8, 254u8, 255u8, 255u8, 255u8,
+        3u8, 2u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let none: Vec<u8> = []
+    assert falq_vt_take_osc_events(h, mut none) == want.len().to_i32()
+    let n = falq_vt_take_osc_events(h, mut out)
+    assert std.bytes.eq(out.view_of()[0u64..n.to_u64()], want)
+    assert falq_vt_take_osc_events(h, mut out) == 0i32
+    let _ = falq_vt_free(h)
+}
+
+test "a burst of events in one write keeps the newest progress and stays bounded" {
+    let h = falq_vt_new(8u32, 2u32)
+    let burst = std.bytes.Bytes.new()
+    for _i in 0u64..50_000u64 { burst.push_str("\x1b]133;A\x07\x1b]9;4;1;50\x07") }
+    burst.push_str("\x1b]9;4;0\x07")
+    assert falq_vt_feed(h, burst.view_of()) == 1u32
+    let out = Vec.filled<u8>(MAX_OSC_QUEUE_BYTES + 8u64, 0u8)
+    let n = falq_vt_take_osc_events(h, mut out).to_u64()
+    assert n == MAX_OSC_QUEUE_BYTES + 8u64
+    assert out[n - 8u64] == OSC_PROGRESS && out[n - 7u64] == 0u8
+    let _ = falq_vt_free(h)
+}
+
+test "prompts are found by row in both directions" {
+    let h = falq_vt_new(8u32, 2u32)
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b]133;A\x07$ a\r\nx\r\ny\r\n\x1b]133;A\x07$ b\r\nz\r\n")) == 1u32
+    assert falq_vt_prompt_row(h, 5u32, 0u32) == 3i32
+    assert falq_vt_prompt_row(h, 3u32, 0u32) == 0i32
+    assert falq_vt_prompt_row(h, 0u32, 0u32) == -1i32
+    assert falq_vt_prompt_row(h, 0u32, 1u32) == 3i32
+    assert falq_vt_prompt_row(h, 3u32, 1u32) == -1i32
+    let _ = falq_vt_free(h)
+}

@@ -50,6 +50,39 @@ export const VT_CELL = {
   rowContinues: 1 << 20,
 } as const;
 
+/** `u32` words per run: start column, columns, foreground, background, flags, text offset, bytes. */
+export const VT_RUN_WORDS = 7;
+
+/** What a run's columns hold; its flags have the kind above the cell attributes. */
+export const VT_RUN_KIND = {
+  /** One scalar per column. */
+  text: 0,
+  /** Nothing was written here. */
+  blank: 1,
+  /** One glyph two columns wide; covers just the first when the second is styled differently. */
+  wide: 2,
+  /** One column with a multi-scalar cluster. */
+  cluster: 3,
+  /** The second column of a wide glyph whose own run does not cover it. */
+  spacerTail: 4,
+  /** The last column of a row whose next glyph was too wide for it. */
+  spacerHead: 5,
+} as const;
+export const VT_RUN = { kindShift: 16, kindMask: 7, ascii: 1 << 19 } as const;
+
+/** Views over WebAssembly memory, valid only until the next backend call. */
+export interface BloodVtRuns {
+  readonly count: number;
+  /** `count * VT_RUN_WORDS` words, then whatever an earlier row left. */
+  readonly runs: Uint32Array;
+  /** UTF-8 that the runs index into. */
+  readonly text: Uint8Array;
+}
+
+/** An event is its kind, two arguments, a zero, a little-endian `u32` length and the payload. */
+export const VT_OSC_HEADER_BYTES = 8;
+export const VT_OSC = { clipboard: 1, prompt: 2, progress: 3 } as const;
+
 /**
  * Views over WebAssembly memory, valid only until the next backend call. `cells` holds just the
  * rows whose `dirtyRows` byte is 1, each at `row * cols * VT_CELL_WORDS`.
@@ -66,6 +99,8 @@ export interface BloodVtBackend {
   create: (cols: number, rows: number) => number;
   free: (handle: number) => void;
   feed: (handle: number, data: string | Uint8Array) => void;
+  /** Copies PTY bytes straight into WebAssembly memory. */
+  feedBytes: (handle: number, bytes: Uint8Array) => void;
   resize: (handle: number, cols: number, rows: number) => void;
   reset: (handle: number) => void;
   /** Colors are `0xRRGGBB`. */
@@ -78,9 +113,15 @@ export interface BloodVtBackend {
   readMeta: (handle: number) => Uint32Array | null;
   /** Reads the rows that changed since the last frame. */
   readFrame: (handle: number, cols: number, rows: number) => BloodVtFrame | null;
+  /** Packs a row of the frame last read into same-style runs. */
+  readRuns: (handle: number, row: number, cols: number) => BloodVtRuns | null;
   grapheme: (handle: number, col: number, row: number) => string;
   /** What the terminal answers to the program's queries, removed as it is read. */
   takeReplies: (handle: number) => string;
+  /** The `VT_OSC` events since the last call; a view valid until the next backend call. */
+  takeOscEvents: (handle: number) => Uint8Array;
+  /** The nearest OSC 133 prompt above or below a screen row, or -1. */
+  promptRow: (handle: number, row: number, forward: boolean) => number;
   encodeMouse: (
     handle: number,
     button: number,

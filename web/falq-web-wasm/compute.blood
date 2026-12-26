@@ -19,6 +19,46 @@ pub const CELL_ROW_WRAPS: u32 = 1u32 << 19u32
 /// On a row's first cell: the row continues the one above it.
 pub const CELL_ROW_CONTINUES: u32 = 1u32 << 20u32
 
+/// `u32` words per packed run: `[start_col, col_len, fg, bg, flags, utf8_off, utf8_len]`.
+///
+/// Colors are tagged like a cell's. `flags` holds `vt.ATTR_*` in bits 0..16, a `RUN_*` kind in bits
+/// 16..19, and `RUN_ASCII`.
+pub const RUN_WORDS: u64 = 7u64
+/// One scalar per column.
+pub const RUN_TEXT: u32 = 0u32
+/// Columns nothing was written to; the run has no text.
+pub const RUN_BLANK: u32 = 1u32
+/// One glyph two columns wide. The run covers both unless the second is styled differently.
+pub const RUN_WIDE: u32 = 2u32
+/// One column that holds a multi-scalar cluster.
+pub const RUN_CLUSTER: u32 = 3u32
+/// The second column of a wide glyph, when its `RUN_WIDE` does not cover it.
+pub const RUN_SPACER_TAIL: u32 = 4u32
+/// The last column of a row whose next glyph was too wide for it.
+pub const RUN_SPACER_HEAD: u32 = 5u32
+pub const RUN_KIND_SHIFT: u32 = 16u32
+/// Every byte of the run's text is ASCII, so byte, UTF-16 and column offsets agree.
+pub const RUN_ASCII: u32 = 1u32 << 19u32
+
+/// An event is `[kind, a, b, 0]`, the payload's length as a little-endian `u32`, and the payload.
+///
+/// OSC 52 write: `a` is 1 when it names the clipboard rather than only PRIMARY or a cut buffer, and
+/// the payload is the decoded text. Queries are dropped: an answer would hand the clipboard to
+/// whatever program is running.
+pub const OSC_CLIPBOARD: u8 = 1u8
+/// OSC 133: `a` is 0 prompt start, 1 command start, 2 command executed, 3 command end; `b` is 1 when
+/// the payload is the command's exit code as a little-endian `i32`.
+pub const OSC_PROMPT: u8 = 2u8
+/// OSC 9;4: `a` is 0 hidden, 1 normal, 2 error, 3 indeterminate, 4 paused; `b` is the percentage, or
+/// 255 without one. Only the newest is kept.
+pub const OSC_PROGRESS: u8 = 3u8
+/// Events a host never takes are dropped past this many bytes.
+priv const MAX_OSC_QUEUE_BYTES: u64 = 262_144u64
+priv const MAX_REPLY_QUEUE_BYTES: u64 = 65_536u64
+/// `vt.Terminal` queues a bounded number of events, so they are collected at least this often. The
+/// shortest OSC 9;4 is 8 bytes, which keeps a burst of them from filling the queue.
+priv const FEED_CHUNK_BYTES: u64 = 4096u64
+
 /// `u32` words in a frame's metadata: cols, rows, cursor x, cursor y (`u32.MAX` when scrolled away),
 /// cursor visible, cursor style (0 bar, 1 block, 2 underline), scrollback rows, rows scrolled up
 /// from the bottom, and `FLAG_*` bits.
@@ -44,6 +84,10 @@ priv struct VtHandle {
     priv row: Vec<u32>
     priv shown_cols: u64
     priv repaint: bool
+    priv replies: std.bytes.Bytes
+    priv osc: std.bytes.Bytes
+    priv progress: Option<[u8; 2]>
+    priv text: std.bytes.Bytes
 }
 
 priv fn VtHandle.new(cols: u32, rows: u32) -> VtHandle {
@@ -57,6 +101,10 @@ priv fn VtHandle.new(cols: u32, rows: u32) -> VtHandle {
         row: []
         shown_cols: 0u64
         repaint: true
+        replies: std.bytes.Bytes.new()
+        osc: std.bytes.Bytes.new()
+        progress: .None
+        text: std.bytes.Bytes.new()
     }
 }
 
@@ -166,12 +214,88 @@ pub fn falq_vt_free(handle: u32) -> u32 {
     if std.hot.try_box_drop<VtHandle>(unpack_handle(handle)) { 1u32 } else { 0u32 }
 }
 
+priv fn push_osc(mut osc: std.bytes.Bytes, kind: u8, a: u8, b: u8, payload: [u8]) {
+    if osc.len() + payload.len + 8u64 > MAX_OSC_QUEUE_BYTES { return }
+    osc.push_byte(kind)
+    osc.push_byte(a)
+    osc.push_byte(b)
+    osc.push_byte(0u8)
+    osc.push_u32_le(payload.len.to_u32())
+    osc.push_bytes(payload)
+}
+
+priv fn push_clipboard(mut osc: std.bytes.Bytes, selection: str, base64: [u8]) {
+    let clipboard = selection.len() == 0u64
+    for b in std.bytes.of_str(selection) {
+        if b == 'c' || b == 's' { clipboard = true }
+    }
+    let text = Vec.filled<u8>(base64.len / 4u64 * 3u64, 0u8)
+    let size = try {
+        std.enc.base64_decode_into(base64, .Standard, mut text)?
+    } catch {
+        std.Malformed { .. } => { return },
+    }
+    push_osc(mut osc, OSC_CLIPBOARD, if clipboard { 1u8 } else { 0u8 }, 0u8, text.view_of()[0u64..size])
+}
+
+priv fn push_prompt(mut osc: std.bytes.Bytes, event: vt.PromptEvent) {
+    match event {
+        .PromptStart => push_osc(mut osc, OSC_PROMPT, 0u8, 0u8, []),
+        .CommandStart => push_osc(mut osc, OSC_PROMPT, 1u8, 0u8, []),
+        .CommandExecuted => push_osc(mut osc, OSC_PROMPT, 2u8, 0u8, []),
+        .CommandEnd { exit_code } => match exit_code {
+            .None => push_osc(mut osc, OSC_PROMPT, 3u8, 0u8, []),
+            .Some(code) => {
+                let payload = std.bytes.Bytes.new()
+                payload.push_u32_le(code.cast_unsigned())
+                push_osc(mut osc, OSC_PROMPT, 3u8, 1u8, payload.view_of())
+            },
+        },
+    }
+}
+
+priv fn progress_code(state: vt.ProgressState) -> u8 {
+    match state {
+        .Hidden => 0u8,
+        .Normal => 1u8,
+        .Error => 2u8,
+        .Indeterminate => 3u8,
+        .Paused => 4u8,
+    }
+}
+
+/// Sorts what the terminal queued into the replies and the OSC events the host takes.
+priv fn collect_events(mut state: VtHandle) {
+    if state.term.sink.events.len() == 0u64 { return }
+    let drained: Vec<vt.Event> = []
+    state.term.drain_events(mut drained)
+    for ev in drained {
+        match ev {
+            .Reply(bytes) => {
+                if state.replies.len() + bytes.len() <= MAX_REPLY_QUEUE_BYTES { state.replies.push_bytes(bytes.view_of()) }
+            },
+            .PromptMark(event) => push_prompt(mut state.osc, event),
+            .OscExt(.Clipboard { selection, data: .Some(data), .. }) => push_clipboard(mut state.osc, selection, data.view_of()),
+            .OscExt(.Progress { state: shown, progress }) => {
+                state.progress = .Some([progress_code(shown), progress ?? 255u8])
+            },
+            _ => {},
+        }
+    }
+}
+
 @export("falq_vt_feed")
 pub fn falq_vt_feed(handle: u32, data: [u8]) -> u32 {
     let raw = unpack_handle(handle)
     let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
     defer { std.hot.box_put<VtHandle>(raw, move state) }
-    state.term.feed(data)
+    let at = 0u64
+    while at < data.len {
+        let end = std.num.min(at + FEED_CHUNK_BYTES, data.len)
+        state.term.feed(data[at..end])
+        collect_events(mut state)
+        at = end
+    }
     1u32
 }
 
@@ -252,16 +376,49 @@ pub fn falq_vt_take_replies(handle: u32, mut out: [u8]) -> i32 {
     let raw = unpack_handle(handle)
     let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
     defer { std.hot.box_put<VtHandle>(raw, move state) }
-    if state.term.sink.events.len() == 0u64 { return 0i32 }
-    let replies = std.bytes.Bytes.new()
-    for ev in state.term.sink.events {
-        if ev is .Reply(bytes) { replies.push_bytes(bytes.view_of()) }
+    collect_events(mut state)
+    let size = write_bytes(state.replies.view_of(), mut out)
+    if state.replies.len() <= out.len { state.replies.clear() }
+    size.to_i32()
+}
+
+/// Moves the OSC 52, 133 and 9;4 events since the last call into `out`, oldest first and progress
+/// last. Returns their length; when it exceeds `out`, they stay queued for a larger buffer.
+@export("falq_vt_take_osc_events")
+pub fn falq_vt_take_osc_events(handle: u32, mut out: [u8]) -> i32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    collect_events(mut state)
+    if state.progress is .Some(progress) {
+        // One slot past the cap is spared for it, so the newest state is never the one dropped.
+        let events = state.osc.clone()
+        events.push_bytes([OSC_PROGRESS, progress[0u64], progress[1u64], 0u8, 0u8, 0u8, 0u8, 0u8])
+        let size = write_bytes(events.view_of(), mut out)
+        if events.len() <= out.len {
+            state.osc.clear()
+            state.progress = .None
+        }
+        return size.to_i32()
     }
-    if replies.len() <= out.len {
-        let drained: Vec<vt.Event> = []
-        state.term.drain_events(mut drained)
+    let size = write_bytes(state.osc.view_of(), mut out)
+    if state.osc.len() <= out.len { state.osc.clear() }
+    size.to_i32()
+}
+
+/// The nearest OSC 133 prompt above `row`, or below it when `forward` is nonzero, or -1. Rows count
+/// from the oldest scrollback row, and prompts follow their rows through eviction and reflow.
+@export("falq_vt_prompt_row")
+pub fn falq_vt_prompt_row(handle: u32, row: u32, forward: u32) -> i32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    let found = if forward != 0u32 {
+        state.term.next_prompt_row(row.to_u64())
+    } else {
+        state.term.prev_prompt_row(row.to_u64())
     }
-    write_bytes(replies.view_of(), mut out).to_i32()
+    if found is .Some(at) { at.to_i32() } else { -1i32 }
 }
 
 priv fn button_of(button: u32) -> vt.MouseButton {
@@ -498,6 +655,94 @@ pub fn falq_vt_read_frame(
         for y in 0u64..state.dirty.len() { dirty_rows.write_at(y, state.dirty[y]) }
     }
     count
+}
+
+priv fn cell_width(cells: [u32], col: u64) -> u32 {
+    (cells[col * CELL_WORDS + 3u64] >> 16u32) & 3u32
+}
+
+priv fn same_style(cells: [u32], a: u64, b: u64) -> bool {
+    let i = a * CELL_WORDS
+    let j = b * CELL_WORDS
+    cells[i + 1u64] == cells[j + 1u64]
+        && cells[i + 2u64] == cells[j + 2u64]
+        && cells[i + 3u64] & 0xFFFFu32 == cells[j + 3u64] & 0xFFFFu32
+}
+
+priv fn run_kind(cells: [u32], cols: u64, col: u64) -> u32 {
+    let at = col * CELL_WORDS
+    let width = cell_width(cells, col)
+    let cluster = cells[at + 3u64] & CELL_GRAPHEME != 0u32
+    if width == vt.WIDE_TAIL.to_u32() { return RUN_SPACER_TAIL }
+    if width == vt.WIDE_HEAD.to_u32() { return RUN_SPACER_HEAD }
+    if cells[at] == 0u32 && !cluster { return RUN_BLANK }
+    if col + 1u64 < cols && cell_width(cells, col + 1u64) == vt.WIDE_TAIL.to_u32() { return RUN_WIDE }
+    if cluster { RUN_CLUSTER } else { RUN_TEXT }
+}
+
+/// Packs one row of cells into `runs` and its text into `text`. Returns the number of runs, or
+/// `FALQ_ERR_OVERFLOW`.
+priv fn pack_runs(term: vt.Terminal, y: u64, cells: [u32], mut text: std.bytes.Bytes, mut runs: [u32]) -> i32 {
+    text.clear()
+    let cols = cells.len / CELL_WORDS
+    let count = 0u64
+    let col = 0u64
+    while col < cols {
+        let start = col
+        let kind = run_kind(cells, cols, start)
+        let off = text.len()
+        let at = start * CELL_WORDS
+        col += 1u64
+        if kind == RUN_WIDE || kind == RUN_CLUSTER {
+            if cells[at + 3u64] & CELL_GRAPHEME != 0u32 {
+                text.push_str(term.grapheme_at(y, start))
+            } else {
+                let _ = text.push_scalar(cells[at])
+            }
+            if kind == RUN_WIDE && same_style(cells, start, col) { col += 1u64 }
+        } else {
+            if kind == RUN_TEXT { let _ = text.push_scalar(cells[at]) }
+            while col < cols && same_style(cells, start, col) && run_kind(cells, cols, col) == kind {
+                if kind == RUN_TEXT { let _ = text.push_scalar(cells[col * CELL_WORDS]) }
+                col += 1u64
+            }
+        }
+        let word = count * RUN_WORDS
+        if word + RUN_WORDS > runs.len { return FALQ_ERR_OVERFLOW.to_i32() }
+        let size = text.len() - off
+        let ascii = kind == RUN_TEXT && size == col - start
+        runs[word] = start.to_u32()
+        runs[word + 1u64] = (col - start).to_u32()
+        runs[word + 2u64] = cells[at + 1u64]
+        runs[word + 3u64] = cells[at + 2u64]
+        runs[word + 4u64] = (cells[at + 3u64] & 0xFFFFu32) | (kind << RUN_KIND_SHIFT) | flag(ascii, RUN_ASCII)
+        runs[word + 5u64] = off.to_u32()
+        runs[word + 6u64] = size.to_u32()
+        count += 1u64
+    }
+    count.to_i32()
+}
+
+priv fn read_runs(mut state: VtHandle, row: u64, mut runs: [u32], mut text: [u8]) -> i32 {
+    let words = state.shown_cols * CELL_WORDS
+    let at = row * words
+    if at + words > state.shown.len() { return 0i32 }
+    let count = pack_runs(state.term, row, state.shown.view_of()[at..at + words], mut state.text, mut runs)
+    if state.text.len() > text.len { return FALQ_ERR_OVERFLOW.to_i32() }
+    let _ = write_bytes(state.text.view_of(), mut text)
+    count
+}
+
+/// Packs viewport row `row`, as `falq_vt_read_frame` last read it, into runs of same-style cells at
+/// `runs` and their UTF-8 at `text`. Returns how many runs, 0 for a row no frame has read, or
+/// `FALQ_ERR_OVERFLOW` when a buffer is too small. `cols * RUN_WORDS` words always hold a row. A row
+/// without clusters needs at most 4 bytes of text per column; a cluster can need many more.
+@export("falq_vt_read_runs")
+pub fn falq_vt_read_runs(handle: u32, row: u32, mut runs: [u32], mut text: [u8]) -> i32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    read_runs(mut state, row.to_u64(), mut runs, mut text)
 }
 
 /// The full text of a viewport cell marked `CELL_GRAPHEME`.

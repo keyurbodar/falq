@@ -181,8 +181,8 @@ describe("preloadChunk and trackRequiredChunkLoad", () => {
         new TypeError("Failed to fetch dynamically imported module: picker.js"),
       );
 
-      expect(first.defaultPrevented).toBe(true);
-      expect(second.defaultPrevented).toBe(true);
+      expect(first.defaultPrevented).toBe(false);
+      expect(second.defaultPrevented).toBe(false);
       expect(reload).not.toHaveBeenCalled();
       expect(onUpdate).toHaveBeenCalledTimes(1);
     } finally {

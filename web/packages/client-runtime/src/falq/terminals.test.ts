@@ -124,4 +124,31 @@ describe("FalqTerminalHistory", () => {
     stop();
     terminals.dispose();
   });
+
+  it("uses T3 Code's 'Terminal N' label when idle and preserves running subprocess labels", () => {
+    const terminals = new FalqTerminals({
+      wsBaseUrl: "ws://falq.test",
+      token: null,
+      now: () => 1_700_000_000_000,
+    });
+    const key = { threadId: "t1", terminalId: "term-1" };
+    expect(terminals.summary(key, "/repo").label).toBe("Terminal 1");
+    terminals.updated({
+      terminal_id: "t1--term-1",
+      kind: "activity",
+      cwd: "/repo",
+      has_running_subprocess: true,
+      label: "bun dev",
+    });
+    expect(terminals.summary(key, "/repo").label).toBe("bun dev");
+    terminals.updated({
+      terminal_id: "t1--term-1",
+      kind: "activity",
+      cwd: "/repo",
+      has_running_subprocess: false,
+      label: "",
+    });
+    expect(terminals.summary(key, "/repo").label).toBe("Terminal 1");
+    terminals.dispose();
+  });
 });

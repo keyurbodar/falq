@@ -132,7 +132,9 @@ export function handleChunkLoadErrors() {
       return;
     }
     if (appBooted) {
-      event.preventDefault();
+      // Never call event.preventDefault() without reloading: Vite's preload helper returns
+      // `undefined` instead of rejecting when prevented, which crashes React.lazy with
+      // `Cannot read properties of undefined (reading 'default')`.
       notifyUpdateAvailableOnce();
       return;
     }

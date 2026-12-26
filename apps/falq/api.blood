@@ -994,7 +994,16 @@ pub layer FalqOpsApiLive(
     }
 
     fn close_terminal(id: str) -> OkReply {
-        OkReply { ok: agent.close_terminal(terms, id) }
+        let info: Option<agent.TerminalInfo> = .None
+        for t in described_terminals(terms) { if t.id == id { info = .Some(t.clone()) } }
+        let closed = agent.close_terminal(terms, id)
+        if closed {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            let target = info ?? agent.TerminalInfo { id: id.clone(), cwd: "", rows: 0u64, cols: 0u64, pid: 0u64, has_running_subprocess: false, label: "", status: "exited", exit_code: .None, exit_signal: .None }
+            announce_terminal(fx.hub, target, "closed")
+        }
+        OkReply { ok: closed }
     }
 
     fn probe_harness(id: str, body: [u8]) -> HarnessStatusReply fails { http.Answered } {

@@ -65,11 +65,59 @@ export function useDirectoryEntries(
   const followUpRefreshes = useRef(new Map<string, Promise<void>>());
   const loaded = useRef(new Set<string>());
   const requested = useRef(new Set<string>(initialSeed.current.keys()));
+  const prefetchedDirs = useRef(new Set<string>());
   // Listed folders a refresh has not read again yet. `revalidate` reads one once it is on screen.
   const stale = useRef(new Set<string>());
   const active = useRef(true);
   const running = useRef(0);
   const waiting = useRef<Array<() => void>>([]);
+
+  // Speculatively batch-prefetch immediate non-ignored child folders via Blood's <1ms
+  // POST /api/v1/workspace/entries/batch so clicking any folder expands at 0 ms with zero spinner.
+  const prefetchChildDirectories = (entries: readonly ProjectEntry[]) => {
+    const childDirs: string[] = [];
+    for (const entry of entries) {
+      if (entry.kind !== "directory" || entry.ignored) continue;
+      if (
+        listings.current.has(entry.path) ||
+        requests.current.has(entry.path) ||
+        prefetchedDirs.current.has(entry.path)
+      ) {
+        continue;
+      }
+      prefetchedDirs.current.add(entry.path);
+      childDirs.push(entry.path);
+      if (childDirs.length >= 24) break;
+    }
+    if (childDirs.length === 0) return;
+    void fetchFalqWorkspaceEntriesBatch({ environmentId, cwd, paths: childDirs }).then((batch) => {
+      if (!active.current || batch === null || batch.directories.length === 0) return;
+      const next = new Map(listings.current);
+      let changed = false;
+      for (const dir of batch.directories) {
+        const dirPath = dir.path;
+        if (next.has(dirPath)) continue;
+        const children: ProjectEntry[] = dir.entries
+          .filter(
+            (entry) =>
+              entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))) === dirPath,
+          )
+          .map((entry) => ({
+            path: entry.path,
+            kind: entry.kind === "dir" ? "directory" : "file",
+            ...(entry.ignored !== undefined ? { ignored: entry.ignored } : {}),
+          }));
+        next.set(dirPath, children);
+        loaded.current.add(dirPath);
+        requested.current.add(dirPath);
+        changed = true;
+      }
+      if (changed) {
+        listings.current = next;
+        setDirectories(next);
+      }
+    });
+  };
 
   const startRequest = (directoryPath: string, refresh: boolean): Promise<void> => {
     loaded.current.add(directoryPath);
@@ -155,6 +203,7 @@ export function useDirectoryEntries(
             listings.current = next;
             setDirectories(next);
           }
+          prefetchChildDirectories(children);
           if (removed.length > 0)
             setLoadingDirectories((previous) => {
               const remaining = new Set(previous);
@@ -213,7 +262,11 @@ export function useDirectoryEntries(
       }
       return followUp;
     }
-    if (!refresh && loaded.current.has(directoryPath)) return Promise.resolve();
+    if (!refresh && loaded.current.has(directoryPath)) {
+      const cachedChildren = listings.current.get(directoryPath);
+      if (cachedChildren) prefetchChildDirectories(cachedChildren);
+      return Promise.resolve();
+    }
     setPending((count) => count + 1);
     if (!refresh) setLoadingDirectories((previous) => new Set(previous).add(directoryPath));
     return startRequest(directoryPath, refresh);
@@ -293,6 +346,7 @@ export function useDirectoryEntries(
   // Every other listed folder waits for `revalidate`, so a refresh costs what is on screen.
   const refresh = () => {
     if (!active.current) return;
+    prefetchedDirs.current.clear();
     for (const path of requested.current) if (path !== "") stale.current.add(path);
     void load("", true);
     for (const path of errors.keys()) revalidate(path);

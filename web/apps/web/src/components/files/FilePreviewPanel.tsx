@@ -8,6 +8,7 @@ import {
   CheckIcon,
   Code2Icon,
   EyeIcon,
+  PencilIcon,
   QuoteIcon,
   Table2Icon,
 } from "lucide-react";
@@ -168,7 +169,10 @@ import {
   FileSurfaceFailure,
   FileSurfaceLoading,
 } from "./fileSurfaceChrome";
-import SourceFilePreview, { type ReadOnlySourceQuoteSelection } from "./ReadOnlySourcePreview";
+import SourceFilePreview, {
+  isBloodSyntaxSupportedPath,
+  type ReadOnlySourceQuoteSelection,
+} from "./ReadOnlySourcePreview";
 import {
   type FileLineSelectionRange,
   FileSelectionToolbar,
@@ -1549,8 +1553,9 @@ function RenderedMarkdownSurface({
     projectId && !hasFootnoteDefinitions && contents.length >= LARGE_MARKDOWN_SERVER_CHUNKS_BYTES
       ? fileKey
       : null;
+  const hasTaskCheckboxes = /^\s*[-*+]\s+\[[ xX]\]/m.test(contents);
   const canUseBloodRender =
-    readOnly &&
+    (readOnly || !hasTaskCheckboxes) &&
     contents.length > 0 &&
     contents.length < LARGE_MARKDOWN_SERVER_CHUNKS_BYTES &&
     !hasInteractiveMarkdownDirectives(contents);
@@ -2021,6 +2026,16 @@ function FilePreviewPanelContent({
     falqFileCache.observeWorkspaceMutation(environmentId, cwd, workspaceMutationId);
   }, [environmentId, cwd, workspaceMutationId]);
   const [fileRefreshRevision, setFileRefreshRevision] = useState(0);
+  const [editingPaths, setEditingPaths] = useState<ReadonlySet<string>>(() => new Set());
+  const enableEditForCurrentFile = () => {
+    if (!relativePath) return;
+    setEditingPaths((prev) => {
+      if (prev.has(relativePath)) return prev;
+      const next = new Set(prev);
+      next.add(relativePath);
+      return next;
+    });
+  };
   const attemptedPath = file.readError?.resolvedPath ?? file.readError?.operationPath;
   // Folder links fail file reads; retain mutation refresh to detect conversion to files. Host folders own
   // roots; folderTrail keeps descendants.
@@ -2114,10 +2129,25 @@ function FilePreviewPanelContent({
     !(tableDelimiter && renderTable) &&
     !renderBrowserFile &&
     !isDocument;
+  const hasUnsavedDraft =
+    relativePath !== null &&
+    getOptimisticProjectFileQueryData(environmentId, cwd, relativePath) !== null;
+  const useFastBloodSource =
+    relativePath !== null &&
+    projectId != null &&
+    showsRawText &&
+    !isHostFile &&
+    canWriteFiles &&
+    !file.data?.truncated &&
+    file.data?.readOnly !== true &&
+    isBloodSyntaxSupportedPath(relativePath) &&
+    !hasUnsavedDraft &&
+    !editingPaths.has(relativePath);
   const mayOpenEditor =
     previewPath !== null &&
     !isHostFile &&
     canWriteFiles &&
+    !useFastBloodSource &&
     file.error === null &&
     !file.data?.truncated &&
     !file.data?.readOnly &&
@@ -2423,6 +2453,11 @@ function FilePreviewPanelContent({
               ) : (
                 <EyeIcon className="size-3.5" />
               )}
+            </FileSurfaceAction>
+          ) : null}
+          {useFastBloodSource && relativePath ? (
+            <FileSurfaceAction label={gt`Edit file`} onPress={enableEditForCurrentFile}>
+              <PencilIcon className="size-3.5" />
             </FileSurfaceAction>
           ) : null}
           {copyableContents !== null && previewPath !== null ? (
@@ -2848,6 +2883,22 @@ function FilePreviewPanelContent({
                         }
                       />
                     )
+                  ) : useFastBloodSource ? (
+                    <div className="contents" onDoubleClick={enableEditForCurrentFile}>
+                      <WorkspaceSourcePreview
+                        key={`${threadRef.threadId}:${relativePath}`}
+                        environmentId={environmentId}
+                        projectId={projectId}
+                        cwd={cwd}
+                        name={relativePath}
+                        text={file.data.contents}
+                        onPostRender={fileLineReveal("codeView")}
+                        wordWrap={wordWrap}
+                        onQuoteSelection={(selection) =>
+                          quoteReadOnlySelection(relativePath, selection)
+                        }
+                      />
+                    </div>
                   ) : (
                     <DiffWorkerPoolProvider>
                       <EditableFileSurface

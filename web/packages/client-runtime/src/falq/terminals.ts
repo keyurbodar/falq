@@ -9,6 +9,7 @@ import {
   type TerminalSessionSnapshot,
   type TerminalSummary,
 } from "@t3tools/contracts/terminal";
+import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
 
 import { FalqTerminalSocket, type FalqTerminalSocketOptions } from "./terminal.ts";
 import type { FalqTerminal } from "./wire.ts";
@@ -281,7 +282,7 @@ export class FalqTerminals {
         history: "",
         exitCode: proc.exitCode,
         exitSignal: proc.exitSignal,
-        label: proc.label || key.terminalId,
+        label: proc.label || getTerminalLabel(key.terminalId),
         updatedAt: new Date(this.#options.now()).toISOString(),
         rows: proc.rows,
         cols: proc.cols,
@@ -399,7 +400,7 @@ export class FalqTerminals {
       type: "activity",
       ...key,
       hasRunningSubprocess: proc.hasRunningSubprocess,
-      label: proc.label || key.terminalId,
+      label: proc.label || getTerminalLabel(key.terminalId),
       rows,
       cols,
     });
@@ -487,7 +488,7 @@ export class FalqTerminals {
       type: "activity",
       ...key,
       hasRunningSubprocess: proc.hasRunningSubprocess,
-      label: proc.label || key.terminalId,
+      label: proc.label || getTerminalLabel(key.terminalId),
       rows: proc.rows,
       cols: proc.cols,
     });
@@ -534,7 +535,7 @@ export class FalqTerminals {
       exitCode: proc.exitCode,
       exitSignal: proc.exitSignal,
       hasRunningSubprocess: proc.hasRunningSubprocess,
-      label: proc.label || key.terminalId,
+      label: proc.label || getTerminalLabel(key.terminalId),
       updatedAt: new Date(this.#options.now()).toISOString(),
     };
   }
@@ -654,7 +655,7 @@ export class FalqTerminals {
       history: terminal.history.read(),
       exitCode: proc.exitCode,
       exitSignal: proc.exitSignal,
-      label: proc.label || terminal.key.terminalId,
+      label: proc.label || getTerminalLabel(terminal.key.terminalId),
       updatedAt: new Date(this.#options.now()).toISOString(),
       rows: terminal.rows,
       cols: terminal.cols,

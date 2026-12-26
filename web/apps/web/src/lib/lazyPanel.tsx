@@ -10,7 +10,13 @@ export function lazyPanel<Props extends object>(
   let loaded: Module | undefined;
 
   async function read() {
-    return (loaded ??= await load());
+    if (loaded) return loaded;
+    const mod = await load();
+    if (!mod || typeof mod.default !== "function") {
+      throw new TypeError("Failed to fetch dynamically imported module: panel chunk unavailable");
+    }
+    loaded = mod;
+    return mod;
   }
 
   function usePanel() {

@@ -1,0 +1,296 @@
+/// Search that says where it matched: threads ranked by relevance, and the events within one thread.
+///
+/// `bsqlite` finds the hits, but it has no `bm25()` and no `snippet()`, and the index is contentless anyway. So both are
+/// worked out here from the event itself and the sizes the index keeps.
+namespace store
+
+/// A thread that matches a search, and the event that matches best.
+@derive(std.Json, Eq, Show)
+pub struct ThreadSearchHit {
+    pub thread: ThreadRow
+    /// Empty when only the title or the brief matches.
+    pub matched_event_id: str
+    /// Plain text around the match, on one line, with `…` where it was cut.
+    pub snippet: str
+    /// The BM25 score of the event, negative as in FTS5: the lower, the better. 0 for a hit that FTS5 did not find.
+    pub rank: f64
+}
+
+/// An event of a thread that matches a search within it.
+@derive(std.Json, Eq, Show)
+pub struct ThreadEventMatch {
+    pub event_id: str
+    /// The author of the event.
+    pub role: str
+    /// See [[ThreadSearchHit.snippet]].
+    pub snippet: str
+    pub created_at: i64
+}
+
+/// Shorter queries match most events, so they are looked for only in titles and briefs. One CJK character is long enough.
+priv const MIN_FTS_QUERY_BYTES: u64 = 2u64
+/// How much a word in a heading counts beside one in the text. The text holds the headings too.
+priv const HEADING_WEIGHT: f64 = 4.0
+/// Hits read to rank them: this many of the newest, and the newest one of as many threads.
+priv const RANKED_EVENTS: i64 = 256i64
+/// The constants of FTS5's own `bm25`.
+priv const BM25_K1: f64 = 1.2
+priv const BM25_B: f64 = 0.75
+priv const SNIPPET_BYTES: u64 = 160u64
+/// How much of a snippet comes before the match.
+priv const SNIPPET_LEAD_BYTES: u64 = 40u64
+priv const THREAD_EVENT_MATCHES: i64 = 50i64
+
+/// [[Store.search_threads]] with the best matching event of each thread, best first. Threads that match only by title or
+/// brief come last, newest first.
+pub fn Store.search_threads_rich(mut s: Store, query: str, limit: i64) -> Vec<ThreadSearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_search_threads_rich(mut s.db, query, limit)?
+}
+
+/// The newest `limit` events of a thread that have every word of `query`, oldest first. When none has, those that
+/// contain `query` as it is written, also inside a word.
+pub fn Store.search_thread_events(mut s: Store, thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_search_thread_events(mut s.db, thread_id, query, limit)?
+}
+
+priv fn db_search_threads_rich(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ThreadSearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 || limit > 100i64 { 25i64 } else { limit }
+    let is_short = query.trim().len() < MIN_FTS_QUERY_BYTES
+    let out: Vec<ThreadSearchHit> = []
+    let seen: Set<str> = Set.new()
+    if !is_short && fts_match_query(query) is .Some(words) {
+        for e in ranked_events(mut db, words, query)? {
+            if out.len().to_i64() >= lim {
+                break
+            }
+            if !seen.insert(e.thread_id.clone()) {
+                continue
+            }
+            let thread = db_get_thread(mut db, e.thread_id)? ?? continue
+            out.push(ThreadSearchHit { thread: thread, matched_event_id: e.id.clone(), snippet: event_snippet(e.text, query), rank: e.rank })
+        }
+    }
+    if out.len().to_i64() >= lim {
+        return out
+    }
+    let others = if is_short || !out.is_empty() {
+        let like = sql_text("%${query.trim()}%")
+        db_threads_where(mut db, "0", [like.clone(), like, .Int(lim)])?
+    } else {
+        // Also reads the events themselves when the index cannot answer the query.
+        db_search_threads(mut db, query, lim)?
+    }
+    for t in move others {
+        if out.len().to_i64() >= lim {
+            break
+        }
+        if seen.contains(t.id) {
+            continue
+        }
+        let named = first_match(t.title, query).is_some() || first_match(t.brief, query).is_some()
+        let events: Vec<ThreadEventMatch> = if named || is_short { [] } else { db_events_like(mut db, t.id, query, 1i64)? }
+        out.push(if events.is_empty() {
+            ThreadSearchHit { matched_event_id: "", snippet: thread_snippet(t, query), rank: 0.0, thread: t }
+        } else {
+            ThreadSearchHit { matched_event_id: events[0].event_id.clone(), snippet: events[0].snippet.clone(), rank: 0.0, thread: t }
+        })
+    }
+    out
+}
+
+priv struct RankedEvent {
+    pub seq: i64
+    pub id: str
+    pub thread_id: str
+    pub text: str
+    pub rank: f64
+}
+
+/// The hits of `words`, the FTS5 form of `query`, best first. Empty when they are more than FTS5 takes on.
+priv fn ranked_events(mut db: bsqlite.Database, words: str, query: str) -> Vec<RankedEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    try {
+        let (rows, mean_tokens) = index_totals(mut db)?
+        let terms: Vec<(str, f64)> = []
+        for t in query_terms(query) {
+            let phrase = fts_phrase(t) ?? continue
+            let key: Vec<bsqlite.OwnedVal> = [sql_text(phrase)]
+            let having = val_int(db.query_params("SELECT COUNT(*) FROM session_events_fts WHERE session_events_fts MATCH ?", key.view_of())?.rows[0].vals[0]).to_f64()
+            // As in FTS5, a word most events have still counts a little.
+            terms.push((t.clone(), std.num.max<f64>(std.f64.ln((rows - having + 0.5) / (having + 0.5)), 0.000001)))
+        }
+
+        let picked: Set<i64> = Set.new()
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(words), .Int(RANKED_EVENTS)]
+        for sql in [
+            "SELECT rowid FROM session_events_fts WHERE session_events_fts MATCH ? ORDER BY rowid DESC LIMIT ?",
+            "SELECT MAX(e.seq) FROM session_events_fts f JOIN session_events e ON e.seq = f.rowid WHERE session_events_fts MATCH ? GROUP BY e.thread_id ORDER BY MAX(e.seq) DESC LIMIT ?",
+        ] {
+            for r in db.query_params(sql, params.view_of())?.rows {
+                let _ = picked.insert(val_int(r.vals[0]))
+            }
+        }
+
+        let out: Vec<RankedEvent> = Vec.with_capacity(picked.len())
+        for seq in picked.items_view() {
+            let key: Vec<bsqlite.OwnedVal> = [.Int(seq)]
+            let rs = db.query_params(
+                "SELECT e.id, e.thread_id, e.text, d.sz FROM session_events e JOIN session_events_fts_docsize d ON d.id = e.seq WHERE e.seq = ?",
+                key.view_of(),
+            )?
+            for r in rs.rows {
+                let text = val_text(r.vals[2])
+                let tokens = if r.vals[3] is .Blob(sz) { sum_from(fts_varints(sz), 0u64) } else { 0u64 }
+                let rank = bm25_of(md_to_search_text(text, 0u64), terms.view_of(), tokens.to_f64() / mean_tokens)
+                out.push(RankedEvent { seq: seq, id: val_text(r.vals[0]), thread_id: val_text(r.vals[1]), text: text, rank: rank })
+            }
+        }
+        out.sort_by({ (a: RankedEvent, b: RankedEvent) -> Ordering =>
+            if a.rank < b.rank { .Less } else if a.rank > b.rank { .Greater } else { b.seq.cmp(a.seq) }
+        })
+        out
+    } catch {
+        bsqlite.Error.ResourceLimit => []
+        err => fail err
+    }
+}
+
+/// How many events the index holds and how many words each has on average, neither below 1.
+priv fn index_totals(mut db: bsqlite.Database) -> (f64, f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // FTS5 keeps this record: the number of rows, then the words of each column.
+    let rs = db.query("SELECT block FROM session_events_fts_data WHERE id = 1")?
+    let totals = if !rs.rows.is_empty() && rs.rows[0].vals[0] is .Blob(b) { fts_varints(b) } else { [] }
+    let rows = std.num.max<u64>(totals.get(0u64) ?? 0u64, 1u64)
+    (rows.to_f64(), std.num.max<u64>(sum_from(totals, 1u64), rows).to_f64() / rows.to_f64())
+}
+
+priv fn sum_from(counts: [u64], from: u64) -> u64 {
+    let sum = 0u64
+    for i in from..counts.len() { sum += counts[i] }
+    sum
+}
+
+/// SQLite's variable-length integers: 7 bits a byte, highest first, the top bit set on all but the last. None that
+/// counts words reaches the ninth byte, which differs.
+@overflow(wrap)
+priv fn fts_varints(raw: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = 0u64
+    for b in raw {
+        n = (n << 7u64) | (b & 0x7Fu8).to_u64()
+        if b < 0x80u8 {
+            out.push(n)
+            n = 0u64
+        }
+    }
+    out
+}
+
+/// `terms` come with how much each counts, and `length` is that of the event next to an average one.
+priv fn bm25_of(event: MarkdownIndexText, terms: [(str, f64)], length: f64) -> f64 {
+    let headings = event.headings.lower()
+    let body = event.body.lower()
+    let score = 0.0
+    for (term, idf) in terms {
+        // The index found the word, even where folding accents hides it from this count.
+        let found = std.num.max<f64>(count_words_from(headings, term) * HEADING_WEIGHT + count_words_from(body, term), 1.0)
+        score += idf * found * (BM25_K1 + 1.0) / (found + BM25_K1 * (1.0 - BM25_B + BM25_B * length))
+    }
+    0.0 - score
+}
+
+/// How many words of `text` start with `term`. Both are in lower case.
+priv fn count_words_from(text: str, term: str) -> f64 {
+    let b: [u8] = text
+    let found = 0u64
+    let at = 0u64
+    while true {
+        at = text.find_from(term, at) ?? break
+        if at == 0u64 || !is_word_byte(b[at - 1u64]) { found += 1u64 }
+        at += term.len()
+    }
+    found.to_f64()
+}
+
+priv fn db_search_thread_events(mut db: bsqlite.Database, thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if query.trim().is_empty() {
+        return []
+    }
+    let lim: i64 = if limit <= 0i64 || limit > 500i64 { THREAD_EVENT_MATCHES } else { limit }
+    if fts_match_query(query) is .Some(words) {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(words), sql_text(thread_id), .Int(lim)]
+        let found: Vec<ThreadEventMatch> = try {
+            db_event_matches(
+                mut db,
+                "session_events_fts f JOIN session_events e ON e.seq = f.rowid WHERE session_events_fts MATCH ? AND e.thread_id = ?",
+                params.view_of(),
+                query,
+            )?
+        } catch {
+            bsqlite.Error.ResourceLimit => []
+            err => fail err
+        }
+        if !found.is_empty() {
+            return found
+        }
+    }
+    db_events_like(mut db, thread_id, query, lim)?
+}
+
+priv fn db_events_like(mut db: bsqlite.Database, thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text("%${query.trim()}%"), .Int(limit)]
+    db_event_matches(mut db, "session_events e WHERE e.thread_id = ? AND e.text LIKE ?", params.view_of(), query)?
+}
+
+/// The newest events that `source` selects, oldest first.
+priv fn db_event_matches(mut db: bsqlite.Database, source: str, params: [bsqlite.OwnedVal], query: str) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT e.id, e.author, e.text, e.created_at FROM ${source} ORDER BY e.seq DESC LIMIT ?", params)?
+    let out = [ThreadEventMatch {
+        event_id: val_text(r.vals[0]),
+        role: val_text(r.vals[1]),
+        snippet: event_snippet(val_text(r.vals[2]), query),
+        created_at: val_int(r.vals[3]),
+    } for r in rs.rows]
+    out.reverse()
+    out
+}
+
+priv fn event_snippet(text: str, query: str) -> str {
+    let plain = md_to_search_text(text, 0u64).body
+    // A query of nothing but Markdown syntax is not in the plain text.
+    let source = if first_match(plain, query).is_none() && first_match(text, query).is_some() { text.clone() } else { plain }
+    snippet_around(source, first_match(source, query) ?? 0u64)
+}
+
+priv fn thread_snippet(t: ThreadRow, query: str) -> str {
+    if first_match(t.title, query) is .Some(at) { return snippet_around(t.title, at) }
+    if first_match(t.brief, query) is .Some(at) { return snippet_around(t.brief, at) }
+    snippet_around(t.title, 0u64)
+}
+
+/// Where `text` has the whole `query`, or else the first of its words, whatever the case of ASCII letters.
+priv fn first_match(text: str, query: str) -> Option<u64> {
+    // Lowering only ASCII keeps every offset.
+    let lower = std.text.ascii_lower_str(text)
+    if (try lower.find(std.text.ascii_lower_str(query.trim()))) is .Ok(at) { return .Some(at) }
+    let first = text.len()
+    for term in query_terms(query) {
+        first = std.num.min<u64>(first, lower.find(std.text.ascii_lower_str(term)) ?? text.len())
+    }
+    if first < text.len() { .Some(first) } else { .None }
+}
+
+/// At most [[SNIPPET_BYTES]] of `text` from a word shortly before `at`.
+priv fn snippet_around(text: str, at: u64) -> str {
+    let b: [u8] = text
+    let from = if at > SNIPPET_LEAD_BYTES { at - SNIPPET_LEAD_BYTES } else { 0u64 }
+    if from > 0u64 {
+        while from < at && b[from - 1u64] > ' ' { from += 1u64 }
+        // An unspaced run up to the match has no word to start at.
+        if from == at && b[at - 1u64] > ' ' { from = at - SNIPPET_LEAD_BYTES }
+        while from < at && (b[from] & 0xC0u8) == 0x80u8 { from += 1u64 }
+    }
+    let shown = excerpt_of(b[from..b.len()], SNIPPET_BYTES)
+    // Whether text is left is told by a longer excerpt, since white space does not count.
+    let is_cut = excerpt_of(b[from..b.len()], SNIPPET_BYTES + 4u64).len() > shown.len()
+    "${if from > 0u64 { "…" } else { "" }}${shown}${if is_cut { "…" } else { "" }}"
+}

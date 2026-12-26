@@ -537,8 +537,22 @@ priv fn has_content_filters(repo: git.Repo, ix: git.index.Index) -> bool needs {
     false
 }
 
-/// Every worktree of the repository (`git worktree list --porcelain`); a detached HEAD has an empty `branch`.
+/// Whether `pkg/git` sees the refs and the history of `repo` as git does. It reads no reftable, and it does not know
+/// commits that a replace ref or a graft gives other parents.
+priv fn has_plain_history(repo: git.Repo) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    for name in ["reftable", "info/grafts"] {
+        if std.sys.Fs.exists(std.path.join(repo.common_dir, name))? { return false }
+    }
+    git.refs.list_refs(repo, "refs/replace/")?.is_empty()
+}
+
+/// Every worktree of the repository, the main one first and the others by path, as `git worktree list` gives them. A
+/// detached HEAD has an empty `branch`, and a worktree whose directory is gone is still listed.
 pub fn git_list_worktrees(dir: str) -> Vec<GitWorktreeInfo> needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    let native: Option<Option<Vec<GitWorktreeInfo>>> = try native_worktrees(dir)
+    if (native ?? .None) is .Some(found) {
+        return found
+    }
     let raw = run_git(dir, "worktrees", ["worktree", "list", "--porcelain"])?
     let out: Vec<GitWorktreeInfo> = []
     let path = ""
@@ -562,6 +576,45 @@ pub fn git_list_worktrees(dir: str) -> Vec<GitWorktreeInfo> needs { std.sys.Fs, 
         out.push(GitWorktreeInfo { path: path, head: head, branch: branch })
     }
     out
+}
+
+/// `.None` where only git knows how it names the main worktree: a bare repository, or a git directory kept elsewhere,
+/// as a submodule's is.
+priv fn native_worktrees(dir: str) -> Option<Vec<GitWorktreeInfo>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(std.sys.Fs.resolve(dir)?)?
+    let main_root = main_worktree(repo, read_git_config(repo).view_of())
+    if main_root.is_empty() || !repo.common_dir.ends_with("/.git") || !has_plain_history(repo)? {
+        return .None
+    }
+    let linked: Vec<GitWorktreeInfo> = []
+    let registry = std.path.join(repo.common_dir, "worktrees")
+    if std.sys.Fs.exists(registry)? {
+        for d in std.sys.Fs.list(registry)? {
+            let admin = std.path.join(registry, d.name)
+            let link = (std.sys.Fs.read_text(std.path.join(admin, "gitdir")) ?? continue).trim()
+            // Git takes a relative path from the admin directory.
+            let dot_git = if link.starts_with("/") { link } else { std.path.normalize(std.path.join(admin, link)) }
+            if !dot_git.ends_with("/.git") { return .None }
+            linked.push(worktree_info(repo, dot_git[0u64..dot_git.len() - 5u64].clone(), admin)?)
+        }
+    }
+    linked.sort_by({ (a: GitWorktreeInfo, b: GitWorktreeInfo) -> Ordering => a.path.cmp(b.path) })
+    let out: Vec<GitWorktreeInfo> = [worktree_info(repo, main_root, repo.common_dir)?]
+    for w in move linked {
+        out.push(w)
+    }
+    .Some(out)
+}
+
+/// What is checked out in the worktree at `path`, whose own git directory is `git_dir`.
+priv fn worktree_info(repo: git.Repo, path: str, git_dir: str) -> GitWorktreeInfo needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let own = git.Repo { root: path.clone(), git_dir: git_dir.clone(), prefix: "", ..repo.clone() }
+    let branch = match git.refs.read_head(own)?.target {
+        .Symbolic { target } => short_branch(target)
+        .Direct { .. } => ""
+    }
+    let head = git.refs.resolve_head(own)? ?? git.Oid.zero(repo.object_format()?)
+    GitWorktreeInfo { path: path.clone(), head: head.to_hex(), branch: branch }
 }
 
 /// Stages and commits `paths` (every change when empty) with `message` and returns the new HEAD hash.
@@ -843,11 +896,28 @@ pub fn git_diff_range(dir: str, base_ref: str, head_ref: str = "HEAD") -> GitDif
     try {
         let base = resolve_commit(dir, "diff", base_ref)?
         let head = resolve_commit(dir, "diff", head_ref)?
-        let fork = try { one_line(run_git(dir, "diff", ["merge-base", base.clone(), head.clone()])?) } catch { ScmError { .. } => base }
+        let native: Option<Option<str>> = try native_merge_base(dir, base, head)
+        let fork = if (native ?? .None) is .Some(found) {
+            found
+        } else {
+            try { one_line(run_git(dir, "diff", ["merge-base", base.clone(), head.clone()])?) } catch { ScmError { .. } => base }
+        }
         patch_with_stats(dir, "diff", ["diff"], [fork, head])?
     } catch {
         ScmError { message, .. } => GitDiffReply { ok: false, error: message }
     }
+}
+
+/// Where two commits forked. `.None` when they share no commit within the ones `pkg/git` is willing to read, or when
+/// merges in both directions leave several, of which git picks one.
+priv fn native_merge_base(dir: str, a: str, b: str) -> Option<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(dir)?
+    if !has_plain_history(repo)? {
+        return .None
+    }
+    let objects = git.object.Store.open(repo)?
+    let bases = git.rev.merge_bases(mut objects, git.Oid.parse(a)?, git.Oid.parse(b)?)?
+    if bases.len() == 1u64 { .Some(bases[0u64].to_hex()) } else { .None }
 }
 
 /// What one commit changed: against its first parent for a merge, against nothing for a root commit.
@@ -903,6 +973,10 @@ pub struct GitUpstreamStatus {
 
 /// Upstream state as of the last fetch; never contacts the remote.
 pub fn git_upstream_status(dir: str) -> GitUpstreamStatus needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    let native: Option<Option<GitUpstreamStatus>> = try native_upstream_status(dir)
+    if (native ?? .None) is .Some(found) {
+        return found
+    }
     let out = GitUpstreamStatus { has_primary_remote: run_git(dir, "upstream", ["remote"])?.lines().contains("origin") }
     let head = one_line(run_git(dir, "upstream", ["rev-parse", "--symbolic-full-name", "HEAD"]) ?? "")
     if !head.starts_with("refs/heads/") {
@@ -924,6 +998,45 @@ pub fn git_upstream_status(dir: str) -> GitUpstreamStatus needs { std.sys.Fs, st
         }
     }
     out
+}
+
+/// `.None` when the repository's config is one that only git reads in full: it includes another file, has one for each
+/// worktree, or maps the remote's branches in a way of its own. Remotes of the person's own config do not count.
+priv fn native_upstream_status(dir: str) -> Option<GitUpstreamStatus> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(dir)?
+    let config = read_git_config(repo)
+    let is_partial = config.is_empty() || config.any({ e => e.section == "include" || e.section == "includeif" || (e.section == "extensions" && e.key == "worktreeconfig") })
+    if is_partial || !has_plain_history(repo)? || std.sys.Fs.exists(std.path.join(repo.common_dir, "remotes"))? || std.sys.Fs.exists(std.path.join(repo.common_dir, "branches/origin"))? {
+        return .None
+    }
+    let out = GitUpstreamStatus { has_primary_remote: config.any({ e => e.section == "remote" && e.subsection == "origin" }) }
+    let .Some(branch) = git.refs.head_branch(repo)? else { return .Some(out) }
+    let .Some(tip) = find_ref(repo, "refs/heads/${branch}") else { return .Some(out) }
+    let remote = git_config_get(config.view_of(), "branch", branch, "remote")
+    let merges = [e.value.clone() for e in config if e.section == "branch" && e.subsection == branch && e.key == "merge"]
+    if remote.is_empty() || merges.is_empty() {
+        return .Some(out)
+    }
+    let fetches = [e.value.clone() for e in config if e.section == "remote" && e.subsection == remote && e.key == "fetch"]
+    if merges.len() != 1u64 || !merges[0u64].starts_with("refs/heads/") || (remote != "." && fetches != ["+refs/heads/*:refs/remotes/${remote}/*"]) {
+        return .None
+    }
+    let upstream = upstream_of(config.view_of(), branch)
+    let .Some(theirs) = find_ref(repo, upstream) else { return .Some(out) }
+    let name = short_ref(upstream)
+    // Git writes more of the name when the short one could also mean another ref.
+    for prefix in ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        if "${prefix}${name}" != upstream && find_ref(repo, "${prefix}${name}").is_some() {
+            return .None
+        }
+    }
+    let objects = git.object.Store.open(repo)?
+    let relation = relate_commits(mut objects, tip, theirs, std.u64.MAX)?
+    out.has_upstream = true
+    out.upstream_ref = name
+    out.ahead = relation.ahead
+    out.behind = relation.behind
+    .Some(out)
 }
 
 /// Remote-tracking branches such as `origin/main`, sorted, without each remote's `HEAD` alias.
@@ -1361,24 +1474,101 @@ priv struct CachedBranchDiff {
 /// How many pairs of commits a [[GitStatusCache]] remembers before it starts over.
 priv const STATUS_CACHE_ENTRIES: u64 = 256u64
 
-/// What [[GitStatusCache.rich_status]] worked out about pairs of commits. A commit never changes, so an entry holds for
-/// good, and a new commit or a fetch asks for another pair.
+/// How many changed files a [[GitStatusCache]] remembers the lines of, over all repositories, before it starts over.
+priv const STATUS_CACHE_FILES: u64 = 8192u64
+
+/// The object ids that one state of an index file gives the paths asked about so far; `.None` for a path it lacks.
+priv struct IndexOids {
+    /// The [[file_stamp]] of the index file. Git replaces the file on every write, so its inode changes too.
+    pub stamp: str
+    pub oids: Map<str, Option<git.Oid>>
+}
+
+/// What does not change as long as a file and the index do not.
+priv struct ChangedFileMemo {
+    /// Lines added and removed, by [[CountedSide.key]].
+    pub lines: Map<str, (u64, u64)>
+    /// By git directory.
+    pub indexes: Map<str, IndexOids>
+}
+
+/// What [[GitStatusCache.rich_status]] worked out about pairs of commits and about changed files. A commit never changes,
+/// so an entry of `diffs` holds for good, and a new commit or a fetch asks for another pair. A file or index that was
+/// written to has another stamp, so it asks for another entry of `changed`.
 pub linear struct GitStatusCache {
     priv diffs: std.sync.Shared<std.sync.Mutex<Map<str, CachedBranchDiff>>>
+    priv changed: std.sync.Shared<std.sync.Mutex<ChangedFileMemo>>
 }
 
 pub fn GitStatusCache.new() -> GitStatusCache {
-    GitStatusCache { diffs: std.sync.Shared.new_mutex<Map<str, CachedBranchDiff>>(Map.new()) }
+    GitStatusCache {
+        diffs: std.sync.Shared.new_mutex<Map<str, CachedBranchDiff>>(Map.new()),
+        changed: std.sync.Shared.new_mutex<ChangedFileMemo>(ChangedFileMemo { lines: Map.new(), indexes: Map.new() }),
+    }
 }
 
 /// Another handle to the same cache. Every handle needs its own `close`.
 pub fn GitStatusCache.share(c: GitStatusCache) -> GitStatusCache {
-    GitStatusCache { diffs: c.diffs.share() }
+    GitStatusCache { diffs: c.diffs.share(), changed: c.changed.share() }
 }
 
 pub fn GitStatusCache.close(move c: GitStatusCache) {
-    let GitStatusCache { diffs } = move c
+    let GitStatusCache { diffs, changed } = move c
     std.sync.Shared.release_mutex<Map<str, CachedBranchDiff>>(move diffs)
+    std.sync.Shared.release_mutex<ChangedFileMemo>(move changed)
+}
+
+priv fn GitStatusCache.known_lines(c: GitStatusCache, key: str) -> Option<(u64, u64)> {
+    std.sync.Shared.with_mutex<ChangedFileMemo, Option<(u64, u64)>>(c.changed) { mut m => m.lines.get_cloned(key) }
+}
+
+/// Remembers what [[GitStatusCache.known_lines]] answers, and at most [[STATUS_CACHE_FILES]] of them.
+priv fn keep_lines(c: GitStatusCache, key: str, lines: (u64, u64)) {
+    std.sync.Shared.with_mutex<ChangedFileMemo, ()>(c.changed) { mut m =>
+        if m.lines.len() >= STATUS_CACHE_FILES && !m.lines.contains(key) { m.lines.clear() }
+        m.lines.insert(key.clone(), lines)
+    }
+}
+
+/// The object id that the index of `repo` has for each of `paths`. Reads the index only when it was written to since, or
+/// for a path not asked about before.
+priv fn GitStatusCache.index_oids(c: GitStatusCache, repo: git.Repo, paths: [str]) -> Map<str, Option<git.Oid>> needs { std.sys.Fs } fails { git.index.Error, std.sys.IoError } {
+    if paths.is_empty() { return Map.new() }
+    // Taken before the index is read: one written in between is read again next time.
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(repo.index_path())
+    let stamp = if st is .Some(s) { file_stamp(s) } else { "" }
+    let held = std.sync.Shared.with_mutex<ChangedFileMemo, Option<Map<str, Option<git.Oid>>>>(c.changed) { mut m =>
+        if m.indexes.get_view(repo.git_dir) is .Some(ix) && ix.stamp == stamp { .Some(ix.oids.clone()) } else { .None }
+    }
+    let oids = held ?? Map.new()
+    if paths.all({ p => oids.contains(p) }) { return oids }
+    let ix = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+    for p in paths {
+        let found: Option<git.Oid> = if ix.find(p) is .Some(at) { ix.entry_oid(at) } else { .None }
+        oids.insert(p.clone(), found)
+    }
+    std.sync.Shared.with_mutex<ChangedFileMemo, ()>(c.changed) { mut m =>
+        if m.indexes.len() >= STATUS_CACHE_ENTRIES && !m.indexes.contains(repo.git_dir) { m.indexes.clear() }
+        m.indexes.insert(repo.git_dir.clone(), IndexOids { stamp: stamp, oids: oids.clone() })
+    }
+    oids
+}
+
+/// Tells one state of a file from another without reading it. The change time tells apart edits that keep both the size
+/// and the modification time.
+priv fn file_stamp(s: std.sys.Stat) -> str {
+    "${s.modified.ns}|${s.changed.ns}|${s.len}|${s.mode}|${s.inode}|${s.dev}"
+}
+
+/// The objects of a repository, opened when the first one is read. A status that finds all it needs in the cache reads none.
+priv struct LazyObjects {
+    priv repo: git.Repo
+    /// Empty until then.
+    priv opened: Vec<git.object.Store>
+}
+
+priv fn LazyObjects.open(mut l: LazyObjects) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if l.opened.is_empty() { l.opened.push(git.object.Store.open(l.repo)?) }
 }
 
 fn GitStatusCache.find(c: GitStatusCache, key: str) -> Option<CachedBranchDiff> {
@@ -1396,7 +1586,7 @@ fn GitStatusCache.keep(c: GitStatusCache, key: str, diff: CachedBranchDiff) {
 /// The cache is not locked while this reads commits.
 priv fn GitStatusCache.compare(
     c: GitStatusCache,
-    mut objects: git.object.Store,
+    mut objects: LazyObjects,
     scope: str,
     tip: git.Oid,
     base: git.Oid,
@@ -1407,10 +1597,11 @@ priv fn GitStatusCache.compare(
     if known is .Some(k) && (k.lines.is_some() || !count_lines) {
         return k
     }
-    let out = known ?? CachedBranchDiff { relation: relate_commits(mut objects, tip, base, STATUS_MAX_COMMITS)? }
+    objects.open()?
+    let out = known ?? CachedBranchDiff { relation: relate_commits(mut objects.opened[0u64], tip, base, STATUS_MAX_COMMITS)? }
     if count_lines {
         // Lines that cannot be counted now are tried again next time.
-        out.lines = if out.relation.base is .Some(fork) && fork != tip { try count_tree_changes(mut objects, fork, tip) } else { .Some((0u64, 0u64)) }
+        out.lines = if out.relation.base is .Some(fork) && fork != tip { try count_tree_changes(mut objects.opened[0u64], fork, tip) } else { .Some((0u64, 0u64)) }
     }
     c.keep(key, out)
     out
@@ -1642,63 +1833,126 @@ priv fn add_changed_lines(mut f: GitRichFileStat, a: Option<Vec<u8>>, b: Option<
     }
 }
 
+/// Where one side of a change to a file has its content.
+priv enum CountedSide {
+    /// Nowhere: the file is not there.
+    Nothing
+    Blob { oid: git.Oid }
+    /// The file at a path in the tree of a commit, if it has one.
+    Committed { commit: git.Oid, path: str }
+    Worktree { path: str, st: std.sys.Stat }
+}
+
+/// Names the content of a side for good.
+priv fn CountedSide.key(side: CountedSide) -> str {
+    match side {
+        .Nothing => "-"
+        .Blob { oid } => oid.to_hex()
+        .Committed { commit, path } => "${commit.to_hex()}:${path}"
+        .Worktree { path, st } => "${file_stamp(st)}:${path}"
+    }
+}
+
+/// `.None` when the content is not to be counted.
+priv fn read_side(mut objects: git.object.Store, side: CountedSide, mut budget: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match side {
+        .Nothing => .Some([])
+        .Blob { oid } => blob_to_count(mut objects, .Some(oid), mut budget)
+        .Committed { commit, path } => {
+            let found: Option<git.object.TreeEntry> = try {
+                let tree = objects.peel_to_tree(commit)?
+                .Some(objects.read_tree_path(tree, path)?)
+            } catch {
+                git.Error.PathNotFound => .None
+                _ => ?
+            }
+            blob_to_count(mut objects, if found is .Some(e) { .Some(e.oid) } else { .None }, mut budget)
+        }
+        .Worktree { path, st } => file_to_count(path, .Some(st), mut budget)
+    }
+}
+
+/// Adds the lines changed from `old` to `new` to `f`. Reads neither when the cache knows them, so only content that is
+/// read takes from `budget`.
+priv fn GitStatusCache.count_change(
+    c: GitStatusCache,
+    mut objects: LazyObjects,
+    mut f: GitRichFileStat,
+    old: CountedSide,
+    new: CountedSide,
+    mut budget: u64,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let key = "${old.key()}\0${new.key()}"
+    let lines = if c.known_lines(key) is .Some(known) {
+        known
+    } else {
+        objects.open()?
+        let a = read_side(mut objects.opened[0u64], old, mut budget)?
+        let b = read_side(mut objects.opened[0u64], new, mut budget)?
+        // What did not fit the budget may do so next time.
+        let (.Some(from), .Some(to)) = (a, b) else { return }
+        let counted = count_changed_lines(from.view_of(), to.view_of())
+        keep_lines(c, key, counted)
+        counted
+    }
+    f.insertions += lines.0
+    f.deletions += lines.1
+}
+
 /// The changed files by path, and a digest of what each is and holds.
-priv fn changed_files(repo: git.Repo, mut objects: git.object.Store, head: Option<git.Oid>) -> (Vec<GitRichFileStat>, str) needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError } {
+priv fn changed_files(c: GitStatusCache, repo: git.Repo, mut objects: LazyObjects, head: Option<git.Oid>) -> (Vec<GitRichFileStat>, str) needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError } {
     let files: Vec<GitRichFileStat> = []
     let digest = std.bytes.Bytes.new()
     let entries = git.status.status(repo, git.status.Options.default())?
-    if !entries.is_empty() {
-        entries.sort_by({ (a: git.status.Entry, b: git.status.Entry) -> Ordering => a.path.cmp(b.path) })
-        let ix = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
-        let tree: Option<git.Oid> = if head is .Some(oid) { .Some(objects.peel_to_tree(oid)?) } else { .None }
-        let budget = STATUS_MAX_BYTES
-        for e in entries {
-            let conflicted = e.conflict != .None
-            let untracked = e.worktree == .Untracked
-            let staged = !conflicted && e.index != .Unchanged
-            let unstaged = !conflicted && !untracked && e.worktree != .Unchanged
-            let full = std.path.join(repo.root, e.path)
-            let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
-            let in_index: Option<git.Oid> = if !conflicted && ix.find(e.path) is .Some(at) { ix.entry_oid(at) } else { .None }
+    entries.sort_by({ (a: git.status.Entry, b: git.status.Entry) -> Ordering => a.path.cmp(b.path) })
+    let tracked = [e.path.clone() for e in entries if e.conflict == .None && e.worktree != .Untracked]
+    let oids = c.index_oids(repo, tracked.view_of())?
+    let budget = STATUS_MAX_BYTES
+    for e in entries {
+        let conflicted = e.conflict != .None
+        let untracked = e.worktree == .Untracked
+        let staged = !conflicted && e.index != .Unchanged
+        let unstaged = !conflicted && !untracked && e.worktree != .Unchanged
+        let full = std.path.join(repo.root, e.path)
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+        let in_index: Option<git.Oid> = if conflicted || untracked { .None } else { oids.get_cloned(e.path) ?? .None }
 
-            // Git lists a file twice when its deletion is staged and it is back as an untracked one.
-            if files.is_empty() || files[files.len() - 1u64].path != e.path {
-                files.push(GitRichFileStat { path: e.path.clone() })
-            }
-            let last = files.len() - 1u64
-            let f = files[last].clone()
-            f.staged = f.staged || staged
-            f.unstaged = f.unstaged || unstaged
-            f.untracked = f.untracked || untracked
-            f.conflicted = f.conflicted || conflicted
-            if untracked {
-                add_changed_lines(mut f, .Some([]), file_to_count(full, st, mut budget))
-            }
-            if staged || conflicted {
-                let committed: Option<git.object.TreeEntry> = if tree is .Some(t) { try objects.read_tree_path(t, e.path) } else { .None }
-                let old = blob_to_count(mut objects, if committed is .Some(c) { .Some(c.oid) } else { .None }, mut budget)
-                let new = if conflicted { file_to_count(full, st, mut budget) } else { blob_to_count(mut objects, in_index, mut budget) }
-                add_changed_lines(mut f, old, new)
-            }
-            if unstaged {
-                // A file only announced with `git add -N` has no content in the index yet.
-                let old: Option<Vec<u8>> = if e.worktree == .Added { .Some([]) } else { blob_to_count(mut objects, in_index, mut budget) }
-                add_changed_lines(mut f, old, file_to_count(full, st, mut budget))
-            }
-            files[last] = f
-
-            digest.push_str(e.path)
-            digest.push_byte(0u8)
-            digest.push_str(e.xy())
-            if st is .Some(s) {
-                // The change time tells apart edits that keep both the size and the modification time.
-                digest.push_str("|${s.modified.ns}|${s.changed.ns}|${s.len}|${s.mode}")
-            }
-            if in_index is .Some(oid) {
-                digest.push_str("|${oid.to_hex()}")
-            }
-            digest.push_byte(0u8)
+        // Git lists a file twice when its deletion is staged and it is back as an untracked one.
+        if files.is_empty() || files[files.len() - 1u64].path != e.path {
+            files.push(GitRichFileStat { path: e.path.clone() })
         }
+        let last = files.len() - 1u64
+        let f = files[last].clone()
+        f.staged = f.staged || staged
+        f.unstaged = f.unstaged || unstaged
+        f.untracked = f.untracked || untracked
+        f.conflicted = f.conflicted || conflicted
+        let on_disk: CountedSide = if st is .Some(s) { .Worktree { path: full.clone(), st: s } } else { .Nothing }
+        let indexed: CountedSide = if in_index is .Some(oid) { .Blob { oid: oid } } else { .Nothing }
+        if untracked {
+            c.count_change(mut objects, mut f, .Nothing, on_disk, mut budget)?
+        }
+        if staged || conflicted {
+            let committed: CountedSide = if head is .Some(oid) { .Committed { commit: oid, path: e.path.clone() } } else { .Nothing }
+            c.count_change(mut objects, mut f, committed, if conflicted { on_disk } else { indexed }, mut budget)?
+        }
+        if unstaged {
+            // A file only announced with `git add -N` has no content in the index yet.
+            c.count_change(mut objects, mut f, if e.worktree == .Added { .Nothing } else { indexed }, on_disk, mut budget)?
+        }
+        files[last] = f
+
+        digest.push_str(e.path)
+        digest.push_byte(0u8)
+        digest.push_str(e.xy())
+        if st is .Some(s) {
+            digest.push_byte('|')
+            digest.push_str(file_stamp(s))
+        }
+        if in_index is .Some(oid) {
+            digest.push_str("|${oid.to_hex()}")
+        }
+        digest.push_byte(0u8)
     }
     (files, sha256_hex(digest.view_of()))
 }
@@ -1743,18 +1997,20 @@ priv fn stash_count(common_dir: str) -> u64 needs { std.sys.Fs } {
 
 /// Names the state of every branch, tag and remote branch of `repo`, and the branch checked out.
 priv fn refs_revision(repo: git.Repo, branch: str) -> str needs { std.sys.Fs } {
-    let listed: Option<Vec<git.refs.Ref>> = try git.refs.list_refs(repo, "refs/")
     let text = std.bytes.Bytes.new()
-    for r in listed ?? [] {
-        // The stash is counted apart, and a checkpoint is none of the person's.
-        if !r.name.starts_with("refs/heads/") && !r.name.starts_with("refs/remotes/") && !r.name.starts_with("refs/tags/") { continue }
-        text.push_str(r.name)
-        text.push_byte('=')
-        text.push_str(match r.target {
-            .Symbolic { target } => target.clone()
-            .Direct { oid } => oid.to_hex()
-        })
-        text.push_byte('\n')
+    // The stash is counted apart, and a checkpoint is none of the person's. There can be thousands of checkpoints, so
+    // they are not even listed.
+    for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+        let listed: Option<Vec<git.refs.Ref>> = try git.refs.list_refs(repo, prefix)
+        for r in listed ?? [] {
+            text.push_str(r.name)
+            text.push_byte('=')
+            text.push_str(match r.target {
+                .Symbolic { target } => target.clone()
+                .Direct { oid } => oid.to_hex()
+            })
+            text.push_byte('\n')
+        }
     }
     text.push_str(branch)
     "${durable.content_hash64(text.to_str() ?? "")}"
@@ -1776,7 +2032,9 @@ pub fn git_rich_status(dir: str, include_files: bool = true) -> GitRichStatus ne
     once.rich_status(dir, include_files)
 }
 
-/// [[git_rich_status]] that compares two commits only the first time it meets them.
+/// [[git_rich_status]] that compares two commits only the first time it meets them, and counts the lines of a changed file
+/// again only when the file or the index was written to. The worktree itself is looked through on every call, with or
+/// without `include_files`, because an edit in place shows nowhere else.
 pub fn GitStatusCache.rich_status(c: GitStatusCache, dir: str, include_files: bool = true) -> GitRichStatus needs { std.sys.Fs } {
     let opened: Option<git.Repo> = try git.open(dir)
     let .Some(repo) = opened else { return GitRichStatus {} }
@@ -1812,9 +2070,8 @@ pub fn GitStatusCache.rich_status(c: GitStatusCache, dir: str, include_files: bo
     let (default_name, default_ref) = find_default_branch(repo)
     out.is_default_ref = !out.branch.is_empty() && out.branch == default_name
 
-    let store: Option<git.object.Store> = try git.object.Store.open(repo)
-    let .Some(objects) = move store else { return out }
-    let changed: Option<(Vec<GitRichFileStat>, str)> = try changed_files(repo, mut objects, head)
+    let objects = LazyObjects { repo: repo.clone(), opened: [] }
+    let changed: Option<(Vec<GitRichFileStat>, str)> = try changed_files(c, repo, mut objects, head)
     if changed is .Some((files, digest)) {
         out.files_digest = digest.clone()
         out.changed_files = files.len()

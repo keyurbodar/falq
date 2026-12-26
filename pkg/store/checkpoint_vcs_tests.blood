@@ -395,6 +395,10 @@ test "pruning deletes only later ordinals of its own scope, from loose and packe
             assert left.contains(checkpoint_ref_name("s", n))
         }
         assert cli_git(repo, ["for-each-ref", "--format=%(refname)", "refs/heads"])? == "refs/heads/main\n"
+        // Git is not run at all in a repository that names its own filter programs.
+        scm_test_git(repo, ["config", "filter.own.clean", "cat"])?
+        assert delete_vcs_checkpoints_after(repo, "s", 0u64) == 0u64
+        assert cli_git(repo, ["for-each-ref", "--format=%(refname)", "refs/falq"])?.lines().len() == 4u64
     }
 }
 

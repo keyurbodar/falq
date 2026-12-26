@@ -446,7 +446,7 @@ test "a script is read again only when its file or its settings changed" {
         defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
         let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic<u64>(move host_calls)
-        provide { LuaPluginHost("p", [], host_calls, .None, .None) } {
+        provide { FalqLuaHost, LuaPluginCalls("p", [], host_calls, .None, .None) } {
             let st = LuaPluginState {}
             refresh_lua_plugin(mut st, p, true, record)?
             let real = st.tried_hash

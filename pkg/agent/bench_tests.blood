@@ -1,0 +1,26 @@
+/// Native `blood bench` benchmarks for `pkg/agent`.
+namespace agent
+
+/// About 128 KiB with a heading for every 10 lines or so, as a long README or design document has.
+priv fn bench_markdown_doc() -> str {
+    let out = "---\ntitle: bench\n---\n"
+    for i in 0u64..240u64 {
+        let marks = "#".repeat(1u64 + i % 4u64)
+        out.push("${marks} Section ${i} with `code` and **bold**\n\n")
+        out.push("A paragraph of plain prose that runs on for a while, with a [link](https://example.test/${i}) and *emphasis*.\nIt has a second line, and then a list.\n\n")
+        out.push("- first item of ${i}\n- second item\n- third item with `inline code`\n\n")
+        out.push("```blood\n# not a heading ${i}\nlet x = ${i}u64\nassert x > 0u64\n```\n\n")
+        out.push("Closing words that make the section about as long as people write them, and no longer than that.\n\n")
+    }
+    out
+}
+
+pub fn bench_markdown_outline_capped(mut b: std.perf.Bencher) -> u64 {
+    let doc = bench_markdown_doc()
+    let acc: u64 = 0u64
+    while b.step() {
+        let (headings, _) = markdown_outline_capped(doc, MAX_MD_HEADINGS)
+        acc += headings.len()
+    }
+    acc
+}

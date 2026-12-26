@@ -104,6 +104,16 @@ pub fn ReaderPool.search_threads(p: ReaderPool, query: str, limit: i64) -> Vec<T
     std.sync.Shared.with_mutex<bsqlite.Database, Vec<ThreadRow>>(p.next_reader()) { mut db => db_search_threads(mut db, query, limit)? }
 }
 
+/// Lock-free twin of [[Store.search_threads_rich]].
+pub fn ReaderPool.search_threads_rich(p: ReaderPool, query: str, limit: i64) -> Vec<ThreadSearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<ThreadSearchHit>>(p.next_reader()) { mut db => db_search_threads_rich(mut db, query, limit)? }
+}
+
+/// Lock-free twin of [[Store.search_thread_events]].
+pub fn ReaderPool.search_thread_events(p: ReaderPool, thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<ThreadEventMatch>>(p.next_reader()) { mut db => db_search_thread_events(mut db, thread_id, query, limit)? }
+}
+
 /// Lock-free twin of [[Store.search_documents]].
 pub fn ReaderPool.search_documents(p: ReaderPool, query: str, limit: i64 = 20i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     std.sync.Shared.with_mutex<bsqlite.Database, Vec<DocumentRow>>(p.next_reader()) { mut db => db_search_documents(mut db, query, limit)? }

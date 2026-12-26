@@ -50,7 +50,7 @@ pub fn peel_yaml_frontmatter(src: str) -> u64 {
 }
 
 /// Collapses runs of whitespace and control characters into single spaces on one line.
-priv fn collapse_one_line(raw: [u8]) -> str {
+pub fn collapse_one_line(raw: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let gap = false
     for b in raw {
@@ -69,7 +69,7 @@ priv fn collapse_one_line(raw: [u8]) -> str {
 
 /// Decodes a heading's raw Markdown inline bytes into plain text with emphasis, links, code spans,
 /// and character entities resolved.
-priv fn decode_heading_text(raw: [u8], mut inlines: md.Inlines) -> str {
+pub fn decode_heading_text(raw: [u8], mut inlines: md.Inlines) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     inlines.parse(raw) { ev =>
         match ev {
@@ -124,42 +124,27 @@ priv fn next_unique_slug(base: str, mut used: Set<str>, mut counts: Map<str, u64
     }
 }
 
-/// Builds the 0-based byte offset of every 1-based line in `src`. A trailing `\n` ends the last line
-/// rather than starting another.
-priv fn build_line_starts(src: str) -> Vec<u64> {
-    let b: [u8] = src
-    if b.len() == 0u64 {
-        return []
-    }
-    let out: Vec<u64> = [0u64]
-    let at: u64 = 0u64
-    while at < b.len() {
-        let nl = std.bytes.find_byte(b, at, b.len(), '\n')
-        if nl >= b.len() || nl + 1u64 >= b.len() {
-            break
-        }
-        out.push(nl + 1u64)
-        at = nl + 1u64
-    }
-    out
+/// A place in a document and the line it is on. It only moves forward, so a pass over all headings reads the text once.
+@derive(Copy)
+priv struct LineCursor {
+    priv at: u64 = 0u64
+    /// Counts from 1.
+    priv line: u64 = 1u64
+    /// Where the line starts.
+    priv line_start: u64 = 0u64
 }
 
-/// 1-based line number containing byte `offset` in a document indexed by `line_starts`.
-priv fn line_of_byte(line_starts: [u64], offset: u64) -> u64 {
-    if line_starts.len() == 0u64 {
-        return 1u64
+/// Moves to byte `to`; an earlier one leaves the cursor where it is.
+priv fn LineCursor.advance(mut c: LineCursor, src: [u8], to: u64) {
+    if to <= c.at {
+        return
     }
-    let lo: u64 = 0u64
-    let hi: u64 = line_starts.len()
-    while lo + 1u64 < hi {
-        let mid = lo + (hi - lo) / 2u64
-        if line_starts[mid] <= offset {
-            lo = mid
-        } else {
-            hi = mid
-        }
+    let passed = src[c.at..to]
+    if std.bytes.rfind_byte(passed, '\n') is .Some(last) {
+        c.line += std.bytes.count_byte(passed, '\n')
+        c.line_start = c.at + last + 1u64
     }
-    lo + 1u64
+    c.at = to
 }
 
 /// True when every byte in `b[from..to]` is an ASCII space or tab.
@@ -174,9 +159,10 @@ priv fn is_indent_only(b: [u8], from: u64, to: u64) -> bool {
     true
 }
 
-/// Counts lines in `src` using the same trailing-newline convention as [[build_line_starts]].
+/// Counts the lines of `src`. A trailing `\n` ends the last line rather than starting another.
 pub fn count_markdown_lines(src: str) -> u64 {
-    build_line_starts(src).len()
+    let b: [u8] = src
+    if b.is_empty() { 0u64 } else { std.bytes.count_byte(b[0u64..b.len() - 1u64], '\n') + 1u64 }
 }
 
 /// Returns the decoded plain text of the first ATX or Setext heading after optional YAML
@@ -230,7 +216,7 @@ pub fn extract_markdown_title(src: str) -> str {
 }
 
 /// Indexes headings in `src` with exact 1-based full-section line bounds, raw byte offsets,
-/// decoded inline text, and unique GitHub-style slugs in O(N) time. When `max_headings > 0u64`,
+/// decoded inline text, and unique GitHub-style slugs in one pass. When `max_headings > 0u64`,
 /// stops once `max_headings + 1` headings are seen and returns `(headings, truncated)`.
 pub fn markdown_outline_capped(src: str, max_headings: u64) -> (Vec<MdHeading>, bool) {
     if src.is_empty() {
@@ -241,101 +227,53 @@ pub fn markdown_outline_capped(src: str, max_headings: u64) -> (Vec<MdHeading>, 
         return ([], false)
     }
     let raw_bytes: [u8] = src
-    let body = raw_bytes[fm_end..raw_bytes.len()]
-    let line_starts = build_line_starts(src)
     let headings: Vec<MdHeading> = []
+    // Headings whose section has not ended yet, outermost first.
+    let open: Vec<u64> = []
     let used_slugs: Set<str> = Set.new()
     let slug_counts: Map<str, u64> = Map.new()
     let truncated = false
-    let stream = md.EventStream.new(.Gfm)
-
-    let at = 0u64
-    while at < body.len() && !truncated {
-        let end = std.num.min<u64>(at + MD_FEED_BYTES, body.len())
-        stream.feed(body[at..end]) { batch, mut inlines =>
-            for i in 0u64..batch.events.len() {
-                if batch.events[i] is .Heading { level, text } {
-                    if max_headings > 0u64 && headings.len() >= max_headings {
-                        truncated = true
-                        return
-                    }
-                    let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
-                    let slug = next_unique_slug(slugify_markdown_heading(decoded), mut used_slugs, mut slug_counts)
-                    let raw_start = std.num.min<u64>(fm_end + batch.sources[i].start, src.len())
-                    let start_line = line_of_byte(line_starts.view_of(), raw_start)
-                    let line_begin = line_starts[start_line - 1u64]
-                    let byte_start = if is_indent_only(raw_bytes, line_begin, raw_start) { line_begin } else { raw_start }
-                    headings.push(MdHeading {
-                        level: level,
-                        slug: slug,
-                        text: decoded,
-                        start_line: start_line,
-                        end_line: start_line,
-                        byte_start: byte_start,
-                        byte_end: src.len(),
-                    })
+    let cursor = LineCursor {}
+    md.parse_events(src[fm_end..src.len()], .Gfm) { batch, mut inlines =>
+        if truncated {
+            return
+        }
+        for i in 0u64..batch.events.len() {
+            if batch.events[i] is .Heading { level, text } {
+                if max_headings > 0u64 && headings.len() >= max_headings {
+                    truncated = true
+                    return
                 }
-            }
-        }
-        at = end
-    }
-    if !truncated {
-        stream.finish() { batch, mut inlines =>
-            for i in 0u64..batch.events.len() {
-                if batch.events[i] is .Heading { level, text } {
-                    if max_headings > 0u64 && headings.len() >= max_headings {
-                        truncated = true
-                        return
-                    }
-                    let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
-                    let slug = next_unique_slug(slugify_markdown_heading(decoded), mut used_slugs, mut slug_counts)
-                    let raw_start = std.num.min<u64>(fm_end + batch.sources[i].start, src.len())
-                    let start_line = line_of_byte(line_starts.view_of(), raw_start)
-                    let line_begin = line_starts[start_line - 1u64]
-                    let byte_start = if is_indent_only(raw_bytes, line_begin, raw_start) { line_begin } else { raw_start }
-                    headings.push(MdHeading {
-                        level: level,
-                        slug: slug,
-                        text: decoded,
-                        start_line: start_line,
-                        end_line: start_line,
-                        byte_start: byte_start,
-                        byte_end: src.len(),
-                    })
+                let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
+                let slug = next_unique_slug(slugify_markdown_heading(decoded), mut used_slugs, mut slug_counts)
+                let raw_start = std.num.min<u64>(fm_end + batch.sources[i].start, src.len())
+                // The last line of the sections that end here. A heading inside a quote or a list starts within its line.
+                cursor.advance(raw_bytes, raw_start)
+                let starts_line = is_indent_only(raw_bytes, cursor.line_start, raw_start)
+                let byte_start = if starts_line { cursor.line_start } else { raw_start }
+                let last_line = if starts_line { cursor.line - 1u64 } else { cursor.line }
+                while !open.is_empty() && headings[open[open.len() - 1u64]].level >= level {
+                    let done = open[open.len() - 1u64]
+                    open.truncate(open.len() - 1u64)
+                    headings[done].byte_end = byte_start
+                    headings[done].end_line = std.num.max<u64>(headings[done].start_line, last_line)
                 }
+                open.push(headings.len())
+                headings.push(MdHeading {
+                    level: level,
+                    slug: slug,
+                    text: decoded,
+                    start_line: cursor.line,
+                    end_line: cursor.line,
+                    byte_start: byte_start,
+                    byte_end: src.len(),
+                })
             }
         }
     }
-
-    // Close each open heading when a heading of the same or higher (numerically <=) level starts.
-    let open: Vec<u64> = []
-    for i in 0u64..headings.len() {
-        let lvl = headings[i].level
-        let next_start = headings[i].byte_start
-        while !open.is_empty() {
-            let top = open[open.len() - 1u64]
-            if headings[top].level >= lvl {
-                open.truncate(open.len() - 1u64)
-                headings[top].byte_end = next_start
-            } else {
-                break
-            }
-        }
-        open.push(i)
-    }
-    for idx in open {
-        headings[idx].byte_end = src.len()
-    }
-
-    for h in mut headings {
-        let bs = h.byte_start
-        let be = h.byte_end
-        let end_line = if be > bs {
-            line_of_byte(line_starts.view_of(), be - 1u64)
-        } else {
-            h.start_line
-        }
-        h.end_line = std.num.max<u64>(h.start_line, end_line)
+    cursor.advance(raw_bytes, src.len() - 1u64)
+    for i in open {
+        headings[i].end_line = std.num.max<u64>(headings[i].start_line, cursor.line)
     }
     (headings, truncated)
 }
@@ -347,8 +285,20 @@ pub fn markdown_outline(src: str) -> Vec<MdHeading> {
     headings
 }
 
+/// Whether `slug` holds a secret. A slug joins its words with `-`, which the scrubber takes for part of a token, so every
+/// word is looked at as a possible start.
+priv fn slug_shows_secret(slug: str) -> bool {
+    let b: [u8] = slug
+    for i in 0u64..b.len() {
+        if i > 0u64 && b[i - 1u64] == '-' && detect_prefixed_secret(b[i..b.len()], 0u64).is_some() {
+            return true
+        }
+    }
+    scrub_secrets(slug, b"").redacted_count > 0u64
+}
+
 /// Formats an already-indexed heading list into an LLM-friendly outline. Omits `#slug` on any
-/// heading containing a secret so transformed slugs cannot bypass downstream secret redaction.
+/// heading whose text or slug holds a secret so transformed slugs cannot bypass downstream secret redaction.
 pub fn format_markdown_outline_headings(headings: [MdHeading]) -> str {
     if headings.len() == 0u64 {
         return "(no headings)"
@@ -357,7 +307,8 @@ pub fn format_markdown_outline_headings(headings: [MdHeading]) -> str {
     for h in headings {
         let indent = if h.level > 1u64 { "  ".repeat(h.level - 1u64) } else { "" }
         let bytes = if h.byte_end >= h.byte_start { h.byte_end - h.byte_start } else { 0u64 }
-        let has_secret = scrub_secrets(h.text, b"").redacted_count > 0u64
+        // Dropping punctuation and case can make a slug look like a secret where its text does not, and the other way round.
+        let has_secret = scrub_secrets(h.text, b"").redacted_count > 0u64 || slug_shows_secret(h.slug)
         let meta = if has_secret { "${bytes} B" } else { "#${h.slug}, ${bytes} B" }
         lines.push("${indent}L${h.start_line}-L${h.end_line} H${h.level} ${h.text} (${meta})")
     }

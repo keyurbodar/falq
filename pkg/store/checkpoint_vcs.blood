@@ -143,11 +143,12 @@ pub fn capture_vcs_checkpoint(dir: str, scope_id: str, ordinal: u64) -> VcsCheck
 /// The tree of `head` when the index and every file match it and nothing is untracked.
 priv fn clean_head_tree(repo: git.Repo, head: Option<git.Oid>) -> Option<str> needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError } {
     let .Some(oid) = head else { return .None }
-    // Status does not look at which commit a submodule has checked out.
-    if git.index.read_with(repo.git_dir, git.index.Options.all())?.has_gitlinks() {
+    // First, so that a capture of a changed worktree reads the index only this once.
+    if !git.status.status(repo, git.status.Options.default())?.is_empty() {
         return .None
     }
-    if !git.status.status(repo, git.status.Options.default())?.is_empty() {
+    // Status does not look at which commit a submodule has checked out.
+    if git.index.read_with(repo.git_dir, git.index.Options.all())?.has_gitlinks() {
         return .None
     }
     // Status read HEAD again, and a commit made in between would make it describe another tree.
@@ -434,11 +435,14 @@ priv fn put_back_index(index: str, backup: str, had_index: bool) needs { std.sys
 /// Goes newest first and stops at the first failure, so the ordinals that remain have no gap.
 pub fn delete_vcs_checkpoints_after(dir: str, scope_id: str, keep_through_ordinal: u64) -> u64 needs { std.sys.Fs, std.sys.Process } {
     let ordinals = later_checkpoints(dir, scope_id, keep_through_ordinal) ?? []
+    if ordinals.is_empty() || (try refuse_own_filters(dir, "checkpoint")).is_err() {
+        return 0u64
+    }
     ordinals.sort()
     let deleted = 0u64
     while !ordinals.is_empty() {
         let n = ordinals.pop() ?? break
-        if run_git_result(dir, "checkpoint", ["update-ref", "--no-deref", "-d", checkpoint_ref_name(scope_id, n)]).is_err() {
+        if (try run_git_env(dir, "checkpoint", [], ["update-ref", "--no-deref", "-d", checkpoint_ref_name(scope_id, n)])).is_err() {
             break
         }
         deleted += 1u64

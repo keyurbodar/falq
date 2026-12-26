@@ -44,7 +44,11 @@ import {
   type FalqWebSocketConstructor,
   FalqWsTransport,
 } from "./socket.ts";
-import { falqEnvironments, type FalqEnvironment } from "./registry.ts";
+import {
+  falqEnvironments,
+  type FalqEnvironment,
+  getFalqClientForEnvironment,
+} from "./registry.ts";
 import { BoundedSet, FalqStore, MAX_CACHE_ENTRIES, NO_HOOKS } from "./store.ts";
 import { FalqTerminals } from "./terminals.ts";
 import type { FalqThreadModel } from "./thread.ts";
@@ -79,7 +83,15 @@ export interface FalqTransportOptions {
       readonly threads: ReadonlyArray<unknown>;
       readonly threadBranches: Readonly<Record<string, string>>;
       readonly branchPrs: Readonly<Record<string, unknown>>;
+      readonly activeThread?: { readonly threadId: string; readonly snapshot: unknown } | null;
       readonly extensions?: unknown;
+      readonly models?: ReadonlyArray<unknown>;
+      readonly harnesses?: ReadonlyArray<unknown>;
+      readonly pending_turns?: ReadonlyArray<unknown>;
+      readonly pending_requests?: ReadonlyArray<unknown>;
+      readonly thread_pull_requests?: ReadonlyArray<unknown>;
+      readonly waiting_thread_ids?: ReadonlyArray<unknown>;
+      readonly project_t3_json?: Readonly<Record<string, unknown>>;
     } | null;
     readonly save: (
       owner: { readonly httpBaseUrl: string; readonly environmentId: string },
@@ -87,6 +99,28 @@ export interface FalqTransportOptions {
     ) => void;
   };
 }
+
+export { getFalqClientForEnvironment };
+
+const HOT_SNAPSHOT_MUTATION_DEBOUNCE_MS = 500;
+const HOT_SNAPSHOT_MUTATING_EVENTS = new Set<string>([
+  "thread_updated",
+  "thread_created",
+  "thread_deleted",
+  "thread_removed",
+  "project_updated",
+  "project_removed",
+  "turn_started",
+  "turn_settled",
+  "models_updated",
+  "harness_updated",
+  "request_pending",
+  "request_resolved",
+  "git_status_updated",
+  "branch_updated",
+  "pr_updated",
+  "thread_pull_requests_updated",
+]);
 
 const PING_INTERVAL_MS = 10_000;
 const PING_TIMEOUT_MS = 10_000;
@@ -176,8 +210,9 @@ function followThreads(context: {
   readonly store: FalqStore;
   readonly socket: FalqWsTransport;
   readonly run: Run;
+  readonly onActiveThreadLoaded?: () => void;
 }) {
-  const { client, store, socket, run } = context;
+  const { client, store, socket, run, onActiveThreadLoaded } = context;
   interface Followed {
     readonly model: FalqThreadModel;
     readonly listener: FalqChannelListener;
@@ -302,6 +337,8 @@ function followThreads(context: {
           ),
       );
       loadFalqThreadTail(store, threadId, tail, { held, from });
+      store.setActiveThreadSnapshot(threadId, tail.snapshot);
+      onActiveThreadLoaded?.();
       loaded(tail.rest);
       return;
     }
@@ -568,7 +605,45 @@ const connectFalq = Effect.fnUntraced(function* (
     token,
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
   });
+  environment.client = client;
   store.setCoalescer(client.coalescer);
+  const saveHotSnapshotNow = () => {
+    if (options.hotSnapshot === undefined || store.epoch === "") return;
+    const hot = store.exportHotSnapshot();
+    options.hotSnapshot.save(
+      { httpBaseUrl: prepared.httpBaseUrl, environmentId: prepared.environmentId },
+      {
+        epoch: hot.epoch,
+        sequence: hot.sequence,
+        projects: hot.projects,
+        threads: hot.threads,
+        threadBranches: hot.threadBranches,
+        branchPrs: hot.branchPrs,
+        activeThread: hot.activeThread,
+        ...(hot.extensions != null ? { extensions: hot.extensions } : {}),
+        ...(hot.models != null ? { models: hot.models } : {}),
+        ...(hot.harnesses != null ? { harnesses: hot.harnesses } : {}),
+        ...(hot.pending_turns != null ? { pending_turns: hot.pending_turns } : {}),
+        ...(hot.pending_requests != null ? { pending_requests: hot.pending_requests } : {}),
+        ...(hot.thread_pull_requests != null
+          ? { thread_pull_requests: hot.thread_pull_requests }
+          : {}),
+        ...(hot.waiting_thread_ids != null
+          ? { waiting_thread_ids: hot.waiting_thread_ids }
+          : {}),
+        ...(hot.project_t3_json != null ? { project_t3_json: hot.project_t3_json } : {}),
+      },
+    );
+  };
+  let hotSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleHotSnapshotSave = () => {
+    if (options.hotSnapshot === undefined || store.epoch === "") return;
+    if (hotSnapshotTimer !== null) clearTimeout(hotSnapshotTimer);
+    hotSnapshotTimer = setTimeout(() => {
+      hotSnapshotTimer = null;
+      saveHotSnapshotNow();
+    }, HOT_SNAPSHOT_MUTATION_DEBOUNCE_MS);
+  };
   const run = yield* FiberSet.makeRuntime<never>();
   const failed = yield* Deferred.make<never, ConnectionAttemptError>();
   const synchronized = yield* Deferred.make<void>();
@@ -599,19 +674,7 @@ const connectFalq = Effect.fnUntraced(function* (
     Effect.map((bootstrap) => {
       store.applyBootstrap(bootstrap, bootstrap.pending_turns, bootstrap.pending_requests);
       if (bootstrap.terminals.length > 0) terminals.listed(bootstrap.terminals);
-      const hot = store.exportHotSnapshot();
-      options.hotSnapshot?.save(
-        { httpBaseUrl: prepared.httpBaseUrl, environmentId: prepared.environmentId },
-        {
-          epoch: hot.epoch,
-          sequence: hot.sequence,
-          projects: hot.projects,
-          threads: hot.threads,
-          threadBranches: hot.threadBranches,
-          branchPrs: hot.branchPrs,
-          ...(hot.extensions != null ? { extensions: hot.extensions } : {}),
-        },
-      );
+      saveHotSnapshotNow();
     }),
     Effect.tapError(() =>
       Effect.sync(() => {
@@ -658,7 +721,13 @@ const connectFalq = Effect.fnUntraced(function* (
   );
   run(Effect.promise(() => socket.closed).pipe(Effect.flatMap((e) => fail(socketFailure(e)))));
 
-  const threads = followThreads({ client, store, socket, run });
+  const threads = followThreads({
+    client,
+    store,
+    socket,
+    run,
+    onActiveThreadLoaded: scheduleHotSnapshotSave,
+  });
   store.hooks = threads.hooks;
   const eventStops: Array<() => void> = [];
   const closed = Deferred.await(failed);
@@ -672,6 +741,11 @@ const connectFalq = Effect.fnUntraced(function* (
       if (store.hooks === threads.hooks) store.hooks = NO_HOOKS;
       if (environment.openThread === openThread) environment.openThread = null;
       if (environment.loadEarlier === threads.loadEarlier) environment.loadEarlier = null;
+      if (environment.client === client) environment.client = null;
+      if (hotSnapshotTimer !== null) {
+        clearTimeout(hotSnapshotTimer);
+        hotSnapshotTimer = null;
+      }
       terminals.dispose();
       for (const stop of eventStops) stop();
     }),
@@ -687,6 +761,9 @@ const connectFalq = Effect.fnUntraced(function* (
       store.applyEvent(event, cursor);
       // The event says only that there is news of the agent.
       if (event.event === "harness_updated") run(readHarnesses);
+      if (HOT_SNAPSHOT_MUTATING_EVENTS.has(event.event)) {
+        scheduleHotSnapshotSave();
+      }
     },
     onReset: () => {
       reading = true;

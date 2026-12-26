@@ -414,6 +414,11 @@ export class GhosttyTerminalCore {
     return new GhosttyTerminalCore(runtime, cols, rows, theme, onReply, onEvent);
   }
 
+  /** Feeds raw UTF-8/VT bytes directly to the backend without UTF-16 decode/re-encode. */
+  feedBytes(bytes: Uint8Array, onSynchronizedOutputEnd?: () => void): void {
+    this.write(bytes, onSynchronizedOutputEnd);
+  }
+
   /** `onSynchronizedOutputEnd` runs when `data` closes a synchronized frame that was open. */
   write(data: string | Uint8Array, onSynchronizedOutputEnd?: () => void): void {
     if (this.handle === 0) return;

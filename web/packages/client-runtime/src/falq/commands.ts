@@ -473,11 +473,27 @@ export const createFalqThread = Effect.fnUntraced(function* (
     last_run_error: "",
     has_proposed_plan: false,
   };
-  yield* context.client.createThread(row);
+  const reply = yield* context.client.createThread(row);
   // `app:events` repeats it, but the caller opens the thread right after this returns.
-  context.store.setThread(row);
+  // Never clobber a more specific cwd already promoted by an earlier WS `thread_updated`.
+  const existing = context.store.thread(input.id);
+  const canonical = reply.thread ?? row;
+  const stored =
+    existing !== undefined && isMoreSpecificCwd(existing.cwd, canonical.cwd)
+      ? { ...canonical, cwd: existing.cwd }
+      : canonical;
+  context.store.setThread(stored);
   context.store.select(input.id, input.modelSelection);
 });
+
+function isMoreSpecificCwd(candidate: string, base: string): boolean {
+  if (candidate === "" || candidate === base) return false;
+  const normCandidate = candidate.replace(/\/+$/, "");
+  const normBase = base.replace(/\/+$/, "");
+  if (normCandidate === normBase) return false;
+  if (normBase === "" || normBase === "/") return normCandidate !== "" && normCandidate !== "/";
+  return normCandidate.startsWith(`${normBase}/`);
+}
 
 const threadFolder = (project: FalqProject, worktreePath: string | null) =>
   worktreePath ?? project.cwd;
@@ -966,7 +982,7 @@ export function dispatchFalqCommand(
         store.visit(command.threadId, visitedAtMs);
         yield* patch(command.threadId, {
           last_visited_at_ms: visitedAtMs,
-          ...(row.unread ? { unread: false } : {}),
+          unread: false,
           ...(expiredSnooze ? { snoozed_until_ms: 0 } : {}),
         }).pipe(
           Effect.tapError(() =>

@@ -1061,6 +1061,17 @@ export const parseFalqOk: FalqParser<FalqOk> = (raw) => {
   return { ok: reqBool(o, "ok"), error: str(o, "error"), reason: str(o, "reason") };
 };
 
+export interface FalqCreateThreadReply extends FalqOk {
+  readonly thread?: FalqThread;
+}
+
+export const parseFalqCreateThreadReply: FalqParser<FalqCreateThreadReply> = (raw) => {
+  const o = obj(raw);
+  const ok = parseFalqOk(o);
+  const thread = o.thread != null ? parseFalqThread(o.thread) : undefined;
+  return thread === undefined ? ok : { ...ok, thread };
+};
+
 export interface FalqSendReply {
   readonly ok: boolean;
   readonly turn_id: string;
@@ -1328,6 +1339,43 @@ export const parseFalqThreadList: FalqParser<FalqThreadList> = (raw) => ({
   threads: arr(obj(raw), "threads", parseFalqThread),
 });
 
+export interface FalqThreadSearchMatch {
+  readonly thread: FalqThread;
+  readonly matched_event_id: string;
+  readonly snippet: string;
+  readonly rank: number;
+  readonly source?: "user" | "assistant";
+  readonly message_created_at?: number;
+}
+
+export interface FalqThreadSearchReply extends FalqThreadList {
+  readonly matches?: ReadonlyArray<FalqThreadSearchMatch>;
+}
+
+const parseFalqThreadSearchMatch: FalqParser<FalqThreadSearchMatch> = (raw) => {
+  const o = obj(raw);
+  const src = str(o, "source");
+  const createdAt = num(o, "message_created_at");
+  return {
+    thread: parseFalqThread(o.thread),
+    matched_event_id: str(o, "matched_event_id"),
+    snippet: str(o, "snippet"),
+    rank: num(o, "rank"),
+    ...(src === "user" || src === "assistant" ? { source: src } : {}),
+    ...(createdAt > 0 ? { message_created_at: createdAt } : {}),
+  };
+};
+
+export const parseFalqThreadSearchReply: FalqParser<FalqThreadSearchReply> = (raw) => {
+  const o = obj(raw);
+  const threads = arr(o, "threads", parseFalqThread);
+  if (!Array.isArray(o.matches)) return { threads };
+  return {
+    threads,
+    matches: arr(o, "matches", parseFalqThreadSearchMatch),
+  };
+};
+
 export interface FalqModelsReply {
   readonly models: ReadonlyArray<FalqModel>;
 }
@@ -1509,6 +1557,102 @@ export const parseFalqWorkspaceMarkdownOutline: FalqParser<FalqWorkspaceMarkdown
     total_lines: num(o, "total_lines"),
     headings: arr(o, "headings", parseFalqMarkdownOutlineHeading),
     headings_truncated: flag(o, "headings_truncated"),
+  };
+};
+
+export interface FalqMarkdownChunk {
+  readonly text: string;
+  readonly start_line: number;
+  readonly end_line: number;
+  readonly byte_start: number;
+  readonly byte_end: number;
+}
+
+export const parseFalqMarkdownChunk: FalqParser<FalqMarkdownChunk> = (raw) => {
+  const o = obj(raw);
+  return {
+    text: str(o, "text"),
+    start_line: num(o, "start_line"),
+    end_line: num(o, "end_line"),
+    byte_start: num(o, "byte_start"),
+    byte_end: num(o, "byte_end"),
+  };
+};
+
+export interface FalqMarkdownChunksReply {
+  readonly path: string;
+  readonly title: string;
+  readonly total_bytes: number;
+  readonly total_lines: number;
+  readonly headings: ReadonlyArray<FalqMarkdownOutlineHeading>;
+  readonly headings_truncated: boolean;
+  readonly frontmatter: string;
+  readonly definitions: string;
+  readonly chunks: ReadonlyArray<FalqMarkdownChunk>;
+}
+
+export const parseFalqMarkdownChunksReply: FalqParser<FalqMarkdownChunksReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    path: str(o, "path"),
+    title: str(o, "title"),
+    total_bytes: num(o, "total_bytes"),
+    total_lines: num(o, "total_lines"),
+    headings: arr(o, "headings", parseFalqMarkdownOutlineHeading),
+    headings_truncated: flag(o, "headings_truncated"),
+    frontmatter: str(o, "frontmatter"),
+    definitions: str(o, "definitions"),
+    chunks: arr(o, "chunks", parseFalqMarkdownChunk),
+  };
+};
+
+export interface FalqMarkdownRenderReply {
+  readonly ok: boolean;
+  readonly html: string;
+  readonly title: string;
+  readonly excerpt: string;
+}
+
+export const parseFalqMarkdownRenderReply: FalqParser<FalqMarkdownRenderReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: o.ok === undefined ? true : reqBool(o, "ok"),
+    html: str(o, "html"),
+    title: str(o, "title"),
+    excerpt: str(o, "excerpt"),
+  };
+};
+
+export interface FalqDocumentSearchHit {
+  readonly id: string;
+  readonly title: string;
+  readonly path: string;
+  readonly snippet: string;
+  readonly score: number;
+  readonly updated_at: number;
+}
+
+const parseFalqDocumentSearchHit: FalqParser<FalqDocumentSearchHit> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: str(o, "id"),
+    title: str(o, "title"),
+    path: str(o, "path"),
+    snippet: str(o, "snippet"),
+    score: num(o, "score"),
+    updated_at: num(o, "updated_at"),
+  };
+};
+
+export interface FalqDocumentSearchReply {
+  readonly documents: ReadonlyArray<FalqDocumentSearchHit>;
+}
+
+export const parseFalqDocumentSearchReply: FalqParser<FalqDocumentSearchReply> = (raw) => {
+  const o = obj(raw);
+  const key = Array.isArray(o.documents) ? "documents" : "results";
+  return {
+    documents: arr(o, key, parseFalqDocumentSearchHit),
   };
 };
 
@@ -3071,6 +3215,13 @@ export interface FalqHotSnapshotV1 {
     readonly snapshot: FalqThreadSnapshot;
   } | null;
   readonly extensions: unknown | null;
+  readonly models?: ReadonlyArray<FalqModel>;
+  readonly harnesses?: ReadonlyArray<FalqHarness>;
+  readonly pending_turns?: ReadonlyArray<FalqTurn>;
+  readonly pending_requests?: ReadonlyArray<FalqPendingCard>;
+  readonly thread_pull_requests?: ReadonlyArray<FalqThreadPrLink>;
+  readonly waiting_thread_ids?: ReadonlyArray<string>;
+  readonly project_t3_json?: Readonly<Record<string, string>>;
 }
 export type FalqHotSnapshotPayload = FalqHotSnapshotV1;
 

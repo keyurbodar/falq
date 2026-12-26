@@ -6,7 +6,7 @@ import {
   AssetWorkspaceContextNotFoundError,
   type AssetResource,
 } from "@t3tools/contracts/assets";
-import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, ProjectId, type RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   GitActionProgressEvent,
@@ -20,8 +20,12 @@ import {
   OrchestrationV2DispatchCommandError,
   OrchestrationV2ForceStopThreadError,
   OrchestrationV2GetThreadProjectionError,
+  OrchestrationV2SearchThreadError,
+  type OrchestrationV2SearchThreadInput,
+  type OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadLaunchError,
   type OrchestrationV2ThreadStreamItem,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { FilesystemBrowseError } from "@t3tools/contracts/filesystem";
 import {
@@ -84,7 +88,14 @@ import { serviceHandlers } from "./services.ts";
 import type { FalqProjectFields, FalqProjectFieldsById, FalqSettings } from "./settings.ts";
 import { type FalqLocalServerSnapshot, type FalqStore, projectIdOf } from "./store.ts";
 import { falqTerminalId, falqTerminalKey, type FalqTerminals } from "./terminals.ts";
-import type { FalqBrowse, FalqEvent, FalqLocalServer, FalqProject, FalqThread } from "./wire.ts";
+import type {
+  FalqBrowse,
+  FalqEvent,
+  FalqGitStatus,
+  FalqLocalServer,
+  FalqProject,
+  FalqThread,
+} from "./wire.ts";
 import { worktreeSetupHandlers } from "./worktreeSetup.ts";
 
 export interface FalqMethodContext extends FalqCommandContext {
@@ -115,7 +126,7 @@ const VCS_SETTLE_MS = 300;
 const SNIPPET_CHARS = 240;
 const IGNORED_FILE_LIMIT = 2_000;
 /** How often terminals are asked about, since no event tells when what runs in one ends. */
-const TERMINAL_REFRESH_MS = 5_000;
+const MAX_SEARCH_NAVIGATION_ENTRIES = 17;
 
 const escapeRegex = (text: string) => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 
@@ -159,12 +170,178 @@ function touchesFolder(store: FalqStore, event: FalqEvent, folders: ReadonlyArra
 
 /** The part of `text` around `query`, as one line. */
 function snippetOf(text: string, query: string): string {
-  const at = text.toLowerCase().indexOf(query.toLowerCase());
-  const start = Math.max(0, at - Math.floor((SNIPPET_CHARS - query.length) / 2));
+  const lower = text.toLowerCase();
+  const normalized = query.trim().toLowerCase();
+  let at = lower.indexOf(normalized);
+  let matchLen = normalized.length;
+  if (at < 0) {
+    const tokens = normalized.split(/\s+/).filter((token) => token.length > 0);
+    for (const token of tokens) {
+      const idx = lower.indexOf(token);
+      if (idx >= 0) {
+        at = idx;
+        matchLen = token.length;
+        break;
+      }
+    }
+  }
+  const start = Math.max(0, at - Math.floor((SNIPPET_CHARS - matchLen) / 2));
   return text
     .slice(start, start + SNIPPET_CHARS)
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function generateDeterministicCommitMessage(filePaths: ReadonlyArray<string>): string {
+  const names = filePaths
+    .map((path) => path.split("/").pop() ?? path)
+    .filter((name) => name !== "");
+  if (names.length === 0) return "chore: update workspace";
+  if (names.length <= 2) return `chore: update ${names.join(", ")}`;
+  return `chore: update ${names.slice(0, 2).join(", ")} (+${names.length - 2} more)`;
+}
+
+function searchableEntryOf(
+  item: OrchestrationV2TurnItem,
+): { readonly entryId: string; readonly runId: RunId | null; readonly text: string } | null {
+  switch (item.type) {
+    case "user_message":
+    case "assistant_message":
+      return { entryId: item.messageId, runId: item.runId, text: item.text };
+    case "proposed_plan":
+      return { entryId: item.id, runId: item.runId, text: item.markdown };
+    case "reasoning":
+      return { entryId: item.id, runId: item.runId, text: item.text };
+    case "notification":
+      return { entryId: item.id, runId: item.runId, text: item.summary };
+    case "command_execution":
+      return {
+        entryId: item.id,
+        runId: item.runId,
+        text: [item.input, item.description ?? "", item.output ?? ""]
+          .filter((part) => part !== "")
+          .join("\n"),
+      };
+    case "dynamic_tool": {
+      const parts = [
+        item.toolName ?? "",
+        typeof item.input === "string" ? item.input : item.input ? JSON.stringify(item.input) : "",
+        typeof item.output === "string"
+          ? item.output
+          : item.output
+            ? JSON.stringify(item.output)
+            : "",
+      ].filter((part) => part !== "");
+      return { entryId: item.id, runId: item.runId, text: parts.join("\n") };
+    }
+    case "file_change":
+      return {
+        entryId: item.id,
+        runId: item.runId,
+        text: [
+          item.fileName,
+          item.diffStr ?? "",
+          ...(item.changes?.map((change) => change.path) ?? []),
+        ]
+          .filter((part) => part !== "")
+          .join("\n"),
+      };
+    case "user_input_request": {
+      const promptText = item.questions
+        .flatMap((question) => [question.header, question.question])
+        .join("\n");
+      return { entryId: item.id, runId: item.runId, text: promptText };
+    }
+    default:
+      return null;
+  }
+}
+
+function countSubstringOccurrences(haystack: string, needleLower: string): number {
+  if (needleLower === "" || haystack === "") return 0;
+  const lower = haystack.toLowerCase();
+  let count = 0;
+  let pos = 0;
+  while (pos <= lower.length - needleLower.length) {
+    const found = lower.indexOf(needleLower, pos);
+    if (found < 0) break;
+    count += 1;
+    pos = found + needleLower.length;
+  }
+  return count;
+}
+
+function searchTurnItems(
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  input: OrchestrationV2SearchThreadInput,
+  snapshotSequence: number,
+): OrchestrationV2SearchThreadResult {
+  const needleLower = input.query.trim().toLowerCase();
+  const entries: Array<{
+    readonly entryId: string;
+    readonly runId: RunId | null;
+    readonly startIndex: number;
+    readonly count: number;
+  }> = [];
+  let totalMatches = 0;
+  for (const item of items) {
+    const entry = searchableEntryOf(item);
+    if (entry === null) continue;
+    const count = countSubstringOccurrences(entry.text, needleLower);
+    if (count === 0) continue;
+    entries.push({
+      entryId: entry.entryId,
+      runId: entry.runId,
+      startIndex: totalMatches,
+      count,
+    });
+    totalMatches += count;
+  }
+  if (totalMatches === 0) {
+    return {
+      complete: true,
+      snapshotSequence,
+      totalMatches: 0,
+      activeIndex: 0,
+      match: null,
+      navigation: [],
+    };
+  }
+  let baseIndex = 0;
+  if (input.start !== undefined) {
+    const found = entries.find((entry) => entry.entryId === input.start!.entryId);
+    if (found !== undefined) {
+      baseIndex = found.startIndex + Math.min(input.start.occurrence, found.count - 1);
+    }
+  } else if (input.index !== undefined) {
+    baseIndex = Math.min(Math.max(0, input.index), totalMatches - 1);
+  }
+  const delta = input.offset ?? 0;
+  const activeIndex = (((baseIndex + delta) % totalMatches) + totalMatches) % totalMatches;
+  const activeEntryPos = entries.findIndex(
+    (entry) => activeIndex >= entry.startIndex && activeIndex < entry.startIndex + entry.count,
+  );
+  const activeEntry = entries[activeEntryPos >= 0 ? activeEntryPos : 0]!;
+  const navStart = Math.max(
+    0,
+    Math.min(
+      Math.max(0, entries.length - MAX_SEARCH_NAVIGATION_ENTRIES),
+      Math.max(0, activeEntryPos) - Math.floor(MAX_SEARCH_NAVIGATION_ENTRIES / 2),
+    ),
+  );
+  const navigation = entries.slice(navStart, navStart + MAX_SEARCH_NAVIGATION_ENTRIES);
+  return {
+    complete: true,
+    snapshotSequence,
+    totalMatches,
+    activeIndex,
+    match: {
+      entryId: activeEntry.entryId,
+      runId: activeEntry.runId,
+      occurrence: activeIndex - activeEntry.startIndex,
+    },
+    navigation,
+  };
 }
 
 /** The model and agent a project's new threads start with, which "" leaves to Falq. */
@@ -237,8 +414,18 @@ const runGitAction = Effect.fnUntraced(function* (
   if (branchesOff && !commits) {
     return yield* falqRejection("Only a commit can go to a new feature branch.");
   }
-  if (commits && input.commitMessage === undefined) {
-    return yield* falqRejection("Write a commit message: Falq does not generate one.");
+  let resolvedCommitMessage = input.commitMessage?.trim() ?? "";
+  let cachedStatus: FalqGitStatus | null = null;
+  if (commits && resolvedCommitMessage === "") {
+    if (input.filePaths !== undefined && input.filePaths.length > 0) {
+      resolvedCommitMessage = generateDeterministicCommitMessage(input.filePaths);
+    } else {
+      const status = yield* client.gitStatus(cwd);
+      cachedStatus = status;
+      resolvedCommitMessage = generateDeterministicCommitMessage(
+        status.files.map(({ path }) => path),
+      );
+    }
   }
   report({
     ...base,
@@ -253,20 +440,21 @@ const runGitAction = Effect.fnUntraced(function* (
   let made: GitRunStackedActionResult["branch"] = { status: "skipped_not_requested" };
   if (branchesOff) {
     report({ ...base, kind: "phase_started", phase: "branch", label: "Preparing branch..." });
-    const { summary } = yield* client.gitStatus(cwd);
-    if (summary?.changed_files === 0) {
+    const status = cachedStatus ?? (yield* client.gitStatus(cwd));
+    cachedStatus = status;
+    if (status.summary?.changed_files === 0) {
       return yield* falqRejection("There are no changes to commit to a new branch.");
     }
     branch = resolveAutoFeatureBranchName(
       branches.map(({ name }) => name),
-      input.commitMessage?.split("\n")[0],
+      resolvedCommitMessage.split("\n")[0],
     );
     yield* client.gitCreateBranch(cwd, { branch, switch_to: true });
     made = { status: "created", name: branch };
     onBranch(branch);
   }
   let commit: GitRunStackedActionResult["commit"] = { status: "skipped_not_requested" };
-  if (commits && input.commitMessage !== undefined) {
+  if (commits) {
     report({
       ...base,
       kind: "phase_started",
@@ -274,16 +462,16 @@ const runGitAction = Effect.fnUntraced(function* (
       label: "Committing...",
       ...(made.name === undefined ? {} : { createdBranch: made.name }),
     });
-    const { summary } = yield* client.gitStatus(cwd);
-    if (summary?.changed_files === 0) commit = { status: "skipped_no_changes" };
+    const status = cachedStatus ?? (yield* client.gitStatus(cwd));
+    if (status.summary?.changed_files === 0) commit = { status: "skipped_no_changes" };
     else {
       if (input.filePaths === undefined) yield* client.gitStage(cwd, "all");
       const { error: hash } = yield* client.gitCommit(
         cwd,
-        input.commitMessage,
+        resolvedCommitMessage,
         input.filePaths ?? [],
       );
-      const subject = input.commitMessage.split("\n")[0]?.trim() ?? "";
+      const subject = resolvedCommitMessage.split("\n")[0]?.trim() ?? "";
       commit = {
         status: "created",
         ...(hash.trim() === "" ? {} : { commitSha: hash.trim() }),
@@ -529,12 +717,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
 
   const refreshTerminals = client.terminals.pipe(
     Effect.map((reply) => terminals.listed(reply.terminals)),
-    // The next one asks again.
     Effect.ignore,
-  );
-  const followTerminals = Effect.sleep(TERMINAL_REFRESH_MS).pipe(
-    Effect.andThen(Effect.suspend(() => (terminals.known ? refreshTerminals : Effect.void))),
-    Effect.forever,
   );
 
   const threadStream = (
@@ -887,12 +1070,169 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           .filter(({ cwd }) => cwd === worktreePath || cwd.startsWith(`${worktreePath}/`))
           .map(({ id }) => ThreadId.make(id)),
       })),
+    [ORCHESTRATION_V2_WS_METHODS.searchThread]: Effect.fnUntraced(function* (input) {
+      let model = store.model(input.threadId);
+      if (model === undefined || !model.loaded) {
+        yield* openThread(input.threadId).pipe(
+          Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })),
+        );
+        model = store.model(input.threadId);
+      }
+      if (model !== undefined && model.loaded) {
+        const proj = model.projection();
+        return searchTurnItems(proj.turnItems, input, store.sequence);
+      }
+      // Fallback if openThread could not load into store: fetch raw thread events directly.
+      const detail = yield* client
+        .thread(input.threadId)
+        .pipe(Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })));
+      const needleLower = input.query.trim().toLowerCase();
+      const entries: Array<{
+        readonly entryId: string;
+        readonly runId: RunId | null;
+        readonly startIndex: number;
+        readonly count: number;
+      }> = [];
+      let totalMatches = 0;
+      for (const ev of detail.events) {
+        const count = countSubstringOccurrences(ev.text, needleLower);
+        if (count === 0) continue;
+        entries.push({
+          entryId: ev.id,
+          runId: null,
+          startIndex: totalMatches,
+          count,
+        });
+        totalMatches += count;
+      }
+      if (totalMatches === 0) {
+        return {
+          complete: true,
+          snapshotSequence: store.sequence,
+          totalMatches: 0,
+          activeIndex: 0,
+          match: null,
+          navigation: [],
+        };
+      }
+      let baseIndex = 0;
+      if (input.start !== undefined) {
+        const found = entries.find((entry) => entry.entryId === input.start!.entryId);
+        if (found !== undefined) {
+          baseIndex = found.startIndex + Math.min(input.start.occurrence, found.count - 1);
+        }
+      } else if (input.index !== undefined) {
+        baseIndex = Math.min(Math.max(0, input.index), totalMatches - 1);
+      }
+      const delta = input.offset ?? 0;
+      const activeIndex = (((baseIndex + delta) % totalMatches) + totalMatches) % totalMatches;
+      const activeEntryPos = entries.findIndex(
+        (entry) => activeIndex >= entry.startIndex && activeIndex < entry.startIndex + entry.count,
+      );
+      const activeEntry = entries[activeEntryPos >= 0 ? activeEntryPos : 0]!;
+      const navStart = Math.max(
+        0,
+        Math.min(
+          Math.max(0, entries.length - MAX_SEARCH_NAVIGATION_ENTRIES),
+          Math.max(0, activeEntryPos) - Math.floor(MAX_SEARCH_NAVIGATION_ENTRIES / 2),
+        ),
+      );
+      return {
+        complete: true,
+        snapshotSequence: store.sequence,
+        totalMatches,
+        activeIndex,
+        match: {
+          entryId: activeEntry.entryId,
+          runId: activeEntry.runId,
+          occurrence: activeIndex - activeEntry.startIndex,
+        },
+        navigation: entries.slice(navStart, navStart + MAX_SEARCH_NAVIGATION_ENTRIES),
+      };
+    }),
+    [ORCHESTRATION_V2_WS_METHODS.searchThreadStream]: (input) =>
+      Stream.fromEffect(
+        Effect.gen(function* () {
+          let model = store.model(input.threadId);
+          if (model === undefined || !model.loaded) {
+            yield* openThread(input.threadId).pipe(
+              Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })),
+            );
+            model = store.model(input.threadId);
+          }
+          if (model !== undefined && model.loaded) {
+            return searchTurnItems(model.projection().turnItems, input, store.sequence);
+          }
+          return {
+            complete: true,
+            snapshotSequence: store.sequence,
+            totalMatches: 0,
+            activeIndex: 0,
+            match: null,
+            navigation: [],
+          };
+        }),
+      ),
+    [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: (input) =>
+      Effect.sync(() => {
+        const wanted = input.projectIds === undefined ? null : new Set<string>(input.projectIds);
+        const beforeMs = DateTime.toEpochMillis(DateTime.makeUnsafe(input.before.settledAt));
+        const beforeThreadId = input.before.threadId;
+        const settled = store
+          .threads()
+          .filter((row) => row.settled && !row.archived)
+          .map((row) => {
+            const shell = store.threadShell(row);
+            const settledMs = DateTime.toEpochMillis(shell.settledAt ?? shell.updatedAt);
+            return { row, shell, settledMs };
+          })
+          .filter(({ shell, settledMs }) => {
+            if (wanted !== null && !wanted.has(shell.projectId)) return false;
+            if (settledMs < beforeMs) return true;
+            if (beforeThreadId !== undefined && settledMs === beforeMs) {
+              return shell.id > beforeThreadId;
+            }
+            return false;
+          })
+          .toSorted((left, right) => {
+            if (left.settledMs !== right.settledMs) return right.settledMs - left.settledMs;
+            return left.shell.id < right.shell.id ? -1 : left.shell.id > right.shell.id ? 1 : 0;
+          });
+        if (input.limit === 0) {
+          const byProject = new Map<string, number>();
+          for (const { shell } of settled) {
+            byProject.set(shell.projectId, (byProject.get(shell.projectId) ?? 0) + 1);
+          }
+          return {
+            snapshotSequence: store.sequence,
+            threads: [],
+            counts: [...byProject.entries()].map(([projectId, count]) => ({
+              projectId: ProjectId.make(projectId),
+              count,
+            })),
+          };
+        }
+        return {
+          snapshotSequence: store.sequence,
+          threads: settled.slice(0, input.limit).map(({ shell }) => shell),
+          counts: [],
+        };
+      }),
     [ORCHESTRATION_V2_WS_METHODS.searchThreads]: Effect.fnUntraced(function* (input) {
-      const { threads } = yield* client.searchThreads(input.query, input.limit ?? 20);
+      const reply = yield* client.searchThreads(input.query, input.limit ?? 20);
       const wanted = input.projectIds === undefined ? null : new Set<string>(input.projectIds);
       const query = input.query.trim();
-      const inTitle = (row: FalqThread) => row.title.toLowerCase().includes(query.toLowerCase());
-      const found = threads.filter(
+      const tokens = query
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((token) => token.length > 0);
+      const matchesTokens = (text: string): boolean => {
+        const lower = text.toLowerCase();
+        return tokens.length > 0 && tokens.every((token) => lower.includes(token));
+      };
+      const inTitle = (row: FalqThread) =>
+        row.title.toLowerCase().includes(query.toLowerCase()) || matchesTokens(row.title);
+      const found = reply.threads.filter(
         (row) => wanted === null || wanted.has(projectIdOf(store.projectOf(row))),
       );
       if (input.titlesOnly === true) {
@@ -900,6 +1240,31 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           matches: [],
           snapshotSequence: store.sequence,
           threads: found.filter(inTitle).map((row) => store.threadShell(row)),
+        };
+      }
+      if (reply.matches !== undefined && reply.matches.length > 0) {
+        const enriched = reply.matches.filter(
+          ({ thread }) => wanted === null || wanted.has(projectIdOf(store.projectOf(thread))),
+        );
+        return {
+          matches: enriched.map((match) => ({
+            threadId: ThreadId.make(match.thread.id),
+            projectId: projectIdOf(store.projectOf(match.thread)),
+            source: match.source === "assistant" ? ("assistant" as const) : ("user" as const),
+            snippet:
+              match.snippet !== ""
+                ? match.snippet
+                : snippetOf(
+                    inTitle(match.thread) || match.thread.brief === ""
+                      ? match.thread.title
+                      : match.thread.brief,
+                    query,
+                  ),
+            messageCreatedAt:
+              match.message_created_at !== undefined && match.message_created_at > 0
+                ? DateTime.formatIso(DateTime.makeUnsafe(match.message_created_at))
+                : null,
+          })),
         };
       }
       return {
@@ -910,9 +1275,12 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
             const { events } = yield* client
               .thread(row.id)
               .pipe(Effect.orElseSucceed(() => ({ events: [] })));
-            const said = events.findLast(({ text }) =>
-              text.toLowerCase().includes(query.toLowerCase()),
-            );
+            const said =
+              events.findLast(({ text }) => matchesTokens(text)) ??
+              events.findLast(({ text }) => {
+                const lower = text.toLowerCase();
+                return tokens.some((token) => lower.includes(token));
+              });
             const text = said?.text ?? (inTitle(row) || row.brief === "" ? row.title : row.brief);
             return {
               threadId: ThreadId.make(row.id),
@@ -1740,7 +2108,6 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
               : client.terminals;
           return initial.pipe(
             Effect.tap((reply) => Effect.sync(() => terminals.listed(reply.terminals))),
-            Effect.tap(() => Effect.forkScoped(followTerminals)),
             Effect.map((reply) =>
               listening((emit) => {
                 const stops = [

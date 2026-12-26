@@ -529,6 +529,11 @@ pub shareable service FalqWebApi {
     @http.query_params(path: "path", target_chars: "target_chars", cwd: "cwd")
     fn workspace_markdown_chunks(id: str, path: str, target_chars: Option<u64>, cwd: Option<str>) -> http.Response fails { http.Answered }
 
+    /// Markdown of up to 256 KiB as [[MarkdownRenderReply]]: HTML in it is escaped, and code in fences highlighted unless
+    /// `highlight` is false.
+    @http.post(path: "/api/v1/markdown/render", body_plan: .Worker)
+    fn render_markdown_html(body: MarkdownRenderRequest) -> http.Response fails { http.Answered }
+
     /// The first `limit` entries of a `.zip`, `.tar`, `.tar.gz`, `.tgz` or `.gz` file, 200 unless asked for up to 1000.
     @http.get(path: "/api/v1/projects/{id}/workspace/preview/archive", body_plan: .Worker)
     @http.query_params(path: "path", limit: "limit", cwd: "cwd")
@@ -2024,6 +2029,7 @@ pub layer FalqWebApiLive(
     let lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>> = std.sync.Shared.new_mutex<Map<str, LineIndex>>(Map.new())
     let turn_files: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>> = std.sync.Shared.new_mutex<Map<str, TurnFilesSummary>>(Map.new())
     let thumbs: std.sync.Shared<std.sync.Mutex<KeptReplies<Thumbnail>>> = std.sync.Shared.new_mutex<KeptReplies<Thumbnail>>(KeptReplies.new<Thumbnail>(THUMBS_KEPT, THUMBS_KEPT_BYTES))
+    let rendered: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>> = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(MARKDOWN_KEPT, MARKDOWN_KEPT_BYTES))
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
@@ -2390,6 +2396,10 @@ pub layer FalqWebApiLive(
             fail answered(413u16, "too_large", "the chunks of '${at.rel()}' are over ${MAX_RAW_REPLY_BYTES} bytes as JSON")
         }
         http.Response.ok(body).with_content_type("application/json; charset=utf-8")
+    }
+
+    fn render_markdown_html(body: MarkdownRenderRequest) -> http.Response fails { http.Answered } {
+        http.Response.ok(render_markdown_cached(rendered, body)?).with_content_type("application/json; charset=utf-8")
     }
 
     fn preview_workspace_archive(id: str, path: str, limit: Option<u64>, cwd: Option<str>) -> ArchivePreviewReply fails { http.Answered } {

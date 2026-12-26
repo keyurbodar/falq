@@ -14,13 +14,13 @@ pub enum FileConflictError {
     LeaseNotHeld { path: str, turn_id: str }
 }
 
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub struct WriteLease {
     pub path: str
     pub turn_id: str
 }
 
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub struct ReadStamp {
     pub turn_id: str
     pub path: str

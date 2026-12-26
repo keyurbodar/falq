@@ -545,18 +545,18 @@ priv fn chunk_of(size: u64, data: [u8]) -> Vec<u8> {
 
 test "only the uploads take more than 1 MiB, chunked or not, and the rest is refused before it is read" {
     let large: Vec<str> = []
-    for eps in [FalqApi.contract().endpoints, FalqOpsApi.contract().endpoints, FalqWebApi.contract().endpoints] {
+    for eps in [FalqApi.Http.contract().endpoints, FalqOpsApi.Http.contract().endpoints, FalqWebApi.Http.contract().endpoints] {
         for ep in eps {
             if ep.max_body is .Some(n) && n > HTTP_LIMITS.max_body { large.push(ep.path.clone()) }
         }
     }
     large.sort()
     assert HTTP_LIMITS.max_body == 1_048_576u64 && std.text.join(large, " ") == "/api/v1/blobs /api/v1/blobs/raw /api/v1/workspace/file"
-    let (_, ops_base) = FalqApi.Routes.layout(0u32, 0u8)
-    let (_, web_base) = FalqOpsApi.Routes.layout(ops_base, 0u8)
-    let (_, end) = FalqWebApi.Routes.layout(web_base, 0u8)
-    assert ops_base.to_u64() == FalqApi.contract().endpoints.len()
-    assert (web_base - ops_base).to_u64() == FalqOpsApi.contract().endpoints.len() && (end - web_base).to_u64() == FalqWebApi.contract().endpoints.len()
+    let (_, ops_base) = FalqApi.Http.Routes.layout(0u32, 0u8)
+    let (_, web_base) = FalqOpsApi.Http.Routes.layout(ops_base, 0u8)
+    let (_, end) = FalqWebApi.Http.Routes.layout(web_base, 0u8)
+    assert ops_base.to_u64() == FalqApi.Http.contract().endpoints.len()
+    assert (web_base - ops_base).to_u64() == FalqOpsApi.Http.contract().endpoints.len() && (end - web_base).to_u64() == FalqWebApi.Http.contract().endpoints.len()
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let f = EdgeFixture.open()?
         defer { f.close() }

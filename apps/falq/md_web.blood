@@ -61,23 +61,6 @@ priv fn clip_words(s: str, max: u64) -> str {
     "${s[0u64..end]}…"
 }
 
-/// `s` as HTML text or as a quoted attribute, without control characters.
-priv fn escape_html(s: str) -> str {
-    let raw: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
-    for b in raw {
-        match b {
-            '&' => out.push_str("&amp;")
-            '<' => out.push_str("&lt;")
-            '>' => out.push_str("&gt;")
-            '"' => out.push_str("&quot;")
-            '\'' => out.push_str("&#39;")
-            _ => if b >= 32u8 && b != 127u8 { out.push_byte(b) } else if b == '\n' || b == '\t' { out.push_byte(' ') }
-        }
-    }
-    out.into_str_lossy()
-}
-
 // ---- frontmatter ----
 
 /// The end of the line at `from` without its line ending and trailing blanks, and the start of the next.
@@ -575,20 +558,38 @@ priv const GUEST_PAGE_CSS: str = ":root{color-scheme:light dark;--bg:#fff;--fg:#
 /// A page of its own with `messages`, for browsers and for the cards other services show for a link. It runs no scripts,
 /// and HTML in a message is shown as text.
 pub fn render_guest_html_page(title: str, excerpt: str, messages: [GuestMessageHtml]) -> str {
-    let name = escape_html(if title.trim().is_empty() { "Shared thread" } else { title })
-    let about = escape_html(excerpt)
-    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"robots\" content=\"noindex\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:\">\n"
-    out.push("<title>${name}</title>\n<meta name=\"description\" content=\"${about}\">\n<meta property=\"og:type\" content=\"article\">\n<meta property=\"og:title\" content=\"${name}\">\n<meta property=\"og:description\" content=\"${about}\">\n")
-    out.push("<style>${GUEST_PAGE_CSS}</style>\n</head>\n<body>\n<main>\n<h1 class=\"title\">${name}</h1>\n")
-    for m in messages {
-        out.push(if m.is_user { "<article class=\"user\">\n<header>" } else { "<article>\n<header>" })
-        out.push(escape_html(m.author))
-        out.push("</header>\n")
-        out.push(md.to_html_with(m.text, md.Options.gfm()))
-        out.push("</article>\n")
+    let name = one_line(if title.trim().is_empty() { "Shared thread" } else { title })
+    let about = one_line(excerpt)
+    let css = html.Css.raw_trusted(GUEST_PAGE_CSS.clone())
+    let articles = html.each<GuestMessageHtml>(messages) { m =>
+        let kind = html.attr_if("class", "user", m.is_user)
+        let author = one_line(m.author)
+        let said = html.Html.raw_trusted(md.to_html_with(m.text, md.Options.gfm()))
+        html"<article $kind>\n<header>$author</header>\n$said</article>\n"
     }
-    out.push("</main>\n</body>\n</html>\n")
-    out
+    html"""
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <meta name="robots" content="noindex">
+        <meta name="referrer" content="no-referrer">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:">
+        <title>$name</title>
+        <meta name="description" content="$about">
+        <meta property="og:type" content="article">
+        <meta property="og:title" content="$name">
+        <meta property="og:description" content="$about">
+        <style>$css</style>
+        </head>
+        <body>
+        <main>
+        <h1 class="title">$name</h1>
+        $articles</main>
+        </body>
+        </html>
+        """.into_str()
 }
 
 priv const PAGE_CSP: str = "default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; frame-ancestors 'none'"

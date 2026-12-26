@@ -105,7 +105,7 @@ test "render_mermaid answers svg or says where the syntax is wrong" {
     assert svg.contains("<svg") && svg.contains("Start") && svg.contains("</svg>")
     assert doc_message(try render_mermaid_svg("flowchart TD\n    A[Start --> \n")).contains("line 2")
     assert doc_message(try render_mermaid_svg("  ")).contains("empty")
-    assert doc_message(try render_mermaid_svg("sequenceDiagram\n  A->>B: hi\n")).contains("not supported")
+    assert doc_message(try render_mermaid_svg("gantt\n  title Plan\n")).contains("not supported")
     let call = ToolCall { id: "1", name: "render_mermaid", args_json: "{\"diagram\":\"graph LR\\n A-->B\"}" }
     assert provide { std.sys.Host } { execute_fs_tool(call)? }.contains("<svg")
 }

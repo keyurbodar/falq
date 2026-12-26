@@ -219,7 +219,7 @@ test "pkg/verify exhaustively proves lease exclusion, atomic multi-root grants a
     assert res.is_exhausted() && res.states_len() == 676u64
 }
 
-// ---- DPOR: two actors take the same two roots in opposite orders ----
+// ---- callers: two actors take the same two roots in opposite orders ----
 
 priv const LEASE_ROUNDS: u64 = 2u64
 
@@ -241,10 +241,10 @@ priv enum LeaseUse {
     ForgetRelease
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv enum LeasePc { Acquire, Grant, Load, Store, Release }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv struct LeaseActor {
     pub kind: LeaseKind
     pub pc: LeasePc = .Acquire
@@ -256,6 +256,7 @@ priv struct LeaseActor {
     pub rounds: u64 = 0u64
 }
 
+@derive(Eq, Hash)
 priv struct LeaseWorld {
     pub state: WorkspaceLeaseState
     /// One counter per root, changed by load and store while the root is leased.
@@ -284,11 +285,6 @@ priv fn LeaseActor.can_run(a: LeaseActor, actor: u64, how: LeaseUse, w: LeaseWor
     }
     a.pc != .Acquire || how == .IgnoreRefusal
         || w.state.blocking_lease(lease_holder(actor), a.wanted(actor, how).view_of(), a.kind).is_none()
-}
-
-/// The shared object of the next step: the lease state, or the root being worked on.
-priv fn LeaseActor.object(a: LeaseActor, actor: u64) -> u64 {
-    if a.pc == .Load || a.pc == .Store { 2u64 + lease_order(actor, a.at) } else { 1u64 }
 }
 
 priv fn LeaseActor.finish_round(mut a: LeaseActor) {
@@ -343,90 +339,85 @@ priv fn LeaseActor.advance(mut a: LeaseActor, actor: u64, how: LeaseUse, mut w: 
     }
 }
 
-/// Replays `prefix`, then runs on. Only pairs of kinds that exclude each other must keep every update.
-priv fn lease_run(how: LeaseUse, kinds: (LeaseKind, LeaseKind), prefix: Vec<u16>) -> verify.ConcRunResult {
-    let w = LeaseWorld { state: WorkspaceLeaseState.new(), work: [0u64, 0u64], done: [0u64, 0u64] }
-    let actors: Vec<LeaseActor> = [LeaseActor { kind: kinds.0 }, LeaseActor { kind: kinds.1 }]
-    let excludes = kinds.0.conflicts_with(kinds.1)
-    let events: Vec<verify.ConcEvent> = []
-    let choices: Vec<u16> = []
-    let enabled_at: Vec<Vec<u16>> = []
-    let broken = ""
-    loop {
-        let enabled: Vec<u16> = []
-        for i in 0u64..2u64 {
-            if actors[i].can_run(i, how, w) {
-                enabled.push(i.to_u16())
-            }
+@derive(Eq, Hash)
+priv struct LeaseRun {
+    pub world: LeaseWorld
+    pub actors: Vec<LeaseActor>
+}
+
+@derive(Copy)
+priv struct LeaseRunModel { how: LeaseUse, kinds: (LeaseKind, LeaseKind) }
+
+impl verify.Named<u64> for LeaseRunModel {
+    fn action_name(_m: LeaseRunModel, actor: u64) -> str { lease_holder(actor) }
+}
+
+impl verify.Model<LeaseRun, u64> for LeaseRunModel {
+    fn init(m: LeaseRunModel, mut out: Vec<LeaseRun>) {
+        let world = LeaseWorld { state: WorkspaceLeaseState.new(), work: [0u64, 0u64], done: [0u64, 0u64] }
+        out.push(LeaseRun { world: world, actors: [LeaseActor { kind: m.kinds.0 }, LeaseActor { kind: m.kinds.1 }] })
+    }
+
+    fn actions(m: LeaseRunModel, s: LeaseRun, mut out: Vec<u64>) {
+        for i in 0u64..2u64 { if s.actors[i].can_run(i, m.how, s.world) { out.push(i) } }
+    }
+
+    fn step(m: LeaseRunModel, s: LeaseRun, i: u64) -> Option<LeaseRun> {
+        let n = s.clone()
+        let a = n.actors[i]
+        a.advance(i, m.how, mut n.world)
+        n.actors[i] = a
+        .Some(n)
+    }
+
+    /// Only pairs of kinds that exclude each other must keep every update.
+    fn check(m: LeaseRunModel, s: LeaseRun, mut bad: Vec<verify.FailureId>) {
+        let w = s.world
+        let broken = broken_exclusion(w.state)
+        if !broken.is_empty() {
+            bad.push(verify.FailureId.invariant("lease", .Custom(broken)))
+            return
         }
-        if enabled.is_empty() || !broken.is_empty() {
-            break
-        }
-        let n = choices.len()
-        let actor = if n < prefix.len() && enabled.contains(prefix[n]) {
-            prefix[n]
-        } else if n > 0u64 && enabled.contains(choices[n - 1u64]) {
-            choices[n - 1u64]
+        if s.actors[0].can_run(0u64, m.how, w) || s.actors[1].can_run(1u64, m.how, w) { return }
+        let fault = if s.actors[0].rounds < LEASE_ROUNDS || s.actors[1].rounds < LEASE_ROUNDS {
+            "deadlock"
+        } else if m.kinds.0.conflicts_with(m.kinds.1) && w.work != w.done {
+            "lost_update"
+        } else if w.state.lease_count() != 0u64 {
+            "lease_leak"
         } else {
-            enabled[0]
+            return
         }
-        let i = actor.to_u64()
-        let a = actors[i]
-        events.push(verify.ConcEvent {
-            actor: actor,
-            obj: a.object(i),
-            access: if a.pc == .Load { .Read } else { .Rmw },
-            site: 0u32,
-            value: a.local,
-            progress: 0u64,
-        })
-        choices.push(actor)
-        enabled_at.push(enabled)
-        a.advance(i, how, mut w)
-        actors[i] = a
-        broken = broken_exclusion(w.state)
+        bad.push(verify.FailureId.invariant("lease", .Custom(fault)))
     }
-    let end: verify.ConcRunEnd = if !broken.is_empty() {
-        .Failed { tag: broken, message: "conflicting leases on one root" }
-    } else if actors[0].rounds < LEASE_ROUNDS || actors[1].rounds < LEASE_ROUNDS {
-        .Failed { tag: "deadlock", message: "finished rounds: ${actors[0].rounds} and ${actors[1].rounds}" }
-    } else if excludes && w.work != w.done {
-        .Failed { tag: "lost_update", message: "work ${w.work} after ${w.done} updates" }
-    } else if w.state.lease_count() != 0u64 {
-        .Failed { tag: "lease_leak", message: "${w.state.lease_count()} leases left" }
-    } else {
-        .Ok
-    }
-    verify.ConcRunResult { events: events, choices: choices, enabled_at: enabled_at, end: end }
 }
 
-priv fn lease_config() -> verify.ConcConfig {
-    verify.ConcConfig { max_actors: 2u16, max_preemptions: 64u32, max_schedules: 100000u64, max_steps: 64u64 }
+/// How many states prove the pair.
+priv fn lease_states(how: LeaseUse, kinds: (LeaseKind, LeaseKind)) -> u64 needs { std.test.Asserts } {
+    let sp = verify.spec<LeaseRunModel, LeaseRun, u64>(LeaseRunModel { how: how, kinds: kinds })
+    let space = sp.explore(verify.ExploreOptions { name: "leases", max_states: .Some(20000u64) })
+    assert space.is_exhausted()
+    space.states_len()
 }
 
-/// Schedules DPOR needed to prove the pair, or 0 when it did not prove it.
-priv fn lease_schedules(how: LeaseUse, kinds: (LeaseKind, LeaseKind)) -> u64 {
-    if verify.explore_dpor(lease_config(), { p => lease_run(how, kinds, p) }) is .Proved { schedules, .. } { schedules } else { 0u64 }
-}
-
-test "pkg/verify DPOR proves opposite-order multi-root acquisition never deadlocks, overlaps or leaks" {
+test "pkg/verify proves opposite-order multi-root acquisition never deadlocks, overlaps or leaks" {
     let total = 0u64
     for a in 0u64..4u64 {
         for b in 0u64..4u64 {
-            let n = lease_schedules(.AllAtOnce, (lease_kind(a), lease_kind(b)))
-            assert n > 1u64
+            let n = lease_states(.AllAtOnce, (lease_kind(a), lease_kind(b)))
+            assert n > 20u64
             total += n
         }
     }
-    assert total > 10000u64
+    assert total > 1000u64
 }
 
 test "the canonical root order alone keeps one-by-one acquisition deadlock-free" {
-    assert lease_schedules(.OneByOneSorted, (.Exclusive, .Exclusive)) > 1u64
-    assert lease_schedules(.OneByOneSorted, (.Checkout, .Exclusive)) > 1u64
+    assert lease_states(.OneByOneSorted, (.Exclusive, .Exclusive)) > 20u64
+    assert lease_states(.OneByOneSorted, (.Checkout, .Exclusive)) > 20u64
 }
 
-test "the DPOR harness catches each injected misuse of the leases" {
+test "the lease model catches each injected misuse of the leases" {
     let bugs: Vec<(LeaseUse, LeaseKind, str)> = [
         (.OneByOneUnsorted, .Exclusive, "deadlock"),
         (.IgnoreRefusal, .Exclusive, "lost_update"),
@@ -436,10 +427,13 @@ test "the DPOR harness catches each injected misuse of the leases" {
         (.ForgetRelease, .Exclusive, "deadlock"),
         (.ForgetRelease, .Terminal, "lease_leak"),
     ]
-    for (how, kind, tag) in bugs {
-        let v = verify.explore_dpor(lease_config(), { p => lease_run(how, (kind, kind), p) })
-        assert v is .Failed { failure } && failure.tag == tag
+    let checks: Vec<verify.BreakVerdict> = []
+    for (how, kind, fault) in bugs {
+        let sp = verify.spec<LeaseRunModel, LeaseRun, u64>(LeaseRunModel { how: how, kinds: (kind, kind) })
+        let found = sp.try_explore(verify.ExploreOptions { name: "leases", max_states: .Some(20000u64) })
+        checks.push(verify.breaks("${how} ${kind}", found.verdict, kind: .Some(.Custom(fault.clone()))))
     }
+    verify.assert_all_break(checks)
 }
 
 // ---- examples ----

@@ -273,7 +273,7 @@ priv fn service_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "render_mermaid",
-            description: "Render a Mermaid flowchart as SVG, or report where its syntax is wrong.",
+            description: "Render a Mermaid flowchart, sequence, state or pie diagram as SVG, or report where its syntax is wrong.",
             params_json: "{\"type\":\"object\",\"properties\":{\"diagram\":{\"type\":\"string\"}},\"required\":[\"diagram\"]}",
         },
         ToolSpec {

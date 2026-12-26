@@ -103,14 +103,14 @@ pub fn read_csv_preview(text: str, offset_row: u64 = 1u64, limit_rows: u64 = 0u6
     }
 }
 
-/// A Mermaid flowchart as a standalone SVG.
+/// A Mermaid flowchart, sequence, state or pie diagram as a standalone SVG.
 pub fn render_mermaid_svg(diagram: str) -> str fails { ToolError } {
     let tool = "render_mermaid"
     try {
         mermaid.render_svg(diagram, mermaid.Style.light())?
     } catch {
         mermaid.Error.Empty => fail ToolError { tool: tool, message: "the diagram is empty" }
-        mermaid.Error.UnsupportedDiagram { header, .. } => fail ToolError { tool: tool, message: "'${header}' diagrams are not supported; use a flowchart" }
+        mermaid.Error.UnsupportedDiagram { header, .. } => fail ToolError { tool: tool, message: "'${header}' diagrams are not supported; use a flowchart, sequenceDiagram, stateDiagram-v2 or pie" }
         mermaid.Error.Syntax { line, col, message } => fail ToolError { tool: tool, message: "syntax error at line ${line}, column ${col}: ${message}" }
         mermaid.Error.LimitExceeded { limit, line, .. } => fail ToolError { tool: tool, message: "the diagram is too large: line ${line} passes a limit of ${limit}" }
     }

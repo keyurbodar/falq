@@ -3,7 +3,7 @@
 namespace durable
 
 /// What a holder does to a workspace root while it holds the lease.
-@derive(Copy, std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Hash, Show)
 pub enum LeaseKind {
     /// Removing or recreating the worktree, or restoring a checkpoint: shares the root with nothing.
     Exclusive
@@ -25,13 +25,14 @@ pub fn LeaseKind.conflicts_with(a: LeaseKind, b: LeaseKind) -> bool {
     }
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, Eq, Hash, Show)
 pub struct WorkspaceLease {
     pub holder_id: str
     pub root: str
     pub kind: LeaseKind
 }
 
+@derive(Eq, Hash)
 pub struct WorkspaceLeaseState {
     pub leases: Vec<WorkspaceLease>
 }

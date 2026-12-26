@@ -60,6 +60,7 @@ import {
   falqUserMessageId,
   isOpenRun,
 } from "./mapping.ts";
+import { batch, computed, type ReadableSignal, signal } from "../reactive/index.ts";
 import type { FalqAnswerInput } from "./client.ts";
 import {
   answerFalqRequest,
@@ -1475,6 +1476,18 @@ export interface FalqThreadModelOptions {
   readonly onBtw?: (event: FalqBtwEvent, state: FalqBtwTurnState) => void;
 }
 
+/** The answer or thinking that is being written now, whose text only grows until it is done. */
+export interface FalqStreamingTail {
+  readonly turnId: string;
+  /** The message or turn item the text belongs to, as the projection names it. */
+  readonly id: string;
+  readonly kind: "text" | "thinking";
+  readonly text: string;
+}
+
+const sameTail = (a: FalqStreamingTail | null, b: FalqStreamingTail | null): boolean =>
+  a === b || (a !== null && b !== null && a.id === b.id && a.kind === b.kind && a.text === b.text);
+
 export interface FalqThreadHistory {
   readonly items: ReadonlyArray<FalqTurnItem>;
   /**
@@ -1497,8 +1510,22 @@ export interface FalqThreadHistory {
  * events before that belong in `load`'s `held`.
  */
 export class FalqThreadModel {
-  loaded = false;
-  #turns: ReadonlyArray<FalqTurnState> = [];
+  readonly #loaded = signal(false);
+  readonly #turnsNow = signal<ReadonlyArray<FalqTurnState>>([]);
+  /** Every turn, oldest first. */
+  readonly turnsSignal: ReadableSignal<ReadonlyArray<FalqTurnState>> = this.#turnsNow;
+  /** What the running turn is writing; null while it does anything else, or none runs. */
+  readonly streamingTailSignal: ReadableSignal<FalqStreamingTail | null> = computed(
+    (): FalqStreamingTail | null => {
+      const turn = this.#active;
+      const part = turn?.parts.at(-1);
+      if (turn === undefined || part === undefined) return null;
+      if ((part.kind !== "text" && part.kind !== "thinking") || !part.open) return null;
+      const { kind, text } = part;
+      return { turnId: turn.id, id: partId(turn, turn.parts.length - 1), kind, text };
+    },
+    { equals: sameTail },
+  );
   #context: ThreadContext;
   readonly #options: FalqThreadModelOptions;
   readonly #listeners = new Set<FalqThreadListener>();
@@ -1530,6 +1557,18 @@ export class FalqThreadModel {
     this.#options = options;
     const { thread, cwd, contextWindow } = options;
     this.#context = { thread, cwd, contextWindow };
+  }
+
+  get #turns(): ReadonlyArray<FalqTurnState> {
+    return this.#turnsNow.get();
+  }
+
+  set #turns(turns: ReadonlyArray<FalqTurnState>) {
+    this.#turnsNow.set(turns);
+  }
+
+  get loaded(): boolean {
+    return this.#loaded.get();
   }
 
   get turns(): ReadonlyArray<FalqTurnState> {
@@ -1593,6 +1632,10 @@ export class FalqThreadModel {
   }
 
   load(history: FalqThreadHistory): void {
+    batch(() => this.#load(history));
+  }
+
+  #load(history: FalqThreadHistory): void {
     const known = new Map(this.#turns.map((turn) => [turn.id, turn]));
     const nowMs = this.#options.now();
     const { turns, rest } = readFalqHistory({
@@ -1646,7 +1689,7 @@ export class FalqThreadModel {
     this.#unclaimed = [];
     this.#unknownTurnPending = false;
     this.#steers = [];
-    this.loaded = true;
+    this.#loaded.set(true);
     for (const event of rest) this.#receive(event);
     for (const { id } of history.pending) {
       const cards = history.cards.filter((card) => card.turn_id === id);
@@ -1699,6 +1742,10 @@ export class FalqThreadModel {
 
   /** One live event of the thread's channel. */
   apply(event: FalqEvent): void {
+    batch(() => this.#apply(event));
+  }
+
+  #apply(event: FalqEvent): void {
     if (event.event === "queue_updated") return this.#setQueue(event.data.items);
     if (event.event === "queue_held") return this.#holdQueue(event.data.held);
     if (event.event === "todo_updated") return this.#setTodos(event.data.todos);
@@ -1910,12 +1957,14 @@ export class FalqThreadModel {
     turns: ReadonlyArray<FalqTurnState>,
     pagination?: { readonly hasMoreHistory: boolean; readonly historyCursor: string | null },
   ): void {
-    this.#turns = numbered(turns);
     if (pagination !== undefined) {
       this.#hasMoreHistory = pagination.hasMoreHistory;
       this.#historyCursor = pagination.hasMoreHistory ? pagination.historyCursor : null;
     }
-    this.loaded = true;
+    batch(() => {
+      this.#turns = numbered(turns);
+      this.#loaded.set(true);
+    });
     this.#emitSnapshot();
   }
 
@@ -1927,6 +1976,10 @@ export class FalqThreadModel {
   }
 
   start(turnId: string, prompt: { readonly text: string; readonly atMs: number } | null): void {
+    batch(() => this.#start(turnId, prompt));
+  }
+
+  #start(turnId: string, prompt: { readonly text: string; readonly atMs: number } | null): void {
     const before = this.#turns;
     this.#adopt(
       turnId,
@@ -2237,9 +2290,7 @@ export class FalqThreadModel {
       kind: "snapshot",
       snapshotSequence: this.#options.nextSequence(),
       projection: this.projection(),
-      ...(this.#hasMoreHistory
-        ? { hasMoreHistory: true, historyCursor: this.#historyCursor }
-        : {}),
+      ...(this.#hasMoreHistory ? { hasMoreHistory: true, historyCursor: this.#historyCursor } : {}),
     };
   }
 

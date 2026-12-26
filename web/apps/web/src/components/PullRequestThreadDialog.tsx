@@ -6,7 +6,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import { useDebouncedValue } from "@tanstack/react-pacer";
+import { useDebouncedValue } from "~/lib/debounce";
 import { useRef, useState } from "react";
 import { T, useGT, Var, select, part, useMessages } from "gt-react";
 import { changeRequestTermKind } from "./git/changeRequestTerm";

@@ -10,8 +10,6 @@ import {
   ZipReader,
   type FileEntry,
 } from "@zip.js/zip.js/index-native.cjs";
-import * as DateTime from "effect/DateTime";
-
 import { ZipError } from "./zipError.ts";
 
 export async function readEncryptedZip(
@@ -97,7 +95,7 @@ function dosDateInUtc(packed: number) {
     (packed >>> 5) & 63,
     (packed & 31) * 2,
   );
-  return DateTime.toDateUtc(DateTime.makeUnsafe(time));
+  return new Date(time);
 }
 
 async function readEntry(entry: FileEntry, password: string, signal?: AbortSignal) {

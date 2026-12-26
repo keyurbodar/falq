@@ -164,6 +164,7 @@
     "./thread-reference": "./src/threadReference.ts",
     "./thread-pull-request-compatibility": "./src/threadPullRequestCompatibility.ts",
     "./file-preview": "./src/filePreview.ts",
+    "./file-preview-size": "./src/filePreviewSize.ts",
     "./diff-count": "./src/diffCount.ts",
     "./mcp-apps": "./src/mcpApps/host.ts",
     "./state/mcp-apps": "./src/state/mcpApps.ts",

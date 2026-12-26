@@ -11,12 +11,13 @@ import { SecretReference } from "./secretReference.ts";
  * stored and shown as written. Typing a settings field with it is the whole declaration:
  * forms offer a secret provider for it and the server reads the secret for its consumer.
  */
-export const SettingsSecretValue = Schema.Union([TrimmedString, SecretReference]).pipe(
-  Schema.annotateKey({ settingsSecret: true, settingsSecretReference: true }),
-);
+export const SettingsSecretValue = /* @__PURE__ */ (() =>
+  Schema.Union([TrimmedString, SecretReference]).pipe(
+    Schema.annotateKey({ settingsSecret: true, settingsSecretReference: true }),
+  ))();
 export type SettingsSecretValue = typeof SettingsSecretValue.Type;
 
-export const isSecretReference = Schema.is(SecretReference);
+export const isSecretReference = /* @__PURE__ */ Schema.is(SecretReference);
 
 /** Whether a reference appears anywhere in `value`, such as a settings patch or an RPC payload. */
 export function containsSecretReference(value: unknown): boolean {
@@ -30,10 +31,12 @@ export function settingsSecretLiteral(value: SettingsSecretValue | undefined): s
   return typeof value === "string" ? value : "";
 }
 
-export class SettingsSecretUnresolvedError extends Schema.TaggedError<SettingsSecretUnresolvedError>()(
-  "SettingsSecretUnresolvedError",
-  { provider: Schema.String },
-) {
+export class SettingsSecretUnresolvedError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<SettingsSecretUnresolvedError>()("SettingsSecretUnresolvedError", {
+      provider: Schema.String,
+    }))()
+{
   override get message(): string {
     return `Could not read the credential from the secret provider "${this.provider}". Unlock or fix it in Settings, then try again.`;
   }
@@ -129,8 +132,9 @@ export function withSettingsSecrets<Settings extends Readonly<Record<string, unk
   return next as Settings;
 }
 
-export const SecretSourceCheckResult = Schema.Union([
-  Schema.TaggedStruct("Resolved", {}),
-  Schema.TaggedStruct("Failed", { detail: Schema.String }),
-]);
+export const SecretSourceCheckResult = /* @__PURE__ */ (() =>
+  Schema.Union([
+    Schema.TaggedStruct("Resolved", {}),
+    Schema.TaggedStruct("Failed", { detail: Schema.String }),
+  ]))();
 export type SecretSourceCheckResult = typeof SecretSourceCheckResult.Type;

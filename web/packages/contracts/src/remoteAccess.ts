@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
-export const AdvertisedEndpointProviderKind = Schema.Literals([
+export const AdvertisedEndpointProviderKind = /* @__PURE__ */ Schema.Literals([
   "core",
   "private-network",
   "tunnel",
@@ -10,7 +10,7 @@ export const AdvertisedEndpointProviderKind = Schema.Literals([
 ]);
 export type AdvertisedEndpointProviderKind = typeof AdvertisedEndpointProviderKind.Type;
 
-export const AdvertisedEndpointReachability = Schema.Literals([
+export const AdvertisedEndpointReachability = /* @__PURE__ */ Schema.Literals([
   "loopback",
   "lan",
   "private-network",
@@ -18,7 +18,7 @@ export const AdvertisedEndpointReachability = Schema.Literals([
 ]);
 export type AdvertisedEndpointReachability = typeof AdvertisedEndpointReachability.Type;
 
-export const AdvertisedEndpointHostedHttpsCompatibility = Schema.Literals([
+export const AdvertisedEndpointHostedHttpsCompatibility = /* @__PURE__ */ Schema.Literals([
   "compatible",
   "mixed-content-blocked",
   "requires-configuration",
@@ -27,10 +27,14 @@ export const AdvertisedEndpointHostedHttpsCompatibility = Schema.Literals([
 export type AdvertisedEndpointHostedHttpsCompatibility =
   typeof AdvertisedEndpointHostedHttpsCompatibility.Type;
 
-export const AdvertisedEndpointStatus = Schema.Literals(["available", "unavailable", "unknown"]);
+export const AdvertisedEndpointStatus = /* @__PURE__ */ Schema.Literals([
+  "available",
+  "unavailable",
+  "unknown",
+]);
 export type AdvertisedEndpointStatus = typeof AdvertisedEndpointStatus.Type;
 
-export const AdvertisedEndpointSource = Schema.Literals([
+export const AdvertisedEndpointSource = /* @__PURE__ */ Schema.Literals([
   "desktop-core",
   "desktop-addon",
   "server",
@@ -38,7 +42,7 @@ export const AdvertisedEndpointSource = Schema.Literals([
 ]);
 export type AdvertisedEndpointSource = typeof AdvertisedEndpointSource.Type;
 
-export const AdvertisedEndpointProvider = Schema.Struct({
+export const AdvertisedEndpointProvider = /* @__PURE__ */ Schema.Struct({
   id: TrimmedNonEmptyString,
   label: TrimmedNonEmptyString,
   kind: AdvertisedEndpointProviderKind,
@@ -46,23 +50,25 @@ export const AdvertisedEndpointProvider = Schema.Struct({
 });
 export type AdvertisedEndpointProvider = typeof AdvertisedEndpointProvider.Type;
 
-export const AdvertisedEndpointCompatibility = Schema.Struct({
-  hostedHttpsApp: AdvertisedEndpointHostedHttpsCompatibility,
-  desktopApp: Schema.Literals(["compatible", "unknown"]),
-});
+export const AdvertisedEndpointCompatibility = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    hostedHttpsApp: AdvertisedEndpointHostedHttpsCompatibility,
+    desktopApp: Schema.Literals(["compatible", "unknown"]),
+  }))();
 export type AdvertisedEndpointCompatibility = typeof AdvertisedEndpointCompatibility.Type;
 
-export const AdvertisedEndpoint = Schema.Struct({
-  id: TrimmedNonEmptyString,
-  label: TrimmedNonEmptyString,
-  provider: AdvertisedEndpointProvider,
-  httpBaseUrl: TrimmedNonEmptyString,
-  wsBaseUrl: TrimmedNonEmptyString,
-  reachability: AdvertisedEndpointReachability,
-  compatibility: AdvertisedEndpointCompatibility,
-  source: AdvertisedEndpointSource,
-  status: AdvertisedEndpointStatus,
-  isDefault: Schema.optional(Schema.Boolean),
-  description: Schema.optional(TrimmedNonEmptyString),
-});
+export const AdvertisedEndpoint = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    id: TrimmedNonEmptyString,
+    label: TrimmedNonEmptyString,
+    provider: AdvertisedEndpointProvider,
+    httpBaseUrl: TrimmedNonEmptyString,
+    wsBaseUrl: TrimmedNonEmptyString,
+    reachability: AdvertisedEndpointReachability,
+    compatibility: AdvertisedEndpointCompatibility,
+    source: AdvertisedEndpointSource,
+    status: AdvertisedEndpointStatus,
+    isDefault: Schema.optional(Schema.Boolean),
+    description: Schema.optional(TrimmedNonEmptyString),
+  }))();
 export type AdvertisedEndpoint = typeof AdvertisedEndpoint.Type;

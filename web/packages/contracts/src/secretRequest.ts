@@ -15,35 +15,37 @@ export function secretRequestPageUrl(value: string): URL | null {
 }
 
 /** Server stores the value under a one-use SecretRef; the thread learns only status. */
-export const SecretRequestAnswerInput = Schema.Struct({
-  threadId: ThreadId,
-  turnItemId: TurnItemId,
-  answer: Schema.Union([
-    Schema.Struct({ type: Schema.Literal("save"), secret: TrimmedNonEmptyString }),
-    /** A request with `fields`: one value per field name; an optional field left empty is omitted. */
-    Schema.Struct({
-      type: Schema.Literal("save"),
-      values: Schema.Record(Schema.String, TrimmedNonEmptyString),
-    }),
-    Schema.Struct({ type: Schema.Literal("decline") }),
-    /** Read once through a configured secret provider; only servers advertising `secretRequestReferences` accept it. */
-    Schema.Struct({ type: Schema.Literal("reference"), reference: SecretReference }),
-  ]),
-});
+export const SecretRequestAnswerInput = /* @__PURE__ */ (() =>
+  Schema.Struct({
+    threadId: ThreadId,
+    turnItemId: TurnItemId,
+    answer: Schema.Union([
+      Schema.Struct({ type: Schema.Literal("save"), secret: TrimmedNonEmptyString }),
+      /** A request with `fields`: one value per field name; an optional field left empty is omitted. */
+      Schema.Struct({
+        type: Schema.Literal("save"),
+        values: Schema.Record(Schema.String, TrimmedNonEmptyString),
+      }),
+      Schema.Struct({ type: Schema.Literal("decline") }),
+      /** Read once through a configured secret provider; only servers advertising `secretRequestReferences` accept it. */
+      Schema.Struct({ type: Schema.Literal("reference"), reference: SecretReference }),
+    ]),
+  }))();
 export type SecretRequestAnswerInput = typeof SecretRequestAnswerInput.Type;
 
 /** A key pasted into the composer, kept out of chat in an owner-only file like a `file` answer. */
-export const SecretStorePastedInput = Schema.Union([
-  Schema.Struct({
-    threadId: ThreadId,
-    value: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
-  }),
-  /** Read once through a configured secret provider; only servers advertising `pastedSecretReferences` accept it. */
-  Schema.Struct({ threadId: ThreadId, reference: SecretReference }),
-]);
+export const SecretStorePastedInput = /* @__PURE__ */ (() =>
+  Schema.Union([
+    Schema.Struct({
+      threadId: ThreadId,
+      value: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+    }),
+    /** Read once through a configured secret provider; only servers advertising `pastedSecretReferences` accept it. */
+    Schema.Struct({ threadId: ThreadId, reference: SecretReference }),
+  ]))();
 export type SecretStorePastedInput = typeof SecretStorePastedInput.Type;
 
-export const SecretStorePastedResult = Schema.Struct({ file: Schema.String });
+export const SecretStorePastedResult = /* @__PURE__ */ Schema.Struct({ file: Schema.String });
 export type SecretStorePastedResult = typeof SecretStorePastedResult.Type;
 
 /** What the agent reads when its card ends without a secret. */
@@ -75,22 +77,23 @@ const SECRET_REQUEST_FAILURE_MESSAGES = {
     'The user did not save this secret for shell use. Ask again with request_secret and delivery: "file".',
 } as const;
 
-export const SecretRequestFailureReason = Schema.Literals(
-  Object.keys(SECRET_REQUEST_FAILURE_MESSAGES) as Array<
-    keyof typeof SECRET_REQUEST_FAILURE_MESSAGES
-  >,
-);
+export const SecretRequestFailureReason = /* @__PURE__ */ (() =>
+  Schema.Literals(
+    Object.keys(SECRET_REQUEST_FAILURE_MESSAGES) as Array<
+      keyof typeof SECRET_REQUEST_FAILURE_MESSAGES
+    >,
+  ))();
 export type SecretRequestFailureReason = typeof SecretRequestFailureReason.Type;
 
-export class SecretRequestError extends Schema.TaggedError<SecretRequestError>()(
-  "SecretRequestError",
-  {
-    reason: SecretRequestFailureReason,
-    /** The secret provider a `reference_unreadable` answer named. */
-    provider: Schema.optionalKey(Schema.String),
-    cause: Schema.optionalKey(Schema.Defect()),
-  },
-) {
+export class SecretRequestError
+  extends /* @__PURE__ */ (() =>
+    Schema.TaggedError<SecretRequestError>()("SecretRequestError", {
+      reason: SecretRequestFailureReason,
+      /** The secret provider a `reference_unreadable` answer named. */
+      provider: Schema.optionalKey(Schema.String),
+      cause: Schema.optionalKey(Schema.Defect()),
+    }))()
+{
   override get message(): string {
     if (this.reason === "reference_unreadable" && this.provider !== undefined) {
       return `Could not read the secret from the secret provider "${this.provider}". Unlock it and try again, or enter the value.`;

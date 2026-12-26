@@ -32,7 +32,7 @@ export interface FalqHotSnapshotV1 {
   readonly harnesses: readonly unknown[];
   readonly pending_turns: readonly unknown[];
   readonly pending_requests: readonly unknown[];
-  readonly thread_pull_requests: Readonly<Record<string, unknown>>;
+  readonly thread_pull_requests: readonly unknown[];
   readonly waiting_thread_ids: readonly string[];
   readonly project_t3_json: Readonly<Record<string, unknown>>;
   readonly activeThread: { readonly threadId: string; readonly snapshot: unknown } | null;
@@ -139,7 +139,9 @@ export function readHotSnapshot(
       harnesses: Array.isArray(value.harnesses) ? value.harnesses : [],
       pending_turns: Array.isArray(value.pending_turns) ? value.pending_turns : [],
       pending_requests: Array.isArray(value.pending_requests) ? value.pending_requests : [],
-      thread_pull_requests: isRecord(value.thread_pull_requests) ? value.thread_pull_requests : {},
+      thread_pull_requests: Array.isArray(value.thread_pull_requests)
+        ? value.thread_pull_requests
+        : [],
       waiting_thread_ids: Array.isArray(value.waiting_thread_ids)
         ? value.waiting_thread_ids.filter((id): id is string => typeof id === "string")
         : [],
@@ -192,7 +194,7 @@ export function serializeHotSnapshot(snapshot: FalqHotSnapshotV1): string | null
       activeThread: current.activeThread && withNewestItems(current.activeThread, count),
     })),
     (current) => ({ ...current, activeThread: null }),
-    (current) => ({ ...current, branchPrs: {}, thread_pull_requests: {}, project_t3_json: {} }),
+    (current) => ({ ...current, branchPrs: {}, thread_pull_requests: [], project_t3_json: {} }),
     (current) => ({
       ...current,
       models: [],
@@ -241,7 +243,7 @@ export function flushHotSnapshot(): void {
     harnesses: [],
     pending_turns: [],
     pending_requests: [],
-    thread_pull_requests: {},
+    thread_pull_requests: [],
     waiting_thread_ids: [],
     project_t3_json: {},
     activeThread: null,

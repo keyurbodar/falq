@@ -1,5 +1,4 @@
-import { makeFalqClient } from "@t3tools/client-runtime/falq";
-import * as Effect from "effect/Effect";
+import { fetchFalqWorkspaceCsvPreview } from "~/state/falqClient";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
@@ -55,16 +54,15 @@ export function DelimitedTablePreview(props: {
       inflightPagesRef.current.add(page);
       try {
         const token = await readPrimaryBearerToken();
-        const client = makeFalqClient({ httpBaseUrl, token });
-        const reply = await Effect.runPromise(
-          client.workspaceCsvPreview(
-            projectId,
-            relativePath,
-            page * PREVIEW_PAGE_ROWS,
-            PREVIEW_PAGE_ROWS,
-            cwd,
-          ),
-        );
+        const reply = await fetchFalqWorkspaceCsvPreview({
+          httpBaseUrl,
+          token,
+          projectId,
+          path: relativePath,
+          offset: page * PREVIEW_PAGE_ROWS,
+          limit: PREVIEW_PAGE_ROWS,
+          cwd,
+        });
         if (signal?.aborted) return;
         if (!reply.ok) {
           if (page === 0) setServerFailed(true);

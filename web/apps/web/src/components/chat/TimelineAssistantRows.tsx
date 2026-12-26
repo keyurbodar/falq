@@ -15,10 +15,14 @@ import { GitForkIcon, LayoutGridIcon, ReplyIcon } from "lucide-react";
 import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
 import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
-import { ProposedPlanCard } from "./ProposedPlanCard";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
-import { HtmlRenderFrame } from "./HtmlRenderFrame";
 
+const LazyProposedPlanCard = lazy(() =>
+  import("./ProposedPlanCard").then((mod) => ({ default: mod.ProposedPlanCard })),
+);
+const LazyHtmlRenderFrame = lazy(() =>
+  import("./HtmlRenderFrame").then((mod) => ({ default: mod.HtmlRenderFrame })),
+);
 const LazyMcpAppFrame = lazy(() =>
   import("./McpAppFrame").then((mod) => ({ default: mod.McpAppFrame })),
 );
@@ -459,21 +463,23 @@ export function ProposedPlanTimelineRow({
 
   return (
     <div className="min-w-0 px-1 py-0.5">
-      <ProposedPlanCard
-        planMarkdown={row.proposedPlan.planMarkdown}
-        environmentId={ctx.activeThreadEnvironmentId}
-        threadRef={ctx.threadRef ?? undefined}
-        cwd={ctx.markdownCwd}
-        workspaceRoot={ctx.workspaceRoot}
-        findActive={ctx.findActive}
-        citationSource={{
-          messageId: MessageId.make(row.id),
-          ...(ctx.threadRef ? { threadRef: ctx.threadRef } : {}),
-          itemKey: row.id,
-          request: ctx.citationRequest,
-          listRef: ctx.listRef,
-        }}
-      />
+      <Suspense fallback={null}>
+        <LazyProposedPlanCard
+          planMarkdown={row.proposedPlan.planMarkdown}
+          environmentId={ctx.activeThreadEnvironmentId}
+          threadRef={ctx.threadRef ?? undefined}
+          cwd={ctx.markdownCwd}
+          workspaceRoot={ctx.workspaceRoot}
+          findActive={ctx.findActive}
+          citationSource={{
+            messageId: MessageId.make(row.id),
+            ...(ctx.threadRef ? { threadRef: ctx.threadRef } : {}),
+            itemKey: row.id,
+            request: ctx.citationRequest,
+            listRef: ctx.listRef,
+          }}
+        />
+      </Suspense>
     </div>
   );
 }
@@ -493,13 +499,15 @@ export function HtmlRenderTimelineRow({
   }
   return (
     <div className="html-preview-lane relative min-w-0 px-1">
-      <HtmlRenderFrame
-        key={row.htmlRender.attachmentId}
-        environmentId={ctx.activeThreadEnvironmentId}
-        htmlRender={row.htmlRender}
-        threadRef={ctx.threadRef ?? undefined}
-        onFullscreenChange={onFullscreenChange}
-      />
+      <Suspense fallback={null}>
+        <LazyHtmlRenderFrame
+          key={row.htmlRender.attachmentId}
+          environmentId={ctx.activeThreadEnvironmentId}
+          htmlRender={row.htmlRender}
+          threadRef={ctx.threadRef ?? undefined}
+          onFullscreenChange={onFullscreenChange}
+        />
+      </Suspense>
       {/* The highlight observer needs a data-thread-find-text node to notice this row mounting. */}
       <span
         aria-hidden

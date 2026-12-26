@@ -1,4 +1,3 @@
-import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
 import {
   type WorkEntryIconName,
   toolGroupSummaryIconName,
@@ -19,7 +18,7 @@ import { observeResize } from "~/lib/observeResize";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { T, useGT, useMessages, plural, part } from "gt-react";
-import { memo, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
@@ -37,7 +36,14 @@ import {
 } from "./MessagesTimeline.logic";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Spinner } from "../ui/spinner";
-import { WorktreeSetupCard } from "./WorktreeSetupCard";
+const LazyWorktreeSetupCard = lazy(() =>
+  import("./WorktreeSetupCard").then((mod) => ({ default: mod.WorktreeSetupCard })),
+);
+const LazyTimelinePendingApprovalRow = lazy(() =>
+  import("./TimelinePendingApprovalRow").then((mod) => ({
+    default: mod.TimelinePendingApprovalRow,
+  })),
+);
 import { cn } from "~/lib/utils";
 import { textDirection, type TextDirection } from "~/textDirection";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
@@ -474,13 +480,15 @@ function BackgroundWorktreeSetupChip({ snapshot }: { snapshot: WorktreeSetupSnap
         </span>
       </PopoverTrigger>
       <PopoverPopup side="bottom" align="end" width="lg" padding="compact">
-        <WorktreeSetupCard
-          snapshot={snapshot}
-          embedded
-          onCancel={null}
-          onWorkLocally={null}
-          onOpenTerminal={onOpenTerminal}
-        />
+        <Suspense fallback={null}>
+          <LazyWorktreeSetupCard
+            snapshot={snapshot}
+            embedded
+            onCancel={null}
+            onWorkLocally={null}
+            onOpenTerminal={onOpenTerminal}
+          />
+        </Suspense>
       </PopoverPopup>
     </Popover>
   );
@@ -706,7 +714,13 @@ export function LiveWorkEntryTimelineRow({
   const item = row.entry.projectedItem?.item;
   const pendingApproval =
     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
-  if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
+  if (pendingApproval) {
+    return (
+      <Suspense fallback={null}>
+        <LazyTimelinePendingApprovalRow approval={pendingApproval} />
+      </Suspense>
+    );
+  }
 
   const failed = workEntryDisplayIndicatesToolFailure(row.entry);
   const thoughtLine =

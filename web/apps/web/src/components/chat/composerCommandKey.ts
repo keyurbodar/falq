@@ -31,6 +31,11 @@ import {
 } from "@t3tools/client-runtime/composer-editor/list-continuation";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 
+export function composerSuggestionOptionId(listId: string, itemId: string): string {
+  // JSON escapes lone UTF-16 surrogates before URI encoding without losing identity.
+  return `${listId}-${encodeURIComponent(JSON.stringify(itemId))}`;
+}
+
 const continueListForEnter = (value: string, start: number, end: number) =>
   start === end ? listContinuationForEnter(value, start) : null;
 

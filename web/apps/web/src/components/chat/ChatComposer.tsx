@@ -165,7 +165,9 @@ import {
 } from "../../composerDraftStore";
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../../threadRoutes";
 import { ComposerStashBadge } from "./ComposerStashBadge";
-import { ComposerStashMenu } from "./ComposerStashMenu";
+const LazyComposerStashMenu = lazy(() =>
+  import("./ComposerStashMenu").then((mod) => ({ default: mod.ComposerStashMenu })),
+);
 import { useComposerTriggerState } from "./useComposerTriggerState";
 import { useComposerMenuItems } from "./useComposerMenuItems";
 import { useComposerMultilinePrompt } from "./useComposerMultilinePrompt";
@@ -273,20 +275,33 @@ import { readThreadShell } from "~/state/entities";
 import { useLinkedEnvironments } from "~/state/peerLinks";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import { threadContextAttachment } from "~/lib/threadContextAttachment";
-import {
-  type ComposerCommandItem,
-  ComposerCommandMenu,
-  composerSuggestionOptionId,
-} from "./ComposerCommandMenu";
-import {
-  ComposerAttachButton,
-  ComposerAttachInput,
-  ComposerAttachmentFileList,
-  ComposerAttachmentMediaRow,
-  ComposerFilePreviewDialog,
-  ComposerQueuedAttachmentRow,
-  ComposerRestingImagePreviews,
-} from "./ComposerAttachmentStrip";
+import type { ComposerCommandItem } from "./ComposerCommandMenu";
+import { composerSuggestionOptionId } from "./composerCommandKey";
+
+const LazyComposerCommandMenu = lazy(() =>
+  import("./ComposerCommandMenu").then((mod) => ({ default: mod.ComposerCommandMenu })),
+);
+import { ComposerAttachButton, ComposerAttachInput } from "./ComposerAttachButton";
+
+const LazyComposerAttachmentFileList = lazy(() =>
+  import("./ComposerAttachmentStrip").then((mod) => ({ default: mod.ComposerAttachmentFileList })),
+);
+const LazyComposerAttachmentMediaRow = lazy(() =>
+  import("./ComposerAttachmentStrip").then((mod) => ({ default: mod.ComposerAttachmentMediaRow })),
+);
+const LazyComposerFilePreviewDialog = lazy(() =>
+  import("./ComposerAttachmentStrip").then((mod) => ({ default: mod.ComposerFilePreviewDialog })),
+);
+const LazyComposerQueuedAttachmentRow = lazy(() =>
+  import("./ComposerAttachmentStrip").then((mod) => ({
+    default: mod.ComposerQueuedAttachmentRow,
+  })),
+);
+const LazyComposerRestingImagePreviews = lazy(() =>
+  import("./ComposerAttachmentStrip").then((mod) => ({
+    default: mod.ComposerRestingImagePreviews,
+  })),
+);
 import {
   CollapsedComposerStopAction,
   ComposerPrimaryActions,
@@ -295,7 +310,11 @@ import {
 import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
 import { FileLinkOpenerContext } from "../files/fileLinkOpener";
 import { openFileLinkFromChat } from "../files/FilePreviewDialog";
-import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
+const LazyComposerPendingUserInputPanel = lazy(() =>
+  import("./ComposerPendingUserInputPanel").then((mod) => ({
+    default: mod.ComposerPendingUserInputPanel,
+  })),
+);
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
 import { buildPullRequestReferenceContext } from "../git/pullRequestContext.logic";
 import { getComposerPromptInjectionState, getComposerReasoningStep } from "./composerProviderState";
@@ -358,7 +377,7 @@ import {
 } from "@t3tools/client-runtime/providerSkills";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { Kbd } from "../ui/kbd";
-import { fillPendingSecretRequest } from "./SecretRequestCard";
+import { fillPendingSecretRequest } from "./pendingSecretRequests";
 import {
   appendPendingKeys,
   getPendingKeys,
@@ -3494,15 +3513,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   }
   const collapsedComposerImagePreviews =
     standaloneComposerImages.length > 0 ? (
-      <ComposerRestingImagePreviews
-        images={standaloneComposerImages}
-        allImages={composerImages}
-        resolvedTheme={resolvedTheme}
-        onExpandImage={onExpandImage}
-        onCopySnapshot={copyComposerSnapshotStable}
-        onSaveImageEdit={saveComposerImageEditStable}
-        onShowMore={expandMobileComposer}
-      />
+      <Suspense fallback={null}>
+        <LazyComposerRestingImagePreviews
+          images={standaloneComposerImages}
+          allImages={composerImages}
+          resolvedTheme={resolvedTheme}
+          onExpandImage={onExpandImage}
+          onCopySnapshot={copyComposerSnapshotStable}
+          onSaveImageEdit={saveComposerImageEditStable}
+          onShowMore={expandMobileComposer}
+        />
+      </Suspense>
     ) : null;
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
@@ -5017,43 +5038,47 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerVideos.length > 0 ||
       standaloneComposerImages.length > 0 ||
       preparingComposerImages.length > 0) ? (
-      <ComposerAttachmentMediaRow
-        images={composerImages}
-        expandedImages={standaloneComposerImages}
-        preparingImages={preparingComposerImages}
-        videos={composerVideos}
-        pendingSnapShotAnimations={pendingSnapShotAnimations}
-        pendingSnapShotIds={pendingSnapShotIds}
-        uncommittedSnapShotIds={uncommittedSnapShotIds}
-        nonPersistedImageIds={nonPersistedComposerImageIds}
-        snapShotAnimations={settings.snapShotAnimations}
-        supportsAttachmentUploads={supportsAttachmentUploads}
-        maxFileAttachmentBytes={maxFileAttachmentBytes}
-        environmentId={environmentId}
-        attachmentDraftTarget={attachmentDraftTarget}
-        canOperateThread={canOperateThread}
-        onCopySnapshot={copyComposerSnapshotStable}
-        onSaveImageEdit={saveComposerImageEditStable}
-        onExpandImage={onExpandImage}
-        onFileOpen={onFileOpen}
-        onRemoveImage={removeComposerImage}
-        onRemoveFile={removeComposerFileFromDraft}
-      />
+      <Suspense fallback={null}>
+        <LazyComposerAttachmentMediaRow
+          images={composerImages}
+          expandedImages={standaloneComposerImages}
+          preparingImages={preparingComposerImages}
+          videos={composerVideos}
+          pendingSnapShotAnimations={pendingSnapShotAnimations}
+          pendingSnapShotIds={pendingSnapShotIds}
+          uncommittedSnapShotIds={uncommittedSnapShotIds}
+          nonPersistedImageIds={nonPersistedComposerImageIds}
+          snapShotAnimations={settings.snapShotAnimations}
+          supportsAttachmentUploads={supportsAttachmentUploads}
+          maxFileAttachmentBytes={maxFileAttachmentBytes}
+          environmentId={environmentId}
+          attachmentDraftTarget={attachmentDraftTarget}
+          canOperateThread={canOperateThread}
+          onCopySnapshot={copyComposerSnapshotStable}
+          onSaveImageEdit={saveComposerImageEditStable}
+          onExpandImage={onExpandImage}
+          onFileOpen={onFileOpen}
+          onRemoveImage={removeComposerImage}
+          onRemoveFile={removeComposerFileFromDraft}
+        />
+      </Suspense>
     ) : null;
   const composerAttachmentFileList =
     !isComposerCollapsedMobile && composerOtherFiles.length > 0 ? (
-      <ComposerAttachmentFileList
-        files={composerOtherFiles}
-        resolvedTheme={resolvedTheme}
-        supportsAttachmentUploads={supportsAttachmentUploads}
-        maxFileAttachmentBytes={maxFileAttachmentBytes}
-        fileStagingLimit={fileStagingLimit}
-        environmentId={environmentId}
-        attachmentDraftTarget={attachmentDraftTarget}
-        canOperateThread={canOperateThread}
-        onPreviewFile={setPreviewFileId}
-        onRemoveFile={removeComposerFileFromDraft}
-      />
+      <Suspense fallback={null}>
+        <LazyComposerAttachmentFileList
+          files={composerOtherFiles}
+          resolvedTheme={resolvedTheme}
+          supportsAttachmentUploads={supportsAttachmentUploads}
+          maxFileAttachmentBytes={maxFileAttachmentBytes}
+          fileStagingLimit={fileStagingLimit}
+          environmentId={environmentId}
+          attachmentDraftTarget={attachmentDraftTarget}
+          canOperateThread={canOperateThread}
+          onPreviewFile={setPreviewFileId}
+          onRemoveFile={removeComposerFileFromDraft}
+        />
+      </Suspense>
     ) : null;
   const composerAttachButton =
     showComposerAttachAction && !speechInput.freezesEditor ? (
@@ -5174,22 +5199,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               <ComposerBanner.Root data-chat-composer-top-drawer="true" variant="info">
                 {pendingUserInputs.length > 0 ? (
                   <FileLinkOpenerContext value={openFileLinkFromChat}>
-                    <ComposerPendingUserInputPanel
-                      pendingUserInputs={pendingUserInputs}
-                      cwd={gitCwd ?? undefined}
-                      threadRef={routeThreadRef}
-                      disabled={!canOperateThread}
-                      respondingRequestIds={
-                        activePendingIsResponding && activePendingUserInput
-                          ? [...respondingRequestIds, activePendingUserInput.requestId]
-                          : respondingRequestIds
-                      }
-                      answers={activePendingDraftAnswers}
-                      questionIndex={activePendingQuestionIndex}
-                      onToggleOption={onSelectActivePendingUserInputOption}
-                      onAdvance={onAdvanceActivePendingUserInput}
-                      onDismiss={onDismissActivePendingUserInput}
-                    />
+                    <Suspense fallback={null}>
+                      <LazyComposerPendingUserInputPanel
+                        pendingUserInputs={pendingUserInputs}
+                        cwd={gitCwd ?? undefined}
+                        threadRef={routeThreadRef}
+                        disabled={!canOperateThread}
+                        respondingRequestIds={
+                          activePendingIsResponding && activePendingUserInput
+                            ? [...respondingRequestIds, activePendingUserInput.requestId]
+                            : respondingRequestIds
+                        }
+                        answers={activePendingDraftAnswers}
+                        questionIndex={activePendingQuestionIndex}
+                        onToggleOption={onSelectActivePendingUserInputOption}
+                        onAdvance={onAdvanceActivePendingUserInput}
+                        onDismiss={onDismissActivePendingUserInput}
+                      />
+                    </Suspense>
                   </FileLinkOpenerContext>
                 ) : null}
               </ComposerBanner.Root>
@@ -5330,21 +5357,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             >
               {isStashMenuOpen && !composerMenuOpen && (
                 <ComposerCommandMenuLayer anchor={composerMenuAnchor} canOverflowTop>
-                  <ComposerStashMenu
-                    environmentId={environmentId}
-                    composerFormRef={composerFormRef}
-                    entries={stashQueue}
-                    stashShortcutLabel={shortcutLabelForCommand(keybindings, "composer.stash", {
-                      context: {
-                        terminalFocus: false,
-                        terminalOpen,
-                        modelPickerOpen: false,
-                      },
-                    })}
-                    onRestore={restoreStashEntryStable}
-                    onDelete={deleteStashEntryStable}
-                    onClose={closeStashMenu}
-                  />
+                  <Suspense fallback={null}>
+                    <LazyComposerStashMenu
+                      environmentId={environmentId}
+                      composerFormRef={composerFormRef}
+                      entries={stashQueue}
+                      stashShortcutLabel={shortcutLabelForCommand(keybindings, "composer.stash", {
+                        context: {
+                          terminalFocus: false,
+                          terminalOpen,
+                          modelPickerOpen: false,
+                        },
+                      })}
+                      onRestore={restoreStashEntryStable}
+                      onDelete={deleteStashEntryStable}
+                      onClose={closeStashMenu}
+                    />
+                  </Suspense>
                 </ComposerCommandMenuLayer>
               )}
 
@@ -5364,29 +5393,33 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 anchor={composerMenuAnchor}
               >
                 {dictationPill}
-                <ComposerCommandMenu
-                  listId={composerSuggestionListId}
-                  composerFormRef={composerFormRef}
-                  items={composerMenuItems}
-                  resolvedTheme={resolvedTheme}
-                  isLoading={isComposerMenuLoading}
-                  triggerKind={composerTriggerKind}
-                  emptyStateText={composerMenuEmptyState}
-                  activeItemId={activeComposerMenuItem?.id ?? null}
-                  onHighlightedItemChange={onComposerMenuItemHighlightedStable}
-                  onSelect={onSelectComposerItemStable}
-                  onDismiss={onDismissComposerMenuStable}
-                />
+                <Suspense fallback={null}>
+                  <LazyComposerCommandMenu
+                    listId={composerSuggestionListId}
+                    composerFormRef={composerFormRef}
+                    items={composerMenuItems}
+                    resolvedTheme={resolvedTheme}
+                    isLoading={isComposerMenuLoading}
+                    triggerKind={composerTriggerKind}
+                    emptyStateText={composerMenuEmptyState}
+                    activeItemId={activeComposerMenuItem?.id ?? null}
+                    onHighlightedItemChange={onComposerMenuItemHighlightedStable}
+                    onSelect={onSelectComposerItemStable}
+                    onDismiss={onDismissComposerMenuStable}
+                  />
+                </Suspense>
               </DeferredComposerCommandMenuLayer>
 
               <div className="contents" inert={speechInput.freezesEditor || undefined}>
                 {!isComposerCollapsedMobile && queuedTiles && queuedTiles.length > 0 && (
-                  <ComposerQueuedAttachmentRow
-                    attachments={queuedTiles}
-                    environmentId={environmentId}
-                    onOpen={onFileOpen}
-                    onRemove={onRemoveEditingQueuedAttachment}
-                  />
+                  <Suspense fallback={null}>
+                    <LazyComposerQueuedAttachmentRow
+                      attachments={queuedTiles}
+                      environmentId={environmentId}
+                      onOpen={onFileOpen}
+                      onRemove={onRemoveEditingQueuedAttachment}
+                    />
+                  </Suspense>
                 )}
                 {composerAttachmentMediaRow}
                 {composerAttachmentFileList}
@@ -5399,11 +5432,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 )}
               >
                 {previewFile && !speechInput.freezesEditor ? (
-                  <ComposerFilePreviewDialog
-                    file={previewFile}
-                    onRemove={removeComposerFileFromDraft}
-                    onPreviewFileIdChange={setPreviewFileId}
-                  />
+                  <Suspense fallback={null}>
+                    <LazyComposerFilePreviewDialog
+                      file={previewFile}
+                      onRemove={removeComposerFileFromDraft}
+                      onPreviewFileIdChange={setPreviewFileId}
+                    />
+                  </Suspense>
                 ) : null}
                 <ComposerContextActionsContext value={composerContextActions}>
                   <ComposerPromptEditor

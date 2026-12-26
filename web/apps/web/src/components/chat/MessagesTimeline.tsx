@@ -28,7 +28,11 @@ import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
 import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
 import { WorkLogBlock, WorkLogRow } from "./WorkLog";
-import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
+const LazyTimelinePendingApprovalRow = lazy(() =>
+  import("./TimelinePendingApprovalRow").then((mod) => ({
+    default: mod.TimelinePendingApprovalRow,
+  })),
+);
 import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
 import {
   type EnvironmentId,
@@ -63,7 +67,9 @@ const NOOP_OPEN_ATTACHMENT = (_attachment: ChatFileAttachment) => {};
 import { resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import {
+  lazy,
   memo,
+  Suspense,
   use,
   useContext,
   useLayoutEffect,
@@ -106,7 +112,9 @@ import {
   type RememberedTimelinePosition,
   rememberTimelinePosition,
 } from "./timelineScrollAnchoring";
-import { AssistantSelectionToolbar } from "./AssistantSelectionToolbar";
+const LazyAssistantSelectionToolbar = lazy(() =>
+  import("./AssistantSelectionToolbar").then((mod) => ({ default: mod.AssistantSelectionToolbar })),
+);
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import type { ShortcutMatchContext } from "~/keybindings";
 import { type AssistantCitationRequest } from "./AssistantCitationSource";
@@ -130,7 +138,9 @@ import {
 import { type ThreadFindMatch } from "./threadFind";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
 import { TooltipProvider, TooltipScrollDismissArea } from "../ui/tooltip";
-import { WorktreeSetupCard } from "./WorktreeSetupCard";
+const LazyWorktreeSetupCard = lazy(() =>
+  import("./WorktreeSetupCard").then((mod) => ({ default: mod.WorktreeSetupCard })),
+);
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
@@ -138,7 +148,11 @@ import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
 
-import { TimelineMinimap } from "./TimelineMinimap";
+import type { TimelineMinimap } from "./TimelineMinimap";
+
+const LazyTimelineMinimap = lazy(() =>
+  import("./TimelineMinimap").then((mod) => ({ default: mod.TimelineMinimap })),
+);
 import {
   type TimelineRowSharedState,
   type TimelineRowActivityState,
@@ -1873,9 +1887,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
           <div className="messages-timeline-row-frame">
             <div className="chat-content-lane overflow-x-clip" data-timeline-root="true">
               <WorkLogBlock>
-                {unmatchedPendingApprovals.map((approval) => (
-                  <TimelinePendingApprovalRow key={approval.requestId} approval={approval} />
-                ))}
+                <Suspense fallback={null}>
+                  {unmatchedPendingApprovals.map((approval) => (
+                    <LazyTimelinePendingApprovalRow key={approval.requestId} approval={approval} />
+                  ))}
+                </Suspense>
               </WorkLogBlock>
             </div>
           </div>
@@ -1944,17 +1960,19 @@ const ConversationTimeline = memo(function ConversationTimeline({
           >
             {(onCiteAssistantText || onAskAssistantTextInSideChat || readFromHere) &&
             citationThreadRef ? (
-              <AssistantSelectionToolbar
-                isWorking={isWorking}
-                viewport={timelineViewportElement}
-                threadRef={citationThreadRef}
-                {...(onCiteAssistantText ? { onCite: onCiteAssistantText } : {})}
-                {...(getShortcutContext ? { getShortcutContext } : {})}
-                {...(onAskAssistantTextInSideChat
-                  ? { onAskInSideChat: onAskAssistantTextInSideChat }
-                  : {})}
-                {...(readFromHere ? { readFromHere } : {})}
-              />
+              <Suspense fallback={null}>
+                <LazyAssistantSelectionToolbar
+                  isWorking={isWorking}
+                  viewport={timelineViewportElement}
+                  threadRef={citationThreadRef}
+                  {...(onCiteAssistantText ? { onCite: onCiteAssistantText } : {})}
+                  {...(getShortcutContext ? { getShortcutContext } : {})}
+                  {...(onAskAssistantTextInSideChat
+                    ? { onAskInSideChat: onAskAssistantTextInSideChat }
+                    : {})}
+                  {...(readFromHere ? { readFromHere } : {})}
+                />
+              </Suspense>
             ) : null}
             <HostOutlet token={Tokens.ChatTranscript} model={transcriptModel}>
               {() => (
@@ -2007,22 +2025,24 @@ const ConversationTimeline = memo(function ConversationTimeline({
               )}
             </HostOutlet>
             {timelineScrollNode ? (
-              <TimelineMinimap
-                ref={minimapRef}
-                scrollNode={timelineScrollNode}
-                items={minimapItems}
-                hasPersistentGutter={minimapHasPersistentGutter}
-                hitStrip={minimapHitStrip}
-                stripMap={minimapStripMap}
-                onSelect={(item) => {
-                  navigateTimeline();
-                  void listRef.current?.scrollToIndex({
-                    index: item.rowIndex,
-                    animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
-                    viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
-                  });
-                }}
-              />
+              <Suspense fallback={null}>
+                <LazyTimelineMinimap
+                  ref={minimapRef}
+                  scrollNode={timelineScrollNode}
+                  items={minimapItems}
+                  hasPersistentGutter={minimapHasPersistentGutter}
+                  hitStrip={minimapHitStrip}
+                  stripMap={minimapStripMap}
+                  onSelect={(item) => {
+                    navigateTimeline();
+                    void listRef.current?.scrollToIndex({
+                      index: item.rowIndex,
+                      animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+                      viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
+                    });
+                  }}
+                />
+              </Suspense>
             ) : null}
           </TooltipScrollDismissArea>
         </TimelineRowActivityCtx>
@@ -2317,16 +2337,18 @@ function WorktreeSetupTimelineRow({
   const openTerminal = ctx.onOpenWorktreeSetupTerminal;
   const onOpenTerminal = openTerminal && terminalId ? () => openTerminal(terminalId) : null;
   return (
-    <WorktreeSetupCard
-      snapshot={row.snapshot}
-      projectRoot={ctx.workspaceRoot}
-      embedded={row.embedded}
-      onCancel={row.embedded ? null : ctx.onCancelWorktreeSetup}
-      onWorkLocally={
-        !row.embedded && row.snapshot.phase === "running" ? ctx.onWorktreeSetupWorkLocally : null
-      }
-      onOpenTerminal={onOpenTerminal}
-    />
+    <Suspense fallback={null}>
+      <LazyWorktreeSetupCard
+        snapshot={row.snapshot}
+        projectRoot={ctx.workspaceRoot}
+        embedded={row.embedded}
+        onCancel={row.embedded ? null : ctx.onCancelWorktreeSetup}
+        onWorkLocally={
+          !row.embedded && row.snapshot.phase === "running" ? ctx.onWorktreeSetupWorkLocally : null
+        }
+        onOpenTerminal={onOpenTerminal}
+      />
+    </Suspense>
   );
 }
 

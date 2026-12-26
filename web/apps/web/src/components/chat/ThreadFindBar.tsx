@@ -16,7 +16,9 @@ import {
   nextThreadFindAnnouncement,
   type ThreadFindAnnouncement,
 } from "./threadFind";
-import { THREAD_DETAILS_CARD_GAP } from "./threadDetailsCardLayout";
+import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./threadFindStore";
+
+export { THREAD_FIND_BAR_RESERVED_HEIGHT };
 
 interface ThreadFindBarProps {
   readonly open: boolean;
@@ -36,8 +38,6 @@ interface ThreadFindBarProps {
   readonly onStep: (delta: 1 | -1) => void;
   readonly onClose: () => void;
 }
-
-export const THREAD_FIND_BAR_RESERVED_HEIGHT = 36 + THREAD_DETAILS_CARD_GAP;
 
 export function ThreadFindBar(props: ThreadFindBarProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);

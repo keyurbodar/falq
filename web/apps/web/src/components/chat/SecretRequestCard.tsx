@@ -93,17 +93,12 @@ export function SecretRequestCard(props: {
   return <PendingSecretRequestForm environmentId={props.environmentId} item={item} />;
 }
 
-type FillSecret = (value: string) => boolean;
-const pendingRequests = new Map<string, Set<FillSecret>>();
+import {
+  fillPendingSecretRequest,
+  registerPendingSecretRequest,
+} from "./pendingSecretRequests";
 
-export function fillPendingSecretRequest(
-  environmentId: EnvironmentId,
-  threadId: string,
-  value: string,
-) {
-  const requests = pendingRequests.get(`${environmentId}\u0000${threadId}`);
-  return requests ? [...requests].reverse().some((fill) => fill(value)) : false;
-}
+export { fillPendingSecretRequest };
 
 /** A label written as an environment variable name, the only kind worth repeating as a prefix. */
 const VARIABLE_NAME = /^[A-Z_][A-Z0-9_]{0,47}$/;
@@ -182,17 +177,14 @@ function PendingSecretRequestForm(props: {
     formRef.current?.ownerDocument.getElementById(inputId(index))?.focus();
     return true;
   });
-  const requestKey = `${props.environmentId}\u0000${item.threadId}`;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- register the mounted request as a paste target for this thread
-  useEffect(() => {
-    const requests = pendingRequests.get(requestKey) ?? new Set<FillSecret>();
-    const take = (value: string) => fill(value);
-    pendingRequests.set(requestKey, requests.add(take));
-    return () => {
-      requests.delete(take);
-      if (!requests.size) pendingRequests.delete(requestKey);
-    };
-  }, [requestKey]);
+  useEffect(
+    () =>
+      registerPendingSecretRequest(props.environmentId, item.threadId, (value: string) =>
+        fill(value),
+      ),
+    [props.environmentId, item.threadId],
+  );
 
   const send = async (reply: SecretRequestReply) => {
     const input = secretRequestAnswerInput(item, reply);

@@ -9,7 +9,7 @@ import { rehypeSpeechOffsets } from "../../speech/rehypeSpeechOffsets";
 
 export type MarkdownUrlTransform = (url: string, key: string, node: Element) => string;
 
-export interface MarkdownParseOptions extends WordsHastOptions {
+export interface MarkdownParseOptions extends Omit<WordsHastOptions, "cache"> {
   readonly speechOffsets?: boolean;
 }
 
@@ -49,6 +49,81 @@ function remember(key: string, entry: Rendered) {
   }
 }
 
+function cloneHastNode<T extends Nodes>(node: T): T {
+  if (node.type === "element") {
+    const properties: Element["properties"] = {};
+    for (const key in node.properties) {
+      const value = node.properties[key];
+      properties[key] = Array.isArray(value) ? [...value] : value;
+    }
+    return {
+      ...node,
+      properties,
+      children: node.children.map((child) => cloneHastNode(child)),
+    } as T;
+  }
+  if (node.type === "root") {
+    return {
+      ...node,
+      children: node.children.map((child) => cloneHastNode(child)),
+    } as T;
+  }
+  return { ...node };
+}
+
+/**
+ * Copy-on-write URL attribute transform so shared cached HAST trees from `wordsHast` are never
+ * mutated in place. Returns the original node reference when nothing changed.
+ */
+function transformUrlAttributes<T extends Nodes>(
+  node: T,
+  urlTransform: MarkdownUrlTransform,
+): T {
+  if (!("children" in node)) return node;
+
+  let nextProperties: Element["properties"] | null = null;
+  if (node.type === "element") {
+    const { properties } = node;
+    for (const key in properties) {
+      if (!Object.hasOwn(urlAttributes, key)) continue;
+      const tags = urlAttributes[key];
+      if (tags === null || tags?.includes(node.tagName)) {
+        const current = properties[key];
+        const transformed = urlTransform(String(current || ""), key, node);
+        if (transformed !== current) {
+          if (nextProperties === null) nextProperties = { ...properties };
+          nextProperties[key] = transformed;
+        }
+      }
+    }
+  }
+
+  let nextChildren: typeof node.children | null = null;
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i]!;
+    const transformedChild = transformUrlAttributes(child, urlTransform);
+    if (transformedChild !== child) {
+      if (nextChildren === null) nextChildren = node.children.slice(0, i);
+      nextChildren.push(transformedChild);
+    } else if (nextChildren !== null) {
+      nextChildren.push(child);
+    }
+  }
+
+  if (nextProperties === null && nextChildren === null) return node;
+  if (node.type === "element") {
+    return {
+      ...node,
+      properties: nextProperties ?? node.properties,
+      children: (nextChildren ?? node.children) as Element["children"],
+    } as T;
+  }
+  return {
+    ...node,
+    children: (nextChildren ?? node.children) as Root["children"],
+  } as T;
+}
+
 /** Renders markdown with Words, keeping one parse cache per option set. */
 export function createMarkdownRenderer({
   markdown,
@@ -57,24 +132,7 @@ export function createMarkdownRenderer({
 }: MarkdownRendererOptions) {
   const keyPrefix = `${nextRendererId++}\u0000`;
 
-  // URL attributes, as react-markdown transformed them.
-  const prepare = (node: Nodes) => {
-    if (!("children" in node)) return;
-    for (const child of node.children) {
-      if (child.type !== "element") continue;
-      const { properties } = child;
-      for (const key in properties) {
-        if (!Object.hasOwn(urlAttributes, key)) continue;
-        const tags = urlAttributes[key];
-        if (tags === null || tags?.includes(child.tagName)) {
-          properties[key] = urlTransform(String(properties[key] || ""), key, child);
-        }
-      }
-      prepare(child);
-    }
-  };
-
-  const parse = (text: string, offset = 0): Rendered => {
+  const parse = (text: string, offset = 0, cache = true): Rendered => {
     // Read Aloud addresses the entire reply, even when this tree covers just one block.
     const key = keyPrefix + offset + "\u0000" + text;
     const cached = rendered.get(key);
@@ -84,9 +142,12 @@ export function createMarkdownRenderer({
       rendered.set(key, cached);
       return cached;
     }
-    const tree = wordsHast(text, markdown);
-    if (markdown.speechOffsets) addSpeechOffsets(tree, offset);
-    prepare(tree);
+    let tree = wordsHast(text, cache ? markdown : { ...markdown, cache: false });
+    if (markdown.speechOffsets) {
+      tree = cloneHastNode(tree);
+      addSpeechOffsets(tree, offset);
+    }
+    tree = transformUrlAttributes(tree, urlTransform);
     return { key, tree };
   };
 

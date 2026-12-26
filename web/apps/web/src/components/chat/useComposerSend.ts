@@ -1,8 +1,7 @@
-import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { falqStoreOf, makeFalqClient } from "@t3tools/client-runtime/falq";
+import { falqStoreOf } from "@t3tools/client-runtime/falq";
 
 import {
   isClearComposerCommand,
@@ -154,6 +153,7 @@ import { useLinkedEnvironments } from "../../state/peerLinks";
 import {
   buildFalqRemoteMachineThreadPayload,
   clearSelectedFalqMachineId,
+  createFalqRemoteThread,
   getSelectedFalqMachineId,
 } from "../../state/falqMachines";
 import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
@@ -1864,23 +1864,20 @@ export function useComposerSend(input: ComposerSendInput) {
         const remoteInteractionMode =
           draftThread?.interactionMode ?? activeThread.interactionMode ?? DEFAULT_INTERACTION_MODE;
         const createRemoteResult = await settlePromise(() =>
-          Effect.runPromise(
-            makeFalqClient({
-              httpBaseUrl: preparedFalqConnection.httpBaseUrl,
-              token,
-            }).createThread(
-              buildFalqRemoteMachineThreadPayload({
-                id: threadIdForSend,
-                title,
-                cwd: activeProject.workspaceRoot,
-                modelSelection: ctxSelectedModelSelection,
-                machineId: selectedFalqMachineId,
-                interactionMode: remoteInteractionMode,
-                runtimeMode,
-                nowMs,
-              }),
-            ),
-          ),
+          createFalqRemoteThread({
+            httpBaseUrl: preparedFalqConnection.httpBaseUrl,
+            token,
+            payload: buildFalqRemoteMachineThreadPayload({
+              id: threadIdForSend,
+              title,
+              cwd: activeProject.workspaceRoot,
+              modelSelection: ctxSelectedModelSelection,
+              machineId: selectedFalqMachineId,
+              interactionMode: remoteInteractionMode,
+              runtimeMode,
+              nowMs,
+            }),
+          }),
         );
         if (createRemoteResult._tag === "Failure") {
           finishProjectCheck?.();

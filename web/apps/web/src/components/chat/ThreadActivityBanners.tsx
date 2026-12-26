@@ -31,11 +31,17 @@ import {
   TerminalIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { Fragment } from "react";
+import { Fragment, lazy, Suspense } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 import { tickLiveDuration } from "~/lib/tickTextContent";
 import { isMacPlatform } from "~/lib/utils";
-import { BackgroundWorkDetailsPanel, BackgroundWorkDetailsTrigger } from "./BackgroundWorkDetails";
+
+const LazyBackgroundWorkDetailsPanel = lazy(() =>
+  import("./BackgroundWorkDetails").then((mod) => ({ default: mod.BackgroundWorkDetailsPanel })),
+);
+const LazyBackgroundWorkDetailsTrigger = lazy(() =>
+  import("./BackgroundWorkDetails").then((mod) => ({ default: mod.BackgroundWorkDetailsTrigger })),
+);
 import { UserExclamationIcon } from "../UserExclamationIcon";
 import { Button, InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -365,13 +371,15 @@ function backgroundWorkNowItem(
             className="tabular-nums"
           />
         )}
-        <BackgroundWorkDetailsTrigger
-          environmentId={input.environmentId}
-          threadId={input.threadId}
-          tasks={input.tasks}
-          turnItems={input.turnItems}
-          lineLabel={forUser ? undefined : only?.task.label}
-        />
+        <Suspense fallback={null}>
+          <LazyBackgroundWorkDetailsTrigger
+            environmentId={input.environmentId}
+            threadId={input.threadId}
+            tasks={input.tasks}
+            turnItems={input.turnItems}
+            lineLabel={forUser ? undefined : only?.task.label}
+          />
+        </Suspense>
         {input.showStop ? (
           <InlineButton disabled={input.stopDisabled} onClick={() => void input.onStop()}>
             {input.stopping ? (
@@ -384,14 +392,16 @@ function backgroundWorkNowItem(
       </>
     ),
     details: (
-      <BackgroundWorkDetailsPanel
-        environmentId={input.environmentId}
-        threadId={input.threadId}
-        tasks={input.tasks}
-        turnItems={input.turnItems}
-        onOpenThread={onOpenThread}
-        lineLabel={forUser ? undefined : only?.task.label}
-      />
+      <Suspense fallback={null}>
+        <LazyBackgroundWorkDetailsPanel
+          environmentId={input.environmentId}
+          threadId={input.threadId}
+          tasks={input.tasks}
+          turnItems={input.turnItems}
+          onOpenThread={onOpenThread}
+          lineLabel={forUser ? undefined : only?.task.label}
+        />
+      </Suspense>
     ),
   };
 }

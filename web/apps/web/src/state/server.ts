@@ -13,15 +13,22 @@ import {
   presentConnectionState,
   type EnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
-import { createServerEnvironmentAtoms } from "@t3tools/client-runtime/state/server";
+import {
+  createServerEnvironmentAtoms,
+  nudgeReconnectDuringUpdateRestart,
+} from "@t3tools/client-runtime/state/server";
 import { createEnvironmentServerConfigsAtom } from "@t3tools/client-runtime/state/shell";
 import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentAtomList } from "./environmentAtomList";
 import { primaryEnvironmentIdAtom, localEnvironmentIdAtom } from "./primaryEnvironment";
 import { environmentSession } from "./session";
@@ -338,4 +345,20 @@ export function createProviderLastCheckedAtAtom(
       ? manualRefresh.refreshedAt
       : serverCheckedAt;
   });
+}
+
+export function startUpdateRestartReconnectNudge(environmentId: EnvironmentId): () => void {
+  return Effect.runCallback(
+    nudgeReconnectDuringUpdateRestart({
+      stateChanges: AtomRegistry.toStream(
+        appAtomRegistry,
+        environmentCatalog.stateAtom(environmentId),
+      ).pipe(
+        Stream.map((state) => AsyncResult.getOrElse(state, () => AVAILABLE_CONNECTION_STATE)),
+      ),
+      retryNow: environmentCatalog.retryNow
+        .run(appAtomRegistry, environmentId)
+        .pipe(Effect.ignoreCause),
+    }),
+  );
 }

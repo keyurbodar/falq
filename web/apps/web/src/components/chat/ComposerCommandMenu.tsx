@@ -432,10 +432,8 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
   );
 });
 
-export function composerSuggestionOptionId(listId: string, itemId: string): string {
-  // JSON escapes lone UTF-16 surrogates before URI encoding without losing identity.
-  return `${listId}-${encodeURIComponent(JSON.stringify(itemId))}`;
-}
+import { composerSuggestionOptionId } from "./composerCommandKey";
+export { composerSuggestionOptionId };
 
 const LISTBOX_LABEL_BY_TRIGGER: Record<ComposerTriggerKind, string> = {
   path: msg("Files and folders"),

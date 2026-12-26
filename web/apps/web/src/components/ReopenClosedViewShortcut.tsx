@@ -9,8 +9,8 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { OrchestrationV2ThreadFamily } from "@t3tools/contracts/orchestrationV2";
 import { linkOptions, useNavigate, useParams, useRouter } from "@tanstack/react-router";
-import * as Effect from "effect/Effect";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as Atom from "effect/reactivity/Atom";
 import { useMessages, useGT } from "gt-react";
 import { useEffect, useEffectEvent, useRef } from "react";
 
@@ -70,31 +70,50 @@ const PREVIEW_FORWARDED_COMMANDS = [
   "preview.find",
 ] as const;
 
+const REOPEN_READ_TIMEOUT_MS = 5_000;
+
+function readAtomResultWithTimeout<A>(
+  atom: Atom.Atom<AsyncResult.AsyncResult<A, unknown>>,
+  options?: { readonly suspendOnWaiting?: boolean },
+): Promise<A | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = (value: A | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe?.();
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), REOPEN_READ_TIMEOUT_MS);
+    const check = (result: AsyncResult.AsyncResult<A, unknown>) => {
+      if (AsyncResult.isSuccess(result)) {
+        if (options?.suspendOnWaiting && result.waiting) return;
+        finish(result.value);
+      } else if (AsyncResult.isFailure(result)) {
+        finish(null);
+      }
+    };
+    unsubscribe = appAtomRegistry.subscribe(atom, check);
+    if (settled) unsubscribe();
+    else check(appAtomRegistry.get(atom));
+  });
+}
+
 /** The runs the Workflows page can open, or null when the list does not arrive. */
-const readWorkflowRunIds = (environmentId: EnvironmentId) =>
-  Effect.runPromise(
-    AtomRegistry.getResult(
-      appAtomRegistry,
-      serverEnvironment.workflowsLive({ environmentId, input: {} }),
-    ).pipe(
-      Effect.map((snapshot) => new Set(snapshot.runs.map((run) => run.runId))),
-      Effect.timeout("5 seconds"),
-      Effect.orElseSucceed(() => null),
-    ),
+const readWorkflowRunIds = async (environmentId: EnvironmentId) => {
+  const snapshot = await readAtomResultWithTimeout(
+    serverEnvironment.workflowsLive({ environmentId, input: {} }),
   );
+  return snapshot ? new Set(snapshot.runs.map((run) => run.runId)) : null;
+};
 
 /** The thread's family, which has rows the shell leaves out, or null when it does not arrive. */
 const readThreadFamily = (ref: ScopedThreadRef) =>
-  Effect.runPromise(
-    AtomRegistry.getResult(
-      appAtomRegistry,
-      threadFamilies.familyAtom(ref.environmentId, ref.threadId),
-      { suspendOnWaiting: true },
-    ).pipe(
-      Effect.timeout("5 seconds"),
-      Effect.orElseSucceed(() => null),
-    ),
-  );
+  readAtomResultWithTimeout(threadFamilies.familyAtom(ref.environmentId, ref.threadId), {
+    suspendOnWaiting: true,
+  });
 
 type OwnerFamilies = ReadonlyMap<string, OrchestrationV2ThreadFamily | null>;
 const familyRow = (families: OwnerFamilies, ref: ScopedThreadRef) =>

@@ -1,7 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
-import type * as Effect from "effect/Effect";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { getMessages, msg } from "gt-react";
@@ -36,9 +35,11 @@ export type CitedHistoryOutcome =
   | { readonly _tag: "failed"; readonly title: string; readonly description: string }
   | { readonly _tag: "aborted" };
 
-type HistoryPageResult = Effect.Success<
-  ReturnType<typeof threadEnvironment.loadEarlierHistory.run>
->;
+type HistoryPageResult =
+  | { readonly _tag: "loaded" }
+  | { readonly _tag: "busy" }
+  | { readonly _tag: "noop" }
+  | { readonly _tag: "error"; readonly message: string };
 
 const MAX_CITATION_PAGES = 20;
 const HISTORY_COMMAND_LABEL = "load cited thread history";

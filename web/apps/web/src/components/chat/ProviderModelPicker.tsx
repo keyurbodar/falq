@@ -6,8 +6,10 @@ import { RegistryContext } from "@effect/atom-react";
 import { T, useGT, plural, part } from "gt-react";
 import {
   createContext,
+  lazy,
   memo,
   type ReactNode,
+  Suspense,
   useContext,
   useEffect,
   useEffectEvent,
@@ -19,8 +21,14 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { isElementOfAnyWindow } from "~/lib/ownerWindow";
 import { cn } from "~/lib/utils";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
-import { ModelPickerContent, resolveModelPickerSelectedModel } from "./ModelPickerContent";
-import { retainedModelWhileProviderLocked } from "./ProviderModelPicker.logic";
+import {
+  resolveModelPickerSelectedModel,
+  retainedModelWhileProviderLocked,
+} from "./ProviderModelPicker.logic";
+
+const LazyModelPickerContent = lazy(() =>
+  import("./ModelPickerContent").then((mod) => ({ default: mod.ModelPickerContent })),
+);
 import { ChatGptSharingControl } from "./ChatGptSharingControl";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ModelEsque, getDisplayModelName, getTriggerDisplayModelName } from "./providerIconUtils";
@@ -310,46 +318,48 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     "data-chat-provider-model-picker-label": "true",
   } as const;
 
-  const picker = (
-    <ModelPickerContent
-      searchInputRef={searchInputRef}
-      environmentId={props.environmentId}
-      workspaceCwd={props.workspaceCwd ?? null}
-      activeInstanceId={activeInstanceId}
-      model={props.model}
-      {...(props.selectedModels !== undefined ? { selectedModels: props.selectedModels } : {})}
-      {...(props.onToggleModel
-        ? {
-            onToggleModel: (instanceId: ProviderInstanceId, model: string) => {
-              if (!props.disabled) props.onToggleModel?.(instanceId, model);
-            },
-          }
-        : {})}
-      lockedProvider={props.lockedProvider}
-      lockedContinuationGroupKey={props.lockedContinuationGroupKey ?? null}
-      instanceEntries={props.instanceEntries}
-      {...(props.keybindings ? { keybindings: props.keybindings } : {})}
-      modelOptionsByInstance={props.modelOptionsByInstance}
-      terminalOpen={props.terminalOpen ?? false}
-      onRequestClose={() => setIsMenuOpen(false)}
-      getModelDisabledReason={(instanceId, model) =>
-        props.disabled
-          ? gt`Model picker is disabled`
-          : (props.getModelDisabledReason?.(instanceId, model) ?? null)
-      }
-      onInstanceModelChange={handleInstanceModelChange}
-      {...(docked
-        ? {
-            docked,
-            onFocusEffort: () => void focusEffort("any"),
-            // Inside the fixed height, so switching to or from a ChatGPT plan never resizes it.
-            ...(props.selectedModels === undefined
-              ? { listFooter: <ChatGptSharingControl provider={activeEntry?.snapshot ?? null} /> }
-              : {}),
-          }
-        : {})}
-    />
-  );
+  const picker = isMenuOpen ? (
+    <Suspense fallback={null}>
+      <LazyModelPickerContent
+        searchInputRef={searchInputRef}
+        environmentId={props.environmentId}
+        workspaceCwd={props.workspaceCwd ?? null}
+        activeInstanceId={activeInstanceId}
+        model={props.model}
+        {...(props.selectedModels !== undefined ? { selectedModels: props.selectedModels } : {})}
+        {...(props.onToggleModel
+          ? {
+              onToggleModel: (instanceId: ProviderInstanceId, model: string) => {
+                if (!props.disabled) props.onToggleModel?.(instanceId, model);
+              },
+            }
+          : {})}
+        lockedProvider={props.lockedProvider}
+        lockedContinuationGroupKey={props.lockedContinuationGroupKey ?? null}
+        instanceEntries={props.instanceEntries}
+        {...(props.keybindings ? { keybindings: props.keybindings } : {})}
+        modelOptionsByInstance={props.modelOptionsByInstance}
+        terminalOpen={props.terminalOpen ?? false}
+        onRequestClose={() => setIsMenuOpen(false)}
+        getModelDisabledReason={(instanceId, model) =>
+          props.disabled
+            ? gt`Model picker is disabled`
+            : (props.getModelDisabledReason?.(instanceId, model) ?? null)
+        }
+        onInstanceModelChange={handleInstanceModelChange}
+        {...(docked
+          ? {
+              docked,
+              onFocusEffort: () => void focusEffort("any"),
+              // Inside the fixed height, so switching to or from a ChatGPT plan never resizes it.
+              ...(props.selectedModels === undefined
+                ? { listFooter: <ChatGptSharingControl provider={activeEntry?.snapshot ?? null} /> }
+                : {}),
+            }
+          : {})}
+      />
+    </Suspense>
+  ) : null;
 
   return (
     <Popover

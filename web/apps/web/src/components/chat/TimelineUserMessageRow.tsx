@@ -14,7 +14,12 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import type { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
-import { isThreadMoveMessage } from "@t3tools/contracts/orchestratorMcp";
+// Inlined from @t3tools/contracts/orchestratorMcp to avoid pulling 54 KB of Effect schemas into ChatView.
+const isThreadMoveMessage = (message: {
+  readonly id: string;
+  readonly linkedSender?: unknown;
+}): boolean =>
+  message.linkedSender !== undefined && /^thread:import:[0-9a-f]+:continue$/.test(message.id);
 import { messageSenderReference, threadReferenceRef } from "@t3tools/client-runtime/thread-origin";
 import {
   resolveUserMessageDelivery,
@@ -29,7 +34,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
-import { memo, use, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, use, useState, type ReactNode } from "react";
 import {
   createMessageAttachmentPreviewProjector,
   selectMessageImageResources,
@@ -95,7 +100,9 @@ import { cn } from "~/lib/utils";
 import { markdownProseDirection, textDirection } from "~/textDirection";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
-import { WorkflowOpeningBlock } from "./WorkflowOpeningBlock";
+const LazyWorkflowOpeningBlock = lazy(() =>
+  import("./WorkflowOpeningBlock").then((mod) => ({ default: mod.WorkflowOpeningBlock })),
+);
 import { useTallEnoughToFold } from "./useTallEnoughToFold";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import {
@@ -393,13 +400,15 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
   const note = useModelSwitchNote(ctx.activeThreadEnvironmentId, modelSwitch);
   const specialRow =
     ctx.workflowOpening?.messageId === row.message.id ? (
-      <WorkflowOpeningBlock
-        opening={ctx.workflowOpening}
-        environmentId={ctx.activeThreadEnvironmentId}
-        onOpenThread={(threadId, intent) =>
-          ctx.onOpenThread(ThreadId.make(threadId), undefined, intent)
-        }
-      />
+      <Suspense fallback={null}>
+        <LazyWorkflowOpeningBlock
+          opening={ctx.workflowOpening}
+          environmentId={ctx.activeThreadEnvironmentId}
+          onOpenThread={(threadId, intent) =>
+            ctx.onOpenThread(ThreadId.make(threadId), undefined, intent)
+          }
+        />
+      </Suspense>
     ) : isThreadMoveMessage(row.message) ? (
       <ThreadMovedRow
         from={row.message.linkedSender ?? null}

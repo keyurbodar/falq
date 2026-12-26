@@ -1,11 +1,26 @@
-import { createContext, use, type ReactNode, type ComponentProps } from "react";
-import { useThreadFind } from "./useThreadFind";
-import { ThreadFindBar } from "./ThreadFindBar";
+import {
+  createContext,
+  lazy,
+  Suspense,
+  use,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
+import type { useThreadFind } from "./useThreadFind";
+import type { ThreadFindBar } from "./ThreadFindBar";
 import { ChatCanvas } from "./ChatCanvas";
+import { useThreadFindOpen } from "./threadFindStore";
+
+const LazyThreadFindActiveProvider = lazy(() =>
+  import("./ThreadFindActive").then((mod) => ({ default: mod.ThreadFindActiveProvider })),
+);
+const LazyThreadFindBarHost = lazy(() =>
+  import("./ThreadFindActive").then((mod) => ({ default: mod.ThreadFindBarHost })),
+);
 
 type Find = ReturnType<typeof useThreadFind>;
 export const ThreadFindTimelineContext = createContext<Find["timelineProps"] | null>(null);
-const ThreadFindBarContext = createContext<Find["barProps"] | null>(null);
+export const ThreadFindBarContext = createContext<Find["barProps"] | null>(null);
 
 export function ThreadFindCanvas({
   findOptions,
@@ -13,23 +28,13 @@ export function ThreadFindCanvas({
 }: ComponentProps<typeof ChatCanvas> & {
   findOptions: Parameters<typeof useThreadFind>[0];
 }) {
+  const isOpen = useThreadFindOpen(findOptions.thread, findOptions.enabled);
+  const canvas = <ChatCanvas {...canvasProps} />;
+  if (!isOpen) return canvas;
   return (
-    <ThreadFindProvider {...findOptions}>
-      <ChatCanvas {...canvasProps} />
-    </ThreadFindProvider>
-  );
-}
-
-/** Owns search updates below the chat view so cycling does not rerender the composer and panels. */
-function ThreadFindProvider({
-  children,
-  ...options
-}: Parameters<typeof useThreadFind>[0] & { children: ReactNode }) {
-  const find = useThreadFind(options);
-  return (
-    <ThreadFindBarContext value={find.barProps}>
-      <ThreadFindTimelineContext value={find.timelineProps}>{children}</ThreadFindTimelineContext>
-    </ThreadFindBarContext>
+    <Suspense fallback={canvas}>
+      <LazyThreadFindActiveProvider {...findOptions}>{canvas}</LazyThreadFindActiveProvider>
+    </Suspense>
   );
 }
 
@@ -40,13 +45,8 @@ export function ThreadFind({
   const bar = use(ThreadFindBarContext);
   if (!bar) return null;
   return (
-    <ThreadFindBar
-      {...bar}
-      stepRef={stepRef}
-      onClose={() => {
-        bar.onClose();
-        onClose();
-      }}
-    />
+    <Suspense fallback={null}>
+      <LazyThreadFindBarHost bar={bar} stepRef={stepRef} onClose={onClose} />
+    </Suspense>
   );
 }

@@ -1,8 +1,7 @@
 import { FilePasswordPrompt } from "./FilePasswordPrompt";
-import { makeFalqClient } from "@t3tools/client-runtime/falq";
 import { decodeFilePreviewText, filePreviewKind } from "@t3tools/shared/filePreview";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
-import * as Effect from "effect/Effect";
+import { fetchFalqWorkspaceArchivePreview } from "~/state/falqClient";
 import { ChevronLeftIcon, FileIcon, FolderIcon } from "lucide-react";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
@@ -248,15 +247,14 @@ export default function BinaryViewer(props: {
       void (async () => {
         try {
           const token = await readPrimaryBearerToken();
-          const client = makeFalqClient({ httpBaseUrl, token });
-          const reply = await Effect.runPromise(
-            client.workspaceArchivePreview(
-              workspaceRef.projectId,
-              workspaceRef.path,
-              1_000,
-              workspaceRef.cwd,
-            ),
-          );
+          const reply = await fetchFalqWorkspaceArchivePreview({
+            httpBaseUrl,
+            token,
+            projectId: workspaceRef.projectId,
+            path: workspaceRef.path,
+            maxEntries: 1_000,
+            cwd: workspaceRef.cwd,
+          });
           if (controller.signal.aborted) return;
           if (reply.ok && (reply.entries.length > 0 || reply.total_entries === 0)) {
             setArchive({

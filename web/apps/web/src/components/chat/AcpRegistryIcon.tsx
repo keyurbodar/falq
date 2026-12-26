@@ -1,6 +1,4 @@
 import { useAtomValue } from "@effect/atom-react";
-import * as Effect from "effect/Effect";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { useId, useState } from "react";
 import {
@@ -75,27 +73,28 @@ function loadCachedAcpRegistryIcon(iconUrl: string): Promise<Blob> {
 // native <img> loading still works. The object URL is shared per agent and
 // revoked when the last icon unmounts.
 const acpRegistryIconSourceAtom = Atom.family((iconUrl: string) =>
-  Atom.make((get) => {
+  Atom.make<string | null>((get) => {
     let disposed = false;
     let objectUrl: string | null = null;
     get.addFinalizer(() => {
       disposed = true;
       if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
     });
-    return Effect.promise(() =>
-      loadCachedAcpRegistryIcon(iconUrl).then(
-        (blob) => {
-          if (disposed) return iconUrl;
-          objectUrl = URL.createObjectURL(blob);
-          return objectUrl;
-        },
-        () => iconUrl,
-      ),
+    void loadCachedAcpRegistryIcon(iconUrl).then(
+      (blob) => {
+        if (disposed) return;
+        objectUrl = URL.createObjectURL(blob);
+        get.setSelf(objectUrl);
+      },
+      () => {
+        if (!disposed) get.setSelf(iconUrl);
+      },
     );
+    return null;
   }).pipe(Atom.withLabel(`acp-registry-icon:${iconUrl}`)),
 );
 
-const NO_ICON_SOURCE_ATOM = Atom.make(AsyncResult.initial<string>());
+const NO_ICON_SOURCE_ATOM = Atom.make<string | null>(null);
 
 export function AcpRegistryAgentIcon({
   icon,
@@ -110,9 +109,8 @@ export function AcpRegistryAgentIcon({
   const iconUrl = resolveOfficialAcpRegistryIconUrl(icon);
   // Render only after the load pipeline resolves, so the fallback icon does
   // not flash a broken image.
-  const source = AsyncResult.getOrElse(
-    useAtomValue(iconUrl === null ? NO_ICON_SOURCE_ATOM : acpRegistryIconSourceAtom(iconUrl)),
-    () => null,
+  const source = useAtomValue(
+    iconUrl === null ? NO_ICON_SOURCE_ATOM : acpRegistryIconSourceAtom(iconUrl),
   );
   const [image, setImage] = useState<{
     readonly source: string;

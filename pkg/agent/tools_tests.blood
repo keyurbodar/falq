@@ -1,0 +1,83 @@
+/// Regression tests for `read_file` Markdown outline and section slicing via `execute_fs_tool`.
+namespace agent
+
+priv fn tool_err_msg(r: Result<str, ToolError>) -> str {
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "read_file tool schema exposes outline and section parameters" {
+    let specs = builtin_tool_specs()
+    let found = false
+    for s in specs.view_of() {
+        if s.name == "read_file" {
+            found = true
+            let schema = std.json.Value.parse(s.params_json)?
+            assert schema.is_object()
+            assert s.params_json.contains("\"outline\":{\"type\":\"boolean\"")
+            assert s.params_json.contains("\"section\":{\"type\":\"string\"")
+        }
+    }
+    assert found
+}
+
+test "read_file supports outline, exact section slicing, and unknown section fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-md-tools")?
+        defer { td.close() ?? () }
+
+        let md_path = "${td.path()}/GUIDE.MD"
+        let doc = "---\ntitle: Guide\n---\n# Architecture\nOverview text\n\n```blood\n# fake heading in code\n```\n\n## Concurrency\nActor model\n### Mailbox\nBounded queue\n## Storage\nSQLite WAL\n"
+        std.sys.write_text(md_path, doc)?
+
+        // Outline mode via execute_fs_tool
+        let outline_call = ToolCall {
+            id: "md-1",
+            name: "read_file",
+            args_json: "{\"path\":\"${md_path}\",\"outline\":true}",
+        }
+        let outline_out = execute_fs_tool(outline_call)?
+        assert outline_out.starts_with("# Outline of ${md_path} (4 headings, 16 lines, ${doc.len()} B)\n")
+        assert outline_out.contains("L4-L16 H1 Architecture (#architecture, ")
+        assert outline_out.contains("  L11-L14 H2 Concurrency (#concurrency, ")
+        assert outline_out.contains("    L13-L14 H3 Mailbox (#mailbox, ")
+        assert outline_out.contains("  L15-L16 H2 Storage (#storage, ")
+        assert !outline_out.contains("fake heading")
+
+        // Exact section read by #slug includes nested sub-heading
+        let sec_call = ToolCall {
+            id: "md-2",
+            name: "read_file",
+            args_json: "{\"path\":\"${md_path}\",\"section\":\"#concurrency\"}",
+        }
+        let sec_out = execute_fs_tool(sec_call)?
+        assert sec_out == "[${md_path} L11-L14 #concurrency]\n## Concurrency\nActor model\n### Mailbox\nBounded queue\n"
+
+        // Case-insensitive heading text match
+        let storage_call = ToolCall {
+            id: "md-3",
+            name: "read_file",
+            args_json: "{\"path\":\"${md_path}\",\"section\":\"storage\"}",
+        }
+        assert execute_fs_tool(storage_call)? == "[${md_path} L15-L16 #storage]\n## Storage\nSQLite WAL\n"
+
+        // Unknown section returns helpful error listing available heading slugs
+        let missing_call = ToolCall {
+            id: "md-4",
+            name: "read_file",
+            args_json: "{\"path\":\"${md_path}\",\"section\":\"nonexistent\"}",
+        }
+        let missing_msg = tool_err_msg(try execute_fs_tool(missing_call))
+        assert missing_msg.contains("not found")
+        assert missing_msg.contains("#architecture")
+        assert missing_msg.contains("#concurrency")
+        assert missing_msg.contains("#storage")
+
+        // Combining outline and section is rejected
+        let both_call = ToolCall {
+            id: "md-5",
+            name: "read_file",
+            args_json: "{\"path\":\"${md_path}\",\"outline\":true,\"section\":\"storage\"}",
+        }
+        assert tool_err_msg(try execute_fs_tool(both_call)).contains("outline cannot be combined with section")
+    }
+}

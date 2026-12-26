@@ -1,0 +1,309 @@
+/// Pure-Blood Markdown structural indexing, outline formatting, title extraction, and exact section slicing.
+namespace agent
+
+/// One heading in a Markdown document together with the exact line and byte bounds of its section.
+@derive(Eq, Show)
+pub struct MdHeading {
+    pub level: u64
+    pub slug: str
+    pub text: str
+    pub start_line: u64
+    pub end_line: u64
+    pub byte_start: u64
+    pub byte_end: u64
+}
+
+priv fn is_yaml_fence_line(line: str) -> bool {
+    line.starts_with("---") && line[3u64..line.len()].trim().is_empty()
+}
+
+/// Returns the byte offset immediately after a valid leading `---\n...\n---\n` (or `\r\n`) YAML
+/// frontmatter block, or `0u64` if `src` has no closed leading frontmatter.
+pub fn peel_yaml_frontmatter(src: str) -> u64 {
+    let open = src.find("\n") ?? src.len()
+    if open == src.len() || !is_yaml_fence_line(src[0u64..open]) {
+        return 0u64
+    }
+    let first = open + 1u64
+    loop (at: u64 = first) {
+        let end = src.find_from("\n", at) ?? src.len()
+        if is_yaml_fence_line(src[at..end]) {
+            return if end < src.len() { end + 1u64 } else { src.len() }
+        }
+        if end >= src.len() {
+            break
+        }
+        continue(end + 1u64)
+    }
+    0u64
+}
+
+/// Decodes a heading's raw Markdown inline bytes into plain text with emphasis, links, code spans,
+/// and character entities resolved.
+priv fn decode_heading_text(raw: [u8], mut inlines: md.Inlines) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    inlines.parse(raw) { ev =>
+        match ev {
+            .Text { text } | .Code { text } | .Autolink { text, .. } => out.push_bytes(text)
+            .Break { .. } => out.push_byte(' ')
+            .Open { .. } | .Close { .. } | .Link { .. } | .EndLink | .Image { .. } | .EndImage | .Html { .. } => {}
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+/// GitHub-style base slug: lowercase ASCII alphanumerics and `_`, with runs of other bytes collapsed
+/// into single `-` separators and no leading or trailing `-`.
+priv fn slugify_heading(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let need_dash = false
+    for c in b {
+        let low = std.text.ascii_lower(c)
+        if std.text.is_ascii_alnum(low) || low == '_' {
+            if need_dash && out.len() > 0u64 {
+                out.push_byte('-')
+            }
+            out.push_byte(low)
+            need_dash = false
+        } else if out.len() > 0u64 {
+            need_dash = true
+        }
+    }
+    if out.len() == 0u64 {
+        return "section"
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Claims a unique slug for `base`, appending `-1`, `-2`, ... on collisions.
+priv fn next_unique_slug(base: str, mut used: Set<str>, mut counts: Map<str, u64>) -> str {
+    if used.insert(base.clone()) {
+        counts.insert(base.clone(), 1u64)
+        return base.clone()
+    }
+    let n = counts.get(base) ?? 1u64
+    loop {
+        let cand = "${base}-${n}"
+        if used.insert(cand.clone()) {
+            counts.insert(base.clone(), n + 1u64)
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+/// Builds the 0-based byte offset of every 1-based line in `src`. A trailing `\n` ends the last line
+/// rather than starting another.
+priv fn build_line_starts(src: str) -> Vec<u64> {
+    let b: [u8] = src
+    if b.len() == 0u64 {
+        return []
+    }
+    let out: Vec<u64> = [0u64]
+    let at: u64 = 0u64
+    while at < b.len() {
+        let nl = std.bytes.find_byte(b, at, b.len(), '\n')
+        if nl >= b.len() || nl + 1u64 >= b.len() {
+            break
+        }
+        out.push(nl + 1u64)
+        at = nl + 1u64
+    }
+    out
+}
+
+/// 1-based line number containing byte `offset` in a document indexed by `line_starts`.
+priv fn line_of_byte(line_starts: [u64], offset: u64) -> u64 {
+    if line_starts.len() == 0u64 {
+        return 1u64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = line_starts.len()
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1u64
+}
+
+/// True when every byte in `b[from..to]` is an ASCII space or tab.
+priv fn is_indent_only(b: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if b[i] != ' ' && b[i] != '\t' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Counts lines in `src` using the same trailing-newline convention as [[build_line_starts]].
+pub fn count_markdown_lines(src: str) -> u64 {
+    build_line_starts(src).len()
+}
+
+/// Returns the decoded plain text of the first ATX or Setext heading after optional YAML
+/// frontmatter, skipping fenced code blocks, HTML comments, and link reference definitions, or `""`
+/// if the document has no headings.
+pub fn extract_markdown_title(src: str) -> str {
+    let fm_end = peel_yaml_frontmatter(src)
+    if fm_end >= src.len() {
+        return ""
+    }
+    let body = src[fm_end..src.len()]
+    let title = ""
+    md.parse_events(body, .Gfm) { batch, mut inlines =>
+        if !title.is_empty() {
+            return
+        }
+        for ev in batch.events {
+            if ev is .Heading { text, .. } {
+                let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
+                if !decoded.is_empty() {
+                    title = decoded
+                    return
+                }
+            }
+        }
+    }
+    title
+}
+
+/// Indexes every heading in `src` with exact 1-based line bounds, raw byte offsets, decoded inline
+/// text, and unique GitHub-style slugs in O(N) time.
+pub fn markdown_outline(src: str) -> Vec<MdHeading> {
+    if src.is_empty() {
+        return []
+    }
+    let fm_end = peel_yaml_frontmatter(src)
+    if fm_end >= src.len() {
+        return []
+    }
+    let body = src[fm_end..src.len()]
+    let line_starts = build_line_starts(src)
+    let raw_bytes: [u8] = src
+    let headings: Vec<MdHeading> = []
+    let used_slugs: Set<str> = Set.new()
+    let slug_counts: Map<str, u64> = Map.new()
+
+    md.parse_events(body, .Gfm) { batch, mut inlines =>
+        for i in 0u64..batch.events.len() {
+            if batch.events[i] is .Heading { level, text } {
+                let decoded = decode_heading_text(text.slice(batch.text), mut inlines)
+                let slug = next_unique_slug(slugify_heading(decoded), mut used_slugs, mut slug_counts)
+                let raw_start = std.num.min<u64>(fm_end + batch.sources[i].start, src.len())
+                let start_line = line_of_byte(line_starts.view_of(), raw_start)
+                let line_begin = line_starts[start_line - 1u64]
+                let byte_start = if is_indent_only(raw_bytes, line_begin, raw_start) { line_begin } else { raw_start }
+                headings.push(MdHeading {
+                    level: level,
+                    slug: slug,
+                    text: decoded,
+                    start_line: start_line,
+                    end_line: start_line,
+                    byte_start: byte_start,
+                    byte_end: src.len(),
+                })
+            }
+        }
+    }
+
+    // Close each open heading when a heading of the same or higher (numerically <=) level starts.
+    let open: Vec<u64> = []
+    for i in 0u64..headings.len() {
+        let lvl = headings[i].level
+        let next_start = headings[i].byte_start
+        while !open.is_empty() {
+            let top = open[open.len() - 1u64]
+            if headings[top].level >= lvl {
+                open.truncate(open.len() - 1u64)
+                headings[top].byte_end = next_start
+            } else {
+                break
+            }
+        }
+        open.push(i)
+    }
+    for idx in open {
+        headings[idx].byte_end = src.len()
+    }
+
+    for h in mut headings {
+        let bs = h.byte_start
+        let be = h.byte_end
+        let end_line = if be > bs {
+            line_of_byte(line_starts.view_of(), be - 1u64)
+        } else {
+            h.start_line
+        }
+        h.end_line = std.num.max<u64>(h.start_line, end_line)
+    }
+    headings
+}
+
+/// Formats an already-indexed heading list into an LLM-friendly outline.
+pub fn format_markdown_outline_headings(headings: [MdHeading]) -> str {
+    if headings.len() == 0u64 {
+        return "(no headings)"
+    }
+    let lines: Vec<str> = Vec.with_capacity(headings.len())
+    for h in headings {
+        let indent = if h.level > 1u64 { "  ".repeat(h.level - 1u64) } else { "" }
+        let bytes = if h.byte_end >= h.byte_start { h.byte_end - h.byte_start } else { 0u64 }
+        lines.push("${indent}L${h.start_line}-L${h.end_line} H${h.level} ${h.text} (#${h.slug}, ${bytes} B)")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Formats a concise, LLM-friendly outline of every heading in `src`, or `"(no headings)"`.
+pub fn format_markdown_outline(src: str) -> str {
+    format_markdown_outline_headings(markdown_outline(src).view_of())
+}
+
+/// Finds the first heading matching `query` by (1) exact slug (stripping optional leading `#`),
+/// (2) case-insensitive exact decoded heading text, or (3) case-insensitive substring on decoded
+/// heading text, and returns that heading together with the exact raw slice `src[byte_start..byte_end]`.
+pub fn markdown_read_section(src: str, query: str) -> Option<(MdHeading, str)> {
+    let q = query.trim()
+    if q.is_empty() {
+        return .None
+    }
+    let headings = markdown_outline(src)
+    if headings.is_empty() {
+        return .None
+    }
+
+    let q_slug = if q.starts_with("#") {
+        std.text.ascii_lower_str(q[1u64..q.len()].clone())
+    } else {
+        std.text.ascii_lower_str(q)
+    }
+    if !q_slug.is_empty() {
+        for h in headings.view_of() {
+            if h.slug == q_slug {
+                return .Some((h.clone(), src[h.byte_start..h.byte_end].clone()))
+            }
+        }
+    }
+
+    let q_lower = std.text.ascii_lower_str(q)
+    for h in headings.view_of() {
+        if std.text.ascii_lower_str(h.text) == q_lower {
+            return .Some((h.clone(), src[h.byte_start..h.byte_end].clone()))
+        }
+    }
+
+    for h in headings.view_of() {
+        if std.text.ascii_lower_str(h.text).contains(q_lower) {
+            return .Some((h.clone(), src[h.byte_start..h.byte_end].clone()))
+        }
+    }
+
+    .None
+}

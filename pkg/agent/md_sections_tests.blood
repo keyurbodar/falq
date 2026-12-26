@@ -1,0 +1,135 @@
+/// Unit tests for pure-Blood Markdown structural indexing, outline formatting, and section slicing.
+namespace agent
+
+test "peel_yaml_frontmatter handles LF, CRLF, EOF close, and non-frontmatter" {
+    let lf = "---\ntitle: Spec\ntags: [a, b]\n---\n# Heading\n"
+    let lf_end = peel_yaml_frontmatter(lf)
+    assert lf[lf_end..lf.len()] == "# Heading\n"
+
+    let crlf = "---\r\ntitle: Spec\r\n---\r\n# Heading\r\n"
+    let crlf_end = peel_yaml_frontmatter(crlf)
+    assert crlf[crlf_end..crlf.len()] == "# Heading\r\n"
+
+    let eof_close = "---\ntitle: Only\n---"
+    assert peel_yaml_frontmatter(eof_close) == eof_close.len()
+
+    let unclosed = "---\ntitle: Broken\n# Still body\n"
+    assert peel_yaml_frontmatter(unclosed) == 0u64
+
+    let not_fence = "--- extra\ntitle: Nope\n---\n"
+    assert peel_yaml_frontmatter(not_fence) == 0u64
+
+    let plain = "# No Frontmatter\n"
+    assert peel_yaml_frontmatter(plain) == 0u64
+    assert peel_yaml_frontmatter("") == 0u64
+}
+
+test "extract_markdown_title skips frontmatter, comments, fences, and decodes inlines" {
+    let doc = """
+        ---
+        title: Ignored YAML
+        ---
+        <!--
+        # Fake Comment Heading
+        -->
+        [ref]: https://example.com
+
+        ```markdown
+        # Fake Fenced Heading
+        ```
+
+        # **Bold** [Link](https://example.com) `code` &amp; *more*
+
+        ## Second
+        """
+    assert extract_markdown_title(doc) == "Bold Link code & more"
+
+    let setext = "---\nkey: val\n---\n\nSetext `Title` &amp; Co\n=======================\n\nBody\n"
+    assert extract_markdown_title(setext) == "Setext Title & Co"
+
+    let no_headings = "---\nk: v\n---\nJust a paragraph.\n\n```\n# Not a heading\n```\n"
+    assert extract_markdown_title(no_headings) == ""
+    assert extract_markdown_title("") == ""
+}
+
+test "markdown_outline indexes nested sections, ignores fenced headings, and deduplicates slugs" {
+    let doc = "---\ntitle: Doc\n---\n# Architecture\nIntro line\n\n```sh\n# fake comment\n```\n\n## Concurrency &amp; Locks\nDetails\n### Worker_Pool\nPool notes\n## Repeat\nFirst repeat\n## Repeat\nSecond repeat\n## Repeat 1\nLiteral suffix\n## Repeat\nThird repeat\n"
+    let hs = markdown_outline(doc)
+    assert hs.len() == 7u64
+
+    // Architecture (L4..L22, covers everything after frontmatter)
+    assert hs[0].level == 1u64
+    assert hs[0].text == "Architecture"
+    assert hs[0].slug == "architecture"
+    assert hs[0].start_line == 4u64
+    assert hs[0].end_line == 22u64
+    assert doc[hs[0].byte_start..hs[0].byte_end].starts_with("# Architecture\n")
+    assert doc[hs[0].byte_start..hs[0].byte_end].ends_with("Third repeat\n")
+
+    // Concurrency & Locks (L11..L14, includes Worker_Pool)
+    assert hs[1].level == 2u64
+    assert hs[1].text == "Concurrency & Locks"
+    assert hs[1].slug == "concurrency-locks"
+    assert hs[1].start_line == 11u64
+    assert hs[1].end_line == 14u64
+    let conc_slice = doc[hs[1].byte_start..hs[1].byte_end]
+    assert conc_slice.starts_with("## Concurrency &amp; Locks\n")
+    assert conc_slice.contains("### Worker_Pool\nPool notes\n")
+    assert !conc_slice.contains("## Repeat")
+
+    // Worker_Pool keeps underscores
+    assert hs[2].level == 3u64
+    assert hs[2].slug == "worker_pool"
+    assert hs[2].start_line == 13u64
+    assert hs[2].end_line == 14u64
+
+    // Duplicate slugs: repeat, repeat-1, literal repeat-1 -> repeat-1-1, then repeat-2
+    assert hs[3].slug == "repeat"
+    assert hs[4].slug == "repeat-1"
+    assert hs[5].slug == "repeat-1-1"
+    assert hs[6].slug == "repeat-2"
+
+    let formatted = format_markdown_outline(doc)
+    assert formatted.contains("L4-L22 H1 Architecture (#architecture, ")
+    assert formatted.contains("  L11-L14 H2 Concurrency & Locks (#concurrency-locks, ")
+    assert formatted.contains("    L13-L14 H3 Worker_Pool (#worker_pool, ")
+}
+
+test "markdown_outline handles CRLF and empty documents cleanly" {
+    let crlf = "---\r\na: 1\r\n---\r\n# One\r\nalpha\r\n## Two\r\nbeta\r\n"
+    let hs = markdown_outline(crlf)
+    assert hs.len() == 2u64
+    assert hs[0].start_line == 4u64 && hs[0].end_line == 7u64
+    assert hs[1].start_line == 6u64 && hs[1].end_line == 7u64
+    assert crlf[hs[1].byte_start..hs[1].byte_end] == "## Two\r\nbeta\r\n"
+
+    assert format_markdown_outline("no headings here\n") == "(no headings)"
+    assert format_markdown_outline("") == "(no headings)"
+}
+
+test "markdown_read_section prioritizes exact slug, then exact text, then substring" {
+    let doc = "# Overview\nTop\n## Concurrency Notes\nBroad\n## **Concurrency**\nExact\n~~~md\n# Fake Inside Tilde Fence\n~~~\n## Concurrency\nSecond exact\n"
+
+    // Priority 1: exact slug with or without leading '#'
+    let .Some((h1, s1)) = markdown_read_section(doc, "#concurrency-1") else { assert false; return }
+    assert h1.slug == "concurrency-1"
+    assert s1 == "## Concurrency\nSecond exact\n"
+
+    let .Some((h2, s2)) = markdown_read_section(doc, "concurrency") else { assert false; return }
+    assert h2.slug == "concurrency"
+    assert s2.starts_with("## **Concurrency**\nExact\n")
+    assert s2.contains("# Fake Inside Tilde Fence")
+    assert !s2.contains("Second exact")
+
+    // Priority 2: case-insensitive exact decoded text beats earlier substring match
+    let .Some((h3, _)) = markdown_read_section(doc, "CONCURRENCY") else { assert false; return }
+    assert h3.slug == "concurrency"
+
+    // Priority 3: case-insensitive substring match when no slug or exact text matches
+    let .Some((h4, s4)) = markdown_read_section(doc, "notes") else { assert false; return }
+    assert h4.slug == "concurrency-notes"
+    assert s4 == "## Concurrency Notes\nBroad\n"
+
+    assert markdown_read_section(doc, "nonexistent") is .None
+    assert markdown_read_section(doc, "   ") is .None
+}

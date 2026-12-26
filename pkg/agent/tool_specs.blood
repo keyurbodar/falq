@@ -57,8 +57,8 @@ priv fn workspace_tool_specs() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "read_file",
-            description: "Read a text, .pdf or .csv file: all of it, limit lines (pages, rows) from 1-indexed offset, or the last tail lines.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"tail\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+            description: "Read a text, .pdf, .csv, or Markdown file: all of it, limit lines (pages, rows) from 1-indexed offset, the last tail lines, or a Markdown outline/section.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"tail\":{\"type\":\"integer\"},\"outline\":{\"type\":\"boolean\",\"description\":\"For Markdown (.md/.mdx) files, return only the heading outline with line numbers, slugs, and byte sizes instead of full content.\"},\"section\":{\"type\":\"string\",\"description\":\"For Markdown (.md/.mdx) files, return only the exact section matching this heading text or #slug.\"}},\"required\":[\"path\"]}",
         },
         ToolSpec {
             name: "write_file",
@@ -436,7 +436,7 @@ pub fn render_deferred_tools_index(filter: ToolSpecFilter) -> str {
 /// What the one-line description of a tool leaves out.
 priv fn tool_usage_guide(name: str) -> str {
     match name {
-        "read_file" => "offset and limit count pages in a .pdf, and rows below the header in a .csv. tail cannot be combined with them. Secrets are shown as [REDACTED:...] placeholders."
+        "read_file" => "offset and limit count pages in a .pdf, and rows below the header in a .csv. tail cannot be combined with them. For Markdown (.md/.mdx) files, outline: true lists headings with line ranges, slugs and byte sizes, and section reads one exact section by heading text or #slug. Secrets are shown as [REDACTED:...] placeholders."
         "edit_file" => "Falls back to whitespace-insensitive and close matches. When old_str matches several places, give more context or set replace_all. Generated files and lockfiles need allow_generated."
         "bash" => "timeout_ms, at most 600000, is all the time the command has, however quiet it is; pass it for long silent jobs. Output over 50 KiB is saved whole to a file and shown as its head and tail. There is no stdin."
         "delegate_task" => """

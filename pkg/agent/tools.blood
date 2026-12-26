@@ -772,19 +772,29 @@ pub fn read_image_file(path: str, budget: ImageBudget) -> ImageReadResult needs 
     }
 }
 
-/// Reads a UTF-8 file: all of it, `limit` lines from 1-indexed line `offset`, or the last `tail` lines. In a `.pdf`,
-/// read as text, `offset` and `limit` count pages; in a `.csv` they count rows and the header is always shown.
+/// Reads a UTF-8 file: all of it, `limit` lines from 1-indexed line `offset`, the last `tail` lines,
+/// or a Markdown heading outline / exact section. In a `.pdf`, read as text, `offset` and `limit`
+/// count pages; in a `.csv` they count rows and the header is always shown.
 pub fn read_file(
     path: str,
     offset: u64 = 0u64,
     limit: u64 = 0u64,
     tail: u64 = 0u64,
+    outline: bool = false,
+    section: str = "",
 ) -> str needs { std.sys.Fs } fails { ToolError } {
+    let want_section = !section.trim().is_empty()
+    if outline && want_section {
+        fail ToolError { tool: "read_file", message: "outline cannot be combined with section" }
+    }
     if tail > 0u64 && (offset > 0u64 || limit > 0u64) {
         fail ToolError { tool: "read_file", message: "tail cannot be combined with offset or limit" }
     }
     let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
     if ext == "pdf" {
+        if outline || want_section {
+            fail ToolError { tool: "read_file", message: "a pdf is read by page: outline and section are for markdown files" }
+        }
         if tail > 0u64 {
             fail ToolError { tool: "read_file", message: "a pdf is read by page: use offset and limit" }
         }
@@ -800,6 +810,22 @@ pub fn read_file(
     } catch {
         std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file" }
         std.Malformed { .. } => fail ToolError { tool: "read_file", message: "file is not valid utf-8" }
+    }
+    if outline {
+        let headings = markdown_outline(text)
+        let lines = count_markdown_lines(text)
+        let body = format_markdown_outline_headings(headings.view_of())
+        return "# Outline of ${path} (${headings.len()} headings, ${lines} lines, ${text.len()} B)\n${body}"
+    }
+    if want_section {
+        let .Some((h, slice)) = markdown_read_section(text, section) else {
+            fail ToolError {
+                tool: "read_file",
+                message: "section '${section}' not found in '${path}'. Available headings:\n${format_markdown_outline(text)}",
+            }
+        }
+        let header = "[${path} L${h.start_line}-L${h.end_line} #${h.slug}]\n"
+        return apply_output_budget("${header}${slice}", TOOL_OUTPUT_MAX_BYTES, 0u64)
     }
     if offset == 0u64 && limit == 0u64 && tail == 0u64 {
         return text
@@ -897,7 +923,9 @@ pub fn execute_fs_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { s
         let offset = arg_u64(a, "offset", 0u64)?
         let limit = arg_u64(a, "limit", 0u64)?
         let tail = arg_u64(a, "tail", 0u64)?
-        return read_file(path, offset, limit, tail)?
+        let outline = arg_bool(a, "outline", false)?
+        let section = arg_str(a, "section", "")?
+        return read_file(path, offset, limit, tail, outline, section)?
     }
     if call.name == "write_file" {
         let a = parse_tool_args_object(call.name, call.args_json)?

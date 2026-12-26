@@ -539,6 +539,96 @@ pub layer WebAppExchange(web: WebStatic, limiter: ClientLimiter, m: FalqMetrics)
     ..
 }
 
+// ---- the page with its first data ----
+
+// A browser that is signed in reads the bootstrap from the HTML itself, and asks the server for nothing before it draws.
+
+/// Where the page finds what `GET /api/v1/bootstrap` answers.
+pub const BOOT_SCRIPT_ID: str = "__FALQ_BOOT__"
+/// Neither a proxy nor a service worker may keep a page that has someone's threads in it.
+priv const BOOT_CACHE: str = "private, no-store"
+
+/// Whether `path` is answered with the page: the root, or a name that is no file of the build.
+priv fn WebStatic.is_page(w: WebStatic, path: WebPath) -> bool needs { std.sys.Fs } {
+    if path.hidden { return false }
+    if path.rel.is_empty() || path.rel == WEB_INDEX { return true }
+    !path.last.contains(".") && (path.trailing_slash || web_file(w.root, path.rel) is .None)
+}
+
+/// Whether a person goes to the page. What a script asks for, as a service worker does to fill its cache, is no such visit.
+priv fn is_visit(req: http.Request) -> bool {
+    let dest = (req.header("Sec-Fetch-Dest") ?? "").trim().lower()
+    req.method() is .Get && req.header("Range") is .None && (dest.is_empty() || dest == "document")
+}
+
+/// `page` with `boot` before the end of its head. `.None` for a page without one. The JSON is escaped so that nothing in it
+/// ends the script or begins a comment.
+priv fn with_boot(page: [u8], boot: BootstrapReply) -> Option<Vec<u8>> {
+    let at = std.bytes.find(page, 0u64, page.len(), b"</head>")
+    if at >= page.len() { return .None }
+    let script = html.Buffer.new()
+    script.json_script("application/json", boot, html.Attrs.new().set("id", BOOT_SCRIPT_ID))
+    let made = script.finish().into_str()
+    let out = std.bytes.Bytes.with_capacity(page.len() + made.len())
+    out.push_bytes(page[0u64..at])
+    out.push_str(made)
+    out.push_bytes(page[at..page.len()])
+    .Some(out.into_vec())
+}
+
+/// The page for someone who is signed in. `.None` when it cannot be made; the page without data is then good enough.
+priv fn boot_page(
+    web: WebStatic,
+    req: http.Request,
+    for_thread: bool,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let plain = web.index_page(.Identity, web_file(web.root, WEB_INDEX)?)?
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    let boot = read_bootstrap(fx, hub, terms) ?? return .None
+    let body = with_boot(plain.body.view_of(), boot)?
+    let is_packed = accepts_encoding(req, "gzip")
+    if is_packed { body = std.compress.gzip.compress(body.view_of()) }
+    let res = http.Response { status: 200u16, content_type: "text/html; charset=utf-8", headers: "", body: .Bytes(body) }
+    if is_packed { res = res.with_header("Content-Encoding", "gzip") }
+    let links = web.index_links(for_thread)
+    if !links.is_empty() { res = res.with_header("Link", links) }
+    .Some(res
+        .with_header("Vary", "Cookie, Accept-Encoding")
+        .with_header("Cache-Control", BOOT_CACHE)
+        .with_header("Content-Security-Policy", PAGE_POLICY)
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("X-Content-Type-Options", "nosniff"))
+}
+
+/// Answers a visit with a good session cookie with the page and its first data. Everything else, and a visit without one,
+/// goes on to [[WebAppExchange]], which this is put on top of.
+pub layer WebBootExchange(
+    web: WebStatic,
+    limiter: ClientLimiter,
+    m: FalqMetrics,
+    sessions: SessionVerifier,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): http.Exchange needs { http.Exchange, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if web.owns(req) && is_visit(req) && WebPath.parse(req.path()) is .Some(path) && web.is_page(path) {
+            let is_known = admitted_cookie(req, limiter, sessions, wall_ms()) is .Some(_)
+            // Whoever is over the limit still gets the page itself.
+            if is_known && admit_anonymous(req, limiter, m) is .None && boot_page(web, req, path.rel.contains("/"), hub, terms, cell) is .Some(res) { return .Reply(res) }
+        }
+        http.Exchange.handle(meta, mut req, body)
+    }
+
+    ..
+}
+
+// ---- settings ----
+
 /// The value of `--flag` in `args`, else of `var`. A flag without its value counts as empty.
 priv fn flag_or_env(args: [str], flag: str, var: str) -> Option<str> needs { std.sys.Env } {
     if cli_flag_value(args, flag) is .Some(value) { return .Some(if value.starts_with("--") { "" } else { value }) }

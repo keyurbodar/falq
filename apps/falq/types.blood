@@ -819,6 +819,8 @@ pub struct MarkdownRenderRequest {
     pub markdown: str
     /// Whether code in fences of known languages gets a `<span class="tok-...">` around each token.
     pub highlight: bool = true
+    /// Whether TeX in `$...$` and `$$...$$` is drawn as SVG.
+    pub math: bool = false
 }
 
 @derive(std.Json, Eq, Show)

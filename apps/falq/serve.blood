@@ -626,6 +626,37 @@ pub fn ask_falq(
     run_falq(settings, shared, secrets_db, .Some(ask.clone()), .None)?
 }
 
+// Every closure in [[run_falq]] carries all that function holds, and the compiler takes at most 16 MiB of that from one
+// function: past it, `blood build` only says "the request is invalid". So the small ones are functions of their own.
+priv fn close_terminals(move terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>) needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+}
+
+priv fn close_acp_pool(move pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move pool, { move p => p.close_all() })
+}
+
+priv fn close_mcp_clients(move mcp: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with<agent.McpClientState>(move mcp, { move st => st.close_all() })
+}
+
+priv fn rename_scratch_project(db: std.sync.Shared<std.sync.Mutex<store.Store>>, logs: Option<FalqLogs>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let renamed = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db) { mut s => try rename_old_scratch(mut s) }
+    if renamed is .Err(e) { log_event(logs, .Warn, "falq.serve", "cannot rename the scratch project: ${std.text.show(e)}") }
+}
+
+priv fn set_secure_cookie(host: std.sync.Shared<std.sync.Mutex<ExtHostState>>, secure: bool) {
+    std.sync.Shared.with_mutex<ExtHostState, ()>(host) { mut st => st.secure_cookie = secure }
+}
+
+priv fn tell_port(listen_port: std.sync.Shared<std.sync.Atomic<u64>>, port: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(listen_port) { p => p.store(port, std.sync.Ordering.Release) }
+}
+
+priv fn raise_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag) { a => a.store(true, std.sync.Ordering.Release) }
+}
+
 /// Builds the runtime with every layer a turn needs, then answers `ask` or, without one, serves.
 ///
 /// Both go through this one function so that the turn engine, its tools and its model client are compiled once.
@@ -669,28 +700,14 @@ priv fn run_falq(
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("falq-${std.sys.Clock.wall().ns}")?)
     defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
     let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new(agent.sanitized_child_env())?)
-    defer {
-        provide { pty.PtySys, std.os.Libc } {
-            std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t =>
-                t.close_all()
-            })
-        }
-    }
+    defer { close_terminals(move terms) }
     let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
     defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
     let acp_pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
-    defer {
-        std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move acp_pool, { move p =>
-            p.close_all()
-        })
-    }
+    defer { close_acp_pool(move acp_pool) }
     let mcp_path = falq_mcp_path()
     let mcp = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(load_mcp_specs(mcp_path, share_logs(logs))))
-    defer {
-        std.sync.Shared.release_mutex_with<agent.McpClientState>(move mcp, { move st =>
-            st.close_all()
-        })
-    }
+    defer { close_mcp_clients(move mcp) }
     let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
     defer { std.sync.Shared.release_mutex<TunnelRegistry>(move registry) }
     let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
@@ -715,13 +732,12 @@ priv fn run_falq(
         defer { FalqRuntime.close(move fx) }
         // Nobody listens yet.
         if ask is .None { provide { http.SseHub.None, agent.LiveFanout.None } { reset_stale_tunnels(shared, fx.readers, registry, hub) } }
-        let renamed = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s => try rename_old_scratch(mut s) }
-        if renamed is .Err(e) { log_event(logs, .Warn, "falq.serve", "cannot rename the scratch project: ${std.text.show(e)}") }
+        rename_scratch_project(shared, logs)
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         let ext_host = fx.ext_host.share()
         defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
-        std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st => st.secure_cookie = secure }
+        set_secure_cookie(ext_host, secure)
         let cfg_shared = fx.config_shared.share()
         defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
         let discovery_cache = fx.discovery_cache.share()
@@ -814,7 +830,7 @@ priv fn run_falq(
                     }
                 }
                 // The CA of a certificate may be one that no harness knows, so over TLS they go without the orchestrator.
-                if !secure { std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(srv.port().to_u64(), std.sync.Ordering.Release) } }
+                if !secure { tell_port(fx.listen_port, srv.port().to_u64()) }
                 // Before any child of this server starts.
                 let reaped = fx.children.reap_stale()
                 restore_harness_models(fx)
@@ -868,6 +884,7 @@ priv fn run_falq(
                         FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, fx.sessions, ledger, lane),
                         OAuthCallbackGate(limiter, m),
                         WebAppExchange(web, limiter, m),
+                        WebBootExchange(web, limiter, m, fx.sessions, hub, terms, cell),
                     } {
                         try {
                             if move tls_server is .Some(t) {
@@ -885,7 +902,7 @@ priv fn run_falq(
                     stop_side_questions(fx)
                     mem_lane.close()
                     routine_stop.notify_all()
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(watch_stop, { a => a.store(true, std.sync.Ordering.Release) })
+                    raise_flag(watch_stop)
                     stop_turns(hub)
                     stop_sockets(lane, registry, terms)
                     let _ = end_all_children(fx, CHILD_GRACE_MS)

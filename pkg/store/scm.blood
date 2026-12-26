@@ -969,6 +969,16 @@ pub struct GitFilePair {
     pub binary: bool = false
 }
 
+/// Which change of a repository is meant. What is not committed yet when all of it is empty.
+@derive(Eq, Show)
+pub struct GitDiffRevSpec {
+    pub base_ref: str = ""
+    pub head_ref: str = ""
+    /// Wins over `base_ref` and `head_ref`.
+    pub commit: str = ""
+    pub staged: bool = false
+}
+
 /// Both sides of `file_path`, relative to the root of the repository, for the change the matching diff shows:
 /// - with `commit`, that commit against its first parent, as [[git_commit_diff]];
 /// - with `base_ref` or `head_ref`, `head_ref` against where it forked from `base_ref`, as [[git_diff_range]]. Either is
@@ -981,14 +991,12 @@ pub struct GitFilePair {
 pub fn git_diff_file_contents(
     repo_path: str,
     file_path: str,
-    base_ref: str = "",
-    head_ref: str = "",
-    commit: str = "",
-    staged: bool = false,
+    rev: GitDiffRevSpec = GitDiffRevSpec {},
 ) -> GitFilePair needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
     if !is_safe_repo_path(file_path) {
         fail ScmError { op: "show", message: "refusing unsafe path: '${file_path}'" }
     }
+    let GitDiffRevSpec { base_ref, head_ref, commit, staged } = rev
     let is_range = !base_ref.is_empty() || !head_ref.is_empty()
     let to = if !commit.is_empty() {
         resolve_commit(repo_path, "show", commit)?

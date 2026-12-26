@@ -527,8 +527,9 @@ pub shareable service FalqWebApi {
     @http.query_params(after_seq: "after_seq", limit: "limit")
     fn thread_timeline(id: str, after_seq: Option<i64>, limit: Option<u64>) -> TimelineReply fails { http.Answered }
 
-    /// The last `tail` items of the thread, 80 unless asked for 1 to 500, before `before_seq` if given, and all a client
-    /// shows around them.
+    /// The last 20 turns of the thread and all a client shows around them. The tool calls and thinking of all turns but the
+    /// last are only summed up, in `deferred_turns`. With `tail`, the last 1 to 500 items instead, whole; with `before_seq`,
+    /// only the 80 or `tail` items before that.
     @http.get(path: "/api/v1/threads/{id}/snapshot", body_plan: .Worker)
     @http.query_params(tail: "tail", before_seq: "before_seq")
     fn thread_snapshot(id: str, tail: Option<i64>, before_seq: Option<i64>) -> ThreadSnapshotReply fails { http.Answered }
@@ -682,10 +683,6 @@ pub shareable service FalqWebApi {
     @http.request(req)
     fn upload_raw_blob(req: http.Request) -> RawBlobReply fails { http.Answered }
 
-    @http.get(path: "/api/v1/blobs/{id}/raw", body_plan: .Worker)
-    @http.request(req)
-    fn raw_blob(id: str, req: http.Request) -> http.Response fails { http.Answered }
-
     /// Creates a revocable guest share link for `id` (raw token returned once).
     @http.post(path: "/api/v1/threads/{id}/guest-share", body_plan: .Worker)
     fn create_guest_share(id: str, body: GuestShareCreateRequest) -> GuestShareCreateReply fails { http.Answered }
@@ -803,7 +800,7 @@ priv fn limit_of(asked: Option<u64>, default: u64, most: u64) -> u64 {
 // ---- bootstrap ----
 
 /// The commands found last, and what they were found from.
-priv struct CommandCache {
+pub struct CommandCache {
     /// Of the prompt discovery cache, which moves on when the watcher or an install changes what there is to find.
     pub generation: u64 = 0u64
     pub loaded_ns: u64 = 0u64
@@ -2000,56 +1997,71 @@ priv fn publish_thread_row(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubSta
     agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", thread_updated_json(row, .None, .None))
 }
 
+/// All that `GET /api/v1/bootstrap` answers, which a signed-in browser also gets inside the page itself.
+priv fn read_bootstrap(
+    fx: FalqRuntime,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+) -> BootstrapReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { http.Answered } {
+    // Before the rows: a change in between is then sent again rather than missed.
+    let (epoch, seq) = std.sync.Shared.with_mutex<agent.EventHubState, (str, u64)>(hub) { mut h =>
+        let pos = h.broker.recover(agent.APP_EVENTS_TOPIC, std.u64.MAX, "").pos
+        (pos.epoch, pos.offset)
+    }
+    let rows = try { read_bootstrap_rows(fx)? } catch { e => fail store_failed(e) }
+    let branches = checked_out_branches(rows.projects, [rows.threads.view_of(), rows.children.view_of()])
+    BootstrapReply {
+        hostname: machine_hostname(),
+        project_identities: project_identities(rows.projects),
+        pending_turns: rows.pending_turns,
+        pending_requests: rows.pending_requests,
+        subagents: rows.subagents,
+        terminals: described_terminals(terms),
+        local_servers: recent_servers(fx, terms).servers,
+        branch_prs: branch_pull_requests(branches, rows.branch_prs),
+        thread_branches: branches,
+        thread_pull_requests: rows.pull_requests,
+        waiting_thread_ids: waiting_thread_ids(fx),
+        project_t3_json: project_t3_files(rows.projects),
+        extensions: (try std.json.Value.parse(build_extensions_json(fx, fx.ext_host))).ok(),
+        environment_id: fx.environment_id.clone(),
+        epoch: epoch,
+        server_time_ms: wall_ms(),
+        sequence: seq,
+        projects: rows.projects,
+        threads: rows.threads,
+        child_threads: rows.children,
+        machines: rows.machines,
+        // As [[run_config_watcher]] last fetched them; it says so when there are others.
+        models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<ModelInfo>>(fx.model_cache) { mut mc => mc.models() },
+        harnesses: installed_harnesses(fx),
+        commands: available_commands(fx, fx.web.commands),
+        harness_commands: harness_commands(fx),
+        scratch_workspace_root: scratch_root(fx),
+        projects_dir: projects_root(fx),
+        settings_json: web_settings(fx) ?? "{}",
+    }
+}
+
+/// Whether a switch in a query is on; `known` without one.
+priv fn is_wanted(asked: Option<str>, known: bool) -> bool {
+    let .Some(raw) = asked else { return known }
+    let word = raw.trim().lower()
+    if word.is_empty() { known } else { word != "0" && word != "false" && word != "no" }
+}
+
 pub layer FalqWebApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
 ): FalqWebApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
-    let commands: std.sync.Shared<std.sync.Mutex<CommandCache>> = std.sync.Shared.new_mutex<CommandCache>(CommandCache {})
     let indexes: std.sync.Shared<std.sync.Mutex<FileIndexCache>> = std.sync.Shared.new_mutex<FileIndexCache>(FileIndexCache {})
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        // Before the rows: a change in between is then sent again rather than missed.
-        let (epoch, seq) = std.sync.Shared.with_mutex<agent.EventHubState, (str, u64)>(hub) { mut h =>
-            let pos = h.broker.recover(agent.APP_EVENTS_TOPIC, std.u64.MAX, "").pos
-            (pos.epoch, pos.offset)
-        }
-        let rows = try { read_bootstrap_rows(fx)? } catch { e => fail store_failed(e) }
-        let branches = checked_out_branches(rows.projects, [rows.threads.view_of(), rows.children.view_of()])
-        BootstrapReply {
-            hostname: machine_hostname(),
-            project_identities: project_identities(rows.projects),
-            pending_turns: rows.pending_turns,
-            pending_requests: rows.pending_requests,
-            subagents: rows.subagents,
-            terminals: described_terminals(terms),
-            local_servers: recent_servers(fx, terms).servers,
-            branch_prs: branch_pull_requests(branches, rows.branch_prs),
-            thread_branches: branches,
-            thread_pull_requests: rows.pull_requests,
-            waiting_thread_ids: waiting_thread_ids(fx),
-            project_t3_json: project_t3_files(rows.projects),
-            extensions: (try std.json.Value.parse(build_extensions_json(fx, fx.ext_host))).ok(),
-            environment_id: fx.environment_id.clone(),
-            epoch: epoch,
-            server_time_ms: wall_ms(),
-            sequence: seq,
-            projects: rows.projects,
-            threads: rows.threads,
-            child_threads: rows.children,
-            machines: rows.machines,
-            // As [[run_config_watcher]] last fetched them; it says so when there are others.
-            models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<ModelInfo>>(fx.model_cache) { mut mc => mc.models() },
-            harnesses: installed_harnesses(fx),
-            commands: available_commands(fx, commands),
-            harness_commands: harness_commands(fx),
-            scratch_workspace_root: scratch_root(fx),
-            projects_dir: projects_root(fx),
-            settings_json: web_settings(fx) ?? "{}",
-        }
+        read_bootstrap(fx, hub, terms)?
     }
 
     fn patch_thread(id: str, body: ThreadPatchRequest) -> ThreadPatchReply fails { http.Answered } {
@@ -2231,7 +2243,7 @@ pub layer FalqWebApiLive(
     fn thread_snapshot(id: str, tail: Option<i64>, before_seq: Option<i64>) -> ThreadSnapshotReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let most = std.num.min(std.num.max(tail ?? SNAPSHOT_TAIL, 1i64), SNAPSHOT_MAX_TAIL)
+        let most: Option<i64> = if tail is .Some(n) { .Some(std.num.clamp(n, 1i64, SNAPSHOT_MAX_TAIL)) } else { .None }
         try { thread_snapshot_of(fx, fx.web.turn_files, id, most, before_seq ?? 0i64)? } catch { e => fail store_failed(e) }
     }
 
@@ -2557,30 +2569,6 @@ pub layer FalqWebApiLive(
                 size_bytes: meta.size_bytes,
                 url: "/api/v1/blobs/${meta.id}/raw",
             }
-            .Err(e) => fail store_failed(e)
-        }
-    }
-
-    fn raw_blob(id: str, req: http.Request) -> http.Response fails { http.Answered } {
-        let fx = FalqRuntime.from_cell(cell)
-        defer FalqRuntime.close(move fx)
-        let read: Result<Option<store.BlobRow>, bsqlite.Error> = if fx.readers is .Some(rp) && (try rp.get_blob(id)) is .Ok(row) {
-            .Ok(row)
-        } else {
-            std.sync.Shared.with_mutex<store.Store, Result<Option<store.BlobRow>, bsqlite.Error>>(db_ref) { mut s => try s.get_blob(id) }
-        }
-        match read {
-            .Ok(.Some(blob)) => {
-                let mime = plain_mime(blob.meta.mime_type)
-                let etag = "\"${blob.meta.id}\""
-                let total = blob.data.len()
-                let answer = match plan_raw(req, total, etag) {
-                    .Reply { answer } => answer.clone()
-                    .Send { status, start, len } => raw_part(status, start, total, mime, blob.data.slice(start, start + len))
-                }
-                guard_raw(move answer, etag, "private, max-age=31536000, immutable", blob_csp(blob.meta.mime_type))
-            }
-            .Ok(.None) => fail answered(404u16, "unknown_blob", "no blob '${id}'")
             .Err(e) => fail store_failed(e)
         }
     }

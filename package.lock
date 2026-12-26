@@ -10,6 +10,15 @@ Lock {
       path: "pkg/ansi"
     }
     LockedDep {
+      name: "binfmt"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:1e67eecbe65794f86b3d0de1b635113d3b8f57da93cef8fef1ec240e523b0221"
+      path: "pkg/binfmt"
+    }
+    LockedDep {
       name: "blas"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -210,6 +219,16 @@ Lock {
       path: "pkg/lua"
     }
     LockedDep {
+      name: "math.tex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:05337cfc441baeed4fcf836750fb3120ce17c878fe99278723a5ba09e1e19f90"
+      path: "pkg/math/tex"
+      deps: ["color"]
+    }
+    LockedDep {
       name: "md"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -257,6 +276,16 @@ Lock {
       path: "pkg/otel"
       deps: ["http", "proto"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "parquet"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:3aba2a513d56b2e0e853b6cfbecdcfe4fa54595b250a61b5cd0792ed2554e423"
+      path: "pkg/parquet"
+      deps: ["snappy"]
     }
     LockedDep {
       name: "pdf"
@@ -322,6 +351,24 @@ Lock {
       commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
       hash: "blake3:ecd3adf21c94aa5bcefb3379146af96b64edb328ccceb29710acc62d1d6ecf59"
       path: "pkg/sketch"
+    }
+    LockedDep {
+      name: "snappy"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:dc34ef63acbe639691ee253e8ab28ddb0d52be1833796b30b188c6a64d938262"
+      path: "pkg/snappy"
+    }
+    LockedDep {
+      name: "svg"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:7ec60e27a618b991dd4d82a69844a9797e7eeeec71706f1e5ae8d9c806e4235e"
+      path: "pkg/svg"
+      deps: ["color", "xml"]
     }
     LockedDep {
       name: "syntax"
@@ -446,6 +493,7 @@ Lock {
       name: "xml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
       commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
       hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
       path: "pkg/xml"

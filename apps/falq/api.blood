@@ -524,6 +524,7 @@ pub layer FalqApiLive(
             done
         }
         close_kept_agents(fx, id)
+        forget_turn_work(fx)
         if deleted.is_ok() { drop_scratch_dir(fx, cwd, machine_id) }
         ok_reply(deleted)
     }

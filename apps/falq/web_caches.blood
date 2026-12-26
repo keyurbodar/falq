@@ -12,6 +12,15 @@ pub linear struct WebCaches {
     pub outlines: std.sync.Shared<KeptReplies<str>>
     /// The SVG of diagrams.
     pub drawn: std.sync.Shared<KeptReplies<str>>
+    /// What turns that ended did.
+    pub turn_work: std.sync.Shared<KeptReplies<str>>
+    /// Single items of a batch of Markdown.
+    pub snippets: std.sync.Shared<KeptReplies<str>>
+    /// Documents of other formats, and what is said about files, by what the file was.
+    pub documents: std.sync.Shared<KeptReplies<str>>
+    /// Pages cut out of PDFs.
+    pub pages: std.sync.Shared<KeptReplies<Vec<u8>>>
+    pub commands: std.sync.Shared<std.sync.Mutex<CommandCache>>
 }
 
 pub fn WebCaches.new() -> WebCaches {
@@ -23,6 +32,11 @@ pub fn WebCaches.new() -> WebCaches {
         rendered: KeptReplies.new<str>(MARKDOWN_KEPT, MARKDOWN_KEPT_BYTES),
         outlines: KeptReplies.new<str>(OUTLINES_KEPT, OUTLINES_KEPT_BYTES),
         drawn: KeptReplies.new<str>(DIAGRAMS_KEPT, DIAGRAMS_KEPT_BYTES),
+        turn_work: KeptReplies.new<str>(TURN_WORK_KEPT, TURN_WORK_KEPT_BYTES),
+        snippets: KeptReplies.new<str>(SNIPPETS_KEPT, SNIPPETS_KEPT_BYTES),
+        documents: KeptReplies.new<str>(DOCUMENTS_KEPT, DOCUMENTS_KEPT_BYTES),
+        pages: KeptReplies.new<Vec<u8>>(PDF_PAGES_KEPT, PDF_PAGES_KEPT_BYTES),
+        commands: std.sync.Shared.new_mutex<CommandCache>(CommandCache {}),
     }
 }
 
@@ -36,11 +50,16 @@ pub fn WebCaches.share(c: WebCaches) -> WebCaches {
         rendered: c.rendered.share(),
         outlines: c.outlines.share(),
         drawn: c.drawn.share(),
+        turn_work: c.turn_work.share(),
+        snippets: c.snippets.share(),
+        documents: c.documents.share(),
+        pages: c.pages.share(),
+        commands: c.commands.share(),
     }
 }
 
 pub fn WebCaches.close(move c: WebCaches) {
-    let WebCaches { dirs, lines, turn_files, thumbs, rendered, outlines, drawn } = move c
+    let WebCaches { dirs, lines, turn_files, thumbs, rendered, outlines, drawn, turn_work, snippets, documents, pages, commands } = move c
     std.sync.Shared.release_mutex<WarmCache<DirListing>>(move dirs)
     std.sync.Shared.release_mutex<WarmCache<LineIndex>>(move lines)
     std.sync.Shared.release_mutex<WarmCache<TurnFilesSummary>>(move turn_files)
@@ -48,4 +67,9 @@ pub fn WebCaches.close(move c: WebCaches) {
     KeptReplies.release<str>(move rendered)
     KeptReplies.release<str>(move outlines)
     KeptReplies.release<str>(move drawn)
+    KeptReplies.release<str>(move turn_work)
+    KeptReplies.release<str>(move snippets)
+    KeptReplies.release<str>(move documents)
+    KeptReplies.release<Vec<u8>>(move pages)
+    std.sync.Shared.release_mutex<CommandCache>(move commands)
 }

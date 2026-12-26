@@ -1,0 +1,837 @@
+/// Office documents, spreadsheets and books as HTML. All of it is built here: a tag is one of a few names written below, text
+/// and attributes are escaped, and nothing of the markup of a file ever gets through.
+namespace falq
+
+/// The most that one part of a document may unpack to.
+priv const DOC_PART_BYTES: u64 = 16_777_216u64
+/// The most HTML of one document.
+priv const DOC_HTML_BYTES: u64 = 4_194_304u64
+priv const DOC_MAX_TOC: u64 = 1000u64
+priv const DOC_MAX_DEPTH: u64 = 64u64
+priv const SHEET_MAX_SHEETS: u64 = 50u64
+priv const SHEET_MAX_ROWS: u64 = 500u64
+priv const SHEET_MAX_COLUMNS: u64 = 100u64
+priv const BOOK_MAX_CHAPTERS: u64 = 500u64
+/// How many bytes of names and formats an attribute or a cell may have that is only looked at.
+priv const DOC_MAX_CELL_BYTES: u64 = 32_768u64
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentHeading {
+    /// The `id` of its element in the HTML.
+    pub id: str
+    /// From 1 to 6; a sheet is 1.
+    pub level: u64
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentPreviewReply {
+    pub path: str
+    /// `docx`, `xlsx`, `odt`, `ods` or `epub`.
+    pub format: str
+    pub title: str = ""
+    /// Safe to show as it is. Pictures are left out.
+    pub html: str
+    pub toc: Vec<DocumentHeading> = []
+    /// Whether the document has more than `html`, which ends at 4 MiB, 500 rows of a sheet and 100 columns.
+    pub truncated: bool = false
+}
+
+// ---- building HTML ----
+
+/// The HTML so far and the elements that are open in it.
+priv struct DocHtml {
+    pub out: html.Buffer
+    pub open: Vec<str> = []
+    pub toc: Vec<DocumentHeading> = []
+    /// The text of the heading that is open.
+    pub heading: Option<str> = .None
+    pub is_cut: bool = false
+}
+
+priv fn DocHtml.new() -> DocHtml { DocHtml { out: html.Buffer.new() } }
+
+priv fn DocHtml.is_full(d: DocHtml) -> bool { d.out.len() >= DOC_HTML_BYTES }
+
+/// `tag` is a name of this file, never one of the document. `attrs` begins with a space and is escaped.
+priv fn DocHtml.start(mut d: DocHtml, tag: str, attrs: str = "") {
+    if d.open.len() >= DOC_MAX_DEPTH {
+        d.is_cut = true
+        return
+    }
+    d.out.raw_trusted("<${tag}${attrs}>")
+    d.open.push(tag.clone())
+}
+
+/// Closes `tag` and all that is open in it; nothing when it is not open.
+priv fn DocHtml.end(mut d: DocHtml, tag: str) {
+    if !d.open.contains(tag) { return }
+    while d.open.len() > 0u64 {
+        let top = d.open.pop() ?? return
+        if is_heading_tag(top) && std.mem.replace(mut d.heading, .None) is .Some(text) && d.toc.len() > 0u64 { d.toc[d.toc.len() - 1u64].text = one_line(text) }
+        d.out.raw_trusted("</${top}>")
+        if top == tag { return }
+    }
+}
+
+priv fn is_heading_tag(tag: str) -> bool { tag.len() == 2u64 && tag.starts_with("h") && tag != "hr" }
+
+priv fn DocHtml.start_heading(mut d: DocHtml, level: u64) {
+    let n = std.num.clamp(level, 1u64, 6u64)
+    if d.toc.len() >= DOC_MAX_TOC || d.open.len() >= DOC_MAX_DEPTH {
+        d.start("h${n}")
+        return
+    }
+    let id = "doc-h-${d.toc.len() + 1u64}"
+    d.start("h${n}", " id=\"${id}\"")
+    d.toc.push(DocumentHeading { id: id, level: n, text: "" })
+    d.heading = .Some("")
+}
+
+priv fn DocHtml.text(mut d: DocHtml, s: str) {
+    if d.heading is .Some(seen) && seen.len() < MAX_MD_TITLE_BYTES { d.heading = .Some("${seen}${s}") }
+    d.out.text(s)
+}
+
+/// A link that leads out of the document, or only its text when it does not or is unsafe.
+priv fn DocHtml.start_link(mut d: DocHtml, target: str) {
+    let url = target.trim()
+    let low = url.lower()
+    let leads_out = low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:")
+    if leads_out && html.is_safe_url(url) { d.start("a", " href=\"${html.escape_attr(url)}\" rel=\"noopener noreferrer\" target=\"_blank\"") } else { d.start("span") }
+}
+
+priv fn DocHtml.finish(move d: DocHtml, path: str, format: str, title: str) -> DocumentPreviewReply {
+    let own = move d
+    while own.open.len() > 0u64 { own.end(own.open[0].clone()) }
+    let DocHtml { out, toc, is_cut, .. } = own
+    let known = one_line(title)
+    DocumentPreviewReply {
+        path: path.clone(),
+        format: format.clone(),
+        title: if !known.is_empty() { known } else if toc.is_empty() || format == "xlsx" || format == "ods" { "" } else { toc[0].text.clone() },
+        html: out.finish().into_str(),
+        toc: toc,
+        truncated: is_cut,
+    }
+}
+
+// ---- reading parts ----
+
+priv fn bad_document(path: str, why: str) -> http.Answered { answered(422u16, "invalid_document", "'${path}' cannot be shown: ${why}") }
+
+/// The part `name` of the document; `.None` when there is none.
+priv fn doc_part(z: zip.Archive, path: str, name: str) -> Option<Vec<u8>> fails { http.Answered } {
+    if z.find(name) is .None { return .None }
+    let opts = zip.Options { max_entries: ARCHIVE_PREVIEW_COUNT, max_archive_bytes: ARCHIVE_PREVIEW_READ, max_entry_bytes: DOC_PART_BYTES, max_inflated_bytes: DOC_PART_BYTES, max_inflate_bytes: DOC_PART_BYTES }
+    try { .Some(z.bytes(name, opts)?) } catch {
+        zip.Error.EntryTooLarge { .. } => fail answered(413u16, "too_large", "'${name}' in '${path}' unpacks to over ${DOC_PART_BYTES} bytes")
+        zip.Error.AggregateTooLarge { .. } => fail answered(413u16, "too_large", "'${name}' in '${path}' unpacks to over ${DOC_PART_BYTES} bytes")
+        e => fail bad_document(path, std.text.show(e))
+    }
+}
+
+priv fn needed_part(z: zip.Archive, path: str, name: str) -> Vec<u8> fails { http.Answered } {
+    doc_part(z, path, name)? ?? fail bad_document(path, "it has no '${name}'")
+}
+
+/// The tokens of `data`, which is all of the XML there is.
+priv fn doc_scanner(data: [u8]) -> xml.Scanner {
+    let sc = xml.Scanner.with_options(xml.Options { max_token_bytes: DOC_PART_BYTES, max_attributes: 1024u64, max_buffer_bytes: 0u64, reject_duplicate_attrs: false })
+    sc.push(data)
+    sc.finish()
+    sc
+}
+
+/// The next token; `.None` at the end, and where the XML is broken, which `is_broken` tells.
+priv fn next_token(mut sc: xml.Scanner, mut is_broken: bool) -> Option<xml.Token> {
+    match try sc.next() {
+        .Ok(.Token { token }) => .Some(token)
+        .Ok(_) => .None
+        .Err(_) => {
+            is_broken = true
+            .None
+        }
+    }
+}
+
+priv fn local_name(t: xml.Token, buf: [u8]) -> str { std.text.from_utf8_lossy(t.local(buf)) }
+
+priv fn attr_of(t: xml.Token, buf: [u8], name: str) -> str { if t.attr(buf, name) is .Some(a) { a.value(buf) } else { "" } }
+
+/// The text of a token that has some.
+priv fn token_text(t: xml.Token, buf: [u8]) -> str {
+    match t.kind {
+        .Text => xml.decode(t.content(buf))
+        .Cdata => std.text.from_utf8_lossy(t.content(buf))
+        _ => ""
+    }
+}
+
+priv fn begins(t: xml.Token) -> bool { t.kind is .StartTag | .EmptyTag }
+
+/// A number that counts something, at most `most`.
+priv fn small_count(raw: str, most: u64) -> u64 { std.num.min(std.num.parse_u64(raw.trim()) ?? 1u64, most) }
+
+/// The targets of a `.rels` part by their id.
+priv fn doc_links(z: zip.Archive, path: str, name: str) -> Map<str, str> fails { http.Answered } {
+    let out: Map<str, str> = Map.new()
+    let .Some(data) = doc_part(z, path, name)? else { return out }
+    let sc = doc_scanner(data.view_of())
+    let broken = false
+    while next_token(mut sc, mut broken) is .Some(t) {
+        let buf = sc.buffer()
+        if begins(t) && t.named(buf, "Relationship") { out.insert(attr_of(t, buf, "Id"), attr_of(t, buf, "Target")) }
+    }
+    out
+}
+
+/// The text of the first element `name` of the part, such as the title in the properties of a document.
+priv fn doc_title(z: zip.Archive, path: str, part: str) -> str {
+    let data = (doc_part(z, path, part) ?? return "") ?? return ""
+    let sc = doc_scanner(data.view_of())
+    let broken = false
+    let is_in = false
+    while next_token(mut sc, mut broken) is .Some(t) {
+        let buf = sc.buffer()
+        if t.named(buf, "title") && !(t.kind is .Text | .Cdata) { is_in = t.kind is .StartTag } else if is_in { return token_text(t, buf) }
+    }
+    ""
+}
+
+// ---- text documents of Word ----
+
+/// The styles of headings by id, whose names differ between languages, with the level of each.
+priv fn heading_styles(z: zip.Archive, path: str) -> Map<str, u64> fails { http.Answered } {
+    let out: Map<str, u64> = Map.new()
+    let .Some(data) = doc_part(z, path, "word/styles.xml")? else {
+        // What most programs name them.
+        for n in 1u64..=6u64 { out.insert("Heading${n}", n) }
+        return out
+    }
+    let sc = doc_scanner(data.view_of())
+    let broken = false
+    let id = ""
+    while next_token(mut sc, mut broken) is .Some(t) {
+        if !begins(t) { continue }
+        let buf = sc.buffer()
+        if t.named(buf, "style") { id = attr_of(t, buf, "styleId") }
+        if t.named(buf, "name") {
+            let name = attr_of(t, buf, "val").lower()
+            if name == "title" { out.insert(id.clone(), 1u64) }
+            if name.starts_with("heading ") { out.insert(id.clone(), small_count(name["heading ".len()..name.len()].clone(), 6u64)) }
+        }
+        if t.named(buf, "outlineLvl") {
+            let level = small_count(attr_of(t, buf, "val"), 9u64)
+            if level < 6u64 && !out.contains(id) { out.insert(id.clone(), level + 1u64) }
+        }
+    }
+    out
+}
+
+/// How a run of text looks.
+@derive(Copy)
+priv struct RunLook {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub struck: bool = false
+    pub raised: bool = false
+    pub lowered: bool = false
+}
+
+priv fn is_on(value: str) -> bool { value != "0" && value != "false" && value != "none" }
+
+priv fn DocHtml.styled(mut d: DocHtml, s: str, look: RunLook) {
+    if s.is_empty() { return }
+    let tags: Vec<str> = []
+    if look.bold { tags.push("strong") }
+    if look.italic { tags.push("em") }
+    if look.struck { tags.push("s") }
+    if look.raised { tags.push("sup") } else if look.lowered { tags.push("sub") }
+    for t in tags { d.out.raw_trusted("<${t}>") }
+    d.text(s)
+    tags.reverse()
+    for t in tags { d.out.raw_trusted("</${t}>") }
+}
+
+/// A paragraph that began, whose element waits for what it is.
+@derive(Copy)
+priv struct DocPara {
+    pub is_open: bool = false
+    pub level: u64 = 0u64
+    pub list_level: Option<u64> = .None
+}
+
+/// Opens the element of `p`, and ends the list above it when it belongs to none.
+priv fn DocHtml.open_para(mut d: DocHtml, mut p: DocPara) {
+    if p.is_open { return }
+    p.is_open = true
+    let in_list = d.open.len() > 0u64 && d.open[d.open.len() - 1u64] == "ul"
+    if p.level == 0u64 && p.list_level is .Some(n) {
+        if !in_list { d.start("ul") }
+        d.start("li", if n == 0u64 { "" } else { " style=\"margin-left:${n * 2u64}em\"" })
+        return
+    }
+    if in_list { d.end("ul") }
+    if p.level > 0u64 { d.start_heading(p.level) } else { d.start("p") }
+}
+
+priv fn DocHtml.close_para(mut d: DocHtml, mut p: DocPara) {
+    if p.is_open {
+        let tag = if p.level > 0u64 { "h${std.num.min(p.level, 6u64)}" } else if p.list_level is .Some(_) { "li" } else { "p" }
+        d.end(tag)
+    }
+    p = DocPara {}
+}
+
+priv fn DocHtml.end_list(mut d: DocHtml) { if d.open.len() > 0u64 && d.open[d.open.len() - 1u64] == "ul" { d.end("ul") } }
+
+priv fn docx_html(z: zip.Archive, path: str) -> DocHtml fails { http.Answered } {
+    let data = needed_part(z, path, "word/document.xml")?
+    let styles = heading_styles(z, path)?
+    let links = doc_links(z, path, "word/_rels/document.xml.rels")?
+    let d = DocHtml.new()
+    let sc = doc_scanner(data.view_of())
+    let para = DocPara {}
+    let look = RunLook {}
+    let is_text = false
+    let is_run_look = false
+    // What an older Word shows in the place of something newer, which is there too.
+    let skipped = 0u64
+    while !d.is_full() && next_token(mut sc, mut d.is_cut) is .Some(t) {
+        let buf = sc.buffer()
+        if t.kind is .Text | .Cdata {
+            if is_text && skipped == 0u64 {
+                d.open_para(mut para)
+                d.styled(token_text(t, buf), look)
+            }
+            continue
+        }
+        let name = local_name(t, buf)
+        if name == "Fallback" {
+            if t.kind is .StartTag { skipped += 1u64 } else if t.kind is .EndTag { skipped = skipped.saturating_sub(1u64) }
+            continue
+        }
+        if skipped > 0u64 { continue }
+        if t.kind is .EndTag {
+            match name {
+                "p" => d.close_para(mut para)
+                "t" => is_text = false
+                "rPr" => is_run_look = false
+                "hyperlink" => { if d.open.contains("a") { d.end("a") } else { d.end("span") } }
+                "tc" => {
+                    d.end_list()
+                    d.end("td")
+                }
+                "tr" => d.end("tr")
+                "tbl" => d.end("table")
+                _ => ()
+            }
+            continue
+        }
+        if !begins(t) { continue }
+        let is_whole = t.kind is .StartTag
+        match name {
+            "p" => {
+                d.close_para(mut para)
+                look = RunLook {}
+            }
+            "pStyle" => para.level = styles.get_cloned(attr_of(t, buf, "val")) ?? para.level
+            "ilvl" => para.list_level = .Some(if attr_of(t, buf, "val") == "0" { 0u64 } else { small_count(attr_of(t, buf, "val"), 8u64) })
+            "numPr" => if para.list_level is .None { para.list_level = .Some(0u64) }
+            "r" => look = RunLook {}
+            "rPr" => is_run_look = is_whole
+            "b" => if is_run_look { look.bold = is_on(attr_of(t, buf, "val")) }
+            "i" => if is_run_look { look.italic = is_on(attr_of(t, buf, "val")) }
+            "strike" => if is_run_look { look.struck = is_on(attr_of(t, buf, "val")) }
+            "vertAlign" => if is_run_look {
+                look.raised = attr_of(t, buf, "val") == "superscript"
+                look.lowered = attr_of(t, buf, "val") == "subscript"
+            }
+            "t" => is_text = is_whole
+            // In the settings of a paragraph it is a place to stop, and no text yet.
+            "tab" => if para.is_open { d.text("\t") }
+            "br" => if para.is_open { d.out.raw_trusted("<br>") }
+            "hyperlink" => if is_whole {
+                d.open_para(mut para)
+                d.start_link(links.get_cloned(attr_of(t, buf, "id")) ?? "")
+            }
+            "docPr" => {
+                let about = attr_of(t, buf, "descr")
+                d.open_para(mut para)
+                d.styled("[${if about.trim().is_empty() { "picture" } else { one_line(about) }}]", RunLook { italic: true })
+            }
+            "tbl" => if is_whole {
+                d.close_para(mut para)
+                d.end_list()
+                d.start("table")
+            }
+            "tr" => if is_whole { d.start("tr") }
+            "tc" => if is_whole { d.start("td") }
+            _ => ()
+        }
+    }
+    d.is_cut = d.is_cut || d.is_full()
+    d
+}
+
+// ---- OpenDocument ----
+
+/// Text of OpenDocument, and its sheets, which are tables with names.
+priv fn odf_html(z: zip.Archive, path: str, is_sheet: bool) -> DocHtml fails { http.Answered } {
+    let data = needed_part(z, path, "content.xml")?
+    let d = DocHtml.new()
+    let sc = doc_scanner(data.view_of())
+    // Comments and what was deleted are in the text too.
+    let skipped = 0u64
+    let in_body = false
+    let sheets = 0u64
+    let rows = 0u64
+    let row = SheetRow {}
+    let cell = ""
+    let repeats = 1u64
+    // The column after the cell that is open, and whether what is read is past the last row shown.
+    let after = 0u64
+    let is_long = false
+    let same_rows = 1u64
+    while !d.is_full() && next_token(mut sc, mut d.is_cut) is .Some(t) {
+        let buf = sc.buffer()
+        if t.kind is .Text | .Cdata {
+            if in_body && skipped == 0u64 {
+                let said = token_text(t, buf)
+                if is_long && !said.trim().is_empty() { d.is_cut = true }
+                if is_sheet { if cell.len() < DOC_MAX_CELL_BYTES { cell.push(said) } } else if d.open.any({ tag => tag == "p" || is_heading_tag(tag) }) { d.text(said) }
+            }
+            continue
+        }
+        let name = local_name(t, buf)
+        let is_whole = t.kind is .StartTag
+        if name == "annotation" || name == "tracked-changes" || name == "forms" {
+            if is_whole { skipped += 1u64 } else if t.kind is .EndTag { skipped = skipped.saturating_sub(1u64) }
+            continue
+        }
+        if name == "body" {
+            in_body = is_whole
+            continue
+        }
+        if skipped > 0u64 || !in_body { continue }
+        let is_kept = !is_sheet || (rows <= SHEET_MAX_ROWS && sheets <= SHEET_MAX_SHEETS)
+        if t.kind is .EndTag {
+            match name {
+                "h" => for n in 1u64..=6u64 { if d.open.contains("h${n}") { d.end("h${n}") } }
+                "p" => if is_sheet { cell.push("\n") } else { d.end("p") }
+                "a" => if !is_sheet { if d.open.contains("a") { d.end("a") } else { d.end("span") } }
+                "list-item" => d.end("li")
+                "list" => d.end("ul")
+                "table-cell" => if is_sheet {
+                    if is_kept { for _ in 0u64..(if cell.trim().is_empty() { 0u64 } else { std.num.min(repeats, SHEET_MAX_COLUMNS) }) { row.put(mut d.is_cut, row.next, cell) } }
+                    row.next = after
+                    cell = ""
+                } else { d.end("td") }
+                "table-row" => if !is_sheet { d.end("tr") } else if is_kept { for _ in 0u64..same_rows { d.put_row(row) } }
+                "table" => d.end("table")
+                _ => ()
+            }
+            continue
+        }
+        if !begins(t) { continue }
+        match name {
+            "h" => if is_whole && !is_sheet { d.start_heading(small_count(attr_of(t, buf, "outline-level"), 6u64)) }
+            "p" => if is_whole && !is_sheet { d.start("p") }
+            "a" => if is_whole && !is_sheet { d.start_link(attr_of(t, buf, "href")) }
+            "list" => if is_whole && !is_sheet { d.start("ul") }
+            "list-item" => if is_whole && !is_sheet { d.start("li") }
+            "s" => {
+                let gap = " ".repeat(small_count(attr_of(t, buf, "c"), 100u64))
+                if is_sheet { cell.push(gap) } else { d.text(gap) }
+            }
+            "tab" => if is_sheet { cell.push("\t") } else { d.text("\t") }
+            "line-break" => if is_sheet { cell.push("\n") } else { d.out.raw_trusted("<br>") }
+            "table" => if is_whole {
+                sheets += 1u64
+                rows = 0u64
+                is_long = false
+                if is_sheet && sheets <= SHEET_MAX_SHEETS { start_sheet(mut d, attr_of(t, buf, "name")) } else if is_sheet { d.is_cut = true } else { d.start("table") }
+            }
+            "table-row" => {
+                // One element stands for all rows that are the same, such as a million empty ones at the end.
+                let same = attr_of(t, buf, "number-rows-repeated")
+                same_rows = if same.is_empty() { 1u64 } else { small_count(same, SHEET_MAX_ROWS) }
+                rows += 1u64
+                row = SheetRow {}
+                if !is_sheet { if is_whole { d.start("tr") } } else if rows > SHEET_MAX_ROWS && is_whole { is_long = true }
+            }
+            "table-cell" | "covered-table-cell" => {
+                repeats = if attr_of(t, buf, "number-columns-repeated").is_empty() { 1u64 } else { small_count(attr_of(t, buf, "number-columns-repeated"), 100_000u64) }
+                cell = ""
+                after = row.next + repeats
+                if is_sheet { if !is_whole { row.next = after } } else if is_whole && name == "table-cell" { d.start("td") }
+            }
+            _ => ()
+        }
+    }
+    d.is_cut = d.is_cut || d.is_full()
+    d
+}
+
+// ---- sheets ----
+
+priv fn start_sheet(mut d: DocHtml, name: str) {
+    d.start_heading(1u64)
+    d.text(name)
+    d.end("h1")
+    d.start("table")
+}
+
+/// The cells of a row up to the last one that says something.
+priv struct SheetRow {
+    pub cells: Vec<str> = []
+    /// The column that comes next.
+    pub next: u64 = 0u64
+}
+
+/// Puts `text` in the column `at`. `is_cut` tells when that is past the last one shown.
+priv fn SheetRow.put(mut r: SheetRow, mut is_cut: bool, at: u64, text: str) {
+    r.next = at + 1u64
+    let said = text.trim()
+    if said.is_empty() { return }
+    if at >= SHEET_MAX_COLUMNS {
+        is_cut = true
+        return
+    }
+    if r.cells.len() <= at {
+        r.cells.reserve(at + 1u64 - r.cells.len())
+        while r.cells.len() <= at { r.cells.push("") }
+    }
+    r.cells[at] = said
+}
+
+/// Shows `r`, unless it says nothing.
+priv fn DocHtml.put_row(mut d: DocHtml, r: SheetRow) {
+    if !r.cells.is_empty() {
+        d.out.raw_trusted("<tr>")
+        for c in r.cells {
+            d.out.raw_trusted("<td>")
+            d.out.text(c)
+            d.out.raw_trusted("</td>")
+        }
+        d.out.raw_trusted("</tr>")
+    }
+}
+
+/// The column, from 0, that a cell such as `AB12` is in.
+priv fn sheet_column(cell_ref: str) -> Option<u64> {
+    let n = 0u64
+    let raw: [u8] = cell_ref
+    for b in raw {
+        if b >= 'A' && b <= 'Z' { n = n * 26u64 + (b - 'A').to_u64() + 1u64 } else { break }
+        if n > 100_000u64 { return .None }
+    }
+    if n == 0u64 { .None } else { .Some(n - 1u64) }
+}
+
+/// The strings that the cells of a workbook share. Reading along may repeat what a string sounds like, which is left out.
+priv fn shared_strings(z: zip.Archive, path: str) -> Vec<str> fails { http.Answered } {
+    let out: Vec<str> = []
+    let .Some(data) = doc_part(z, path, "xl/sharedStrings.xml")? else { return out }
+    let sc = doc_scanner(data.view_of())
+    let broken = false
+    let is_text = false
+    let is_sound = false
+    let now = ""
+    while next_token(mut sc, mut broken) is .Some(t) {
+        let buf = sc.buffer()
+        if t.kind is .Text | .Cdata {
+            if is_text && !is_sound && now.len() < DOC_MAX_CELL_BYTES { now.push(token_text(t, buf)) }
+        } else if t.named(buf, "t") {
+            is_text = t.kind is .StartTag
+        } else if t.named(buf, "rPh") {
+            is_sound = t.kind is .StartTag
+        } else if t.named(buf, "si") {
+            if !(t.kind is .StartTag) { out.push(now) }
+            now = ""
+        }
+    }
+    out
+}
+
+/// Whether a number format shows a date or a time: it has a letter of one outside of quotes and brackets.
+priv fn is_date_format(code: str) -> bool {
+    let is_quoted = false
+    let is_bracket = false
+    let raw: [u8] = code
+    for b in raw {
+        if b == '"' { is_quoted = !is_quoted } else if b == '[' { is_bracket = true } else if b == ']' { is_bracket = false } else if !is_quoted && !is_bracket {
+            if b == 'y' || b == 'd' || b == 'h' || b == 's' || b == 'm' || b == 'Y' || b == 'D' || b == 'H' || b == 'S' || b == 'M' { return true }
+        }
+    }
+    false
+}
+
+/// For each style of a cell, whether it shows its number as a date.
+priv fn date_styles(z: zip.Archive, path: str) -> Vec<bool> fails { http.Answered } {
+    let out: Vec<bool> = []
+    let .Some(data) = doc_part(z, path, "xl/styles.xml")? else { return out }
+    let own: Set<str> = Set.new()
+    let sc = doc_scanner(data.view_of())
+    let broken = false
+    let is_in = false
+    while next_token(mut sc, mut broken) is .Some(t) {
+        let buf = sc.buffer()
+        if t.named(buf, "cellXfs") && !(t.kind is .Text) { is_in = t.kind is .StartTag }
+        if !begins(t) { continue }
+        if t.named(buf, "numFmt") && is_date_format(attr_of(t, buf, "formatCode")) { let _ = own.insert(attr_of(t, buf, "numFmtId")) }
+        if is_in && t.named(buf, "xf") {
+            let id = attr_of(t, buf, "numFmtId")
+            let n = std.num.parse_u64(id) ?? 0u64
+            out.push((n >= 14u64 && n <= 22u64) || (n >= 45u64 && n <= 47u64) || own.contains(id))
+        }
+    }
+    out
+}
+
+/// A number of days since the end of 1899, or since 1904 for some workbooks, as a date, a time or both.
+priv fn sheet_date(raw: str, since_1904: bool) -> str {
+    let days = std.num.parse_f64(raw) ?? return raw.clone()
+    if !(days >= 0.0 && days < 2_958_466.0) { return raw.clone() }
+    let whole = std.f64.floor(days)
+    let secs = std.f64.to_i64(std.f64.round((days - whole) * 86_400.0))
+    let n = std.f64.to_i64(whole)
+    // There is a February 29, 1900 in these numbers.
+    let from_epoch = if since_1904 { n - 24_107i64 } else if n < 60i64 { n - 25_568i64 } else { n - 25_569i64 }
+    let day = std.time.civil_from_days(from_epoch)
+    let time = "${two(secs / 3600i64)}:${two(secs / 60i64 % 60i64)}${if secs % 60i64 == 0i64 { "" } else { ":${two(secs % 60i64)}" }}"
+    if n == 0i64 && !since_1904 { return time }
+    let date = "${day.year}-${two(day.month.to_i64())}-${two(day.day.to_i64())}"
+    if secs == 0i64 { date } else { "${date} ${time}" }
+}
+
+priv fn two(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
+
+/// What a workbook says about its cells.
+priv struct Workbook {
+    pub strings: Vec<str>
+    pub dates: Vec<bool>
+    pub since_1904: bool
+}
+
+priv fn put_xlsx_sheet(mut d: DocHtml, data: [u8], book: Workbook) {
+    let sc = doc_scanner(data)
+    let row = SheetRow {}
+    let rows = 0u64
+    let kind = ""
+    let style = 0u64
+    let at = 0u64
+    let said = ""
+    let is_value = false
+    while !d.is_full() && next_token(mut sc, mut d.is_cut) is .Some(t) {
+        let buf = sc.buffer()
+        if t.kind is .Text | .Cdata {
+            if is_value && said.len() < DOC_MAX_CELL_BYTES { said.push(token_text(t, buf)) }
+            continue
+        }
+        let is_whole = t.kind is .StartTag
+        if t.named(buf, "v") || t.named(buf, "t") {
+            is_value = is_whole
+        } else if t.named(buf, "row") {
+            if is_whole {
+                rows += 1u64
+                if rows > SHEET_MAX_ROWS {
+                    d.is_cut = true
+                    return
+                }
+            } else {
+                d.put_row(row)
+                row = SheetRow {}
+            }
+        } else if t.named(buf, "c") {
+            if begins(t) {
+                kind = attr_of(t, buf, "t")
+                style = std.num.parse_u64(attr_of(t, buf, "s")) ?? 0u64
+                at = sheet_column(attr_of(t, buf, "r")) ?? row.next
+                said = ""
+            }
+            if is_whole { continue }
+            let shown = match kind {
+                "s" => {
+                    let n = std.num.parse_u64(said.trim()) ?? std.u64.MAX
+                    if n < book.strings.len() { book.strings[n].clone() } else { "" }
+                }
+                "b" => if said.trim() == "1" { "TRUE" } else { "FALSE" }
+                "" | "n" => if style < book.dates.len() && book.dates[style] { sheet_date(said, book.since_1904) } else { said.clone() }
+                _ => said.clone()
+            }
+            row.put(mut d.is_cut, at, shown)
+        }
+    }
+}
+
+priv fn xlsx_html(z: zip.Archive, path: str) -> DocHtml fails { http.Answered } {
+    let data = needed_part(z, path, "xl/workbook.xml")?
+    let links = doc_links(z, path, "xl/_rels/workbook.xml.rels")?
+    let book = Workbook { strings: shared_strings(z, path)?, dates: date_styles(z, path)?, since_1904: false }
+    let sheets: Vec<(str, str)> = []
+    let sc = doc_scanner(data.view_of())
+    let d = DocHtml.new()
+    while next_token(mut sc, mut d.is_cut) is .Some(t) {
+        if !begins(t) { continue }
+        let buf = sc.buffer()
+        if t.named(buf, "workbookPr") {
+            let old = attr_of(t, buf, "date1904")
+            book.since_1904 = !old.is_empty() && is_on(old)
+        }
+        // Both `sheetId` and `r:id` are there, and only the latter leads to the part.
+        if t.named(buf, "sheet") { sheets.push((attr_of(t, buf, "name"), attr_of(t, buf, "id"))) }
+    }
+    for i in 0u64..sheets.len() {
+        if i >= SHEET_MAX_SHEETS || d.is_full() {
+            d.is_cut = true
+            break
+        }
+        let (name, id) = sheets[i]
+        let target = links.get_cloned(id) ?? ""
+        let part = if target.starts_with("/") { target[1u64..target.len()].clone() } else { "xl/${target}" }
+        start_sheet(mut d, name)
+        if doc_part(z, path, part)? is .Some(cells) { put_xlsx_sheet(mut d, cells.view_of(), book) }
+        d.end("table")
+    }
+    d
+}
+
+// ---- books ----
+
+/// The elements of a chapter that are kept, without their attributes, and what each becomes.
+priv fn chapter_tag(name: str) -> str {
+    match name {
+        "p" | "ul" | "ol" | "li" | "blockquote" | "pre" | "code" | "em" | "strong" | "sup" | "sub" | "table" | "tr" | "td" | "th" | "dl" | "dt" | "dd" | "figure" | "figcaption" => name.clone()
+        "b" => "strong"
+        "i" | "cite" => "em"
+        "s" | "del" | "strike" => "s"
+        "div" | "section" | "article" => "div"
+        _ => ""
+    }
+}
+
+priv fn put_chapter(mut d: DocHtml, data: [u8]) {
+    let sc = doc_scanner(data)
+    let in_body = false
+    let skipped = 0u64
+    let depth = d.open.len()
+    while !d.is_full() && next_token(mut sc, mut d.is_cut) is .Some(t) {
+        let buf = sc.buffer()
+        if t.kind is .Text | .Cdata {
+            // The entities of HTML are more than those of XML.
+            if in_body && skipped == 0u64 { d.text(if t.kind is .Text { html.decode_entities(std.text.from_utf8_lossy(t.content(buf))) } else { token_text(t, buf) }) }
+            continue
+        }
+        let name = local_name(t, buf).lower()
+        let is_whole = t.kind is .StartTag
+        if name == "script" || name == "style" || name == "svg" || name == "math" || name == "iframe" || name == "object" || name == "template" {
+            if is_whole { skipped += 1u64 } else if t.kind is .EndTag { skipped = skipped.saturating_sub(1u64) }
+            continue
+        }
+        if name == "body" {
+            in_body = is_whole
+            continue
+        }
+        if skipped > 0u64 || !in_body { continue }
+        let kept = chapter_tag(name)
+        if name == "br" || name == "hr" {
+            if begins(t) { d.out.raw_trusted("<${name}>") }
+        } else if name == "img" {
+            let about = one_line(attr_of(t, buf, "alt"))
+            if begins(t) && !about.is_empty() { d.text("[${about}]") }
+        } else if is_heading_tag(name) && name >= "h1" && name <= "h6" {
+            if is_whole { d.start_heading(small_count(name[1u64..2u64].clone(), 6u64)) } else if t.kind is .EndTag { d.end(name) }
+        } else if name == "a" {
+            if is_whole { d.start_link(attr_of(t, buf, "href")) } else if t.kind is .EndTag { if d.open.contains("a") { d.end("a") } else { d.end("span") } }
+        } else if !kept.is_empty() {
+            if is_whole { d.start(kept) } else if t.kind is .EndTag && d.open.len() > depth { d.end(kept) }
+        }
+    }
+    while d.open.len() > depth { d.end(d.open[d.open.len() - 1u64].clone()) }
+}
+
+/// The path of `href`, which the part `from` names, within the book. `.None` when it leads out.
+priv fn book_path(from: str, href: str) -> Option<str> {
+    let raw = html.decode_entities(href.split("#")[0].clone())
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, raw)
+    let parts = from.split("/")
+    // `split` gives one part at least, the name of the file.
+    parts.truncate(parts.len() - 1u64)
+    for p in name.split("/") {
+        if p == ".." { if (try parts.pop()) is .Err(_) { return .None } } else if p != "." && !p.is_empty() { parts.push(p.clone()) }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn epub_html(z: zip.Archive, path: str, mut title: str) -> DocHtml fails { http.Answered } {
+    let container = needed_part(z, path, "META-INF/container.xml")?
+    let root = ""
+    let broken = false
+    let sc = doc_scanner(container.view_of())
+    while root.is_empty() && next_token(mut sc, mut broken) is .Some(t) {
+        if begins(t) && t.named(sc.buffer(), "rootfile") { root = attr_of(t, sc.buffer(), "full-path") }
+    }
+    let package = needed_part(z, path, root)?
+    title = doc_title(z, path, root)
+    let parts: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    let book = doc_scanner(package.view_of())
+    while next_token(mut book, mut broken) is .Some(t) {
+        if !begins(t) { continue }
+        let buf = book.buffer()
+        if t.named(buf, "item") { parts.insert(attr_of(t, buf, "id"), attr_of(t, buf, "href")) }
+        if t.named(buf, "itemref") { order.push(attr_of(t, buf, "idref")) }
+    }
+    let d = DocHtml.new()
+    for i in 0u64..order.len() {
+        if i >= BOOK_MAX_CHAPTERS || d.is_full() {
+            d.is_cut = true
+            break
+        }
+        let .Some(name) = book_path(root, parts.get_cloned(order[i]) ?? "") else { continue }
+        let .Some(chapter) = doc_part(z, path, name)? else { continue }
+        d.start("section")
+        put_chapter(mut d, chapter.view_of())
+        d.end("section")
+    }
+    d
+}
+
+// ---- any of them ----
+
+/// The kind of document that the name of a file promises.
+priv fn document_kind(path: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(path)
+    for (ending, kind) in [(".docx", "docx"), (".docm", "docx"), (".xlsx", "xlsx"), (".xlsm", "xlsx"), (".odt", "odt"), (".ods", "ods"), (".epub", "epub")] {
+        if low.ends_with(ending) { return .Some(kind.clone()) }
+    }
+    .None
+}
+
+/// The document `data` as HTML.
+priv fn document_reply(data: [u8], path: str, format: str) -> DocumentPreviewReply fails { http.Answered } {
+    if !data.starts_with(b"PK") { fail bad_document(path, "it is no ${format} file, whatever its name says") }
+    let z = open_zip(data, path)?
+    let title = if format == "docx" || format == "xlsx" { doc_title(z, path, "docProps/core.xml") } else if format == "epub" { "" } else { doc_title(z, path, "meta.xml") }
+    let d = match format {
+        "docx" => docx_html(z, path)?
+        "xlsx" => xlsx_html(z, path)?
+        "epub" => epub_html(z, path, mut title)?
+        _ => odf_html(z, path, format == "ods")?
+    }
+    (move d).finish(path, format, title)
+}
+
+/// The JSON of a [[DocumentPreviewReply]].
+priv fn preview_document(at: ProjectPath, kept: std.sync.Shared<KeptReplies<str>>) -> str needs { std.sys.Fs } fails { http.Answered } {
+    let path = at.rel()
+    let .Some(format) = document_kind(path) else { fail answered(415u16, "unsupported_document", "'${path}' is no .docx, .xlsx, .odt, .ods or .epub file") }
+    if find_kept(kept, preview_key("document", at, preview_stat(at, ARCHIVE_PREVIEW_READ)?)) is .Some(json) { return json }
+    let (st, data) = read_preview_file(at, ARCHIVE_PREVIEW_READ)?
+    let json = std.json.encode(document_reply(data.view_of(), path, format)?)
+    keep_reply(kept, preview_key("document", at, st), json)
+    json
+}

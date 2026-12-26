@@ -326,7 +326,7 @@ test "thumbnails are small PNGs that a client may keep" {
             let srv = http.TestServer.new()?
             write_bytes("${dir}/wide.png", png_of(200u32, 50u32)?)?
             write_bytes("${dir}/tiny.png", png_of(8u32, 6u32)?)?
-            std.sys.write_text("${dir}/a.svg", "<svg/>")?
+            std.sys.write_text("${dir}/a.txt", "text")?
             write_bytes("${dir}/bad.png", png_of(64u32, 64u32)?.slice(0u64, 60u64))?
             // A header alone that claims 20000 by 2 pixels.
             write_bytes("${dir}/long.ppm", std.bytes.of_str("P6\n20000 2\n255\n"))?
@@ -352,7 +352,7 @@ test "thumbnails are small PNGs that a client may keep" {
             let tiny = preview(srv, "thumbnail", "tiny.png")
             assert (tiny.header("X-Image-Width") ?? "") == "8" && (tiny.header("X-Image-Height") ?? "") == "6"
             assert (preview(srv, "thumbnail", "wide.png&max_dim=1").header("X-Image-Width") ?? "") == "32"
-            for (name, status) in [("a.svg", 415u16), ("bad.png", 422u16), ("long.ppm", 413u16), ("none.png", 404u16)] {
+            for (name, status) in [("a.txt", 415u16), ("bad.png", 422u16), ("long.ppm", 413u16), ("none.png", 404u16)] {
                 assert preview(srv, "thumbnail", name).status == status
             }
             write_bytes("${dir}/wide.png", png_of(100u32, 100u32)?)?

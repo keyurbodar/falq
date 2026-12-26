@@ -808,6 +808,9 @@ priv fn find_reply(fx: FalqRuntime, from_turn: str, turn_id: str) -> Option<Thre
     .None
 }
 
+/// The size at which the write-ahead log of the database is put away after a turn.
+priv const MAX_WAL_BYTES: i64 = 16_777_216i64
+
 /// Tells everyone waiting on a turn how it ended. Runs once per run of a turn, after its row is final. `completed_at` of 0
 /// means now.
 priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, completed_at: i64 = 0i64, has_proposed_plan: bool = false) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
@@ -829,6 +832,8 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, compl
             has_proposed_plan: has_proposed_plan,
         }))
     }
+    // A turn writes much, and nothing else keeps the log of the database from growing.
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.maybe_checkpoint_wal(MAX_WAL_BYTES)).is_ok() }
     forget_awaited(fx, job.thread_id)
     if !o.routine_id.is_empty() && end.phase != "cancelled" {
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>

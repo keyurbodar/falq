@@ -1,0 +1,575 @@
+/// Threads by whole turns, batches of Markdown with formulas, the page that brings its own data, and previews of documents.
+namespace falq
+
+/// `src` with a dollar sign for each `§`, as HTML.
+priv fn math_of(src: str) -> str { math_html(src.replace("§", "$$")) }
+
+priv fn ask(srv: http.TestServer, path: str) -> http.TestRes needs { http.Exchange } { srv.call(http.TestReq.get(path).bearer(EDGE_KEY)) }
+
+priv fn from_hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(text)?
+    out
+}
+
+/// A turn with `calls` calls, each with a thought before it and a result after, at 100 ms from one row to the next.
+priv fn save_worked_turn(f: EdgeFixture, thread: str, turn: str, calls: u64, at: i64, is_over: bool = true) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let when = at
+    let rows: Vec<(str, str, str, str)> = [("user", "", "ask ${turn}", "{}")]
+    for n in 0u64..calls {
+        rows.append_move([("thinking", "", "thought ${n}  of ${turn}\n", "{}"), ("tool_call", "c${n}", "{\"n\": ${n}}", "{\"k\":  1}"), ("tool_result", "c${n}", "out <${n}> \"${turn}\"", "{}")])
+    }
+    if is_over { rows.push(("assistant", "", "answer ${turn}", "{\"phase\":\"done\"}")) }
+    for n in 0u64..rows.len() {
+        let (kind, call, text, meta) = rows[n].clone()
+        let _ = save_item(f.db, store.TurnItemRow { id: "${thread}-${turn}-${n}", thread_id: thread.clone(), turn_id: turn.clone(), kind: kind, call_id: call, name: if call.is_empty() { "" } else { "read" }, content: text, meta_json: meta, created_at: when })?
+        when += 100i64
+    }
+}
+
+test "formulas become SVG, and prices, code and links stay what they were" {
+    let page = math_of("Let §x^2 + \\frac{a}{b}§ and **§y_1§**.\n\n§§\n\\int_0^1 f(x) dx\n§§\n")
+    assert std.text.count(page, "<svg") == 3u64 && std.text.count(page, "math-inline") == 2u64 && std.text.count(page, "math-display") == 1u64
+    assert page.contains("data-tex=\"x^2 + \\frac{a}{b}\"") && page.contains("<strong><span class=\"math math-inline\"")
+    for src in ["It costs §5 and §6.", "`§x§`", "```\n§x§\n```\n", "\\§x§", "a §", "[a](http://e.x/§a§b)"] { assert !math_of(src).contains("<svg") }
+    // What cannot be typeset, or would break out of its attribute, is text.
+    let bad = math_of("§\\frac{§ and §\"><script>alert(1)</script>§")
+    assert !bad.contains("<script")
+}
+
+test "a batch of Markdown is rendered in order, each on its own, with formulas, languages and no script" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let body = MarkdownBatchRequest { items: [
+                MarkdownBatchItem { id: "a", markdown: "# Title\n\nSome *prose* here.\n\n```rust\nlet x = 1;\n```\n" },
+                MarkdownBatchItem { id: "b", markdown: "§a+b§ <script>alert(1)</script> [x](javascript:alert(1))".replace("§", "$$") },
+                MarkdownBatchItem { id: "huge", markdown: std.text.repeat("x", 262_145u64) },
+                MarkdownBatchItem { id: "a", markdown: "" },
+            ] }
+            // The second time from memory.
+            for _ in 0u64..2u64 {
+                let res = srv.call(http.TestReq.post("/api/v1/markdown/render-batch").json(body).bearer(EDGE_KEY))
+                assert res.status == 200u16
+                let r = res.json<MarkdownBatchReply>()?.results
+                assert [i.id.clone() for i in r] == ["a", "b", "huge", "a"]
+                assert r[0].title == "Title" && r[0].excerpt.contains("Some prose here.") && r[0].html.contains("data-lang=\"rust\"") && r[0].html.contains("tok-")
+                assert r[1].html.contains("<svg") && !r[1].html.contains("<script") && !r[1].html.contains("javascript:")
+                assert r[2].error == "too_large" && r[2].html.is_empty() && r[3].error.is_empty() && r[3].html.is_empty()
+            }
+            let plain = srv.call(http.TestReq.post("/api/v1/markdown/render-batch").json(MarkdownBatchRequest { items: [body.items[1].clone()], math: false }).bearer(EDGE_KEY)).json<MarkdownBatchReply>()?
+            assert !plain.results[0].html.contains("<svg")
+            let many = [MarkdownBatchItem { id: "${n}", markdown: "x" } for n in 0u64..65u64]
+            assert srv.call(http.TestReq.post("/api/v1/markdown/render-batch").json(MarkdownBatchRequest { items: many }).bearer(EDGE_KEY)).status == 413u16
+            let large = [MarkdownBatchItem { id: "${n}", markdown: std.text.repeat("y", 250_000u64) } for n in 0u64..9u64]
+            assert srv.call(http.TestReq.post("/api/v1/markdown/render-batch").json(MarkdownBatchRequest { items: large }).bearer(EDGE_KEY)).status == 413u16
+            assert srv.call(http.TestReq.post("/api/v1/markdown/render-batch").json(body)).status == 401u16
+        }
+    }
+}
+
+test "threads of every kind come by whole turns, and the work left out comes back word for word" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "main", "/repo")?
+            save_child(f.db, "sub", "main", "subagent")?
+            save_child(f.db, "side", "main", "side_chat")?
+            for id in ["main", "sub", "side"] {
+                for n in 1u64..=25u64 { save_worked_turn(f, id, "${id}-t${n}", 3u64, n.to_i64() * 10_000i64)? }
+                let base = "/api/v1/threads/${id}"
+                let snap = ask(srv, "${base}/snapshot").json<ThreadSnapshotReply>()?
+                assert snap.has_more && snap.items[0].content == "ask ${id}-t6" && snap.deferred_turns.len() == 19u64
+                let first = snap.deferred_turns[0].clone()
+                assert first.turn_id == "${id}-t6" && first.tool_count == 3u64 && first.thinking_count == 3u64
+                assert first.started_at == 60_100i64 && first.ended_at == 60_900i64 && snap.oldest_seq == snap.items[0].seq
+                // The last turn is whole; the others have their question and their answer.
+                assert [i.seq for i in snap.items if i.turn_id == "${id}-t25"].len() == 11u64 && snap.items.len() == 19u64 * 2u64 + 11u64
+                // With `tail` it is a count of items, as it was before there were turns.
+                let tail = ask(srv, "${base}/snapshot?tail=5").json<ThreadSnapshotReply>()?
+                assert tail.items.len() == 5u64 && tail.deferred_turns.is_empty() && tail.has_more
+
+                // Page by page, all of it.
+                let seen: Vec<str> = []
+                let before: i64 = 0i64
+                let pages: u64 = 0u64
+                while true {
+                    let page = ask(srv, "${base}/history?turns=10&before_seq=${before}&defer_older_work=0").json<ThreadHistoryReply>()?
+                    assert page.deferred_turns.is_empty() && page.items[0].seq == page.oldest_seq
+                    let ids = [i.id.clone() for i in page.items]
+                    ids.append_move(seen)
+                    seen = ids
+                    before = page.oldest_seq
+                    pages += 1u64
+                    if !page.has_more { break }
+                }
+                let once: Set<str> = Set.new()
+                for i in seen { assert once.insert(i.clone()) }
+                assert pages == 3u64 && seen.len() == 25u64 * 11u64 && seen[0] == "${id}-${id}-t1-0"
+
+                // A jump to a call in the middle, with its own turn whole and the others summed up.
+                let jump = ask(srv, "${base}/history?around_item_id=${id}-${id}-t12-5&turns=4").json<ThreadHistoryReply>()?
+                assert jump.items.any({ i => i.id == "${id}-${id}-t12-5" }) && jump.has_more
+                assert [i.seq for i in jump.items if i.turn_id == "${id}-t12"].len() == 11u64 && !jump.deferred_turns.any({ d => d.turn_id == "${id}-t12" })
+                assert jump.items.any({ i => i.turn_id == "${id}-t11" }) && jump.items.any({ i => i.turn_id == "${id}-t13" }) && !jump.items.any({ i => i.turn_id == "${id}-t20" })
+                assert ask(srv, "${base}/history?around_item_id=nope").status == 404u16
+
+                for _ in 0u64..2u64 {
+                    let work = ask(srv, "${base}/turns/${id}-t6/work").json<TurnWorkReply>()?
+                    assert work.turn_id == "${id}-t6" && !work.has_more
+                    assert [i.kind.clone() for i in work.items] == ["thinking", "tool_call", "tool_result", "thinking", "tool_call", "tool_result", "thinking", "tool_call", "tool_result"]
+                    assert work.items[0].content == "thought 0  of ${id}-t6\n" && work.items[1].content == "{\"n\": 0}" && work.items[1].meta_json == "{\"k\":  1}" && work.items[2].content == "out <0> \"${id}-t6\""
+                }
+            }
+            // A turn of one thread is none of another.
+            assert ask(srv, "/api/v1/threads/sub/turns/main-t6/work").json<TurnWorkReply>()?.items.is_empty()
+            for path in ["history", "turns/x/work"] {
+                assert ask(srv, "/api/v1/threads/nobody/${path}").status == 404u16
+                assert srv.call(http.TestReq.get("/api/v1/threads/main/${path}")).status == 401u16
+            }
+        }
+    }
+}
+
+test "the work of a turn that runs is read anew, names its blobs, and is forgotten with its thread" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo")?
+            save_worked_turn(f, "t", "r", 1u64, 1_000i64, false)?
+            assert ask(srv, "/api/v1/threads/t/turns/r/work").json<TurnWorkReply>()?.items.len() == 3u64
+            let blob = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, bsqlite.Error>>(f.db) { mut s => try s.put_blob("text/plain", "log.txt", b"log", 1i64) }?
+            let _ = save_item(f.db, store.TurnItemRow { id: "late", thread_id: "t", turn_id: "r", kind: "tool_result", content: "late", attachment_ids_json: "[\"${blob.id}\",\"gone\"]", created_at: 2_000i64 })?
+            let late = ask(srv, "/api/v1/threads/t/turns/r/work").json<TurnWorkReply>()?
+            assert late.items.len() == 4u64 && late.attachments.len() == 1u64 && late.attachments[0].id == blob.id
+            let _ = save_item(f.db, store.TurnItemRow { id: "end", thread_id: "t", turn_id: "r", kind: "assistant", content: "done", meta_json: "{\"phase\":\"done\"}", created_at: 2_100i64 })?
+            assert ask(srv, "/api/v1/threads/t/turns/r/work").json<TurnWorkReply>()?.items.len() == 4u64
+            assert srv.call(http.TestReq.delete("/api/v1/threads/t").bearer(EDGE_KEY)).status == 200u16
+            assert ask(srv, "/api/v1/threads/t/turns/r/work").status == 404u16
+        }
+    }
+}
+
+test "a page over its size sums up more work, then leaves far turns out, and says so" {
+    let rows: Vec<store.TurnItemRow> = []
+    for t in 1i64..=4i64 {
+        for (n, kind) in [(1i64, "user"), (2i64, "tool_call"), (3i64, "tool_result"), (4i64, "assistant")] {
+            rows.push(store.TurnItemRow { seq: t * 10i64 + n, id: "${t}-${n}", thread_id: "t", turn_id: "t${t}", kind: kind.clone(), content: std.text.repeat("x", 100u64), meta_json: "", created_at: t * 10i64 + n })
+        }
+    }
+    let whole = store.TurnWindowPage { items: rows, oldest_seq: 11i64, newest_seq: 44i64 }
+    let same = whole.clone()
+    fit_turn_page(mut same, 0i64, 1_600u64)
+    assert same == whole
+    let folded = whole.clone()
+    fit_turn_page(mut folded, 0i64, 1_300u64)
+    assert folded.items.len() == 13u64 && [(d.turn_id.clone(), d.tool_count, d.first_seq, d.last_seq) for d in folded.deferred_turns] == [("t1", 1u64, 12i64, 13i64), ("t2", 1u64, 22i64, 22i64)]
+    assert !folded.has_more && folded.oldest_seq == 11i64
+    let near = whole.clone()
+    fit_turn_page(mut near, 0i64, 450u64)
+    assert near.has_more && near.oldest_seq == 31i64 && [i.seq for i in near.items] == [31i64, 34i64, 41i64, 44i64]
+    // The item that was asked for stays.
+    let at = whole.clone()
+    fit_turn_page(mut at, 22i64, 350u64)
+    assert [i.seq for i in at.items] == [21i64, 22i64, 24i64] && at.has_more
+}
+
+priv const BOOT_PAGE: str = "<!doctype html><html><head><title>falq</title></head><body></body></html>"
+
+/// The JSON in the page.
+priv fn boot_of(page: str) -> str {
+    let mark = "id=\"${BOOT_SCRIPT_ID}\">"
+    let at = (page.find(mark) ?? return "") + mark.len()
+    let rest = page[at..page.len()]
+    rest[0u64..rest.find("</script>") ?? 0u64].clone()
+}
+
+test "the page of someone signed in brings the bootstrap along, is never kept, and stays static for others" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave25")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let dir = "${root}/p"
+        std.sys.Fs.make_dir_all(dir)?
+        save_project(f.db, "p", dir)?
+        let dist = write_build(root)?
+        std.sys.write_text("${dist}/index.html", BOOT_PAGE)?
+        write_bytes("${dist}/index.html.br", std.bytes.of_str("brotli page"))?
+        let web = WebStatic.open(dist)?
+        defer { web.close() }
+        save_thread(f.db, "t", dir, "</script><!-- \u{2028} <b>")?
+        let token = f.sessions.open_session(wall_ms()) ?? ""
+        let cookie = "falq_session=${token}"
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+            WebAppExchange(web, f.limiter, f.m), WebBootExchange(web, f.limiter, f.m, f.sessions, f.hub, f.terms, f.cell),
+        } {
+            let srv = http.TestServer.new()?
+            let boot = ask(srv, "/api/v1/bootstrap").json<BootstrapReply>()?
+            for path in ["/", "/index.html", "/thread/t", "/settings"] {
+                let res = srv.call(http.TestReq.get(path).header("Cookie", cookie).header("Sec-Fetch-Dest", "document"))
+                let page = res.body_text()?
+                assert res.status == 200u16 && page.ends_with("</script></head><body></body></html>")
+                assert header_of(res, "Cache-Control") == "private, no-store" && header_of(res, "Vary") == "Cookie, Accept-Encoding"
+                assert header_of(res, "ETag").is_empty() && header_of(res, "Content-Type").contains("text/html") && header_of(res, "X-Frame-Options") == "DENY"
+                let json = boot_of(page)
+                assert !json.contains("<") && !json.contains("\u{2028}") && std.text.count(page, "</script>") == 1u64
+                let got = std.json.decode<BootstrapReply>(json)?
+                assert got.threads.len() == 1u64 && got.threads[0].thread.title == "</script><!-- \u{2028} <b>" && got.projects == boot.projects
+                for secret in [EDGE_KEY, EDGE_JWT, token.clone()] { assert !page.contains(secret) }
+            }
+            let packed = srv.call(asset("/", "gzip, br").header("Cookie", cookie))
+            assert header_of(packed, "Content-Encoding") == "gzip"
+            let unpacked = std.compress.gzip.decompress(packed.body.view_of(), 1_048_576u64)?
+            assert (std.text.from_utf8_slice(unpacked.view_of()) ?? "").contains(BOOT_SCRIPT_ID)
+
+            // Nobody, a bad cookie, a key in a header, and a script that fills a cache all get the file.
+            for req in [
+                asset("/", "br"), asset("/", "br").header("Cookie", "falq_session=forged"), asset("/", "br").bearer(EDGE_KEY),
+                asset("/", "br").header("Cookie", cookie).header("Sec-Fetch-Dest", "empty"),
+            ] {
+                let res = srv.call(req)
+                assert res.status == 200u16 && res.body_text()? == "brotli page" && header_of(res, "Content-Encoding") == "br"
+                assert header_of(res, "Vary") == "Accept-Encoding" && !header_of(res, "Cache-Control").contains("no-store")
+            }
+            // Assets and the API are not pages.
+            let js = srv.call(asset("/${APP_JS}", "identity").header("Cookie", cookie))
+            assert js.body_text()? == APP_JS_TEXT
+        }
+    }
+}
+
+/// A PDF with one page for each of `texts`.
+priv fn pdf_of(texts: [str]) -> Vec<u8> {
+    let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    let kids: Vec<str> = []
+    for t in texts {
+        let n = objects.len() + 1u64
+        kids.push("${n} 0 R")
+        let draw = "BT /F1 12 Tf 20 100 Td (${t}) Tj ET"
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << /Font << /F1 3 0 R >> >> /Contents ${n + 1u64} 0 R >>")
+        objects.push("<< /Length ${draw.len()} >>\nstream\n${draw}\nendstream")
+    }
+    objects[1] = "<< /Type /Pages /Count ${texts.len()} /Kids [${std.text.join(kids, " ")}] >>"
+    let out = "%PDF-1.4\n"
+    let table = "xref\n0 ${objects.len() + 1u64}\n0000000000 65535 f \n"
+    for n in 0u64..objects.len() {
+        let o = objects[n].clone()
+        let at = "${out.len()}"
+        table.push("${std.text.repeat("0", 10u64 - at.len())}${at} 00000 n \n")
+        out.push("${n + 1u64} 0 obj\n${o}\nendobj\n")
+    }
+    let end = out.len()
+    out.push("${table}trailer\n<< /Size ${objects.len() + 1u64} /Root 1 0 R >>\nstartxref\n${end}\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+test "a PDF tells its pages and where a text is, and gives out one page at a time" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave25")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let dir = "${root}/p"
+        std.sys.Fs.make_dir_all(dir)?
+        save_project(f.db, "p", dir)?
+        write_bytes("${dir}/a.pdf", pdf_of(["first words", "second words", "the needle"]))?
+        std.sys.write_text("${dir}/bad.pdf", "not a pdf")?
+        write_bytes("${root}/out.pdf", pdf_of(["secret"]))?
+        std.sys.Fs.symlink("${root}/out.pdf", "${dir}/leak.pdf")?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let base = "/api/v1/projects/p/workspace/preview/pdf"
+            let meta = ask(srv, "${base}/meta?path=a.pdf&query=NEEDLE").json<PdfMetaReply>()?
+            assert meta.path == "a.pdf" && meta.page_count == 3u64 && [p.page for p in meta.pages] == [1u64, 2u64, 3u64] && meta.pages[0].width == 200.0 && meta.pages[0].height == 300.0
+            assert [(m.page, m.count) for m in meta.matches] == [(3u64, 1u64)] && meta.matches[0].excerpt.contains("needle") && !meta.search_incomplete
+            assert ask(srv, "${base}/meta?path=a.pdf").json<PdfMetaReply>()?.matches.is_empty()
+
+            let page = ask(srv, "${base}/page/2?path=a.pdf")
+            assert page.status == 200u16 && header_of(page, "Content-Type") == "application/pdf" && header_of(page, "Cache-Control") == "private, max-age=300"
+            let doc = pdf.parse_doc(page.body.view_of())?
+            let pages = pdf.collect_pages(page.body.view_of(), mut doc)?
+            let text = std.bytes.Bytes.new()
+            pdf.extract_all_text(page.body.view_of(), mut doc, pages.view_of(), mut text)?
+            assert pages.len() == 1u64 && (std.text.from_utf8_slice(text.view_of()) ?? "").contains("second words")
+            let tag = header_of(page, "ETag")
+            assert !tag.is_empty() && srv.call(http.TestReq.get("${base}/page/2?path=a.pdf").bearer(EDGE_KEY).header("If-None-Match", tag)).status == 304u16
+            assert header_of(ask(srv, "${base}/page/1?path=a.pdf"), "ETag") != tag
+            for n in ["0", "4"] { assert ask(srv, "${base}/page/${n}?path=a.pdf").status == 404u16 }
+            assert ask(srv, "${base}/meta?path=bad.pdf").status == 422u16
+            for path in ["../out.pdf", "leak.pdf", "${root}/out.pdf", "none.pdf"] {
+                for route in ["meta", "page/1"] {
+                    let no = ask(srv, "${base}/${route}?path=${path}")
+                    assert no.status >= 400u16 && no.status < 500u16 && !body_of(no).contains("%PDF")
+                }
+            }
+        }
+    }
+}
+
+priv fn zip_with(files: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for (name, text) in files { a.put(name, std.bytes.of_str(text), .Deflated)? }
+    a.to_bytes()
+}
+
+test "documents of offices and books become plain HTML with headings and sheets, and never a script of their own" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave25")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let dir = "${root}/p"
+        std.sys.Fs.make_dir_all(dir)?
+        save_project(f.db, "p", dir)?
+        write_bytes("${dir}/a.docx", zip_with([
+            ("[Content_Types].xml", "<Types/>"),
+            ("word/_rels/document.xml.rels", "<Relationships><Relationship Id=\"r1\" Target=\"https://ok.example/\" TargetMode=\"External\"/><Relationship Id=\"r2\" Target=\"javascript:alert(1)\" TargetMode=\"External\"/></Relationships>"),
+            ("word/document.xml", "<w:document xmlns:w=\"w\" xmlns:r=\"r\"><w:body><w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Intro &lt;b&gt;</w:t></w:r></w:p><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r><w:r><w:t> &lt;script&gt;alert(1)&lt;/script&gt;</w:t></w:r></w:p><w:p><w:hyperlink r:id=\"r1\"><w:r><w:t>good</w:t></w:r></w:hyperlink><w:hyperlink r:id=\"r2\"><w:r><w:t>evil</w:t></w:r></w:hyperlink></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"),
+        ])?)?
+        write_bytes("${dir}/b.xlsx", zip_with([
+            ("xl/workbook.xml", "<workbook xmlns:r=\"r\"><sheets><sheet name=\"Sums &amp; &lt;i&gt;\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+            ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+            ("xl/sharedStrings.xml", "<sst><si><t>shared &lt;img onerror=x&gt;</t></si></sst>"),
+            ("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"C1\"><v>42</v></c></row></sheetData></worksheet>"),
+        ])?)?
+        write_bytes("${dir}/c.epub", zip_with([
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", "<container><rootfiles><rootfile full-path=\"OEBPS/book.opf\"/></rootfiles></container>"),
+            ("OEBPS/book.opf", "<package xmlns:dc=\"dc\"><metadata><dc:title>My Book</dc:title></metadata><manifest><item id=\"c1\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>"),
+            ("OEBPS/one.xhtml", "<html><head><style>p{}</style></head><body onload=\"evil()\"><h1>Chapter One</h1><p onclick=\"evil()\">Text <em>here</em></p><script>evil()</script><a href=\"javascript:evil()\">go</a><img src=\"x\" onerror=\"evil()\"/></body></html>"),
+        ])?)?
+        write_bytes("${dir}/d.odt", zip_with([
+            ("content.xml", "<office:document-content xmlns:office=\"o\" xmlns:text=\"t\"><office:body><office:text><text:h text:outline-level=\"2\">Part</text:h><text:p>Open &lt;u&gt; text</text:p></office:text></office:body></office:document-content>"),
+        ])?)?
+        // Styles are named in the language of whoever wrote it.
+        write_bytes("${dir}/e.docx", zip_with([
+            ("word/styles.xml", "<w:styles xmlns:w=\"w\"><w:style w:styleId=\"berschrift2\"><w:name w:val=\"heading 2\"/></w:style></w:styles>"),
+            ("word/document.xml", "<w:document xmlns:w=\"w\"><w:body><w:p><w:pPr><w:pStyle w:val=\"berschrift2\"/></w:pPr><w:r><w:t>Teil</w:t></w:r></w:p></w:body></w:document>"),
+        ])?)?
+        std.sys.write_text("${dir}/bad.docx", "no zip")?
+        std.sys.write_text("${dir}/plain.txt", "text")?
+        write_bytes("${root}/out.docx", zip_with([("word/document.xml", "<w:document/>")])?)?
+        std.sys.Fs.symlink("${root}/out.docx", "${dir}/leak.docx")?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let base = "/api/v1/projects/p/workspace/preview/document?path="
+            for _ in 0u64..2u64 {
+                let docx = ask(srv, "${base}a.docx").json<DocumentPreviewReply>()?
+                assert docx.format == "docx" && !docx.truncated && [(h.level, h.text.clone()) for h in docx.toc] == [(1u64, "Intro <b>")]
+                assert docx.html.contains("<h1 id=\"${docx.toc[0].id}\">Intro &lt;b&gt;</h1>") && docx.html.contains("<strong>bold</strong>") && docx.html.contains("&lt;script&gt;")
+                assert docx.html.contains("https://ok.example/") && docx.html.contains("evil") && docx.html.contains("<table") && docx.html.contains("cell")
+                let xlsx = ask(srv, "${base}b.xlsx").json<DocumentPreviewReply>()?
+                assert xlsx.format == "xlsx" && xlsx.toc[0].text == "Sums & <i>" && xlsx.html.contains("<td>shared &lt;img onerror=x&gt;</td>") && xlsx.html.contains("42")
+                let epub = ask(srv, "${base}c.epub").json<DocumentPreviewReply>()?
+                assert epub.format == "epub" && epub.title == "My Book" && epub.toc.any({ h => h.text == "Chapter One" }) && epub.html.contains("<em>here</em>")
+                let odt = ask(srv, "${base}d.odt").json<DocumentPreviewReply>()?
+                assert odt.format == "odt" && [(h.level, h.text.clone()) for h in odt.toc] == [(2u64, "Part")] && odt.html.contains("Open &lt;u&gt; text")
+                for page in [docx.html, xlsx.html, epub.html, odt.html] {
+                    for bad in ["<script", "javascript:", "onclick", "onload", "<img", "<style", "evil()"] { assert !page.contains(bad) }
+                }
+            }
+            assert [(h.level, h.text.clone()) for h in ask(srv, "${base}e.docx").json<DocumentPreviewReply>()?.toc] == [(2u64, "Teil")]
+            assert ask(srv, "${base}bad.docx").status == 422u16
+            for path in ["plain.txt", "../out.docx", "leak.docx", "a%2F..%2F..%2Fout.docx", "none.docx"] {
+                let no = ask(srv, "${base}${path}").status
+                assert no >= 400u16 && no < 500u16
+            }
+        }
+    }
+}
+
+/// Two groups of three rows with an `INT64` "id" and a `BYTE_ARRAY` "name"; between them and the start is nothing.
+priv const PARQUET_HEX: str = "50415231000000000000000000000000000000000000000000000000000000000000000000000000000000001504193c4804726f6f74150400150425001802696400150c250218046e616d6500160c192c192c26081c15041915001918026964150016061614161426083c3600280803000000000000001808fbffffffffffffff00000026081c150c1915001918046e616d65150016061614161426083c360228026d751804626574610000001628160600192c26081c15041915001918026964150016061614161426083c3600280884030000000000001808040000000000000000000026081c150c1915001918046e616d65150016061614161426083c3602280270691805616c7068610000001628160600280762792068616e6400f200000050415231"
+/// An ELF of x86-64 with a `.text`.
+priv const ELF_HEX: str = "7f454c4602010100000000000000000002003e00010000000010400000000000000000000000000068000000000000000000000040000000000040000300020090909090909090909090909090909090002e74657874002e73687374727461620000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000001000000060000000000000000104000000000004000000000000000100000000000000000000000000000000100000000000000000000000000000007000000030000000000000000000000000000000000000050000000000000001100000000000000000000000000000001000000000000000000000000000000"
+
+test "a Parquet file tells its columns, and a program what it is made of" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave25")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let dir = "${root}/p"
+        std.sys.Fs.make_dir_all(dir)?
+        save_project(f.db, "p", dir)?
+        write_bytes("${dir}/a.parquet", from_hex(PARQUET_HEX)?)?
+        write_bytes("${dir}/prog", from_hex(ELF_HEX)?)?
+        std.sys.write_text("${dir}/a.txt", "only text, and no more than that")?
+        write_bytes("${root}/out", from_hex(ELF_HEX)?)?
+        std.sys.Fs.symlink("${root}/out", "${dir}/leak")?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let base = "/api/v1/projects/p/workspace/preview"
+            let pq = ask(srv, "${base}/parquet?path=a.parquet").json<ParquetPreviewReply>()?
+            assert pq.num_rows == 6i64 && pq.row_groups == 2u64 && pq.created_by == "by hand"
+            assert [(c.name.clone(), c.null_count, c.min.clone(), c.max.clone()) for c in pq.columns] == [("id", .Some(0i64), .Some("-5"), .Some("900")), ("name", .Some(2i64), .Some("alpha"), .Some("pi"))]
+            assert pq.columns[0].r#type == "INT64" && pq.columns[1].r#type == "BYTE_ARRAY"
+            let elf = ask(srv, "${base}/binary-info?path=prog").json<BinaryInfoReply>()?
+            assert elf.format == "elf64" && elf.arch == "x86_64" && elf.sections[0].name == ".text" && elf.sections[0].size == 16u64 && elf.sections[0].address == 0x401000u64 && elf.imports_or_needed.is_empty()
+            for (route, path) in [("parquet", "a.txt"), ("parquet", "prog"), ("binary-info", "a.txt"), ("binary-info", "leak"), ("binary-info", "../out"), ("parquet", "../out"), ("parquet", "none")] {
+                let no = ask(srv, "${base}/${route}?path=${path}").status
+                assert no >= 400u16 && no < 500u16
+            }
+        }
+    }
+}
+
+test "drawings get thumbnails, and attached pictures come smaller when asked" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave25")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let dir = "${root}/p"
+        std.sys.Fs.make_dir_all(dir)?
+        save_project(f.db, "p", dir)?
+        std.sys.write_text("${dir}/a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"200\"><rect width=\"400\" height=\"200\" fill=\"red\"/></svg>")?
+        std.sys.write_text("${dir}/bad.svg", "words")?
+        let big = png_of(300u32, 150u32)?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let base = "/api/v1/projects/p/workspace/preview/thumbnail?path="
+            let thumb = ask(srv, "${base}a.svg&max_dim=100")
+            assert thumb.status == 200u16 && header_of(thumb, "Content-Type") == "image/png"
+            let drawn = image.decode(thumb.body.view_of(), image.Caps {})?
+            assert drawn.w == 100u32 && drawn.h == 50u32 && drawn.pixels[0] == 255u8 && drawn.pixels[1] == 0u8
+            assert ask(srv, "${base}bad.svg").status >= 400u16
+
+            let ids: Vec<str> = []
+            for (mime, data) in [("image/png", big.clone()), ("text/plain", std.bytes.of_str("words"))] {
+                let saved = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, bsqlite.Error>>(f.db) { mut s => try s.put_blob(mime, "a", data.view_of(), 1i64) }?
+                ids.push(saved.id.clone())
+            }
+            for _ in 0u64..2u64 {
+                let small = ask(srv, "/api/v1/blobs/${ids[0]}/raw?max_edge=60")
+                let made = image.decode(small.body.view_of(), image.Caps {})?
+                assert small.status == 200u16 && made.w == 60u32 && made.h == 30u32 && header_of(small, "Content-Type") == "image/png"
+                let tag = header_of(small, "ETag")
+                assert srv.call(http.TestReq.get("/api/v1/blobs/${ids[0]}/raw?max_edge=60").bearer(EDGE_KEY).header("If-None-Match", tag)).status == 304u16
+                assert tag != header_of(ask(srv, "/api/v1/blobs/${ids[0]}/raw"), "ETag")
+            }
+            for more in ["", "?max_edge=1600"] { assert ask(srv, "/api/v1/blobs/${ids[0]}/raw${more}").body == big }
+            assert ask(srv, "/api/v1/blobs/${ids[1]}/raw?max_edge=60").body_text()? == "words"
+            assert ask(srv, "/api/v1/blobs/nope/raw?max_edge=60").status == 404u16
+        }
+    }
+}
+
+test "a source file tells what it declares" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave25")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let dir = "${root}/p"
+        std.sys.Fs.make_dir_all(dir)?
+        save_project(f.db, "p", dir)?
+        std.sys.write_text("${dir}/a.py", "class Cart:\n    def total(self):\n        return 1\n\ndef checkout():\n    pass\n")?
+        std.sys.write_text("${root}/out.py", "def secret():\n    pass\n")?
+        std.sys.Fs.symlink("${root}/out.py", "${dir}/leak.py")?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let base = "/api/v1/projects/p/workspace/symbols?path="
+            let all = ask(srv, "${base}a.py").json<WorkspaceSymbolsReply>()?
+            assert all.path == "a.py" && [(s.name.clone(), s.line) for s in all.symbols] == [("Cart", 1u64), ("total", 2u64), ("checkout", 5u64)] && all.symbols.all({ s => !s.kind.is_empty() && s.col >= 1u64 })
+            assert [s.name.clone() for s in ask(srv, "${base}a.py&query=CHECK").json<WorkspaceSymbolsReply>()?.symbols] == ["checkout"]
+            for path in ["../out.py", "leak.py", "none.py"] {
+                let no = ask(srv, "${base}${path}")
+                assert no.status >= 400u16 && no.status < 500u16 && !body_of(no).contains("secret()")
+            }
+        }
+    }
+}

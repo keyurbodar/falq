@@ -16,5 +16,6 @@ Package {
         Dep { name: "sketch", source: .Blood }
         Dep { name: "merkle", source: .Blood }
         Dep { name: "trie", source: .Blood }
+        Dep { name: "md", source: .Blood }
     ]
 }

@@ -3,7 +3,7 @@
 namespace falq
 
 /// The operations that unblock or end what is running; [[is_control_request]] is their routes.
-priv const CONTROL_OPERATIONS: [str; 10] = ["steer_turn", "abort_turn", "force_stop_turn", "resume_queue", "confirm_turn", "answer_question", "answer_secret", "cancel_subagent", "promote_queued_message", "delete_btw_topic"]
+priv const CONTROL_OPERATIONS: [str; 12] = ["steer_turn", "abort_turn", "force_stop_turn", "resume_queue", "confirm_turn", "answer_question", "answer_secret", "answer_link", "answer_handoff", "cancel_subagent", "promote_queued_message", "delete_btw_topic"]
 
 priv const ROUTE_HEALTH: u32 = 9905u32
 priv const ROUTE_STATS: u32 = 9906u32
@@ -23,7 +23,7 @@ priv fn is_control_route(method: http.Method, path: str) -> bool {
     if !path.starts_with("/api/v1/threads/") {
         return false
     }
-    for tail in ["/steer", "/abort", "/force-stop", "/queue/resume", "/confirm", "/answer", "/secret", "/promote"] {
+    for tail in ["/steer", "/abort", "/force-stop", "/queue/resume", "/confirm", "/answer", "/secret", "/link-answer", "/handoff-answer", "/promote"] {
         if path.ends_with(tail) { return true }
     }
     false
@@ -610,7 +610,7 @@ priv fn plan_mcp_oauth(specs: [(str, agent.McpServerSpec)], server: str, body: M
         return agent.start_mcp_oauth_flow(agent.McpOAuthStartRequest {
             server: server.clone(),
             resource_url: url.clone(),
-            client_id: if body.client_id.is_empty() { oauth_client_id.clone() } else { body.client_id.clone() },
+            client_id: if !body.client_id.is_empty() { body.client_id.clone() } else if !oauth_client_id.is_empty() { oauth_client_id.clone() } else { "falq" },
             redirect_uri: body.redirect_uri.clone(),
             scope: body.scope.clone(),
             now_ms: wall_ms(),
@@ -630,7 +630,7 @@ priv fn seal_mcp_oauth(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vau
         now_ms: wall_ms(),
     }, fetch_cfg)
     match traded {
-        .Ok(token) => seal_secret(db_ref, vault_key, agent.mcp_oauth_vault_key(p.server), std.json.encode(token))
+        .Ok(token) => seal_mcp_oauth_both(db_ref, vault_key, p.server, std.json.encode(token))
         .Err(e) => OkReply { ok: false, error: e.message.clone() }
     }
 }
@@ -646,7 +646,7 @@ priv fn begin_mcp_oauth(fx: FalqRuntime, specs: [(str, agent.McpServerSpec)], se
         .Ok(p) => p
         .Err(e) => return McpOAuthStartReply { ok: false, error: e.message.clone() }
     }
-    let reply = McpOAuthStartReply { ok: true, authorize_url: pending.authorize_url.clone(), state: pending.state.clone() }
+    let reply = McpOAuthStartReply { ok: true, authorize_url: pending.authorize_url.clone(), authorization_url: pending.authorize_url.clone(), state: pending.state.clone() }
     let oldest = wall_ms() - OAUTH_LOGIN_MS
     std.sync.Shared.with_mutex<Map<str, agent.McpOAuthPending>, ()>(fx.oauth_pending) { mut held =>
         for state in held.keys() {
@@ -679,6 +679,16 @@ pub layer FalqOAuthLogins(
     public_url: str,
     fetch_cfg: http.ClientFetchConfig,
 ): FalqApi needs { FalqApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    fn mcp_gateway() -> McpGatewayReply {
+        let specs = provide { std.sys.Env.Fixed(env_map.clone()) } { configured_mcp_specs(mcp_path) }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        match specs {
+            .Ok(known) => build_mcp_gateway_reply(fx.db, vault_key.view_of(), known.view_of())
+            .Err(_) => McpGatewayReply { enabled: false, servers: [] }
+        }
+    }
+
     fn start_mcp_oauth(server: str, body: McpOAuthStartBody) -> McpOAuthStartReply {
         let specs = provide { std.sys.Env.Fixed(env_map.clone()) } { configured_mcp_specs(mcp_path) }
         match specs {
@@ -696,6 +706,12 @@ pub layer FalqOAuthLogins(
         defer FalqRuntime.close(move fx)
         let back = McpOAuthReturn { server: server.clone(), code: code.clone(), state: state.clone() }
         complete_mcp_oauth(fx, vault_key.view_of(), back, OAuthRoute { public_url: public_url.clone(), fetch_cfg: fetch_cfg })
+    }
+
+    fn complete_mcp_oauth_callback(server: str, body: McpOAuthCompleteRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        complete_mcp_oauth_from_url(fx, vault_key.view_of(), server, body, OAuthRoute { public_url: public_url.clone(), fetch_cfg: fetch_cfg })
     }
 
     ..

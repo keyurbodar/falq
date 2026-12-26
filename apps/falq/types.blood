@@ -452,8 +452,34 @@ pub struct QuestionAnswerRequest {
 @derive(std.Json)
 pub struct SecretAnswerRequest {
     pub call_id: str
-    pub key: str
-    pub value: str
+    pub key: str = ""
+    pub value: str = ""
+    /// Atomic multi-field secret values keyed by field name.
+    pub values: Map<str, str> = Map.new()
+    /// Explicitly declines the secret card without storing any value.
+    pub declined: bool = false
+}
+
+@derive(std.Json)
+pub struct LinkAnswerRequest {
+    pub call_id: str
+    /// `linked`, `declined`, `cancelled`, or `failed`.
+    pub status: str
+    pub linked_environment_id: str = ""
+    pub linked_label: str = ""
+    pub linked_access: str = ""
+    pub failure: str = ""
+}
+
+@derive(std.Json)
+pub struct HandoffAnswerRequest {
+    pub call_id: str
+    /// `accepted`, `declined`, or `cancelled`.
+    pub status: str
+    pub accepted_environment_id: str = ""
+    pub accepted_label: str = ""
+    pub accepted_handoff_id: str = ""
+    pub failure: str = ""
 }
 
 @derive(std.Json)
@@ -695,8 +721,29 @@ pub struct McpOAuthStartReply {
     pub ok: bool
     /// The page the user opens to log in.
     pub authorize_url: str = ""
+    /// Alias of `authorize_url` matching the T3 OAuth wire contract.
+    pub authorization_url: str = ""
     pub state: str = ""
     pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpGatewayServerInfo {
+    pub name: str
+    pub url: str = ""
+    /// `signed-in`, `needs-sign-in`, or `none`.
+    pub sign_in: str = "none"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpGatewayReply {
+    pub enabled: bool
+    pub servers: Vec<McpGatewayServerInfo> = []
+}
+
+@derive(std.Json)
+pub struct McpOAuthCompleteRequest {
+    pub callback_url: str
 }
 
 @derive(Copy, std.Json)

@@ -47,7 +47,7 @@ priv fn spec_names(filter: ToolSpecFilter) -> Vec<str> {
 
 test "filtered tool specs drop MCP tools without a server and top-level tools for a subagent" {
     let mcp = ["mcp_tool_search", "mcp_tool_call", "mcp_resource_read"]
-    let top = ["ask_user", "ask_secret", "todo_write", "todo_read", "manage_skill", "core_memory_set", "ext_new", "ext_apply", "ext_verify"]
+    let top = ["ask_user", "ask_secret", "propose_plan", "request_machine_link", "request_thread_handoff", "todo_write", "todo_read", "manage_skill", "core_memory_set", "ext_new", "ext_apply", "ext_verify"]
     let all = builtin_tool_specs().len()
     assert builtin_tool_specs_filtered(ToolSpecFilter { has_mcp: true, is_subagent: false }) == builtin_tool_specs()
     assert spec_names(ToolSpecFilter { has_mcp: false, is_subagent: false }).len() == all - mcp.len()
@@ -228,7 +228,7 @@ test "every tool description is one short line" {
 test "interactive and has_skills leave out the tools that need them" {
     let all = builtin_tool_specs().len()
     let alone = spec_names(ToolSpecFilter { interactive: false })
-    assert alone.len() == all - 2u64 && !alone.contains("ask_user") && !alone.contains("ask_secret")
+    assert alone.len() == all - 4u64 && !alone.contains("ask_user") && !alone.contains("ask_secret") && !alone.contains("request_machine_link") && !alone.contains("request_thread_handoff")
     // Without a skill there is none to read, but the first one can still be made.
     let unskilled = spec_names(ToolSpecFilter { has_skills: false })
     assert unskilled.len() == all - 1u64 && !unskilled.contains("read_skill") && unskilled.contains("manage_skill")
@@ -272,7 +272,7 @@ test "loaded_tool_specs are the unlocked tools only, in the order they came" {
 }
 
 test "a lean turn starts with the core tools it can use, and loaded ones follow in the order they came" {
-    let core = ["read_file", "write_file", "edit_file", "bash", "glob", "grep", "tool_load", "delegate_task", "mcp_tool_search", "mcp_tool_call", "mcp_resource_read", "ask_user", "ask_secret", "codemode", "read_skill", "web_fetch", "web_search"]
+    let core = ["read_file", "write_file", "edit_file", "bash", "glob", "grep", "tool_load", "delegate_task", "mcp_tool_search", "mcp_tool_call", "mcp_resource_read", "ask_user", "ask_secret", "propose_plan", "request_machine_link", "request_thread_handoff", "codemode", "read_skill", "web_fetch", "web_search"]
     assert spec_names(ToolSpecFilter { lean_core: true }) == core
     for name in core {
         assert is_core_builtin_tool(name)
@@ -680,14 +680,17 @@ test "invalid on_http response shapes increment rpc_failures and trip the breake
 
 test "the interactive card tools have valid schemas and agree with the built-in ones" {
     let cards = interactive_card_tool_specs()
-    assert [s.name.clone() for s in cards] == ["request_secret", "html_render", "ask_user", "todo_write", "todo_read"]
+    assert [s.name.clone() for s in cards] == ["request_secret", "html_render", "ask_user", "todo_write", "todo_read", "propose_plan", "request_machine_link", "request_thread_handoff"]
     let builtin = builtin_tool_specs()
     for (name, props, required) in [
-        ("request_secret", "key prompt description url fields", "key prompt"),
+        ("request_secret", "key prompt description url placeholder delivery fields", "key prompt"),
         ("html_render", "title html height", "title html"),
-        ("ask_user", "question options", "question"),
+        ("ask_user", "question options questions", ""),
         ("todo_write", "items", "items"),
         ("todo_read", "", ""),
+        ("propose_plan", "markdown title", "markdown"),
+        ("request_machine_link", "reason url environment_id label hint requested_access", "reason"),
+        ("request_thread_handoff", "environment_id label project_id continuation_prompt", ""),
     ] {
         let .Some(s) = cards.find({ c => c.name == name }) else { assert false }
         let schema = std.json.Value.parse(s.params_json)?
@@ -699,4 +702,7 @@ test "the interactive card tools have valid schemas and agree with the built-in 
         assert !builtin.any({ b => b.name == s.name && b != s })
     }
     assert is_top_level_only_tool("request_secret")
+    assert is_top_level_only_tool("request_machine_link")
+    assert is_top_level_only_tool("request_thread_handoff")
+    assert is_core_builtin_tool("propose_plan")
 }

@@ -334,7 +334,7 @@ pub struct PendingCard {
     pub turn_id: str
     /// What the answer must name.
     pub call_id: str
-    /// `approval`, `question` or `secret`.
+    /// `approval`, `question`, `secret`, `link` or `handoff`.
     pub kind: str
     /// The members of the event that announced it.
     pub payload_json: str
@@ -386,19 +386,62 @@ priv struct CardOutcome {
     pub answer: str = ""
 }
 
-@derive(std.Json)
-priv struct AnsweredCardMeta {
-    pub decision: str
-    pub answer: str
-    /// The members of the event that announced the card.
-    pub payload_json: str
+priv struct ApprovalPayload {
+    pub call_id: str
+    pub tool: str
+    pub args_json: str
+    pub request_kind: str
+}
+
+/// Builds the JSON payload for an approval card and `confirm_requested` metadata.
+priv fn approval_payload_json(p: ApprovalPayload) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("call_id", p.call_id)
+        w.field_str("tool", p.tool)
+        w.field_str("args_json", p.args_json)
+        w.field_str("args", p.args_json)
+        if !p.request_kind.is_empty() {
+            w.field_str("request_kind", p.request_kind)
+        }
+    }
+    w.finish()
 }
 
 /// Keeps an answered card in the timeline, so that it is still there after a reload. The content stays empty: a client that
 /// does not know the kind then shows nothing.
 priv fn record_answered_card(fx: FalqRuntime, card: PendingCard, outcome: CardOutcome) needs { std.sys.Fs, std.sys.Clock } {
-    let shown = AnsweredCardMeta { decision: outcome.decision.clone(), answer: redact(fx, outcome.answer), payload_json: redact_json(fx, card.payload_json) }
-    let wire = std.json.decode<ApprovalCardWire>(card.payload_json) ?? ApprovalCardWire {}
+    let clean_payload = redact_json(fx, card.payload_json)
+    let clean_answer = redact(fx, outcome.answer)
+    let wire = std.json.decode<ApprovalCardWire>(clean_payload) ?? ApprovalCardWire {}
+    let parsed = (try std.json.Value.parse(clean_payload)).ok()
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("decision", outcome.decision)
+        w.field_str("answer", clean_answer)
+        w.field_str("payload_json", clean_payload)
+        if parsed is .Some(obj) && obj.is_object() {
+            if card.kind == "approval" {
+                w.field_str("call_id", card.call_id)
+                w.field_str("tool", json_str(obj, "tool"))
+                let args_val = json_str(obj, "args")
+                let args_str = if args_val.is_empty() { json_str(obj, "args_json") } else { args_val }
+                w.field_str("args", args_str)
+                let rk = json_str(obj, "request_kind")
+                if !rk.is_empty() { w.field_str("request_kind", rk) }
+            } else if card.kind == "secret" {
+                w.field_str("key", json_str(obj, "key"))
+                w.field_str("prompt", json_str(obj, "prompt"))
+                w.field_str("url", json_str(obj, "url"))
+                w.field_str("placeholder", json_str(obj, "placeholder"))
+                w.field_str("delivery", json_str(obj, "delivery"))
+                if obj.get_view("fields") is .Some(fv) {
+                    w.key("fields")
+                    w.value<std.json.Value>(fv)
+                }
+            }
+        }
+    }
     append_items(fx.db, fx.telemetry.logs, [store.TurnItemRow {
         // The same call can be asked about again, and the time tells the cards apart.
         id: "${card.turn_id}:card:${card.call_id}:${card.created_at}",
@@ -407,9 +450,21 @@ priv fn record_answered_card(fx: FalqRuntime, card: PendingCard, outcome: CardOu
         kind: card.kind.clone(),
         call_id: card.call_id.clone(),
         name: wire.tool.clone(),
-        meta_json: std.json.encode(shown),
+        meta_json: w.finish(),
         created_at: wall_ms(),
     }])
+}
+
+/// Updates `meta_json` on an existing timeline item, or appends a new row when none exists yet.
+priv fn upsert_card_item(fx: FalqRuntime, item: store.TurnItemRow) needs { std.sys.Fs, std.sys.Clock } {
+    let updated = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let params: Vec<bsqlite.OwnedVal> = [db_text(item.meta_json), db_text(item.id)]
+        let n = (try s.db.exec_params("UPDATE turn_items SET meta_json = ? WHERE id = ?", params.view_of())).ok() ?? 0i64
+        n > 0i64
+    }
+    if !updated {
+        append_items(fx.db, fx.telemetry.logs, [item.clone()])
+    }
 }
 
 /// Keeps each steering message that a turn takes from the control below in the timeline.
@@ -450,7 +505,7 @@ pub layer CardTurnControl(
     }
 
     fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
-        let payload = "{\"call_id\":${std.json.encode(call_id)},\"tool\":${std.json.encode(tool)},\"args_json\":${std.json.encode(args_json)}}"
+        let payload = approval_payload_json(ApprovalPayload { call_id: call_id.clone(), tool: tool.clone(), args_json: args_json.clone(), request_kind: agent.approval_request_kind(tool, args_json) })
         keep_card(db_ref, PendingCard { thread_id: thread_id.clone(), turn_id: turn_id.clone(), call_id: call_id.clone(), kind: "approval", payload_json: payload, created_at: wall_ms() })
         let approved = provide { agent.RuntimeTurnControl(rt, db_ref, hub, thread_id, turn_id) } { agent.TurnControl.request_confirm(call_id, tool, args_json) }
         drop_card(db_ref, turn_id, call_id)

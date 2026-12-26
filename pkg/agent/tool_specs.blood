@@ -188,13 +188,28 @@ priv fn service_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ask_user",
-            description: "Ask the user a question and wait for the answer, optionally offering fixed options.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"question\"]}",
+            description: "Ask the user one question or a multi-question wizard and wait for the answer.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"questions\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"header\":{\"type\":\"string\"},\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"}},\"required\":[\"label\"]}},\"multiSelect\":{\"type\":\"boolean\"}},\"required\":[\"id\",\"question\"]}}}}",
         },
         ToolSpec {
             name: "ask_secret",
             description: "Ask the user for a secret in a private prompt and store it in the vault under key, never in the transcript.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"key\",\"prompt\"]}",
+            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"vault\",\"env\",\"file\"]},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"},\"secret\":{\"type\":\"boolean\"},\"optional\":{\"type\":\"boolean\"}},\"required\":[\"name\"]}}},\"required\":[\"key\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "propose_plan",
+            description: "Present an implementation plan card inline in the chat for the user to review.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"markdown\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"}},\"required\":[\"markdown\"]}",
+        },
+        ToolSpec {
+            name: "request_machine_link",
+            description: "Ask the user to link another machine or environment via an inline card and wait for the outcome.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"reason\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"environment_id\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"hint\":{\"type\":\"string\"},\"requested_access\":{\"type\":\"string\"}},\"required\":[\"reason\"]}",
+        },
+        ToolSpec {
+            name: "request_thread_handoff",
+            description: "Ask the user to confirm handing off this thread to another environment via an inline card.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"environment_id\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"continuation_prompt\":{\"type\":\"string\"}}}",
         },
         ToolSpec {
             name: "todo_write",
@@ -307,8 +322,8 @@ pub fn interactive_card_tool_specs() -> Vec<ToolSpec> {
     let out = [
         ToolSpec {
             name: "request_secret",
-            description: "Ask the user for a secret in a private card and store it in the vault under key, never in the transcript. url links to where the user gets it; fields asks for several values in one card.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"},\"secret\":{\"type\":\"boolean\"},\"optional\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"label\"]}}},\"required\":[\"key\",\"prompt\"]}",
+            description: "Ask the user for a secret in a private card and store it in the vault under key, never in the transcript. url links to where the user gets it; fields asks for several values in one atomic card.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"vault\",\"env\",\"file\"]},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"},\"secret\":{\"type\":\"boolean\"},\"optional\":{\"type\":\"boolean\"}},\"required\":[\"name\"]}}},\"required\":[\"key\",\"prompt\"]}",
         },
         ToolSpec {
             name: "html_render",
@@ -316,7 +331,7 @@ pub fn interactive_card_tool_specs() -> Vec<ToolSpec> {
             params_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"html\":{\"type\":\"string\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"title\",\"html\"]}",
         },
     ]
-    for name in ["ask_user", "todo_write", "todo_read"] {
+    for name in ["ask_user", "todo_write", "todo_read", "propose_plan", "request_machine_link", "request_thread_handoff"] {
         out.append_move([s.clone() for s in shared if s.name == name])
     }
     out
@@ -330,7 +345,7 @@ priv fn is_mcp_gateway_tool(name: str) -> bool {
 /// [[thread_hop_error]] stops it at [[MAX_THREAD_DEPTH]].
 pub fn is_top_level_only_tool(name: str) -> bool {
     match name {
-        "ask_user" | "ask_secret" | "request_secret" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "ext_new" | "ext_apply" | "ext_verify" => true
+        "ask_user" | "ask_secret" | "request_secret" | "propose_plan" | "request_machine_link" | "request_thread_handoff" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "ext_new" | "ext_apply" | "ext_verify" => true
         _ => false
     }
 }
@@ -341,7 +356,7 @@ pub fn is_tool_allowed_by_list(name: str, allowed_tools: [str]) -> bool {
 }
 
 priv fn is_ask_tool(name: str) -> bool {
-    name == "ask_user" || name == "ask_secret" || name == "request_secret"
+    name == "ask_user" || name == "ask_secret" || name == "request_secret" || name == "request_machine_link" || name == "request_thread_handoff"
 }
 
 /// Which built-in tools a turn can use, and whether it is shown all of them at once.
@@ -372,7 +387,7 @@ priv fn ToolSpecFilter.defers_tools(filter: ToolSpecFilter) -> bool {
 pub fn is_core_builtin_tool(name: str) -> bool {
     match name {
         "read_file" | "write_file" | "edit_file" | "bash" | "glob" | "grep" => true
-        "web_search" | "web_fetch" | "tool_load" | "delegate_task" | "codemode" | "read_skill" => true
+        "web_search" | "web_fetch" | "tool_load" | "delegate_task" | "codemode" | "read_skill" | "propose_plan" => true
         _ => is_ask_tool(name) || is_mcp_gateway_tool(name)
     }
 }

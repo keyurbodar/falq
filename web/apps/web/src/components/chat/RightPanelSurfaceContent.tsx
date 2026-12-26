@@ -32,13 +32,16 @@ import { getConfiguredPreviewUrls } from "../preview/previewEmptyStateLogic";
 import { pullRequestPanelContext } from "../pullRequest/pullRequestDetail.logic";
 import { PullRequestDetailGhost } from "../pullRequest/PullRequestGhosts";
 import { PullRequestsUnavailableState } from "../pullRequest/PullRequestsUnavailableState";
-import { loadPullRequestDetailPanel, ThreadPullRequestsPanel } from "./rightPanelSurfacePreload";
+import {
+  DiffPanel,
+  FilePreviewPanel,
+  loadPullRequestDetailPanel,
+  ThreadPullRequestsPanel,
+} from "./rightPanelSurfacePreload";
 
 const PreviewPanel = lazyPanel(async () => ({
   default: (await import("../preview/PreviewPanel")).PreviewPanel,
 }));
-const DiffPanel = lazyPanel(() => import("../DiffPanel"));
-const FilePreviewPanel = lazyPanel(() => import("../files/FilePreviewPanel"));
 const PullRequestDetailPanel = lazy(() => trackRequiredChunkLoad(loadPullRequestDetailPanel));
 
 type RightPanelTerminalProps = Omit<

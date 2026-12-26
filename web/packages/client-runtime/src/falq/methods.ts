@@ -736,15 +736,42 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
   const fromBase = (base: string, path: string) =>
     base !== "" && path.startsWith(`${base}/`) ? path.slice(base.length + 1) : path;
   const isInBase = (base: string, path: string) => base === "" || path.startsWith(`${base}/`);
+  const IGNORED_CACHE_TTL_MS = 10_000;
+  const ignoredCache = new Map<
+    string,
+    { readonly paths: ReadonlyArray<string>; readonly truncated: boolean; readonly atMs: number }
+  >();
+  store.listenEvents((event) => {
+    if (event.event === "workspace_changed" || event.event === "vcs_status_changed") {
+      ignoredCache.clear();
+    }
+  });
   /** The files git ignores, by path in the project; none on a server that cannot list them. */
   const ignoredPaths = (input: object, projectId: string, folder: { readonly cwd?: string }) =>
     wantsIgnored(input)
-      ? client.ignoredFiles(projectId, folder).pipe(
-          Effect.catchIf(
-            (error) => error._tag === "FalqUnsupportedError",
-            () => Effect.succeed({ paths: [], truncated: false }),
-          ),
-        )
+      ? Effect.suspend(() => {
+          const cacheKey = `${projectId}\0${folder.cwd ?? ""}`;
+          const nowMs = store.now();
+          const cached = ignoredCache.get(cacheKey);
+          if (cached !== undefined && nowMs - cached.atMs < IGNORED_CACHE_TTL_MS) {
+            return Effect.succeed({ paths: cached.paths, truncated: cached.truncated });
+          }
+          return client.ignoredFiles(projectId, folder).pipe(
+            Effect.tap((reply) =>
+              Effect.sync(() => {
+                ignoredCache.set(cacheKey, {
+                  paths: reply.paths,
+                  truncated: reply.truncated,
+                  atMs: store.now(),
+                });
+              }),
+            ),
+            Effect.catchIf(
+              (error) => error._tag === "FalqUnsupportedError",
+              () => Effect.succeed({ paths: [], truncated: false }),
+            ),
+          );
+        })
       : Effect.succeed({ paths: [], truncated: false });
 
   /** A text file's content. One over Falq's limit is cut short. */
@@ -1488,16 +1515,22 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         input.cwd,
         input.directoryPath ?? "",
       );
-      const reply = yield* client.workspaceEntries(project.id, {
-        path: relative,
-        ...folder,
-        // Without a folder the app wants the whole tree; with one, what is directly inside.
-        ...(input.directoryPath === undefined ? { depth: 0 } : {}),
-      });
+      const [reply, ignored] = yield* Effect.all(
+        [
+          client.workspaceEntries(project.id, {
+            path: relative,
+            ...folder,
+            // Without a folder the app wants the whole tree; with one, what is directly inside.
+            ...(input.directoryPath === undefined ? { depth: 0 } : {}),
+          }),
+          ignoredPaths(input, project.id, folder),
+        ],
+        { concurrency: "unbounded" },
+      );
       const hasInlineIgnored = reply.entries.some((entry) => entry.ignored !== undefined);
-      const ignored = hasInlineIgnored
+      const effectiveIgnored = hasInlineIgnored
         ? { paths: [] as ReadonlyArray<string>, truncated: false }
-        : yield* ignoredPaths(input, project.id, folder);
+        : ignored;
       const listed = new Map<
         string,
         { readonly kind: "directory" | "file"; readonly ignored?: boolean }
@@ -1510,7 +1543,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           },
         ]),
       );
-      for (const path of ignored.paths) {
+      for (const path of effectiveIgnored.paths) {
         const inside = relative === "" ? path : pathInside(relative, path);
         if (inside === null || inside === "") continue;
         // Of a folder that is ignored as a whole, one level shows only the folder.
@@ -1526,7 +1559,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           kind: entry.kind,
           ...(entry.ignored !== undefined ? { ignored: entry.ignored } : {}),
         })),
-        truncated: reply.truncated || ignored.truncated,
+        truncated: reply.truncated || effectiveIgnored.truncated,
       };
     }),
     [WS_METHODS.projectsSearchEntries]: Effect.fnUntraced(function* (input) {

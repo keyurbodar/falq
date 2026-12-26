@@ -412,6 +412,7 @@ export interface FalqThreadPatch {
   readonly regenerate_title?: boolean;
   readonly last_visited_at_ms?: number;
   readonly has_proposed_plan?: boolean;
+  readonly model_options_json?: string;
 }
 
 export interface FalqSendInput {

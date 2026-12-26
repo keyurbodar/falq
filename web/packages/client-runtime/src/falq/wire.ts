@@ -228,6 +228,7 @@ export interface FalqThread {
   readonly last_run_completed_at_ms?: number;
   readonly last_run_error?: string;
   readonly has_proposed_plan?: boolean;
+  readonly model_options_json?: string;
 }
 
 export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
@@ -266,6 +267,9 @@ export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
     ...(o.last_run_error !== undefined ? { last_run_error: reqStr(o, "last_run_error") } : {}),
     ...(o.has_proposed_plan !== undefined
       ? { has_proposed_plan: reqBool(o, "has_proposed_plan") }
+      : {}),
+    ...(o.model_options_json !== undefined
+      ? { model_options_json: str(o, "model_options_json", "{}") }
       : {}),
   };
 };

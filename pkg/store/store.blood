@@ -117,6 +117,7 @@ priv fn converge_web_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails
     ensure_text_column(mut db, "threads", "last_run_id", "")?
     ensure_text_column(mut db, "threads", "last_run_status", "")?
     ensure_text_column(mut db, "threads", "last_run_error", "")?
+    ensure_text_column(mut db, "threads", "model_options_json", "{}")?
     ensure_text_column(mut db, "projects", "default_model", "")?
     ensure_text_column(mut db, "projects", "default_harness", "")?
     ensure_text_column(mut db, "projects", "ui_meta_json", "{}")?
@@ -213,9 +214,10 @@ priv fn db_upsert_thread(mut db: bsqlite.Database, row: ThreadRow) needs { std.s
         .Int(row.snoozed_until_ms),
         sql_bool(row.unread),
         sql_text(row.tags_json),
+        sql_text(if row.model_options_json.trim().is_empty() { "{}" } else { row.model_options_json.clone() }),
     ]
     let _ = db.exec_params(
-        "INSERT INTO threads (id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, cwd = excluded.cwd, model = excluded.model, harness = excluded.harness, machine_id = excluded.machine_id, interaction_mode = excluded.interaction_mode, runtime_mode = excluded.runtime_mode, status = excluded.status, brief = excluded.brief, provider_session_ids_json = excluded.provider_session_ids_json, created_at = excluded.created_at, updated_at = excluded.updated_at, pinned = excluded.pinned, archived = excluded.archived, settled = excluded.settled, snoozed_until_ms = excluded.snoozed_until_ms, unread = excluded.unread, tags_json = excluded.tags_json",
+        "INSERT INTO threads (id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, model_options_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, cwd = excluded.cwd, model = excluded.model, harness = excluded.harness, machine_id = excluded.machine_id, interaction_mode = excluded.interaction_mode, runtime_mode = excluded.runtime_mode, status = excluded.status, brief = excluded.brief, provider_session_ids_json = excluded.provider_session_ids_json, created_at = excluded.created_at, updated_at = excluded.updated_at, pinned = excluded.pinned, archived = excluded.archived, settled = excluded.settled, snoozed_until_ms = excluded.snoozed_until_ms, unread = excluded.unread, tags_json = excluded.tags_json, model_options_json = excluded.model_options_json",
         params.view_of(),
     )?
 }
@@ -224,7 +226,7 @@ pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { std.
     db_get_thread(mut s.db, id)?
 }
 
-priv const THREAD_SELECT_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan"
+priv const THREAD_SELECT_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json"
 
 priv fn db_get_thread(mut db: bsqlite.Database, id: str) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
@@ -243,7 +245,7 @@ pub fn Store.list_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { st
 }
 
 /// Without the hint `bsqlite` scans and sorts the whole table, because the query has no `WHERE`.
-priv const LIST_THREADS_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
+priv const LIST_THREADS_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
 
 priv fn db_list_threads(mut db: bsqlite.Database, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 50i64 } else { limit }
@@ -266,7 +268,7 @@ pub fn Store.update_thread_meta(mut s: Store, id: str, patch: ThreadPatch) -> Op
     let visit_only = patch.title.is_none() && patch.model.is_none() && patch.harness.is_none() && patch.brief.is_none()
         && patch.interaction_mode.is_none() && patch.runtime_mode.is_none() && patch.pinned.is_none()
         && patch.archived.is_none() && patch.settled.is_none() && patch.tags_json.is_none()
-        && patch.has_proposed_plan.is_none()
+        && patch.has_proposed_plan.is_none() && patch.model_options_json.is_none()
         && (patch.last_visited_at_ms.is_some() || patch.unread == .Some(false) || patch.snoozed_until_ms == .Some(0i64))
     let params: Vec<bsqlite.OwnedVal> = [
         sql_opt_text(patch.title),
@@ -285,12 +287,13 @@ pub fn Store.update_thread_meta(mut s: Store, id: str, patch: ThreadPatch) -> Op
         sql_opt_text(patch.tags_json),
         if patch.last_visited_at_ms is .Some(v) { .Int(v) } else { .Null },
         sql_opt_bool(patch.has_proposed_plan),
+        sql_opt_text(patch.model_options_json),
         .Int(if visit_only { 0i64 } else { now_ns / 1_000_000i64 }),
         sql_text(id),
     ]
     let updated_clause = if visit_only { "updated_at = MAX(updated_at, ?)" } else { "updated_at = MAX(updated_at + 1, ?)" }
     let _ = s.db.exec_params(
-        "UPDATE threads SET title = COALESCE(?, title), sidebar_title = COALESCE(?, sidebar_title), title_source = COALESCE(?, title_source), model = COALESCE(?, model), harness = COALESCE(?, harness), brief = COALESCE(?, brief), interaction_mode = COALESCE(?, interaction_mode), runtime_mode = COALESCE(?, runtime_mode), pinned = COALESCE(?, pinned), archived = COALESCE(?, archived), settled = COALESCE(?, settled), snoozed_until_ms = COALESCE(?, snoozed_until_ms), unread = COALESCE(?, unread), tags_json = COALESCE(?, tags_json), last_visited_at_ms = MAX(last_visited_at_ms, COALESCE(?, 0)), has_proposed_plan = COALESCE(?, has_proposed_plan), ${updated_clause} WHERE id = ?",
+        "UPDATE threads SET title = COALESCE(?, title), sidebar_title = COALESCE(?, sidebar_title), title_source = COALESCE(?, title_source), model = COALESCE(?, model), harness = COALESCE(?, harness), brief = COALESCE(?, brief), interaction_mode = COALESCE(?, interaction_mode), runtime_mode = COALESCE(?, runtime_mode), pinned = COALESCE(?, pinned), archived = COALESCE(?, archived), settled = COALESCE(?, settled), snoozed_until_ms = COALESCE(?, snoozed_until_ms), unread = COALESCE(?, unread), tags_json = COALESCE(?, tags_json), last_visited_at_ms = MAX(last_visited_at_ms, COALESCE(?, 0)), has_proposed_plan = COALESCE(?, has_proposed_plan), model_options_json = COALESCE(?, model_options_json), ${updated_clause} WHERE id = ?",
         params.view_of(),
     )?
     db_get_thread(mut s.db, id)?
@@ -574,6 +577,7 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
             created_at: req.now_ms,
             updated_at: req.now_ms,
             tags_json: src.tags_json.clone(),
+            model_options_json: src.model_options_json.clone(),
         }
         let through: i64 = if req.up_to_event_seq > 0i64 { req.up_to_event_seq } else { i64.MAX }
         let copy: Vec<bsqlite.OwnedVal> = [
@@ -895,6 +899,7 @@ priv fn decode_thread_row(vals: [bsqlite.OwnedVal]) -> ThreadRow {
         last_run_completed_at_ms: if vals.len() > 23u64 { val_int(vals[23]) } else { 0i64 },
         last_run_error: if vals.len() > 24u64 { val_text(vals[24]) } else { "" },
         has_proposed_plan: if vals.len() > 25u64 { val_int(vals[25]) != 0i64 } else { false },
+        model_options_json: if vals.len() > 26u64 { let m = val_text(vals[26]); if m.is_empty() { "{}" } else { m } } else { "{}" },
     }
 }
 

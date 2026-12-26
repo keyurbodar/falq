@@ -816,4 +816,30 @@ describe("rightPanelStore", () => {
       "file:src/next.ts",
     ]);
   });
+
+  it("keeps a reopened terminal alive across stale server terminal observations", () => {
+    const store = useRightPanelStore.getState();
+    const state = () =>
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+
+    // 1. Open term-1 and observe it as live on the server.
+    store.openTerminal(refA, "term-1");
+    store.reconcileTerminalSurfaces(refA, ["term-1"], "snap-1");
+    expect(state().isOpen).toBe(true);
+    expect(state().surfaces.map((s) => s.id)).toEqual(["terminal:term-1"]);
+
+    // 2. User closes term-1 (leaving an empty panel or launcher).
+    store.closeTerminal(refA, "terminal:term-1", "term-1");
+    expect(state().surfaces).toEqual([]);
+
+    // 3. User clicks Terminal again in "Open a surface" (reuses id "term-1").
+    // Reconciler fires with empty serverIds (new PTY hasn't registered yet) and the same snapshotId.
+    store.openTerminal(refA, "term-1");
+    store.reconcileTerminalSurfaces(refA, [], "snap-1");
+
+    // Reopened terminal must NOT be reaped by the stale pre-close observation!
+    expect(state().isOpen).toBe(true);
+    expect(state().surfaces.map((s) => s.id)).toEqual(["terminal:term-1"]);
+    expect(state().activeSurfaceId).toBe("terminal:term-1");
+  });
 });

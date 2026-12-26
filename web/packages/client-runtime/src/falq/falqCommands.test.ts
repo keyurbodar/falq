@@ -278,6 +278,12 @@ describe("sending", () => {
   it.live("forwards the settings chosen for the model, then and after", () => {
     const server = new FalqTestServer();
     server.threads = [threadRow("t1", { model: "openai/gpt" })];
+    server.on("PATCH /api/v1/threads/t1", ({ body }) => {
+      const patch = body as Record<string, unknown>;
+      const updated = { ...server.threads[0]!, ...patch };
+      server.threads = [updated];
+      return { ok: true, thread: updated };
+    });
     server.on("POST /api/v1/threads/t1/send", ({ body }) => {
       const turn_id = `turn:t1:${(body as { op_id: string }).op_id}`;
       server.publish("thread:t1", "turn_settled", { turn_id, phase: "done", text: "ok" });
@@ -289,6 +295,13 @@ describe("sending", () => {
         yield* eventually(() => expect(thread.runs()).toEqual(["completed"]));
         yield* dispatch(session, message("m2", "more"));
         const overrides = { thought_level: "high" };
+        expect(bodies(server, "PATCH /api/v1/threads/t1")).toEqual([
+          {
+            harness: "adk",
+            model: "openai/gpt",
+            model_options_json: JSON.stringify(overrides),
+          },
+        ]);
         expect(bodies(server, "POST /api/v1/threads/t1/send")).toMatchObject([
           { model: "openai/gpt", config_overrides: overrides },
           { config_overrides: overrides },

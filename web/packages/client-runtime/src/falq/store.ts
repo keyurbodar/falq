@@ -1189,7 +1189,8 @@ export class FalqStore {
 
   #extras(row: FalqThread): FalqThreadExtras {
     const tasks = this.#tasksOf(row.id);
-    const modelSelection = this.selection(row) ?? falqModelSelection(row.harness, row.model);
+    const modelSelection =
+      this.selection(row) ?? falqModelSelection(row.harness, row.model, row.model_options_json);
     const pullRequests = this.#threadPrLinks.get(row.id);
     const branchPullRequest = this.#branchPrOf(row);
     return {
@@ -1468,8 +1469,12 @@ export class FalqStore {
   selection(row: FalqThread): ModelSelection | undefined {
     const chosen = this.#selections.get(row.id);
     if (chosen === undefined) return undefined;
-    const { harness, model } = falqModelFields(chosen);
-    return harness === (row.harness || harness) && model === row.model ? chosen : undefined;
+    const { harness, model, model_options_json } = falqModelFields(chosen);
+    const rowOptions = (row.model_options_json ?? "{}").trim() || "{}";
+    if (harness !== (row.harness || harness) || model !== row.model) return undefined;
+    // If another client or server persisted a different option set, prefer the server row.
+    if (rowOptions !== "{}" && rowOptions !== model_options_json) return undefined;
+    return chosen;
   }
 
   select(id: string, selection: ModelSelection): void {

@@ -130,6 +130,8 @@ pub struct ThreadPatchRequest {
     /// When a person last looked at the thread, in Unix milliseconds.
     pub last_visited_at_ms: Option<i64> = .None
     pub has_proposed_plan: Option<bool> = .None
+    /// Provider/model option overrides as JSON object (e.g. `{"thought_level":"low"}`).
+    pub model_options_json: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -936,6 +938,18 @@ priv fn checked_patch(body: ThreadPatchRequest) -> store.ThreadPatch fails { htt
     if body.last_visited_at_ms is .Some(at) && at < 0i64 {
         fail answered(400u16, "invalid_visit", "last_visited_at_ms must not be negative")
     }
+    if body.model_options_json is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() > 8192u64 {
+            fail answered(400u16, "invalid_model_options", "model_options_json exceeds 8 KiB")
+        }
+        let normalized = if trimmed.is_empty() { "{}" } else { trimmed.clone() }
+        let parsed = try { std.json.Value.parse(normalized)? } catch { _ => fail answered(400u16, "invalid_model_options", "model_options_json must be valid JSON") }
+        if !parsed.is_object() {
+            fail answered(400u16, "invalid_model_options", "model_options_json must be a JSON object")
+        }
+        patch.model_options_json = .Some(normalized)
+    }
     if body.interaction_mode is .Some(mode) {
         patch.interaction_mode = .Some(checked_interaction_mode(mode)?)
     }
@@ -1118,6 +1132,13 @@ priv fn project_root(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.
         fail answered(400u16, "no_root", "project '${id}' has no absolute directory")
     }
     if cwd.is_empty() || cwd == p.cwd { return p.cwd }
+    if p.id == "scratch" {
+        if (try std.sys.Fs.resolve(p.cwd)) is .Ok(real_root) && (try std.sys.Fs.resolve(cwd)) is .Ok(real_cwd) {
+            if real_cwd == real_root || real_cwd.starts_with("${real_root}/") {
+                return real_cwd
+            }
+        }
+    }
     worktree_of(fx, p.cwd, cwd) ?? fail answered(403u16, "outside_project", "'${cwd}' is neither the directory of project '${id}' nor a git worktree of it")
 }
 

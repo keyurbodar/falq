@@ -12,6 +12,7 @@ import {
   falqConfigOverrides,
   falqDescriptor,
   falqEnvironmentId,
+  falqModelFields,
   falqProjectShell,
   falqServerConfig,
   falqThreadShell,
@@ -527,5 +528,33 @@ describe("universal model slug, default effort, and capability inheritance", () 
     expect(defaultOptionId("antigravity", "default")).toBe("high");
     expect(defaultOptionId("opencode", "default")).toBe("low");
     expect(defaultOptionId("pi", "default")).toBe("low");
+  });
+
+  it("round-trips universal model_options_json across reload for any provider", () => {
+    const selection = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      model: "antigravity/gemini-helium",
+      options: [
+        { id: FALQ_REASONING_OPTION, value: "low" },
+        { id: "fast", value: true },
+      ],
+    };
+    const fields = falqModelFields(selection);
+    expect(fields).toEqual({
+      harness: "antigravity",
+      model: "antigravity/gemini-helium",
+      model_options_json: JSON.stringify({ fast: true, [FALQ_REASONING_OPTION]: "low" }),
+    });
+    const parsedRow = parseFalqThread(threadRow("t-opt", fields));
+    expect(parsedRow.model_options_json).toBe(fields.model_options_json);
+    const hydrated = falqThreadShell(parsedRow, project("p1"), undefined, undefined);
+    expect(hydrated.modelSelection).toEqual({
+      instanceId: "antigravity",
+      model: "antigravity/gemini-helium",
+      options: [
+        { id: "fast", value: true },
+        { id: FALQ_REASONING_OPTION, value: "low" },
+      ],
+    });
   });
 });

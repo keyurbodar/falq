@@ -4921,7 +4921,7 @@ export default function ChatView(props: ChatViewProps) {
         )}
         {activeThreadRef &&
         !embedded &&
-        renderedRightPanelSurfaces.some((surface) => surface.kind === "terminal") ? (
+        (rightPanelOpen || renderedRightPanelSurfaces.some((surface) => surface.kind === "terminal")) ? (
           <Suspense fallback={null}>
             <LazyRightPanelTerminalReconciler threadRef={activeThreadRef} />
           </Suspense>

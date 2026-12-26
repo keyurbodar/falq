@@ -16,8 +16,21 @@ export const ThreadPullRequestsPanel = lazyPanel(async () => ({
 }));
 export const preloadThreadPullRequestsPanel = ThreadPullRequestsPanel.preload;
 
+export const FilePreviewPanel = lazyPanel(() => import("../files/FilePreviewPanel"));
+export const preloadFilePreviewPanel = FilePreviewPanel.preload;
+
+export const DiffPanel = lazyPanel(() => import("../DiffPanel"));
+export const preloadDiffPanel = DiffPanel.preload;
+
 export function preloadRightPanelSurface(kind: RightPanelSurface["kind"]): void {
   switch (kind) {
+    case "files":
+    case "file":
+      preloadFilePreviewPanel();
+      return;
+    case "diff":
+      preloadDiffPanel();
+      return;
     case "pull-request":
       preloadPullRequestDetailPanel();
       return;

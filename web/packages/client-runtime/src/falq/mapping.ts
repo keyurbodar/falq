@@ -442,15 +442,64 @@ export function falqProviders(input: {
   });
 }
 
-export const falqModelSelection = (harness: string, model: string): ModelSelection => ({
-  instanceId: instanceIdOf(harness === "" ? FALQ_BUILTIN_HARNESS : harness),
-  model: model.trim() === "" ? FALQ_DEFAULT_MODEL : model.trim(),
-});
+type ModelSelectionOption = NonNullable<ModelSelection["options"]>[number];
 
-/** The `model` and `harness` Falq stores for a selection; an empty model is its default. */
+/** Serializes model selection options into a deterministic JSON object string (`"{}"` when empty). */
+export function serializeFalqModelOptionsJson(
+  options: ModelSelection["options"] | undefined,
+): string {
+  if (!options || options.length === 0) return "{}";
+  const entries = options
+    .filter((option) => option.id.trim() !== "")
+    .map((option) => [option.id.trim(), option.value] as const)
+    .toSorted(([a], [b]) => a.localeCompare(b));
+  if (entries.length === 0) return "{}";
+  return JSON.stringify(Object.fromEntries(entries));
+}
+
+/** Parses persisted `model_options_json` back into `ModelSelection["options"]` for any harness. */
+export function parseFalqModelOptionsJson(
+  raw: string | undefined,
+): ReadonlyArray<ModelSelectionOption> | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "{}") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const out: Array<ModelSelectionOption> = [];
+    for (const [id, value] of Object.entries(parsed)) {
+      if (id.trim() === "") continue;
+      if (typeof value === "string" || typeof value === "boolean") {
+        out.push({ id: id.trim(), value });
+      } else if (typeof value === "number" && Number.isFinite(value)) {
+        out.push({ id: id.trim(), value: String(value) });
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export const falqModelSelection = (
+  harness: string,
+  model: string,
+  modelOptionsJson?: string,
+): ModelSelection => {
+  const options = parseFalqModelOptionsJson(modelOptionsJson);
+  return {
+    instanceId: instanceIdOf(harness === "" ? FALQ_BUILTIN_HARNESS : harness),
+    model: model.trim() === "" ? FALQ_DEFAULT_MODEL : model.trim(),
+    ...(options === undefined ? {} : { options }),
+  };
+};
+
+/** The `model`, `harness`, and `model_options_json` Falq stores for a selection. */
 export const falqModelFields = (selection: ModelSelection) => ({
   harness: String(selection.instanceId),
   model: selection.model === FALQ_DEFAULT_MODEL ? "" : selection.model,
+  model_options_json: serializeFalqModelOptionsJson(selection.options),
 });
 
 const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
@@ -881,7 +930,7 @@ export function falqAppThread(
   extras: FalqThreadExtras = {},
 ): OrchestrationV2AppThread {
   const id = ThreadId.make(row.id);
-  const modelSelection = chosen ?? falqModelSelection(row.harness, row.model);
+  const modelSelection = chosen ?? falqModelSelection(row.harness, row.model, row.model_options_json);
   const changedAt = at(row.updated_at);
   const completed = completedAtMs ?? row.updated_at;
   const organization = falqOrganization(row);

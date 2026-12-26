@@ -1224,14 +1224,28 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           }),
         ),
       openTerminal: (ref, terminalId) =>
-        set((state) =>
-          userAction(state, scopedThreadKey(ref), (current) =>
+        set((state) => {
+          const threadKey = scopedThreadKey(ref);
+          const next = userAction(state, threadKey, (current) =>
             upsertSurface(current, terminalSurface(terminalId)),
-          ),
-        ),
+          );
+          const prevObs = state.terminalObservationsByThreadKey[threadKey];
+          if (prevObs === undefined || !prevObs.ids.includes(terminalId)) return next;
+          const remaining = prevObs.ids.filter((id) => id !== terminalId);
+          const { [threadKey]: _drop, ...otherObservations } =
+            state.terminalObservationsByThreadKey;
+          return {
+            ...next,
+            terminalObservationsByThreadKey:
+              remaining.length === 0
+                ? otherObservations
+                : { ...otherObservations, [threadKey]: { ...prevObs, ids: remaining } },
+          };
+        }),
       splitTerminal: (ref, surfaceId, terminalId, direction = "horizontal") =>
-        set((state) =>
-          userAction(state, scopedThreadKey(ref), (current) => ({
+        set((state) => {
+          const threadKey = scopedThreadKey(ref);
+          const next = userAction(state, threadKey, (current) => ({
             ...current,
             isOpen: true,
             activeSurfaceId: surfaceId,
@@ -1247,8 +1261,20 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 ...(direction === "vertical" ? { splitDirection: "vertical" as const } : {}),
               };
             }),
-          })),
-        ),
+          }));
+          const prevObs = state.terminalObservationsByThreadKey[threadKey];
+          if (prevObs === undefined || !prevObs.ids.includes(terminalId)) return next;
+          const remaining = prevObs.ids.filter((id) => id !== terminalId);
+          const { [threadKey]: _drop, ...otherObservations } =
+            state.terminalObservationsByThreadKey;
+          return {
+            ...next,
+            terminalObservationsByThreadKey:
+              remaining.length === 0
+                ? otherObservations
+                : { ...otherObservations, [threadKey]: { ...prevObs, ids: remaining } },
+          };
+        }),
       activateTerminal: (ref, surfaceId, terminalId) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => ({
@@ -1264,11 +1290,24 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           })),
         ),
       closeTerminal: (ref, surfaceId, terminalId) =>
-        set((state) =>
-          closeAction(state, scopedThreadKey(ref), (current) =>
+        set((state) => {
+          const threadKey = scopedThreadKey(ref);
+          const next = closeAction(state, threadKey, (current) =>
             withoutTerminal(current, surfaceId, terminalId),
-          ),
-        ),
+          );
+          const prevObs = state.terminalObservationsByThreadKey[threadKey];
+          if (prevObs === undefined || !prevObs.ids.includes(terminalId)) return next;
+          const remaining = prevObs.ids.filter((id) => id !== terminalId);
+          const { [threadKey]: _drop, ...otherObservations } =
+            state.terminalObservationsByThreadKey;
+          return {
+            ...next,
+            terminalObservationsByThreadKey:
+              remaining.length === 0
+                ? otherObservations
+                : { ...otherObservations, [threadKey]: { ...prevObs, ids: remaining } },
+          };
+        }),
       activateSurface: (ref, surfaceId) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => activated(current, surfaceId)),

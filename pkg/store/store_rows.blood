@@ -77,6 +77,8 @@ pub struct ThreadRow {
     pub last_run_completed_at_ms: i64 = 0i64
     pub last_run_error: str = ""
     pub has_proposed_plan: bool = false
+    /// Persisted provider/model option overrides (e.g. `{"thought_level":"low"}`).
+    pub model_options_json: str = "{}"
 }
 
 /// The fields of a thread to change; `.None` leaves one as it is.
@@ -96,6 +98,7 @@ pub struct ThreadPatch {
     pub tags_json: Option<str> = .None
     pub last_visited_at_ms: Option<i64> = .None
     pub has_proposed_plan: Option<bool> = .None
+    pub model_options_json: Option<str> = .None
 }
 
 @derive(std.Json, Eq, Show)

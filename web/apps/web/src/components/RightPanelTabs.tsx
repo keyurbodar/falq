@@ -9,6 +9,8 @@ import { useAtomValue } from "@effect/atom-react";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import {
+  preloadDiffPanel,
+  preloadFilePreviewPanel,
   preloadPullRequestDetailPanel,
   preloadRightPanelSurface,
   preloadThreadPullRequestsPanel,
@@ -405,7 +407,11 @@ function RightPanelEmptyState(props: {
       shortcut: "F",
       available: props.filesAvailable,
       disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.files),
-      onClick: props.onAddFiles,
+      onPreload: preloadFilePreviewPanel,
+      onClick: () => {
+        preloadFilePreviewPanel();
+        props.onAddFiles();
+      },
     },
     {
       label: msg("Diff"),
@@ -413,7 +419,11 @@ function RightPanelEmptyState(props: {
       shortcut: "D",
       available: props.diffAvailable,
       disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.diff),
-      onClick: props.onAddDiff,
+      onPreload: preloadDiffPanel,
+      onClick: () => {
+        preloadDiffPanel();
+        props.onAddDiff();
+      },
     },
     {
       label: msg("Pull request"),
@@ -421,6 +431,7 @@ function RightPanelEmptyState(props: {
       shortcut: "P",
       available: props.pullRequestAvailable,
       disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequest),
+      onPreload: preloadPullRequestDetailPanel,
       onClick: () => {
         preloadPullRequestDetailPanel();
         props.onAddPullRequest();
@@ -432,6 +443,7 @@ function RightPanelEmptyState(props: {
       shortcut: "L",
       available: props.pullRequestsAvailable,
       disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequests),
+      onPreload: preloadThreadPullRequestsPanel,
       onClick: () => {
         preloadThreadPullRequestsPanel();
         props.onAddPullRequests();
@@ -485,6 +497,14 @@ function RightPanelEmptyState(props: {
     event.stopPropagation();
     action.onClick();
   });
+  // Warm the heavy Files/Diff chunks when the launcher is open so clicking Files/Diff mounts immediately.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fire-and-forget chunk preload when the launcher opens
+  useEffect(() => {
+    if (!props.open) return;
+    if (props.filesAvailable) preloadFilePreviewPanel();
+    if (props.diffAvailable) preloadDiffPanel();
+  }, [props.open, props.filesAvailable, props.diffAvailable]);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes a capture-phase window keydown listener for surface shortcuts while the menu is mounted
   useEffect(() => {
     const handler = (event: KeyboardEvent) => handleShortcut(event);
@@ -555,7 +575,10 @@ function RightPanelEmptyState(props: {
               <div
                 key={action.label}
                 className="group relative"
-                onMouseEnter={() => setHighlight(availableActions.indexOf(action))}
+                onMouseEnter={() => {
+                  setHighlight(availableActions.indexOf(action));
+                  if ("onPreload" in action) action.onPreload();
+                }}
                 onMouseLeave={() =>
                   setHighlight((current) =>
                     current === availableActions.indexOf(action) ? -1 : current,
@@ -564,6 +587,9 @@ function RightPanelEmptyState(props: {
               >
                 <button
                   type="button"
+                  onFocus={() => {
+                    if ("onPreload" in action) action.onPreload();
+                  }}
                   onClick={action.onClick}
                   className={cn(
                     "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",

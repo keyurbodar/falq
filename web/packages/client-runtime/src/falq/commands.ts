@@ -225,10 +225,14 @@ const dispatchMessage = Effect.fnUntraced(function* (
       activity.status === "waiting");
   if (command.modelSelection !== undefined) {
     const row = yield* requireThread(context, threadId);
-    const { harness, model } = falqModelFields(command.modelSelection);
+    const { harness, model, model_options_json } = falqModelFields(command.modelSelection);
     store.select(threadId, command.modelSelection);
-    if (row.harness !== harness || row.model !== model) {
-      yield* updateFalqThread(context, threadId, { harness, model });
+    if (
+      row.harness !== harness ||
+      row.model !== model ||
+      (row.model_options_json ?? "{}") !== model_options_json
+    ) {
+      yield* updateFalqThread(context, threadId, { harness, model, model_options_json });
     }
   }
   // Another agent's `/compact` is its own to carry out.
@@ -634,7 +638,8 @@ const forkThread = Effect.fnUntraced(function* (
   const optimistic = source !== undefined;
   if (optimistic) {
     const nowMs = store.now();
-    // Seed lineage, thread row, and copied parent turns immediately so the pane opens at 0 ms.
+    const inheritedSelection = store.selection(source);
+    // Seed lineage, thread row, selection, and copied parent turns immediately so the pane opens at 0 ms.
     store.setLineage([lineage]);
     store.setThread({
       ...source,
@@ -648,6 +653,9 @@ const forkThread = Effect.fnUntraced(function* (
       snoozed_until_ms: 0,
       unread: false,
     });
+    if (inheritedSelection !== undefined) {
+      store.select(targetThreadId, inheritedSelection);
+    }
     const sourceModel = store.model(sourceThreadId);
     if (sourceModel?.loaded) {
       const parentTurns = sourceModel.turns;

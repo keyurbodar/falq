@@ -359,6 +359,10 @@ function scanInlineMath(
   out: MarkdownMathRange[],
 ): void {
   let i = 0;
+  let noBracket = false;
+  let noEscParen = false;
+  let noEscBracket = false;
+  const noTickLen = new Set<number>();
   while (i < text.length) {
     const ch = text[i]!;
 
@@ -369,15 +373,19 @@ function scanInlineMath(
         i++;
         continue;
       }
-      if (next === "(" || next === "[") {
+      if ((next === "(" && !noEscParen) || (next === "[" && !noEscBracket)) {
         const closeChar = next === "(" ? ")" : "]";
         const isBracket = next === "[";
         let j = i + 2;
         let substantive = false;
+        let hitBacktick = false;
         let found = -1;
         while (j < text.length) {
           const c = text[j]!;
-          if (c === "`") break;
+          if (c === "`") {
+            hitBacktick = true;
+            break;
+          }
           if (c === "\\" && j + 1 < text.length) {
             if (text[j + 1] === closeChar) {
               if (!isBracket || substantive) {
@@ -415,7 +423,15 @@ function scanInlineMath(
           i = found;
           continue;
         }
+        if (!hitBacktick && j >= text.length) {
+          if (isBracket) noEscBracket = true;
+          else noEscParen = true;
+        }
         // Unmatched `\(` or `\[`: skip the escaped punctuation pair.
+        i += 2;
+        continue;
+      }
+      if (next === "(" || next === "[") {
         i += 2;
         continue;
       }
@@ -431,7 +447,9 @@ function scanInlineMath(
     if (ch === "`") {
       let tickEnd = i + 1;
       while (tickEnd < text.length && text[tickEnd] === "`") tickEnd++;
-      const close = findClosingBackticks(text, tickEnd, tickEnd - i);
+      const tickLen = tickEnd - i;
+      const close = noTickLen.has(tickLen) ? -1 : findClosingBackticks(text, tickEnd, tickLen);
+      if (close === -1) noTickLen.add(tickLen);
       i = close !== -1 ? close : tickEnd;
       continue;
     }
@@ -448,9 +466,11 @@ function scanInlineMath(
     }
 
     // Link `[label](dest)`, `[label][ref]`, or `[label]` (only when not already inside a link label).
-    if (ch === "[" && !inLinkLabel) {
+    if (ch === "[" && !inLinkLabel && !noBracket) {
       const closeBracket = findMatchingBracket(text, i);
-      if (closeBracket !== -1) {
+      if (closeBracket === -1) {
+        noBracket = true;
+      } else {
         const label = text.slice(i + 1, closeBracket);
         let href: string | undefined;
         let linkEnd = -1;
@@ -648,6 +668,8 @@ export function markdownMathRanges(source: string): MarkdownMathRange[] {
 
   let i = 0;
   let afterBlankOrStart = true;
+  // Miss frontier for unclosed block display-math openers (`$$` / `\[`) at a given quoteDepth.
+  const noBlockCloseUntil = new Map<string, number>();
 
   while (i < lines.length) {
     const line = lines[i]!;
@@ -719,32 +741,41 @@ export function markdownMathRanges(source: string): MarkdownMathRange[] {
     const blockMathOpen = /^ {0,3}(\$\$|\\\[)[ \t]*$/.exec(stripped.text);
     if (blockMathOpen) {
       const marker = blockMathOpen[1]!;
-      const closeRe = marker === "$$" ? /^ {0,3}\$\$[ \t]*$/ : /^ {0,3}\\\][ \t]*$/;
-      const bodyLines: string[] = [];
-      let closeIdx = -1;
-      for (let j = i + 1; j < lines.length; j++) {
-        const cur = stripBlockquotePrefix(lines[j]!.raw);
-        if (cur.quoteDepth < stripped.quoteDepth) break;
-        if (cur.quoteDepth === stripped.quoteDepth && closeRe.test(cur.text)) {
-          closeIdx = j;
-          break;
+      const blockKey = `${stripped.quoteDepth}:${marker}`;
+      const skipUntil = noBlockCloseUntil.get(blockKey) ?? -1;
+      if (i >= skipUntil) {
+        const closeRe = marker === "$$" ? /^ {0,3}\$\$[ \t]*$/ : /^ {0,3}\\\][ \t]*$/;
+        const bodyLines: string[] = [];
+        let closeIdx = -1;
+        let scanEnd = lines.length;
+        for (let j = i + 1; j < lines.length; j++) {
+          const cur = stripBlockquotePrefix(lines[j]!.raw);
+          if (cur.quoteDepth < stripped.quoteDepth) {
+            scanEnd = j;
+            break;
+          }
+          if (cur.quoteDepth === stripped.quoteDepth && closeRe.test(cur.text)) {
+            closeIdx = j;
+            break;
+          }
+          bodyLines.push(cur.text);
         }
-        bodyLines.push(cur.text);
-      }
-      if (closeIdx !== -1) {
-        const start = line.start + stripped.contentOffset + stripped.text.indexOf(marker);
-        const end = lines[closeIdx]!.end;
-        ranges.push({
-          start,
-          end,
-          source: source.slice(start, end),
-          tex: bodyLines.join("\n"),
-          display: true,
-          inTable: false,
-        });
-        i = closeIdx + 1;
-        afterBlankOrStart = true;
-        continue;
+        if (closeIdx !== -1) {
+          const start = line.start + stripped.contentOffset + stripped.text.indexOf(marker);
+          const end = lines[closeIdx]!.end;
+          ranges.push({
+            start,
+            end,
+            source: source.slice(start, end),
+            tex: bodyLines.join("\n"),
+            display: true,
+            inTable: false,
+          });
+          i = closeIdx + 1;
+          afterBlankOrStart = true;
+          continue;
+        }
+        noBlockCloseUntil.set(blockKey, scanEnd);
       }
       // Unclosed display block: fall through and treat as normal text/paragraph.
     }

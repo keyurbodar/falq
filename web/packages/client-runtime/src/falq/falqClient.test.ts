@@ -173,6 +173,7 @@ describe("FalqClient", () => {
         title: "Overview",
         total_bytes: 2048,
         total_lines: 80,
+        headings_truncated: false,
         headings: [
           {
             level: 1,
@@ -192,6 +193,7 @@ describe("FalqClient", () => {
         title: "Overview",
         total_bytes: 2048,
         total_lines: 80,
+        headings_truncated: false,
         headings: [
           {
             level: 1,

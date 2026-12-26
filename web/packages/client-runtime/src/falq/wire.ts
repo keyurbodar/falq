@@ -630,6 +630,7 @@ export const FalqWorkspaceMarkdownOutline = Schema.Struct({
   total_bytes: int(),
   total_lines: int(),
   headings: list(FalqMarkdownOutlineHeading),
+  headings_truncated: flag(),
 });
 export type FalqWorkspaceMarkdownOutline = typeof FalqWorkspaceMarkdownOutline.Type;
 

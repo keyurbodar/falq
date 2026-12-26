@@ -233,7 +233,6 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = {
   yacute: "\u00fd",
   thorn: "\u00fe",
   yuml: "\u00ff",
-  oumlaut: "\u00f6",
   num: "#",
   dollar: "$",
   percnt: "%",
@@ -267,8 +266,7 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = {
 let domDecoder: HTMLTextAreaElement | null = null;
 
 function decodeNamedEntity(name: string, raw: string): string {
-  const known = NAMED_ENTITIES[name];
-  if (known !== undefined) return known;
+  if (Object.hasOwn(NAMED_ENTITIES, name)) return NAMED_ENTITIES[name]!;
   if (typeof document !== "undefined" && typeof document.createElement === "function") {
     domDecoder ??= document.createElement("textarea");
     domDecoder.innerHTML = raw;

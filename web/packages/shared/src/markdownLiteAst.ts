@@ -431,8 +431,24 @@ function splitTableRowCells(
   return cells;
 }
 
-function parseBlocks(lines: readonly SourceLine[], ctx: ParseContext): LiteContent[] {
+const MAX_PARSE_DEPTH = 64;
+
+function parseBlocks(lines: readonly SourceLine[], ctx: ParseContext, depth = 0): LiteContent[] {
+  if (depth >= MAX_PARSE_DEPTH) {
+    if (lines.length === 0) return [];
+    const joined = lines.map((l) => l.raw).join("\n");
+    const first = lines[0]!;
+    const last = lines[lines.length - 1]!;
+    return [
+      {
+        type: "paragraph",
+        children: [{ type: "text", value: joined, position: pos(ctx.lineStarts, first.start, last.end) }],
+        position: pos(ctx.lineStarts, first.start, last.end),
+      },
+    ];
+  }
   const out: LiteContent[] = [];
+  const noBlockMath = new Set<string>();
   let i = 0;
 
   while (i < lines.length) {
@@ -533,7 +549,7 @@ function parseBlocks(lines: readonly SourceLine[], ctx: ParseContext): LiteConte
     // 4. Display math block (`$$` or `\[` on its own line) when math is enabled.
     if (ctx.math) {
       const mathBlockMatch = /^ {0,3}(\$\$|\\\[)[ \t]*$/.exec(line.raw);
-      if (mathBlockMatch) {
+      if (mathBlockMatch && !noBlockMath.has(mathBlockMatch[1]!)) {
         const marker = mathBlockMatch[1]!;
         const closeRe = marker === "$$" ? /^ {0,3}\$\$[ \t]*$/ : /^ {0,3}\\\][ \t]*$/;
         const bodyLines: string[] = [];
@@ -554,6 +570,7 @@ function parseBlocks(lines: readonly SourceLine[], ctx: ParseContext): LiteConte
           i = closeIdx + 1;
           continue;
         }
+        noBlockMath.add(marker);
       }
     }
 
@@ -607,7 +624,7 @@ function parseBlocks(lines: readonly SourceLine[], ctx: ParseContext): LiteConte
       }
       out.push({
         type: "blockquote",
-        children: parseBlocks(quotedLines, ctx),
+        children: parseBlocks(quotedLines, ctx, depth + 1),
         position: pos(ctx.lineStarts, startOffset, endOffset),
       });
       continue;
@@ -705,7 +722,7 @@ function parseBlocks(lines: readonly SourceLine[], ctx: ParseContext): LiteConte
       out.push({
         type: "footnoteDefinition",
         identifier: id,
-        children: parseBlocks(fnLines, ctx),
+        children: parseBlocks(fnLines, ctx, depth + 1),
         position: pos(ctx.lineStarts, startOffset, endOffset),
       });
       continue;
@@ -805,7 +822,7 @@ function parseBlocks(lines: readonly SourceLine[], ctx: ParseContext): LiteConte
         items.push({
           type: "listItem",
           ...(checked !== undefined ? { checked } : {}),
-          children: parseBlocks(itemLines, ctx),
+          children: parseBlocks(itemLines, ctx, depth + 1),
           position: pos(ctx.lineStarts, itemStartOffset, itemEndOffset),
         });
         listEndOffset = itemEndOffset;
@@ -1086,12 +1103,22 @@ function parseInlines(
   toSourceOffset: (localIdx: number) => number,
   ctx: ParseContext,
   insideLink: boolean,
+  depth = 0,
 ): LiteContent[] {
+  if (depth >= MAX_PARSE_DEPTH) {
+    return text.length > 0
+      ? [{ type: "text", value: text, position: pos(ctx.lineStarts, toSourceOffset(0), toSourceOffset(text.length)) }]
+      : [];
+  }
   const nodes: LiteContent[] = [];
   let textBuf = "";
   let textStart = -1;
   let textEnd = -1;
   let escapedColonInWord = false;
+  // Miss frontiers for O(N) worst-case behavior on repeated unclosed delimiters.
+  const noTickLen = new Set<number>();
+  let noBracket = false;
+  const noMarker = new Set<string>();
 
   const flushText = () => {
     if (textBuf.length > 0) {
@@ -1121,15 +1148,16 @@ function parseInlines(
     if (ctx.math) {
       const mathRange = ctx.mathByStart.get(srcAt);
       if (mathRange && mathRange.end <= toSourceOffset(text.length)) {
-        const localLen = mathRange.end - srcAt;
-        if (i + localLen <= text.length && toSourceOffset(i + localLen) === mathRange.end) {
+        let j = i;
+        while (j < text.length && toSourceOffset(j) < mathRange.end) j++;
+        if (toSourceOffset(j) === mathRange.end) {
           flushText();
           nodes.push({
             type: "inlineMath",
             value: mathRange.tex,
             position: pos(ctx.lineStarts, mathRange.start, mathRange.end),
           });
-          i += localLen;
+          i = j;
           continue;
         }
       }
@@ -1178,7 +1206,7 @@ function parseInlines(
       let tickEnd = i + 1;
       while (tickEnd < text.length && text[tickEnd] === "`") tickEnd++;
       const tickLen = tickEnd - i;
-      const close = findClosingTicks(text, tickEnd, tickLen);
+      const close = noTickLen.has(tickLen) ? -1 : findClosingTicks(text, tickEnd, tickLen);
       if (close !== -1) {
         flushText();
         let code = text.slice(tickEnd, close - tickLen).replace(/\n/g, " ");
@@ -1193,6 +1221,7 @@ function parseInlines(
         i = close;
         continue;
       }
+      noTickLen.add(tickLen);
       pushText(text.slice(i, tickEnd), srcAt, toSourceOffset(tickEnd));
       i = tickEnd;
       continue;
@@ -1236,9 +1265,11 @@ function parseInlines(
     }
 
     // 6. Image `![alt](dest)` or `![alt][ref]`.
-    if (ch === "!" && text[i + 1] === "[") {
+    if (ch === "!" && text[i + 1] === "[" && !noBracket) {
       const closeBracket = findMatchingBracket(text, i + 1);
-      if (closeBracket !== -1) {
+      if (closeBracket === -1) {
+        noBracket = true;
+      } else {
         const alt = text.slice(i + 2, closeBracket);
         if (text[closeBracket + 1] === "(") {
           const dest = parseLinkDest(text, closeBracket + 2);
@@ -1291,9 +1322,11 @@ function parseInlines(
         }
       }
 
-      if (!insideLink) {
+      if (!insideLink && !noBracket) {
         const closeBracket = findMatchingBracket(text, i);
-        if (closeBracket !== -1) {
+        if (closeBracket === -1) {
+          noBracket = true;
+        } else {
           const label = text.slice(i + 1, closeBracket);
           const labelBase = i + 1;
           if (text[closeBracket + 1] === "(") {
@@ -1308,6 +1341,7 @@ function parseInlines(
                   (idx) => toSourceOffset(labelBase + idx),
                   ctx,
                   true,
+                  depth + 1,
                 ),
                 position: pos(ctx.lineStarts, srcAt, toSourceOffset(dest.end)),
               });
@@ -1430,9 +1464,11 @@ function parseInlines(
     }
 
     // 10. Strikethrough `~~...~~` or `~...~`.
-    if (ch === "~" && text[i + 1] === "~") {
+    if (ch === "~" && text[i + 1] === "~" && !noMarker.has("~~")) {
       const close = text.indexOf("~~", i + 2);
-      if (close !== -1 && close > i + 2 && !/\s/.test(text[i + 2]!) && !/\s/.test(text[close - 1]!)) {
+      if (close === -1) {
+        noMarker.add("~~");
+      } else if (close > i + 2 && !/\s/.test(text[i + 2]!) && !/\s/.test(text[close - 1]!)) {
         flushText();
         const innerBase = i + 2;
         nodes.push({
@@ -1442,6 +1478,7 @@ function parseInlines(
             (idx) => toSourceOffset(innerBase + idx),
             ctx,
             insideLink,
+            depth + 1,
           ),
           position: pos(ctx.lineStarts, srcAt, toSourceOffset(close + 2)),
         });
@@ -1458,6 +1495,7 @@ function parseInlines(
       const prevChar = i > 0 ? text[i - 1] : undefined;
       const nextChar = text[i + markerLen];
       const canOpen =
+        !noMarker.has(marker) &&
         nextChar !== undefined &&
         !/\s/.test(nextChar) &&
         (ch === "*" || prevChar === undefined || !/[\p{L}\p{N}]/u.test(prevChar));
@@ -1478,7 +1516,9 @@ function parseInlines(
           }
           searchFrom = idx + 1;
         }
-        if (close !== -1) {
+        if (close === -1) {
+          noMarker.add(marker);
+        } else {
           flushText();
           const innerBase = i + markerLen;
           nodes.push({
@@ -1488,6 +1528,7 @@ function parseInlines(
               (idx) => toSourceOffset(innerBase + idx),
               ctx,
               insideLink,
+              depth + 1,
             ),
             position: pos(ctx.lineStarts, srcAt, toSourceOffset(close + markerLen)),
           });
@@ -1533,9 +1574,25 @@ export function parseMarkdownLite(
     }
   }
   const definitions = new Map<string, string>();
-  // Pre-collect top-level & quoted link definitions so forward references resolve.
+  // Pre-collect top-level & quoted link definitions (skipping fenced code blocks) so forward references resolve.
+  let openFenceChar = "";
+  let openFenceLen = 0;
   for (const line of lines) {
     const stripped = line.raw.replace(/^(?: {0,3}> ?)+/, "");
+    if (openFenceChar !== "") {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(stripped);
+      if (closeMatch && closeMatch[1]![0] === openFenceChar && closeMatch[1]!.length >= openFenceLen) {
+        openFenceChar = "";
+        openFenceLen = 0;
+      }
+      continue;
+    }
+    const fenceOpen = FENCE_OPEN_RE.exec(stripped);
+    if (fenceOpen) {
+      openFenceChar = fenceOpen[1]![0]!;
+      openFenceLen = fenceOpen[1]!.length;
+      continue;
+    }
     const m = LINK_DEF_RE.exec(stripped);
     if (m) {
       const id = normalizeIdentifier(m[1]!);

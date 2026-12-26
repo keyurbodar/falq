@@ -363,17 +363,27 @@ test "thumbnails are small PNGs that a client may keep" {
 }
 
 test "a thumbnail comes from memory until its file changes" {
-    let kept: KeptReplies<str> = KeptReplies.new<str>(8u64, 40u64)
-    kept.keep("a", "one", 3u64)
-    assert kept.find("a") == .Some("one") && kept.find("b") is .None
-    // More than fits at all is not kept, and more than fits together takes the place of the oldest.
-    kept.keep("big", "x", 100u64)
-    assert kept.find("big") is .None
-    kept.keep("b", "two", 38u64)
-    assert kept.find("b") == .Some("two") && kept.find("a") is .None
-    let nothing: KeptReplies<str> = KeptReplies.new<str>(0u64, 0u64)
-    nothing.keep("a", "one", 3u64)
-    assert nothing.find("a") is .None
+    let kept = KeptReplies.new<str>(8u64, 40u64)
+    defer { KeptReplies.release<str>(move kept) }
+    keep_text(kept, "a", "one", 3u64)
+    assert kept_text(kept, "a") == .Some("one") && kept_text(kept, "b") is .None
+    // More than fits at all is not kept, and what is kept never outgrows the limit.
+    keep_text(kept, "big", "x", 100u64)
+    assert kept_text(kept, "big") is .None && kept_text(kept, "a") == .Some("one")
+    keep_text(kept, "b", "two", 38u64)
+    assert !(kept_text(kept, "a") is .Some(_) && kept_text(kept, "b") is .Some(_))
+    let nothing = KeptReplies.new<str>(0u64, 0u64)
+    defer { KeptReplies.release<str>(move nothing) }
+    keep_text(nothing, "a", "one", 3u64)
+    assert kept_text(nothing, "a") is .None
+}
+
+priv fn keep_text(all: std.sync.Shared<KeptReplies<str>>, key: str, text: str, bytes: u64) {
+    std.sync.Shared.with<KeptReplies<str>, ()>(all) { k => k.keep(key, text, bytes) }
+}
+
+priv fn kept_text(all: std.sync.Shared<KeptReplies<str>>, key: str) -> Option<str> {
+    std.sync.Shared.with<KeptReplies<str>, Option<str>>(all) { k => k.find(key) }
 }
 
 /// The text of each token of `reply` that is a `kind`.

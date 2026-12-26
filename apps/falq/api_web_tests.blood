@@ -1143,7 +1143,7 @@ test "a file answers any window of its lines, and a huge one its first lines, wi
 }
 
 /// How many entries the two levels below `at` are listed with.
-priv fn listed_in(cache: std.sync.Shared<PromptDiscoveryCache>, dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>>, at: ProjectPath) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn listed_in(cache: std.sync.Shared<PromptDiscoveryCache>, dirs: std.sync.Shared<std.sync.Mutex<WarmCache<DirListing>>>, at: ProjectPath) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     list_entries_cached(cache, dirs, at, std.sys.Fs.stat(at.real)?, 100u64, 2u64)?.entries.len()
 }
 
@@ -1156,8 +1156,8 @@ test "a directory listing comes from memory until something in its tree changes,
         std.sys.write_text("${root}/a/b/one.txt", "1")?
         let cache = PromptDiscoveryCache.new()
         defer { PromptDiscoveryCache.release(move cache) }
-        let dirs = std.sync.Shared.new_mutex<Map<str, DirListing>>(Map.new())
-        defer { std.sync.Shared.release_mutex<Map<str, DirListing>>(move dirs) }
+        let dirs = std.sync.Shared.new_mutex<WarmCache<DirListing>>(WarmCache.new<DirListing>(MAX_CACHED_DIRS))
+        defer { std.sync.Shared.release_mutex<WarmCache<DirListing>>(move dirs) }
         let at = resolve_project_path(root, "a")?
         // Two levels, so that a change below does not show in the directory's own metadata.
         assert listed_in(cache, dirs, at)? == 2u64

@@ -209,7 +209,8 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/threads/search", body_plan: .Worker)
     fn search_threads(body: ThreadSearchRequest) -> ThreadSearchReply
 
-    /// The events of one thread that have every word of `query`.
+    /// The messages of one thread that have every word of `query`, and what else in it has the whole query: thoughts, calls of
+    /// tools and their results.
     @http.post(path: "/api/v1/threads/{id}/search", body_plan: .Worker)
     fn search_thread_events(id: str, body: ThreadEventSearchRequest) -> ThreadEventSearchReply
 }
@@ -918,8 +919,7 @@ pub layer FalqApiLive(
     fn search_thread_events(id: str, body: ThreadEventSearchRequest) -> ThreadEventSearchReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let beside: Option<Vec<store.ThreadEventMatch>> = if fx.readers is .Some(rp) { (try rp.search_thread_events(id, body.query, body.limit)).ok() } else { .None }
-        ThreadEventSearchReply { matches: beside ?? std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadEventMatch>>(db_ref) { mut s => s.search_thread_events(id, body.query, body.limit) ?? [] } }
+        ThreadEventSearchReply { matches: search_in_thread(fx, id, body) }
     }
 }
 
@@ -929,8 +929,6 @@ pub layer FalqOpsApiLive(
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
 ): FalqOpsApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
-    let drawn: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>> = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(DIAGRAMS_KEPT, DIAGRAMS_KEPT_BYTES))
-
     fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1245,8 +1243,10 @@ pub layer FalqOpsApiLive(
     }
 
     fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
         let dark = body.theme == "dark"
-        match draw_mermaid_cached(drawn, body.diagram, dark) {
+        match draw_mermaid_cached(fx.web.drawn, body.diagram, dark) {
             .Ok(reply) => reply
             .Err(e) => fail if e.is_unsupported { answered(422u16, "unsupported_diagram", e.message) } else { answered(400u16, "invalid_diagram", e.message) }
         }

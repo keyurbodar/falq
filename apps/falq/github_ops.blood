@@ -37,7 +37,11 @@ priv fn run_pr_op(fx: FalqRuntime, op: str, body: std.json.Value) -> str needs {
     }
     let t = pr_target(fx, body)?
     match op {
-        "summary" | "detail" | "preview" | "checks" | "activity" => ok_with(op, read_pr(fx, t, op)?)
+        "summary" | "detail" | "preview" | "checks" | "activity" => {
+            let json = read_pr(fx, t, op)?
+            watch_checks(fx, t)
+            ok_with(op, json)
+        }
         "thread-comments" => ok_with("result", more_thread_comments(fx, t, body)?)
         "diff-file-contents" => {
             let (old, new) = diff_file_contents(fx, t, body)?
@@ -63,6 +67,7 @@ priv fn run_pr_op(fx: FalqRuntime, op: str, body: std.json.Value) -> str needs {
         }
         "invalidate" => {
             if sent_bool(body, "filesViewedOnly") {
+                doubt_files_viewed(fx, t)
                 publish_pr_refreshed(fx, t.as_ref(), "files-viewed")
             } else {
                 forget_pr(fx, t, ["summary", "detail", "activity"])
@@ -99,7 +104,12 @@ priv fn write_alone(fx: FalqRuntime, t: PrTarget, op: str, body: std.json.Value)
         return summary
     }
     let kinds = change_pr(fx, t, op, body)?
-    if op == "set-files-viewed" { publish_pr_refreshed(fx, t.as_ref(), "files-viewed") } else { forget_pr(fx, t, kinds) }
+    if op == "set-files-viewed" {
+        doubt_files_viewed(fx, t)
+        publish_pr_refreshed(fx, t.as_ref(), "files-viewed")
+    } else {
+        forget_pr(fx, t, kinds)
+    }
     ""
 }
 

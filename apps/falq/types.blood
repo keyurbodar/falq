@@ -436,7 +436,7 @@ pub struct ThreadEventSearchRequest {
 @derive(std.Json)
 pub struct ThreadEventSearchReply {
     /// The oldest first.
-    pub matches: Vec<store.ThreadEventMatch>
+    pub matches: Vec<ThreadItemMatch>
 }
 
 @derive(std.Json)
@@ -483,7 +483,7 @@ pub struct GitDiffReply {
     pub ok: bool
     pub patch: str = ""
     pub error: str = ""
-    /// For the diff of a commit or a range.
+    /// Every file in `patch`, in its order.
     pub files: Vec<store.GitFileStat> = []
     /// Names the content of `patch`, in 16 hex digits; empty when not `ok`.
     pub patch_hash: str = ""

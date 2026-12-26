@@ -86,8 +86,8 @@ priv struct ExtensionEntry {
 }
 
 priv struct DiscoveryState {
-    pub entries: Map<str, DiscoveryEntry> = Map.new()
-    pub extensions: Map<str, ExtensionEntry> = Map.new()
+    pub entries: WarmCache<DiscoveryEntry> = WarmCache.new<DiscoveryEntry>(DISCOVERY_MAX_ENTRIES)
+    pub extensions: WarmCache<ExtensionEntry> = WarmCache.new<ExtensionEntry>(DISCOVERY_MAX_ENTRIES)
     pub roots: Vec<str> = []
     pub trees: TreeGenerations = TreeGenerations {}
 }
@@ -101,6 +101,8 @@ priv struct TreeGenerations {
     priv latest: u64 = 0u64
     /// The last change that may have been anywhere.
     priv floor: u64 = 0u64
+    /// The last change below a directory that is not told apart any more.
+    priv dropped: u64 = 0u64
     priv by_root: Map<str, u64> = Map.new()
 }
 
@@ -111,7 +113,7 @@ priv fn TreeGenerations.next(mut t: TreeGenerations) -> u64 {
 
 /// The generation of what lies below `dir`: that of the innermost known directory around it.
 priv fn TreeGenerations.of(t: TreeGenerations, dir: str) -> u64 {
-    let best = t.floor
+    let best = std.num.max(t.floor, t.dropped)
     let best_len: u64 = 0u64
     t.by_root.for_each { root, at =>
         if root.len() >= best_len && is_in_root(dir, root) {
@@ -127,14 +129,26 @@ priv fn TreeGenerations.touch_all(mut t: TreeGenerations) {
     t.floor = t.next()
 }
 
-/// From now on `root` has a generation of its own.
-priv fn TreeGenerations.track(mut t: TreeGenerations, root: str) {
-    if !t.by_root.contains(root) && t.by_root.len() >= MAX_TREES {
-        t.by_root.clear()
-        t.touch_all()
-    }
+/// From now on `root` has a generation of its own. When there are too many, the one that changed longest ago gives its up,
+/// none of `kept` before the others are gone.
+priv fn TreeGenerations.track(mut t: TreeGenerations, root: str, kept: [str]) {
+    if !t.by_root.contains(root) && t.by_root.len() >= MAX_TREES { t.drop_coldest(kept) }
     let at = t.next()
     t.by_root.insert(root.clone(), at)
+}
+
+/// Lets one directory go. What lies below it is no older than its last change from now on, and the others keep theirs.
+priv fn TreeGenerations.drop_coldest(mut t: TreeGenerations, kept: [str]) {
+    let coldest = ""
+    let best: (bool, u64) = (true, std.u64.MAX)
+    t.by_root.for_each { root, at =>
+        let is_kept = kept.any { k => k == root }
+        if (!is_kept && best.0) || (is_kept == best.0 && at <= best.1) {
+            best = (is_kept, at)
+            coldest = root.clone()
+        }
+    }
+    if t.by_root.remove(coldest) is .Some(at) { t.dropped = std.num.max(t.dropped, at) }
 }
 
 /// Something below `dir` changed. Answers whether any known directory is around or below it.
@@ -198,7 +212,7 @@ priv fn PromptDiscoveryCache.invalidate_prompts(c: PromptDiscoveryCache) {
 /// Makes what is cached of the files below `dir`, and of the known directories around it, stale. Other projects keep theirs.
 pub fn PromptDiscoveryCache.invalidate_tree(c: PromptDiscoveryCache, dir: str) {
     let at = std.path.normalize(dir)
-    c.state.with { mut st => if !st.trees.touch(at) { st.trees.track(at) } }
+    c.state.with { mut st => if !st.trees.touch(at) { st.trees.track(at, st.roots.view_of()) } }
 }
 
 /// [[PromptDiscoveryCache.invalidate_tree]] for all `dirs`. One that no known directory is near may be a watched one under
@@ -223,7 +237,7 @@ pub fn PromptDiscoveryCache.cover(c: PromptDiscoveryCache, root: str) {
     let dir = std.path.normalize(root)
     c.state.with { mut st =>
         st.roots.push(dir.clone())
-        st.trees.track(dir)
+        st.trees.track(dir, st.roots.view_of())
     }
 }
 
@@ -231,8 +245,8 @@ pub fn PromptDiscoveryCache.cover(c: PromptDiscoveryCache, root: str) {
 pub fn PromptDiscoveryCache.uncover_all(c: PromptDiscoveryCache) {
     c.state.with { mut st =>
         st.roots.clear()
-        st.entries.clear()
-        st.extensions.clear()
+        st.entries.forget_all()
+        st.extensions.forget_all()
         st.trees.by_root.clear()
         st.trees.touch_all()
     }
@@ -262,11 +276,7 @@ priv fn PromptDiscoveryCache.is_fresh(c: PromptDiscoveryCache, loaded_in: u64, l
 
 priv fn PromptDiscoveryCache.lookup(c: PromptDiscoveryCache, dir: str, home_dir: str, generation: u64, now: u64) -> Option<PromptDiscovery> {
     c.state.with { mut st =>
-        if st.entries.get_view(dir) is .Some(e) && e.home_dir == home_dir && c.is_fresh(e.generation, e.loaded_ns, generation, now) {
-            .Some(e.found.clone())
-        } else {
-            .None
-        }
+        st.entries.look(dir) { mut e => if e.home_dir == home_dir && c.is_fresh(e.generation, e.loaded_ns, generation, now) { .Some(e.found.clone()) } else { .None } }
     }
 }
 
@@ -279,10 +289,8 @@ priv fn PromptDiscoveryCache.lookup_extensions(
     now: u64,
 ) -> Option<Vec<agent.ExtensionManifest>> {
     c.state.with { mut st =>
-        if st.extensions.get_view(dir) is .Some(e) && e.home_dir == home_dir && e.scope == scope_cfg && c.is_fresh(e.generation, e.loaded_ns, generation, now) {
-            .Some(e.found.clone())
-        } else {
-            .None
+        st.extensions.look(dir) { mut e =>
+            if e.home_dir == home_dir && e.scope == scope_cfg && c.is_fresh(e.generation, e.loaded_ns, generation, now) { .Some(e.found.clone()) } else { .None }
         }
     }
 }
@@ -295,24 +303,14 @@ priv fn covers_dir(c: PromptDiscoveryCache, dir: str) -> bool {
 /// Keeps `entry`, unless the watcher stopped while it was loading.
 priv fn PromptDiscoveryCache.remember(c: PromptDiscoveryCache, dir: str, entry: DiscoveryEntry) {
     c.state.with { mut st =>
-        if is_covered(st, dir) {
-            if st.entries.len() >= DISCOVERY_MAX_ENTRIES && !st.entries.contains(dir) {
-                st.entries.clear()
-            }
-            st.entries.insert(dir.clone(), entry.clone())
-        }
+        if is_covered(st, dir) { st.entries.put(dir, entry.clone()) }
     }
 }
 
 /// [[PromptDiscoveryCache.remember]] for extensions.
 priv fn PromptDiscoveryCache.remember_extensions(c: PromptDiscoveryCache, dir: str, entry: ExtensionEntry) {
     c.state.with { mut st =>
-        if is_covered(st, dir) {
-            if st.extensions.len() >= DISCOVERY_MAX_ENTRIES && !st.extensions.contains(dir) {
-                st.extensions.clear()
-            }
-            st.extensions.insert(dir.clone(), entry.clone())
-        }
+        if is_covered(st, dir) { st.extensions.put(dir, entry.clone()) }
     }
 }
 

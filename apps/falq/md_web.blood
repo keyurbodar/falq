@@ -245,16 +245,16 @@ priv const OUTLINES_KEPT_BYTES: u64 = 16_777_216u64
 priv const OUTLINE_SETTLE_NS: i64 = 20_000_000i64
 
 /// The JSON of [[outline_reply]] for the file `at`, unless `kept` has it from when the file had the same time and size.
-priv fn outline_json_cached(kept: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>>, at: ProjectPath, key: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn outline_json_cached(kept: std.sync.Shared<KeptReplies<str>>, at: ProjectPath, key: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     let st = try { std.sys.Fs.lstat(at.real)? } catch { e => fail io_answer(e, at.rel()) }
     let name = "${at.real}\0${at.rel()}\0${st.modified.ns}\0${st.len}"
     let is_settled = st.kind == .File && std.sys.Clock.wall().ns - st.modified.ns > OUTLINE_SETTLE_NS
     if is_settled {
-        let found = std.sync.Shared.with_mutex<KeptReplies<str>, Option<str>>(kept) { mut c => c.find(name) }
+        let found = std.sync.Shared.with<KeptReplies<str>, Option<str>>(kept) { c => c.find(name) }
         if found is .Some(json) { return json }
     }
     let json = std.json.encode(outline_reply(at.rel(), read_markdown_file(at)?, key))
-    if is_settled { std.sync.Shared.with_mutex<KeptReplies<str>, ()>(kept) { mut c => c.keep(name, json.clone(), json.len()) } }
+    if is_settled { std.sync.Shared.with<KeptReplies<str>, ()>(kept) { c => c.keep(name, json.clone(), json.len()) } }
     json
 }
 
@@ -671,15 +671,15 @@ priv fn render_key(body: MarkdownRenderRequest) -> str {
 }
 
 /// The JSON of [[render_markdown]], unless `kept` has it from before.
-priv fn render_markdown_cached(kept: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>>, body: MarkdownRenderRequest) -> str fails { http.Answered } {
+priv fn render_markdown_cached(kept: std.sync.Shared<KeptReplies<str>>, body: MarkdownRenderRequest) -> str fails { http.Answered } {
     if body.markdown.len() > MARKDOWN_RENDER_MAX_BYTES {
         fail answered(413u16, "too_large", "at most ${MARKDOWN_RENDER_MAX_BYTES} bytes of Markdown can be rendered")
     }
     let key = render_key(body)
-    let found = std.sync.Shared.with_mutex<KeptReplies<str>, Option<str>>(kept) { mut c => c.find(key) }
+    let found = std.sync.Shared.with<KeptReplies<str>, Option<str>>(kept) { c => c.find(key) }
     if found is .Some(json) { return json }
     let json = std.json.encode(render_markdown(body)?)
-    std.sync.Shared.with_mutex<KeptReplies<str>, ()>(kept) { mut c => c.keep(key, json.clone(), json.len()) }
+    std.sync.Shared.with<KeptReplies<str>, ()>(kept) { c => c.keep(key, json.clone(), json.len()) }
     json
 }
 

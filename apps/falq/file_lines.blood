@@ -1,0 +1,113 @@
+/// A window of the lines of a file, with where in all of it a text is.
+namespace falq
+
+priv const MAX_FILE_LINES: u64 = 5_000u64
+/// Matches told at most, so that a search for a common letter stays an answer.
+priv const MAX_LINE_MATCHES: u64 = 10_000u64
+priv const MAX_LINE_QUERY_BYTES: u64 = 1_024u64
+/// A line is searched whole up to this size, and a longer one in parts.
+priv const MAX_SEARCHED_LINE_BYTES: u64 = 2_097_152u64
+
+@derive(std.Json)
+pub struct WorkspaceFileLinesReply {
+    pub path: str
+    /// A last line without a newline counts.
+    pub total_lines: u64
+    /// Counted from 1.
+    pub start_line: u64
+    /// Without their ends. Fewer than asked for when they are more than 2 MiB together.
+    pub lines: Vec<str>
+    /// There are lines after these.
+    pub has_more: bool
+    /// The numbers of the lines that hold the query, of the whole file; the first 10000.
+    pub query_matches: Vec<u64>
+}
+
+/// The text of `data` as [[lower_query]] has it, bytes that are no text included.
+priv fn lower_block(data: [u8]) -> str { std.text.lower(std.text.from_utf8_lossy(data)) }
+
+/// Adds the lines of `block` that hold `needle`, both lower case, when its first is line `first`.
+priv fn match_lines(block: str, needle: str, first: u64, mut out: Vec<u64>) {
+    let raw: [u8] = block
+    let line = first
+    let counted = 0u64
+    let pos = 0u64
+    while out.len() < MAX_LINE_MATCHES {
+        let hit = block.find_from(needle, pos) ?? break
+        line += std.bytes.count_byte(raw[counted..hit], 10u8)
+        counted = hit
+        if out.is_empty() || out[out.len() - 1u64] != line { out.push(line) }
+        // On to the next line.
+        pos = std.bytes.find_byte(raw, hit, raw.len(), 10u8) + 1u64
+        if pos >= raw.len() { break }
+    }
+}
+
+/// The number of each line of `fd` that holds `query`, in any case.
+priv fn find_in_lines(fd: std.os.Fd, query: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u64> = []
+    let needle = std.text.lower(query)
+    if needle.is_empty() || needle.contains("\n") { return out }
+    let buf = std.bytes.Bytes.with_capacity(LINE_CHUNK_BYTES)
+    // The start of a line whose end is not read yet.
+    let rest = std.bytes.Bytes.new()
+    let line = 1u64
+    let at = 0u64
+    while out.len() < MAX_LINE_MATCHES {
+        read_chunk(fd, at, mut buf)?
+        if buf.is_empty() { break }
+        at += buf.len()
+        let data = buf.view_of()
+        let whole = data.len()
+        while whole > 0u64 && data[whole - 1u64] != 10u8 { whole -= 1u64 }
+        if whole > 0u64 {
+            rest.push_bytes(data[0u64..whole])
+            match_lines(lower_block(rest.view_of()), needle, line, mut out)
+            line += std.bytes.count_byte(data[0u64..whole], 10u8)
+            rest.clear()
+        }
+        rest.push_bytes(data[whole..data.len()])
+        if rest.len() > MAX_SEARCHED_LINE_BYTES {
+            match_lines(lower_block(rest.view_of()), needle, line, mut out)
+            // What is kept may be the start of a match that ends in the next part.
+            let kept = rest.view_of()[rest.len() - std.num.min(rest.len(), 4u64 * query.len())..rest.len()].to_vec()
+            rest.clear()
+            rest.push_bytes(kept.view_of())
+        }
+    }
+    if !rest.is_empty() { match_lines(lower_block(rest.view_of()), needle, line, mut out) }
+    out
+}
+
+priv fn read_file_lines(
+    at: ProjectPath,
+    known: std.sync.Shared<std.sync.Mutex<WarmCache<LineIndex>>>,
+    start_line: u64,
+    limit: u64,
+    query: str,
+) -> WorkspaceFileLinesReply needs { std.sys.Fs } fails { http.Answered } {
+    if query.len() > MAX_LINE_QUERY_BYTES { fail answered(400u16, "invalid_query", "a query may hold ${MAX_LINE_QUERY_BYTES} bytes") }
+    let first = std.num.max(start_line, 1u64)
+    let rel = at.rel()
+    let (seen, data, matches) = try {
+        let fd = std.sys.Fs.open(at.real, .ReadNonBlockNoFollow)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        let st = stat_regular(fd, at.real)?
+        let window = WorkspaceFileReply { ok: true, path: rel.clone(), is_binary: has_nul(read_span(fd, 0u64, SNIFF_BYTES)?.view_of()) }
+        if window.is_binary { fail answered(415u16, "not_text", "'${rel}' is not UTF-8 text") }
+        let data = fill_window(mut window, fd, at.real, st, known, first, limit)?
+        (window, data, find_in_lines(fd, query)?)
+    } catch {
+        std.sys.IoError { kind, path } => fail io_answer(std.sys.IoError { kind: kind, path: path }, rel)
+        http.Answered { answer } => fail http.Answered { answer: move answer }
+    }
+    let text = try { std.text.from_utf8_slice(data.view_of())? } catch { _ => fail answered(415u16, "not_text", "'${rel}' is not UTF-8 text") }
+    if has_nul(data.view_of()) { fail answered(415u16, "not_text", "'${rel}' is not UTF-8 text") }
+    let lines: Vec<str> = []
+    // What follows the last newline is no line.
+    let end = if text.ends_with("\n") { text.len() - 1u64 } else { text.len() }
+    if !text.is_empty() {
+        for line in text[0u64..end].clone().split("\n") { lines.push(if line.ends_with("\r") { line[0u64..line.len() - 1u64].clone() } else { line.clone() }) }
+    }
+    WorkspaceFileLinesReply { path: rel, total_lines: seen.total_lines, start_line: first, lines: lines, has_more: seen.truncated, query_matches: matches }
+}

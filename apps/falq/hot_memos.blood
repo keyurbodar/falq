@@ -4,9 +4,9 @@ namespace falq
 pub struct HotMemos {
     pub harnesses: HarnessLook = HarnessLook {}
     /// The worktrees that were proved to belong to a project, by its directory and theirs.
-    pub worktrees: Map<str, ProvedWorktree> = Map.new()
+    pub worktrees: WarmCache<ProvedWorktree> = WarmCache.new<ProvedWorktree>(MAX_MEMOS)
     /// How full the context window of a thread is, by its id.
-    pub context: Map<str, ContextFill> = Map.new()
+    pub context: WarmCache<ContextFill> = WarmCache.new<ContextFill>(MAX_MEMOS)
 }
 
 /// The harnesses found on the `PATH`, and the configuration they were looked for with.
@@ -109,12 +109,11 @@ priv fn worktree_of(fx: FalqRuntime, root: str, cwd: str) -> Option<str> needs {
     let key = "${real_root}\n${real}"
     let stamp = git_link_stamp(std.path.join(real, ".git"))
     if stamp.is_empty() { return .None }
-    let known = std.sync.Shared.with_mutex<HotMemos, Option<ProvedWorktree>>(fx.memos) { mut m => m.worktrees.get_cloned(key) }
+    let known = std.sync.Shared.with_mutex<HotMemos, Option<ProvedWorktree>>(fx.memos) { mut m => m.worktrees.look(key) { mut w => .Some(w.clone()) } }
     if known is .Some(w) && w.stamp == stamp && is_directory(w.git_dir) { return .Some(w.real) }
     let git_dir = worktree_git_dir(real_root, real) ?? return .None
     std.sync.Shared.with_mutex<HotMemos, ()>(fx.memos) { mut m =>
-        if m.worktrees.len() >= MAX_MEMOS { m.worktrees.clear() }
-        m.worktrees.insert(key.clone(), ProvedWorktree { real: real.clone(), git_dir: git_dir.clone(), stamp: stamp.clone() })
+        m.worktrees.put(key, ProvedWorktree { real: real.clone(), git_dir: git_dir.clone(), stamp: stamp.clone() })
     }
     .Some(real)
 }
@@ -149,12 +148,11 @@ priv fn context_tokens_of(fx: FalqRuntime, t: store.ThreadRow) -> i64 needs { st
     let found = std.sync.Shared.with<PromptDiscoveryCache, u64>(fx.discovery_cache) { c => c.generation.load(std.sync.Ordering.Acquire) }
     let stamp = "${last_seq}|${t.updated_at}|${model}|${t.harness}|${t.cwd}|${found}"
     let now = std.sys.Clock.now()
-    let known = std.sync.Shared.with_mutex<HotMemos, Option<ContextFill>>(fx.memos) { mut m => m.context.get_cloned(t.id) }
+    let known = std.sync.Shared.with_mutex<HotMemos, Option<ContextFill>>(fx.memos) { mut m => m.context.look(t.id) { mut c => .Some(c.clone()) } }
     if known is .Some(c) && c.stamp == stamp && now.saturating_sub(c.counted_ns) < MEMO_MAX_AGE_NS { return c.tokens }
     let tokens = inspect_thread(fx, t).total_tokens.to_i64()
     std.sync.Shared.with_mutex<HotMemos, ()>(fx.memos) { mut m =>
-        if m.context.len() >= MAX_MEMOS && !m.context.contains(t.id) { m.context.clear() }
-        m.context.insert(t.id.clone(), ContextFill { stamp: stamp.clone(), counted_ns: now, tokens: tokens })
+        m.context.put(t.id, ContextFill { stamp: stamp.clone(), counted_ns: now, tokens: tokens })
     }
     tokens
 }

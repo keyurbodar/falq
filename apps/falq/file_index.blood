@@ -62,7 +62,7 @@ priv struct FileIndex {
 
 /// File indexes by the real path of their directory.
 priv struct FileIndexCache {
-    pub by_root: Map<str, FileIndex> = Map.new()
+    pub by_root: WarmCache<FileIndex> = WarmCache.new<FileIndex>(MAX_INDEXES)
 }
 
 /// Identifies the directory with the metadata `st`, and its entries.
@@ -126,32 +126,17 @@ priv fn ask_index(
     // Read before the walk: a change during it must not count for its result.
     let (generation, _) = std.sync.Shared.with<PromptDiscoveryCache, (u64, bool)>(discovery) { c => c.tree_state(dir) }
     let known = std.sync.Shared.with_mutex<FileIndexCache, Option<IndexAnswer>>(indexes) { mut all =>
-        if all.by_root.get_view(dir) is .Some(x) && x.generation == generation && x.stamp == stamp && now.saturating_sub(x.loaded_ns) < INDEX_MAX_AGE_NS {
-            .Some(use_index(x, ask))
-        } else {
-            .None
+        all.by_root.look(dir) { mut x =>
+            if x.generation == generation && x.stamp == stamp && now.saturating_sub(x.loaded_ns) < INDEX_MAX_AGE_NS { .Some(use_index(x, ask)) } else { .None }
         }
     }
     if known is .Some(answer) { return answer }
     let made = build_index(dir, generation, stamp, now)
     let answer = use_index(made, ask)
     std.sync.Shared.with_mutex<FileIndexCache, ()>(indexes) { mut all =>
-        if all.by_root.len() >= MAX_INDEXES && !all.by_root.contains(dir) { all.drop_oldest() }
-        all.by_root.insert(dir.clone(), made.clone())
+        all.by_root.put(dir, made.clone())
     }
     answer
-}
-
-priv fn FileIndexCache.drop_oldest(mut c: FileIndexCache) {
-    let oldest = ""
-    let at: u64 = std.u64.MAX
-    c.by_root.for_each { dir, x =>
-        if x.loaded_ns <= at {
-            at = x.loaded_ns
-            oldest = dir.clone()
-        }
-    }
-    let _ = c.by_root.remove(oldest)
 }
 
 /// At most `limit` of all that is below the directory `base` of a project. Asking for as many as there are files at most asks
@@ -265,7 +250,7 @@ priv struct DirListing {
 /// Keeps one for at most [[DISCOVERY_MAX_AGE_MS]], and where no watcher looks for [[UNWATCHED_MAX_AGE_NS]].
 priv fn list_entries_cached(
     discovery: std.sync.Shared<PromptDiscoveryCache>,
-    dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>>,
+    dirs: std.sync.Shared<std.sync.Mutex<WarmCache<DirListing>>>,
     at: ProjectPath,
     st: std.sys.Stat,
     limit: u64,
@@ -277,19 +262,16 @@ priv fn list_entries_cached(
     // Read before the walk: a change during it must not count for its result.
     let (generation, covered) = std.sync.Shared.with<PromptDiscoveryCache, (u64, bool)>(discovery) { c => c.tree_state(at.real) }
     let max_age = if covered { DISCOVERY_MAX_AGE_MS * 1_000_000u64 } else { UNWATCHED_MAX_AGE_NS }
-    let known = std.sync.Shared.with_mutex<Map<str, DirListing>, Option<WorkspaceEntriesReply>>(dirs) { mut all =>
-        if all.get_view(key) is .Some(d) && d.generation == generation && d.stamp == stamp && now.saturating_sub(d.loaded_ns) < max_age {
-            .Some(d.reply.clone())
-        } else {
-            .None
+    let known = std.sync.Shared.with_mutex<WarmCache<DirListing>, Option<WorkspaceEntriesReply>>(dirs) { mut all =>
+        all.look(key) { mut d =>
+            if d.generation == generation && d.stamp == stamp && now.saturating_sub(d.loaded_ns) < max_age { .Some(d.reply.clone()) } else { .None }
         }
     }
     if known is .Some(reply) { return reply }
     let reply = list_entries(at, limit, depth)?
     let made = DirListing { generation: generation, stamp: stamp, loaded_ns: now, reply: reply.clone() }
-    std.sync.Shared.with_mutex<Map<str, DirListing>, ()>(dirs) { mut all =>
-        if all.len() >= MAX_CACHED_DIRS && !all.contains(key) { all.clear() }
-        all.insert(key.clone(), made.clone())
+    std.sync.Shared.with_mutex<WarmCache<DirListing>, ()>(dirs) { mut all =>
+        all.put(key, made.clone())
     }
     reply
 }
@@ -304,7 +286,7 @@ priv fn stat_dir(at: ProjectPath) -> std.sys.Stat needs { std.sys.Fs } fails { h
 /// The listing of one directory of a batch.
 priv fn batch_listing(
     discovery: std.sync.Shared<PromptDiscoveryCache>,
-    dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>>,
+    dirs: std.sync.Shared<std.sync.Mutex<WarmCache<DirListing>>>,
     root: str,
     path: str,
 ) -> WorkspaceEntriesBatchItem needs { std.sys.Fs, std.sys.Clock } {

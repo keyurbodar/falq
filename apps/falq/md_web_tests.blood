@@ -218,20 +218,20 @@ test "a long link definition that is used over and over is refused, or shown as 
         assert page.len() < 1_000_000u64 && page.contains("<pre>") && !page.contains("<a href")
     }
     for src in ["[a]: /${url}\n\n[a] [a]", "[a]: /short\n\n${uses}", uses.clone(), "[a]: /u\n\n```\n${uses}\n```\n${url}"] { assert !repeats_links(src) }
-    let kept = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(1u64, 1_000u64))
-    defer { std.sync.Shared.release_mutex<KeptReplies<str>>(move kept) }
+    let kept = KeptReplies.new<str>(1u64, 1_000u64)
+    defer { KeptReplies.release<str>(move kept) }
     let refused = try render_markdown_cached(kept, MarkdownRenderRequest { markdown: "[a]: /${url}\n\n${uses}" })
     assert refused is .Err(e) && e.answer.status == 413u16
 }
 
 test "rendered Markdown is kept by its text and whether it is highlighted" {
-    let kept = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(MARKDOWN_KEPT, MARKDOWN_KEPT_BYTES))
-    defer { std.sync.Shared.release_mutex<KeptReplies<str>>(move kept) }
+    let kept = KeptReplies.new<str>(MARKDOWN_KEPT, MARKDOWN_KEPT_BYTES)
+    defer { KeptReplies.release<str>(move kept) }
     let ask = MarkdownRenderRequest { markdown: "```ts\nlet x\n```" }
     let first = render_markdown_cached(kept, ask)?
     assert first.contains("tok-keyword") && !render_markdown_cached(kept, MarkdownRenderRequest { highlight: false, ..ask.clone() })?.contains("tok-")
     // What is kept answers, and not a new rendering.
-    std.sync.Shared.with_mutex<KeptReplies<str>, ()>(kept) { mut c => c.keep(render_key(ask), "kept", 4u64) }
+    std.sync.Shared.with<KeptReplies<str>, ()>(kept) { c => c.keep(render_key(ask), "kept", 4u64) }
     assert render_markdown_cached(kept, ask)? == "kept"
 }
 
@@ -463,8 +463,8 @@ test "an outline is read once for each version of a file, and at once after that
         defer { let _ = try td.close() }
         let root = std.sys.Fs.resolve(td.path())?
         let at = ProjectPath { root: root.clone(), real: "${root}/a.md" }
-        let kept = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(OUTLINES_KEPT, OUTLINES_KEPT_BYTES))
-        defer { std.sync.Shared.release_mutex<KeptReplies<str>>(move kept) }
+        let kept = KeptReplies.new<str>(OUTLINES_KEPT, OUTLINES_KEPT_BYTES)
+        defer { KeptReplies.release<str>(move kept) }
         let text = std.text.repeat("# Heading\n\ntext and more text\n\n", 2000u64)
         write_long_ago(at.real, text)?
         let first = outline_json_cached(kept, at, [])?

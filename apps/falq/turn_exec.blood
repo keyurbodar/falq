@@ -84,6 +84,7 @@ pub linear struct FalqRuntime {
     /// Reads whole threads without the writer; `.None` for a database in memory.
     pub snapshot_db: Option<std.sync.Shared<std.sync.Mutex<store.Store>>>
     pub memos: std.sync.Shared<std.sync.Mutex<HotMemos>>
+    pub web: WebCaches
     /// Signs the tokens that external harnesses call the orchestrator with.
     pub orchestrator_secret: str
     /// The plain HTTP port this process serves on; 0 while it serves none that a harness on this machine could reach.
@@ -196,6 +197,7 @@ pub fn FalqRuntime.open(
         sessions: move sessions,
         snapshot_db: move snapshot_db,
         memos: std.sync.Shared.new_mutex<HotMemos>(HotMemos {}),
+        web: WebCaches.new(),
         orchestrator_secret: orchestrator_secret(jwt_secret),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
         ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir))),
@@ -253,6 +255,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         sessions: fx.sessions.share(),
         snapshot_db: move snapshot_db,
         memos: fx.memos.share(),
+        web: fx.web.share(),
         orchestrator_secret: fx.orchestrator_secret.clone(),
         listen_port: fx.listen_port.share(),
         ext_host: fx.ext_host.share(),
@@ -298,11 +301,12 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, listen_port, ext_host, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, .. } = move fx
     store.GitStatusCache.close(move git_status)
     SessionVerifier.close(move sessions)
     if move snapshot_db is .Some(s) { std.sync.Shared.release_mutex_with<store.Store>(move s) { move s => s.close() } }
     std.sync.Shared.release_mutex<HotMemos>(move memos)
+    WebCaches.close(move web)
     std.sync.Shared.release_mutex<Map<str, CohortEntry>>(move cohorts)
     std.sync.Shared.release_mutex_with<CallWaits>(move waits) { move w => CallWaits.close(move w) }
     std.sync.Shared.release_mutex<Vec<KeptAnswer>>(move card_answers)

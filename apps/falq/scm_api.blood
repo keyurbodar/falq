@@ -35,6 +35,17 @@ pub shareable service FalqScmApi {
     @http.query_params(path: "path", entry: "entry", cwd: "cwd")
     fn preview_workspace_archive_entry(id: str, path: str, entry: str, cwd: Option<str>) -> ArchiveEntryReply fails { http.Answered }
 
+    /// The same as `/api/v1/workspace/file`.
+    @http.get(path: "/api/v1/projects/{id}/workspace/file", body_plan: .Worker)
+    @http.query_params(path: "path", cwd: "cwd", start_line: "start_line", line_count: "line_count", syntax: "syntax")
+    @http.request(req)
+    fn project_file(id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>, syntax: Option<bool>, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// `limit` lines of a file from `start_line`, and with `query` the number of every line that holds it, in any case.
+    @http.get(path: "/api/v1/projects/{id}/workspace/file-lines", body_plan: .Worker)
+    @http.query_params(path: "path", start_line: "start_line", limit: "limit", query: "query", cwd: "cwd")
+    fn project_file_lines(id: str, path: str, start_line: Option<u64>, limit: Option<u64>, query: Option<str>, cwd: Option<str>) -> WorkspaceFileLinesReply fails { http.Answered }
+
     /// Every branch, with where it is checked out.
     @http.post(path: "/api/v1/git/refs", body_plan: .Worker)
     fn git_refs(body: GitCwdRequest) -> GitRefsReply
@@ -42,6 +53,11 @@ pub shareable service FalqScmApi {
     /// The commits HEAD has and `base_ref` lacks, newest first.
     @http.post(path: "/api/v1/git/branch-commits", body_plan: .Worker)
     fn git_branch_commits(body: GitCwdRequest) -> store.GitBranchCommitsReply
+
+    /// One file before and after a commit, since a branch, or with neither before and after the uncommitted changes. Up to
+    /// 4 MiB for each side.
+    @http.post(path: "/api/v1/git/diff-file-contents", body_plan: .Worker)
+    fn git_diff_file_contents(body: GitDiffFileContentsRequest) -> GitDiffFileContentsReply
 
     /// Makes a project of a thread's scratch folder.
     @http.post(path: "/api/v1/projects/from-thread", body_plan: .Worker)
@@ -58,6 +74,11 @@ pub shareable service FalqScmApi {
     @http.post(path: "/api/pull-requests/diff", body_plan: .Worker)
     @http.raw_body(body)
     fn pull_request_diff(body: [u8]) -> http.Response
+
+    /// What a page about a pull request shows, in one answer: `detail`, `checks`, `activity`, `thread_comments`, `files_viewed`,
+    /// `linked_threads` and `rendered_comments_html`, which has the HTML of a comment by its id.
+    @http.post(path: "/api/v1/pull-requests/view", body_plan: .Worker)
+    fn pull_request_view(body: PullRequestViewRequest) -> http.Response
 
     /// Reads or changes the pull request the body names: `summary`, `detail`, `action` and so on, see [[run_pr_op]].
     @http.post(path: "/api/v1/pull-requests/{op}", body_plan: .Worker)
@@ -110,6 +131,18 @@ pub layer FalqScmApiLive(
         preview_archive_entry(project_path(cell, id, path, cwd ?? "")?, entry)?
     }
 
+    fn project_file(id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>, syntax: Option<bool>, req: http.Request) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        read_project_file(project_path(cell, id, path, cwd ?? "")?, fx.web.lines, start_line, line_count, syntax ?? false, req)?
+    }
+
+    fn project_file_lines(id: str, path: str, start_line: Option<u64>, limit: Option<u64>, query: Option<str>, cwd: Option<str>) -> WorkspaceFileLinesReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        read_file_lines(project_path(cell, id, path, cwd ?? "")?, fx.web.lines, start_line ?? 1u64, limit_of(limit, DEFAULT_WINDOW_LINES, MAX_FILE_LINES), query ?? "")?
+    }
+
     fn git_refs(body: GitCwdRequest) -> GitRefsReply {
         let dir = if body.cwd.is_empty() { git_dir(body.dir) } else { body.cwd.clone() }
         try {
@@ -125,6 +158,8 @@ pub layer FalqScmApiLive(
     fn git_branch_commits(body: GitCwdRequest) -> store.GitBranchCommitsReply {
         store.git_branch_commits(if body.cwd.is_empty() { git_dir(body.dir) } else { body.cwd.clone() }, body.base_ref, body.limit)
     }
+
+    fn git_diff_file_contents(body: GitDiffFileContentsRequest) -> GitDiffFileContentsReply { read_diff_file_contents(body) }
 
     fn project_from_thread(body: ProjectFromThreadRequest) -> ProjectReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
@@ -148,6 +183,12 @@ pub layer FalqScmApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         answer_pr_diff(fx, body)
+    }
+
+    fn pull_request_view(body: PullRequestViewRequest) -> http.Response {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        pr_reply(try { pr_view(fx, body)? })
     }
 
     fn pull_request(op: str, body: [u8]) -> http.Response fails { http.Answered } {

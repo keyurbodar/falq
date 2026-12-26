@@ -263,8 +263,9 @@ test "PromptDiscoveryCache stays within its entry limit" {
         for i in 0u64..DISCOVERY_MAX_ENTRIES + 5u64 {
             let _ = discover_prompt(cache, "${td.path()}/d${i}", "")
         }
-        let held = std.sync.Shared.with<PromptDiscoveryCache, u64>(cache) { c => c.state.with { mut st => st.entries.len() } }
-        assert held == 5u64
+        let held = std.sync.Shared.with<PromptDiscoveryCache, u64>(cache) { c => c.state.with { mut st => st.entries.held[0].len() } }
+        // The coldest made room one by one, and the rest was never thrown away with them.
+        assert held == DISCOVERY_MAX_ENTRIES
     }
 }
 

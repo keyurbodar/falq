@@ -48,6 +48,13 @@ priv fn loose_diff_ignoring_space(dir: str, staged: bool) -> str needs { std.sys
 
 /// The answer but for its hash.
 priv fn read_git_diff(dir: str, body: GitDirRequest) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } {
+    let reply = read_patch(dir, body)
+    if reply.files.is_empty() { reply.files = parse_patch_stats(reply.patch) }
+    reply
+}
+
+/// The patch, and of commits what git counted in it.
+priv fn read_patch(dir: str, body: GitDirRequest) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } {
     let is_committed = !body.commit_sha.is_empty() || !body.base_ref.is_empty()
     try {
         if is_committed && body.ignore_whitespace { return commit_diff_ignoring_space(dir, body)? }

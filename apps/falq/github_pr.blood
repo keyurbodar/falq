@@ -18,6 +18,8 @@ pub struct ScmState {
     pub jobs: Vec<PrJob> = []
     /// When a read that failed may be tried again behind an answer, in Unix milliseconds.
     pub retry_at_ms: Map<str, i64> = Map.new()
+    /// Pull requests whose checks are read again and again.
+    pub watched: Vec<PrWatch> = []
 }
 
 /// Something to read again behind an answer that was given already.
@@ -440,6 +442,7 @@ priv fn keep_pr(fx: FalqRuntime, t: PrTarget, views: Vec<(str, str)>, head: str)
     // Which workspaces have its branch checked out is not known here.
     if moved { std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st => if !st.pr_dirs.contains("") { st.pr_dirs.push("") } } }
     for kind in news { publish_pr_refreshed(fx, t.as_ref(), kind) }
+    for (kind, json) in views { if kind == "checks" { note_checks(fx, t, json, news.contains("checks")) } }
 }
 
 /// Brings what is kept for the branch of a pull request in line with its `PullRequestSummary`. True when it was not.
@@ -500,6 +503,7 @@ priv fn run_pr_refreshes(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, sto
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     while !is_stopped(stop) {
+        poll_checks(fx)
         if !refresh_next_pr(fx) { std.sys.Clock.sleep(std.time.millis(50i64)) }
     }
 }

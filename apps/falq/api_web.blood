@@ -292,6 +292,9 @@ pub struct WorkspaceFileReply {
     pub size_bytes: u64 = 0u64
     pub is_binary: bool = false
     pub mime_type: str = ""
+    /// The tokens of `content`, when they were asked for with `syntax=1` and it is all of a file of up to 512 KiB.
+    @std.Json(omit_empty: true)
+    pub syntax: Option<SyntaxReply> = .None
     pub error: str = ""
 }
 
@@ -642,11 +645,12 @@ pub shareable service FalqWebApi {
     fn workspace_grep(project_id: str, q: str, limit: Option<u64>, cwd: Option<str>) -> WorkspaceGrepReply fails { http.Answered }
 
     /// A file as [[WorkspaceFileReply]], or `line_count` of its lines from `start_line`. Without them a file over 2 MiB answers
-    /// its first lines. A client that sends back the `ETag` as `If-None-Match` gets 304 until the file changes.
+    /// its first lines. A client that sends back the `ETag` as `If-None-Match` gets 304 until the file changes. `syntax=1` adds
+    /// what `preview/syntax` would answer for it.
     @http.get(path: "/api/v1/workspace/file", body_plan: .Worker)
-    @http.query_params(project_id: "project_id", path: "path", cwd: "cwd", start_line: "start_line", line_count: "line_count")
+    @http.query_params(project_id: "project_id", path: "path", cwd: "cwd", start_line: "start_line", line_count: "line_count", syntax: "syntax")
     @http.request(req)
-    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>, req: http.Request) -> http.Response fails { http.Answered }
+    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>, syntax: Option<bool>, req: http.Request) -> http.Response fails { http.Answered }
 
     @http.get(path: "/api/v1/workspace/raw", body_plan: .Worker)
     @http.query_params(project_id: "project_id", path: "path", cwd: "cwd")
@@ -1367,16 +1371,15 @@ priv fn read_lines(fd: std.os.Fd, idx: LineIndex, first: u64, count: u64, max: u
 }
 
 /// The [[LineIndex]] of `fd`, which is open at `path`, from `known` when the file did not change since.
-priv fn line_index(fd: std.os.Fd, path: str, st: std.sys.Stat, known: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>) -> LineIndex needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn line_index(fd: std.os.Fd, path: str, st: std.sys.Stat, known: std.sync.Shared<std.sync.Mutex<WarmCache<LineIndex>>>) -> LineIndex needs { std.sys.Fs } fails { std.sys.IoError } {
     let stamp = "${st.dev}|${st.inode}|${st.len}|${st.modified.ns}|${st.changed.ns}"
-    let kept = std.sync.Shared.with_mutex<Map<str, LineIndex>, Option<LineIndex>>(known) { mut all =>
-        if all.get_view(path) is .Some(i) && i.stamp == stamp { .Some(i.to_owned()) } else { .None }
+    let kept = std.sync.Shared.with_mutex<WarmCache<LineIndex>, Option<LineIndex>>(known) { mut all =>
+        all.look(path) { mut i => if i.stamp == stamp { .Some(i.clone()) } else { .None } }
     }
     if kept is .Some(i) { return i }
     let made = index_lines(fd, stamp)?
-    std.sync.Shared.with_mutex<Map<str, LineIndex>, ()>(known) { mut all =>
-        if all.len() >= MAX_LINE_INDEXES && !all.contains(path) { all.clear() }
-        all.insert(path.clone(), made.clone())
+    std.sync.Shared.with_mutex<WarmCache<LineIndex>, ()>(known) { mut all =>
+        all.put(path, made.clone())
     }
     made
 }
@@ -1389,7 +1392,7 @@ priv fn text_cut(data: [u8], max: u64) -> u64 {
 }
 
 /// Fills in up to `count` lines of `fd`, which is open at `path`, from line `first`, whole ones as far as [[MAX_TEXT_BYTES]] allow.
-priv fn fill_window(mut out: WorkspaceFileReply, fd: std.os.Fd, path: str, st: std.sys.Stat, lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>, first: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn fill_window(mut out: WorkspaceFileReply, fd: std.os.Fd, path: str, st: std.sys.Stat, lines: std.sync.Shared<std.sync.Mutex<WarmCache<LineIndex>>>, first: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let idx = line_index(fd, path, st, lines)?
     out.total_lines = idx.total_lines
     out.start_line = first
@@ -1416,9 +1419,10 @@ priv fn fill_window(mut out: WorkspaceFileReply, fd: std.os.Fd, path: str, st: s
 /// larger than [[MAX_TEXT_BYTES]]; 304 when `req` names the file as it is.
 priv fn read_project_file(
     at: ProjectPath,
-    lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>,
+    lines: std.sync.Shared<std.sync.Mutex<WarmCache<LineIndex>>>,
     start_line: Option<u64>,
     line_count: Option<u64>,
+    with_syntax: bool,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
     let rel = at.rel()
@@ -1430,7 +1434,7 @@ priv fn read_project_file(
         let answer = match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(etag.clone())) {
             .NotModified => http.Response.empty(304u16)
             .PreconditionFailed => return http.Response.error_json(412u16, "changed", "the content is not what the request expects")
-            .Proceed => http.Response.json(200u16, describe_text_file(fd, at.real, rel, st, lines, start_line, line_count)?)
+            .Proceed => http.Response.json(200u16, describe_text_file(fd, at.real, rel, st, lines, start_line, line_count, with_syntax)?)
         }
         (move answer).with_header("ETag", etag).with_header("Cache-Control", "private, no-cache")
     } catch {
@@ -1443,9 +1447,10 @@ priv fn describe_text_file(
     path: str,
     rel: str,
     st: std.sys.Stat,
-    lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>,
+    lines: std.sync.Shared<std.sync.Mutex<WarmCache<LineIndex>>>,
     start_line: Option<u64>,
     line_count: Option<u64>,
+    with_syntax: bool,
 ) -> WorkspaceFileReply needs { std.sys.Fs } fails { std.sys.IoError } {
     let windowed = start_line is .Some(_) || line_count is .Some(_) || st.len > MAX_TEXT_BYTES
     let data = read_span(fd, 0u64, if windowed { SNIFF_BYTES } else { MAX_TEXT_BYTES + 1u64 })?
@@ -1467,6 +1472,10 @@ priv fn describe_text_file(
     } else if (try std.text.from_utf8_slice(data.view_of())) is .Ok(text) {
         out.content = text
         if !out.truncated && out.start_line == 1u64 { out.revision = file_revision(data.view_of()) }
+        // A part of a file may begin inside a comment or a string.
+        if with_syntax && !windowed && out.content.len() <= SYNTAX_MAX_BYTES {
+            out.syntax = (try tokenize_source(SyntaxRequest { path: rel.clone(), code: out.content.clone() })).ok()
+        }
     } else {
         out.is_binary = true
     }
@@ -1998,13 +2007,7 @@ pub layer FalqWebApiLive(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
 ): FalqWebApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let commands: std.sync.Shared<std.sync.Mutex<CommandCache>> = std.sync.Shared.new_mutex<CommandCache>(CommandCache {})
-    let dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>> = std.sync.Shared.new_mutex<Map<str, DirListing>>(Map.new())
     let indexes: std.sync.Shared<std.sync.Mutex<FileIndexCache>> = std.sync.Shared.new_mutex<FileIndexCache>(FileIndexCache {})
-    let lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>> = std.sync.Shared.new_mutex<Map<str, LineIndex>>(Map.new())
-    let turn_files: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>> = std.sync.Shared.new_mutex<Map<str, TurnFilesSummary>>(Map.new())
-    let thumbs: std.sync.Shared<std.sync.Mutex<KeptReplies<Thumbnail>>> = std.sync.Shared.new_mutex<KeptReplies<Thumbnail>>(KeptReplies.new<Thumbnail>(THUMBS_KEPT, THUMBS_KEPT_BYTES))
-    let rendered: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>> = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(MARKDOWN_KEPT, MARKDOWN_KEPT_BYTES))
-    let outlines: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>> = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(OUTLINES_KEPT, OUTLINES_KEPT_BYTES))
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
@@ -2229,7 +2232,7 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let most = std.num.min(std.num.max(tail ?? SNAPSHOT_TAIL, 1i64), SNAPSHOT_MAX_TAIL)
-        try { thread_snapshot_of(fx, turn_files, id, most, before_seq ?? 0i64)? } catch { e => fail store_failed(e) }
+        try { thread_snapshot_of(fx, fx.web.turn_files, id, most, before_seq ?? 0i64)? } catch { e => fail store_failed(e) }
     }
 
     fn merge_back(id: str, body: MergeBackRequest) -> MergeBackReply fails { http.Answered } {
@@ -2363,7 +2366,7 @@ pub layer FalqWebApiLive(
     fn workspace_markdown_outline(id: str, path: str, cwd: Option<str>) -> http.Response fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        http.Response.ok(outline_json_cached(outlines, project_path(cell, id, path, cwd ?? "")?, fx.redact_key)?).with_content_type("application/json; charset=utf-8")
+        http.Response.ok(outline_json_cached(fx.web.outlines, project_path(cell, id, path, cwd ?? "")?, fx.redact_key)?).with_content_type("application/json; charset=utf-8")
     }
 
     fn workspace_markdown_chunks(id: str, path: str, target_chars: Option<u64>, cwd: Option<str>) -> http.Response fails { http.Answered } {
@@ -2380,7 +2383,9 @@ pub layer FalqWebApiLive(
     }
 
     fn render_markdown_html(body: MarkdownRenderRequest) -> http.Response fails { http.Answered } {
-        http.Response.ok(render_markdown_cached(rendered, body)?).with_content_type("application/json; charset=utf-8")
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        http.Response.ok(render_markdown_cached(fx.web.rendered, body)?).with_content_type("application/json; charset=utf-8")
     }
 
     fn preview_workspace_archive(id: str, path: str, limit: Option<u64>, cwd: Option<str>) -> ArchivePreviewReply fails { http.Answered } {
@@ -2392,7 +2397,9 @@ pub layer FalqWebApiLive(
     }
 
     fn preview_workspace_thumbnail(id: str, path: str, max_dim: Option<u64>, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {
-        preview_thumbnail(project_path(cell, id, path, cwd ?? "")?, thumbs, max_dim, req)?
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        preview_thumbnail(project_path(cell, id, path, cwd ?? "")?, fx.web.thumbs, max_dim, req)?
     }
 
     fn tokenize_workspace_code(id: str, body: SyntaxRequest) -> SyntaxReply fails { http.Answered } {
@@ -2427,7 +2434,7 @@ pub layer FalqWebApiLive(
             let most = limit_of(limit, MAX_INDEXED_FILES, MAX_INDEXED_FILES)
             return list_tree(fx.discovery_cache, indexes, at, st, most)
         }
-        try { list_entries_cached(fx.discovery_cache, dirs, at, st, limit_of(limit, MAX_ENTRIES, MAX_ENTRIES), levels)? } catch { e => fail io_answer(e, at.rel()) }
+        try { list_entries_cached(fx.discovery_cache, fx.web.dirs, at, st, limit_of(limit, MAX_ENTRIES, MAX_ENTRIES), levels)? } catch { e => fail io_answer(e, at.rel()) }
     }
 
     fn workspace_entries_batch(body: WorkspaceEntriesBatchRequest) -> WorkspaceEntriesBatchReply fails { http.Answered } {
@@ -2437,7 +2444,7 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let root = project_root(fx, body.project_id, body.cwd)?
-        WorkspaceEntriesBatchReply { ok: true, items: [batch_listing(fx.discovery_cache, dirs, root, path) for path in body.paths] }
+        WorkspaceEntriesBatchReply { ok: true, items: [batch_listing(fx.discovery_cache, fx.web.dirs, root, path) for path in body.paths] }
     }
 
     fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>, cwd: Option<str>) -> WorkspaceSearchReply fails { http.Answered } {
@@ -2461,8 +2468,10 @@ pub layer FalqWebApiLive(
         grep_files(root, m, limit_of(limit, 200u64, MAX_GREP_HITS))
     }
 
-    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>, req: http.Request) -> http.Response fails { http.Answered } {
-        read_project_file(project_path(cell, project_id, path, cwd ?? "")?, lines, start_line, line_count, req)?
+    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>, syntax: Option<bool>, req: http.Request) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        read_project_file(project_path(cell, project_id, path, cwd ?? "")?, fx.web.lines, start_line, line_count, syntax ?? false, req)?
     }
 
     fn workspace_raw(project_id: str, path: str, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {

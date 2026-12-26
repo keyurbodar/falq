@@ -604,7 +604,7 @@ priv fn make_thumbnail(data: [u8], path: str, side: u32) -> Thumbnail fails { ht
     }
 }
 
-priv fn preview_thumbnail(at: ProjectPath, thumbs: std.sync.Shared<std.sync.Mutex<KeptReplies<Thumbnail>>>, max_dim: Option<u64>, req: http.Request) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
+priv fn preview_thumbnail(at: ProjectPath, thumbs: std.sync.Shared<KeptReplies<Thumbnail>>, max_dim: Option<u64>, req: http.Request) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
     let path = at.rel()
     let side = std.num.clamp(max_dim ?? THUMB_SIDE, THUMB_MIN_SIDE, THUMB_MAX_SIDE).to_u32()
     try {
@@ -618,10 +618,10 @@ priv fn preview_thumbnail(at: ProjectPath, thumbs: std.sync.Shared<std.sync.Mute
             .NotModified => http.Response.empty(304u16)
             .PreconditionFailed => return http.Response.error_json(412u16, "changed", "the content is not what the request expects")
             .Proceed => {
-                let kept = std.sync.Shared.with_mutex<KeptReplies<Thumbnail>, Option<Thumbnail>>(thumbs) { mut c => c.find(key) }
+                let kept = std.sync.Shared.with<KeptReplies<Thumbnail>, Option<Thumbnail>>(thumbs) { c => c.find_thumbnail(key) }
                 let thumb = if kept is .Some(found) { found } else {
                     let made = make_thumbnail(read_span(fd, 0u64, st.len)?, path, side)?
-                    std.sync.Shared.with_mutex<KeptReplies<Thumbnail>, ()>(thumbs) { mut c => c.keep(key, made.clone(), made.png.len()) }
+                    std.sync.Shared.with<KeptReplies<Thumbnail>, ()>(thumbs) { c => c.keep(key, made.clone(), made.png.len()) }
                     made
                 }
                 let Thumbnail { png, w, h, full_w, full_h } = move thumb

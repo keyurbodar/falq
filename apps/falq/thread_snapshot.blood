@@ -203,8 +203,8 @@ priv fn span_stat(name: str, before: str, after: Option<str>) -> store.GitFileSt
 
 /// What a completed turn changed, from the checkpoints of its worktree, or without those from the ones of single files.
 /// `cache` keeps the former, which never change, by turn. `row` is the checkpoint of its worktree, if it has one.
-priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>>, turn_id: str, row: Option<store.VcsCheckpointRow>) -> TurnFilesSummary needs { std.sys.Fs, std.sys.Process } {
-    let known = std.sync.Shared.with_mutex<Map<str, TurnFilesSummary>, Option<TurnFilesSummary>>(cache) { mut c => c.get_cloned(turn_id) }
+priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<WarmCache<TurnFilesSummary>>>, turn_id: str, row: Option<store.VcsCheckpointRow>) -> TurnFilesSummary needs { std.sys.Fs, std.sys.Process } {
+    let known = std.sync.Shared.with_mutex<WarmCache<TurnFilesSummary>, Option<TurnFilesSummary>>(cache) { mut c => c.look(turn_id) { mut f => .Some(f.clone()) } }
     if known is .Some(found) {
         return found
     }
@@ -217,10 +217,7 @@ priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Ma
         let done: Result<store.VcsCheckpointDiff, store.ScmError> = try store.diff_vcs_checkpoints(repo, cp.baseline_ref, cp.post_ref)
         let .Ok(changed) = done else { return unknown }
         let out = TurnFilesSummary { turn_id: turn_id.clone(), ok: true, files: changed.files }
-        std.sync.Shared.with_mutex<Map<str, TurnFilesSummary>, ()>(cache) { mut c =>
-            if c.len() >= TURN_FILES_CACHED { c = Map.new() }
-            c.insert(turn_id.clone(), out.clone())
-        }
+        std.sync.Shared.with_mutex<WarmCache<TurnFilesSummary>, ()>(cache) { mut c => c.put(turn_id, out.clone()) }
         return out
     }
     let read: Result<store.CheckpointSpans, bsqlite.Error> = try turn_spans(fx, turn_id)
@@ -248,7 +245,7 @@ priv fn channel_position(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState
 }
 
 /// The end of a thread, or `tail` items before `before_seq`, with all a client shows around them.
-priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>>, id: str, tail: i64, before_seq: i64) -> ThreadSnapshotReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.McpTools } fails { bsqlite.Error } {
+priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<WarmCache<TurnFilesSummary>>>, id: str, tail: i64, before_seq: i64) -> ThreadSnapshotReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.McpTools } fails { bsqlite.Error } {
     let pos = channel_position(fx.hub, "thread:${id}")
     let .Some(thread) = load_thread(fx, id) else { return ThreadSnapshotReply {} }
     let (out, turns) = load_snapshot(fx, id, tail, before_seq)?

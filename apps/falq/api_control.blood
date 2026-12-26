@@ -907,13 +907,13 @@ priv const DIAGRAMS_KEPT: u64 = 128u64
 priv const DIAGRAMS_KEPT_BYTES: u64 = 8_388_608u64
 
 /// [[draw_mermaid]], unless `drawn` has the diagram for the requested theme.
-priv fn draw_mermaid_cached(drawn: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>>, diagram: str, dark: bool = false) -> Result<MermaidReply, DiagramRefusal> {
+priv fn draw_mermaid_cached(drawn: std.sync.Shared<KeptReplies<str>>, diagram: str, dark: bool = false) -> Result<MermaidReply, DiagramRefusal> {
     let key = if dark { "d\x00${diagram}" } else { "l\x00${diagram}" }
-    let kept = std.sync.Shared.with_mutex<KeptReplies<str>, Option<str>>(drawn) { mut c => c.find(key) }
+    let kept = std.sync.Shared.with<KeptReplies<str>, Option<str>>(drawn) { c => c.find(key) }
     if kept is .Some(svg) {
         return .Ok(MermaidReply { ok: true, svg: svg })
     }
     let made = draw_mermaid(diagram, dark)
-    if made is .Ok(reply) { std.sync.Shared.with_mutex<KeptReplies<str>, ()>(drawn) { mut c => c.keep(key, reply.svg.clone(), reply.svg.len()) } }
+    if made is .Ok(reply) { std.sync.Shared.with<KeptReplies<str>, ()>(drawn) { c => c.keep(key, reply.svg.clone(), reply.svg.len()) } }
     made
 }

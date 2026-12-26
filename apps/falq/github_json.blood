@@ -17,6 +17,11 @@ pub fn JsonObj.put(mut o: JsonObj, key: str, json: str) {
 pub fn JsonObj.str(mut o: JsonObj, key: str, value: str) { o.put(key, std.json.encode(value)) }
 pub fn JsonObj.int(mut o: JsonObj, key: str, value: i64) { o.put(key, "${value}") }
 pub fn JsonObj.flag(mut o: JsonObj, key: str, value: bool) { o.put(key, "${value}") }
+/// The same for a `key` that is any text.
+pub fn JsonObj.put_any(mut o: JsonObj, key: str, json: str) {
+    if !o.text.is_empty() { o.text.push(",") }
+    o.text.push("${std.json.encode(key)}:${json}")
+}
 /// `null` for "".
 pub fn JsonObj.text_or_null(mut o: JsonObj, key: str, value: str) { o.put(key, if value.is_empty() { "null" } else { std.json.encode(value) }) }
 /// Left out for "".

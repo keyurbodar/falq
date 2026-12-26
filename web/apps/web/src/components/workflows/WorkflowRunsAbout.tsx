@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { readWorkflowQuestion } from "@t3tools/client-runtime/workflows";
 import type { WorkflowRunsAboutInput } from "@t3tools/contracts/workflow";
 import { useGT } from "gt-react";

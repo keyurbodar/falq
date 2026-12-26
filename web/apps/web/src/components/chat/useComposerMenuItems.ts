@@ -8,7 +8,7 @@ import {
   matchComposerProjectItems,
   matchComposerThreadItems,
 } from "@t3tools/client-runtime/composerThreadItems";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { useState } from "react";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";

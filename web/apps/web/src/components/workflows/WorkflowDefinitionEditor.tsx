@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { normalizeLineBreaks, type FileContents } from "@pierre/diffs";
 import { Editor, type EditorFactory, type EditorOptions, type Marker } from "@pierre/diffs/edit";
 import { EditProvider, File, Virtualizer } from "@pierre/diffs/react";

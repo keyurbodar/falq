@@ -1,6 +1,6 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { mSource, msg, useGT, useMessages } from "gt-react";
 import { memo, useRef, useState, useSyncExternalStore } from "react";
 import { InfoIcon, XIcon } from "lucide-react";

@@ -1,4 +1,4 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { AssetResource } from "@t3tools/contracts/assets";
 import {
@@ -19,9 +19,7 @@ import type {
 } from "@t3tools/contracts/review";
 import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AsyncResult, Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

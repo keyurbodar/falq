@@ -1,7 +1,7 @@
 import { DEFAULT_THEMES, preloadHighlighter } from "@pierre/diffs";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProjectReadFileError, type ProjectReadFileResult } from "@t3tools/contracts/project";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { AsyncResult } from "@t3tools/client-runtime/reactive";
 import { StrictMode, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -50,7 +50,7 @@ vi.mock(import("~/state/use-atom-command"), async (original) => ({
 }));
 vi.mock(import("~/state/server"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   const noConfig = Atom.make(null);
   return {
     ...actual,
@@ -92,7 +92,7 @@ vi.mock(import("~/state/environments"), async (original) => ({
 }));
 vi.mock(import("~/state/assets"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   const Effect = await import("effect/Effect");
   // Like the real query family, a minted URL stays cached until the atom is refreshed.
   const createUrl = Atom.family((_key: string) =>

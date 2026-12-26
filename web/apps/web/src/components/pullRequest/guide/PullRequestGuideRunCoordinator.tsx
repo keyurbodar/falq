@@ -2,8 +2,7 @@ import { msg } from "gt-react";
 import type { AnyRouter } from "@tanstack/react-router";
 import type { PullRequestReviewGuideResult } from "@t3tools/contracts/pullRequestReviewGuide";
 import { CircleAlertIcon, CircleCheckIcon } from "lucide-react";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AsyncResult, type AtomRegistry } from "@t3tools/client-runtime/reactive";
 
 import { getClientSettings } from "~/hooks/useSettings";
 import { observedPullRequestTitle, pullRequestEnvironment } from "~/state/pullRequests";

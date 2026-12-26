@@ -1,5 +1,5 @@
 import type { MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 import type { SetStateAction } from "react";
 import { type ChatMessage, isImageAttachment } from "../../types";
 import { collectUserMessageBlobPreviewUrls } from "../ChatView.logic";

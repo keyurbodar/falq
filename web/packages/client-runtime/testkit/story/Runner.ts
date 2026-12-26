@@ -20,9 +20,7 @@ import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AsyncResult, Atom, AtomRegistry } from "../../src/reactive/index.ts";
 import { vi } from "vite-plus/test";
 
 export class ClientStoryStepError extends Schema.TaggedError<ClientStoryStepError>()(

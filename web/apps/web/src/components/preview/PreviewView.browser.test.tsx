@@ -155,7 +155,7 @@ vi.mock(import("~/previewStateStore"), async (original) => ({
   })) as never,
 }));
 vi.mock(import("~/connection/catalog"), async (original) => {
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   const actual = await original();
   const catalogValueAtom = Atom.make({
     isReady: true,

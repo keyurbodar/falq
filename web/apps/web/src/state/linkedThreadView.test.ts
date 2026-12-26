@@ -11,7 +11,7 @@ const pairing = vi.hoisted(() => ({
   finish: vi.fn(),
 }));
 
-vi.mock("@effect/atom-react", () => ({
+vi.mock("@t3tools/client-runtime/reactive/react", () => ({
   useAtom: () => [{ phase: "idle" }, vi.fn()],
   useAtomSet: () => vi.fn(),
   useAtomValue: () => true,

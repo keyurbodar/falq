@@ -6,7 +6,7 @@ import {
   type TelemetryTier,
 } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 
 import { setClientLabsReader, setClientTelemetryTier } from "~/lib/telemetryConsent";
 import {

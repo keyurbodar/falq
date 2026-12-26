@@ -19,7 +19,7 @@ import {
   GitBranchIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { AsyncResult } from "@t3tools/client-runtime/reactive";
 import { useState, type MouseEvent as ReactMouseEvent } from "react";
 
 import type { ComposerThreadTarget } from "~/composerDraftStore";

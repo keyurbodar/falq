@@ -1,6 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import * as Atom from "effect/reactivity/Atom";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { Atom, type AtomRegistry } from "../reactive/index.ts";
 
 /**
  * Bumped after an environment's MCP gateway sign-in changes, which settings don't record, from

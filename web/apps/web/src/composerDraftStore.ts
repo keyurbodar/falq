@@ -67,9 +67,7 @@ import {
   normalizeCustomModelSlug,
   normalizeModelSlug,
 } from "@t3tools/shared/model";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AsyncResult, Atom, type AtomRegistry } from "@t3tools/client-runtime/reactive";
 import * as Option from "effect/Option";
 import type {
   EnvironmentShellState,

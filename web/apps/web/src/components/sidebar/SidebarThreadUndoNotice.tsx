@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { msg, useMessages, plural, part } from "gt-react";
 import { Undo2Icon } from "lucide-react";
 import { useState } from "react";

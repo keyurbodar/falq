@@ -17,7 +17,7 @@ import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type * as HttpClient from "effect/http/HttpClient";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "../reactive/index.ts";
 
 import {
   applyCommandOutputFrame,

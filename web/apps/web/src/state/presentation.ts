@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import type {
   EnvironmentConnectionPresentation,
   EnvironmentPresentation,
@@ -11,7 +11,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { HostPressure } from "@t3tools/contracts/resourceTelemetry";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Option from "effect/Option";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 import { shallow } from "zustand/shallow";
 
 import { environmentCatalog } from "../connection/catalog";

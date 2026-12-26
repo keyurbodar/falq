@@ -1,10 +1,8 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AsyncResult, Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
 import { Profiler } from "react";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -46,7 +44,7 @@ const state = vi.hoisted(() => ({
   phasesAtom: null as Atom.Writable<ReadonlyMap<EnvironmentId, TestConnectionPhase>> | null,
 }));
 vi.mock(import("../../state/threads"), async () => {
-  const { Atom: EffectAtom } = await import("effect/reactivity");
+  const { Atom: EffectAtom } = await import("@t3tools/client-runtime/reactive");
   const byEnvironment = new Map<string, Atom.Atom<unknown>>();
   return {
     environmentThreadShells: {
@@ -83,7 +81,7 @@ vi.mock(import("../../state/entities"), () => ({
     ref?.projectId === "essay-project" ? ({ title: "Essays" } as never) : null,
 }));
 vi.mock(import("../../connection/catalog"), async (importOriginal) => {
-  const { Atom: EffectAtom } = await import("effect/reactivity");
+  const { Atom: EffectAtom } = await import("@t3tools/client-runtime/reactive");
   const actual = await importOriginal();
   const catalogAtom = EffectAtom.make<TestCatalogState>({ isReady: true, entries: new Map() }).pipe(
     EffectAtom.keepAlive,
@@ -98,7 +96,7 @@ vi.mock(import("../../connection/catalog"), async (importOriginal) => {
   };
 });
 vi.mock(import("../../state/presentation"), async (importOriginal) => {
-  const { Atom: EffectAtom } = await import("effect/reactivity");
+  const { Atom: EffectAtom } = await import("@t3tools/client-runtime/reactive");
   const actual = await importOriginal();
   const phasesAtom = EffectAtom.make<ReadonlyMap<EnvironmentId, TestConnectionPhase>>(
     new Map(),
@@ -126,7 +124,7 @@ vi.mock(import("../../state/presentation"), async (importOriginal) => {
   };
 });
 vi.mock(import("@t3tools/client-runtime/state/peerLinks"), async (importOriginal) => {
-  const { AsyncResult: EffectAsyncResult, Atom: EffectAtom } = await import("effect/reactivity");
+  const { AsyncResult: EffectAsyncResult, Atom: EffectAtom } = await import("@t3tools/client-runtime/reactive");
   const actual = await importOriginal();
   const linkedLinksAtom = EffectAtom.make<
     AsyncResult.AsyncResult<{ readonly links: ReadonlyArray<TestPeerLink> }, never>

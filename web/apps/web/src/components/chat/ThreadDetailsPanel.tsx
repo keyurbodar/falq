@@ -36,8 +36,8 @@ import {
   type ThreadDetailsBlockId,
 } from "./threadDetailsItems";
 import { ThreadDetailsBlocks } from "./ThreadDetailsBlocks";
-import { useAtomValue } from "@effect/atom-react";
-import * as Atom from "effect/reactivity/Atom";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
+import { Atom } from "@t3tools/client-runtime/reactive";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useProject } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";

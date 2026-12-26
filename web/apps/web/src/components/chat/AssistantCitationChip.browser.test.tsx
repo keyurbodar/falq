@@ -41,7 +41,7 @@ vi.mock(import("../../state/environments"), async (importOriginal) => ({
 }));
 vi.mock(import("../../state/presentation"), async (importOriginal) => {
   const actual = await importOriginal();
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   const envPresentation = Atom.make({
     entry: { target: { label: environment.environmentId } },
     serverConfig: environment.serverConfig,

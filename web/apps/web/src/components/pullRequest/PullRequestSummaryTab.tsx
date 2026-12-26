@@ -1,7 +1,7 @@
 import { pullRequestCommentPreview } from "./pullRequestMarkdown.logic";
 import { parsePullRequestAnchor } from "~/components/pullRequest/compat/pullRequestAnchor";
 import { holdLinkedNodeInView, holdScrollTop } from "./holdLinkedNodeInView";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
 import type { WorkflowRunsAboutInput } from "@t3tools/contracts/workflow";
 import { useAtomCommand } from "~/state/use-atom-command";

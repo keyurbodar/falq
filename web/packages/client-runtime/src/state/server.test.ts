@@ -12,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AtomRegistry } from "../reactive/index.ts";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as Socket from "effect/socket/Socket";
 

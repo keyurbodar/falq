@@ -61,8 +61,8 @@ const setup = (deniedScope?: string, sourceControl?: unknown, isBrowsePending = 
   scopes.waitForProject.mockReset().mockResolvedValue(undefined);
 };
 
-vi.mock("@effect/atom-react", async (original) => ({
-  ...(await original<typeof import("@effect/atom-react")>()),
+vi.mock("@t3tools/client-runtime/reactive/react", async (original) => ({
+  ...(await original<typeof import("@t3tools/client-runtime/reactive/react")>()),
   useAtomValue: (atom: unknown) =>
     atom === primaryServerKeybindingsAtom ? DEFAULT_RESOLVED_KEYBINDINGS : [],
 }));

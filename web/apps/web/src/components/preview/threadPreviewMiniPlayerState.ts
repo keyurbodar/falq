@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { PreviewStreamViewport } from "@t3tools/client-runtime/preview/server-browser-stream";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";

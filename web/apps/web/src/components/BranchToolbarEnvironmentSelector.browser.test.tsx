@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock(import("~/state/server"), async () => {
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   return {
     primaryServerKeybindingsAtom: Atom.make([
       {

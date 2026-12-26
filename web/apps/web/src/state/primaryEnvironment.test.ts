@@ -5,8 +5,7 @@ import {
   RelayConnectionTarget,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { Atom, AtomRegistry } from "@t3tools/client-runtime/reactive";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createLocalEnvironmentIdAtom } from "./primaryEnvironment";

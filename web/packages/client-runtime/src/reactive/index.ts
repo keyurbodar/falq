@@ -1,3 +1,4 @@
+export { AsyncResult, Atom, AtomRegistry } from "./atomCompat.ts";
 export {
   batch,
   type ComputedSignal,

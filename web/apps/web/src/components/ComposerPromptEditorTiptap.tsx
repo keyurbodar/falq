@@ -1,7 +1,7 @@
 import "../composer-markdown-math";
 import { useNativeFileDrag } from "../useNativeFileDrag";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import { documentChipKindForFileName } from "~/pierre-icons";
 import {
   isProviderSkillUserInvocable,

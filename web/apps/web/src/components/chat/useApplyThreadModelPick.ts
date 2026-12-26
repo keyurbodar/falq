@@ -1,7 +1,7 @@
 import { useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext } from "@t3tools/client-runtime/reactive/react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,

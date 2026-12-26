@@ -1,7 +1,6 @@
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ServerConfig } from "@t3tools/contracts/server";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { Atom, AtomRegistry } from "../reactive/index.ts";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 

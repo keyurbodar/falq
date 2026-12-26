@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { AtomRegistry } from "@t3tools/client-runtime/reactive";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";

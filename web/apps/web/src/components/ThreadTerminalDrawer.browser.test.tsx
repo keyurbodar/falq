@@ -9,8 +9,7 @@ import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { TerminalProcessChangedError, type TerminalSummary } from "@t3tools/contracts/terminal";
 import * as Cause from "effect/Cause";
 import { compileResolvedKeybindingsConfig, DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
-import * as Atom from "effect/reactivity/Atom";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { AsyncResult, Atom } from "@t3tools/client-runtime/reactive";
 import type { GhosttyTerminalSurfaceOptions } from "@t3tools/terminal-ghostty/surface";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
 import { useRightPanelStore } from "../rightPanelStore";
@@ -123,7 +122,7 @@ vi.mock("@t3tools/terminal-ghostty/surface", () => ({
   },
 }));
 vi.mock("../state/terminalSessions", async () => {
-  const Atom = await import("effect/reactivity/Atom");
+  const Atom = (await import("@t3tools/client-runtime/reactive")).Atom;
   // A strong map, not Atom.family: a family holds weakly, so a GC could hand setSession a new atom.
   const summary = (threadId: ThreadId, pid: number) => ({
     threadId,
@@ -287,7 +286,7 @@ vi.mock("../state/use-atom-command", () => ({
 }));
 // The commands are replaced above; importing their runtime would connect a client.
 vi.mock("../state/server", async () => {
-  const Atom = await import("effect/reactivity/Atom");
+  const Atom = (await import("@t3tools/client-runtime/reactive")).Atom;
   const config = Atom.make(null);
   return { serverEnvironment: { configValueAtom: () => config } };
 });
@@ -301,7 +300,7 @@ vi.mock("../state/terminal", () => ({
 }));
 vi.mock("../state/preview", () => ({ previewEnvironment: { open: {} } }));
 vi.mock("../state/projects", async () => {
-  const { Atom, AsyncResult } = await import("effect/reactivity");
+  const { Atom, AsyncResult } = await import("@t3tools/client-runtime/reactive");
   return {
     projectEnvironment: {
       fileMetadata: ({

@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import {
   AVAILABLE_CONNECTION_STATE,
   connectionRoutes,
@@ -6,7 +6,7 @@ import {
   presentConnectionDiagnosis,
 } from "@t3tools/client-runtime/connection";
 import * as Option from "effect/Option";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { AsyncResult } from "@t3tools/client-runtime/reactive";
 import { useMessages } from "gt-react";
 
 import { APP_VERSION } from "~/branding";

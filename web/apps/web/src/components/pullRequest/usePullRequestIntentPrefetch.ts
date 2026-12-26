@@ -1,6 +1,6 @@
-import { useAtomMount } from "@effect/atom-react";
+import { useAtomMount } from "@t3tools/client-runtime/reactive/react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 
 import { useIntentTarget } from "~/hooks/useIntentTarget";
 import { pullRequestEnvironment } from "~/state/pullRequests";

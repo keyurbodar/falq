@@ -13,9 +13,7 @@ import {
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { describe, expect, it, vi } from "vite-plus/test";
-import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { AsyncResult, Atom, AtomRegistry } from "../reactive/index.ts";
 import * as Cause from "effect/Cause";
 import { togglePendingUserInputOptionSelection } from "./pendingUserInput.ts";
 import {

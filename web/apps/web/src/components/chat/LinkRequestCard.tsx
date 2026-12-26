@@ -1,5 +1,5 @@
 import * as Function from "effect/Function";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@t3tools/client-runtime/reactive/react";
 import {
   ANOTHER_ADDRESS,
   type LinkableMachine,

@@ -13,7 +13,7 @@ import type {
   ProviderApprovalDecision,
   ProviderRequestKind,
 } from "@t3tools/contracts/providerPolicy";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "../reactive/index.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import {
   getProjectionArrayReplacementIndex,

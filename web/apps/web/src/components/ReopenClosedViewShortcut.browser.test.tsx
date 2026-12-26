@@ -4,8 +4,7 @@ import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 
 import * as Cause from "effect/Cause";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import type * as Atom from "effect/reactivity/Atom";
+import { AsyncResult, type Atom } from "@t3tools/client-runtime/reactive";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../test/render";
@@ -29,7 +28,7 @@ vi.mock(import("./preview/openPreviewSession"), async (original) => ({
   ...(await original()),
   openPreviewSession: state.openPreview,
 }));
-vi.mock(import("@effect/atom-react"), async (original) => ({
+vi.mock(import("@t3tools/client-runtime/reactive/react"), async (original) => ({
   ...(await original()),
   useAtomValue: (() => state.keybindings) as never,
 }));
@@ -51,7 +50,7 @@ vi.mock(import("../state/preview"), async (original) => {
 });
 vi.mock(import("../connection/catalog"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   return {
     ...actual,
     environmentCatalog: {
@@ -65,7 +64,7 @@ vi.mock(import("../connection/catalog"), async (original) => {
 });
 vi.mock(import("../state/shell"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   const live = Atom.make({ status: "live" });
   const connecting = Atom.make({ status: "connecting" });
   return {
@@ -78,7 +77,7 @@ vi.mock(import("../state/shell"), async (original) => {
 });
 vi.mock(import("../state/server"), async (original) => {
   const actual = await original();
-  const { Atom } = await import("effect/reactivity");
+  const { Atom } = await import("@t3tools/client-runtime/reactive");
   const workflows = Atom.keepAlive(Atom.make<unknown>(null));
   return {
     ...actual,

@@ -380,7 +380,12 @@ describe("scaling", () => {
 
 it("imports nothing of Effect", () => {
   const dir = new URL("./", import.meta.url);
-  const sources = readdirSync(dir).filter((name) => name.endsWith(".ts"));
+  // Atoms run effects. The signals below them are to work without.
+  const sources = readdirSync(dir).filter(
+    (name) =>
+      name.endsWith(".ts") &&
+      !/^(async(Result)|atom(Compat|Node|Registry)?)(\.test)?\.ts$/.test(name),
+  );
   expect(sources).toContain("signal.ts");
   for (const name of sources) {
     expect(readFileSync(new URL(name, dir), "utf8")).not.toMatch(/from "@?effect[/"]/);

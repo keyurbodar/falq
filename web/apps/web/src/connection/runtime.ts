@@ -13,7 +13,7 @@ import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-reques
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 
 import { handlePrimaryAuthRejected } from "../environments/primary/auth";
 import { readPrimaryBearerToken, readStoredAccessKey } from "../environments/primary/accessKey";

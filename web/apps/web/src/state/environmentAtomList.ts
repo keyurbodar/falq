@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import * as Atom from "effect/reactivity/Atom";
+import { Atom } from "@t3tools/client-runtime/reactive";
 
 export const environmentIdsKey = (environmentIds: ReadonlyArray<EnvironmentId>) =>
   environmentIds.join("\n");

@@ -1,7 +1,5 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import { decodeMarkdownString } from "./markdownDecode.ts";
 
 import { appUrl, DEFAULT_HOSTED_APP_URL, resolveAppOrigin } from "./connectAuth.ts";
@@ -175,8 +173,15 @@ function findCodeSpanEnd(
   return -1;
 }
 
-const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
-const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
+function decodeThreadId(value: string): ThreadId | null {
+  const id = value.trim();
+  return id === "" ? null : ThreadId.make(id);
+}
+
+function decodeEnvironmentId(value: string): EnvironmentId | null {
+  const id = value.trim();
+  return id === "" ? null : EnvironmentId.make(id);
+}
 
 /** A v1 link names no environment; the message's own, or a unique match, stands in. */
 export interface ThreadLink {
@@ -206,8 +211,8 @@ function parseHostedThreadLinkPath(path: string): ThreadLink | null {
   const match = HOSTED_PATH.exec(path);
   if (!match) return null;
   try {
-    const environmentId = Option.getOrNull(decodeEnvironmentId(decodeURIComponent(match[1]!)));
-    const threadId = Option.getOrNull(decodeThreadId(decodeURIComponent(match[2]!)));
+    const environmentId = decodeEnvironmentId(decodeURIComponent(match[1]!));
+    const threadId = decodeThreadId(decodeURIComponent(match[2]!));
     return environmentId === null || threadId === null
       ? null
       : { environmentId, threadId, hosted: true };
@@ -257,22 +262,22 @@ export function parseThreadLinkHref(
   }
   if (appOrigins.length > 0 && /^https?:/i.test(href)) return parseAppThreadLink(href, appOrigins);
   if (href.startsWith(V1_PREFIX)) {
-    const threadId = Option.getOrNull(decodeThreadId(href.slice(V1_PREFIX.length)));
+    const threadId = decodeThreadId(href.slice(V1_PREFIX.length));
     return threadId === null ? null : { environmentId: null, threadId };
   }
   if (!href.startsWith(V2_PREFIX)) return null;
   const path = href.slice(V2_PREFIX.length);
   const slash = path.indexOf("/");
   if (slash < 0) return null;
-  const environmentId = Option.getOrNull(decodeEnvironmentId(path.slice(0, slash)));
-  const threadId = Option.getOrNull(decodeThreadId(path.slice(slash + 1)));
+  const environmentId = decodeEnvironmentId(path.slice(0, slash));
+  const threadId = decodeThreadId(path.slice(slash + 1));
   return environmentId === null || threadId === null ? null : { environmentId, threadId };
 }
 
 function percentDecodedThreadLinkId(threadId: ThreadId): ThreadId | null {
   try {
     const decoded = decodeURIComponent(threadId);
-    return decoded === threadId ? null : Option.getOrNull(decodeThreadId(decoded));
+    return decoded === threadId ? null : decodeThreadId(decoded);
   } catch {
     return null;
   }

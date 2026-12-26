@@ -1,4 +1,3 @@
-import * as Schema from "effect/Schema";
 import {
   audioMimeTypeFromExtension,
   isWorkspaceImagePreviewPath,
@@ -15,6 +14,7 @@ import { createLegacyTextEncodingDetector } from "./legacyTextEncoding.ts";
 export { createLegacyTextEncodingDetector, type LegacyTextEncoding } from "./legacyTextEncoding.ts";
 import { parseUrl } from "./url.ts";
 import { videoMimeType } from "./video.ts";
+import { TaggedError } from "./taggedError.ts";
 
 const EPUB_PREVIEW_PATH = "/epub-preview.html";
 
@@ -213,12 +213,16 @@ export function officePreviewKind(file: {
   return null;
 }
 
-export class FilePreviewDecodeError extends Schema.TaggedError<FilePreviewDecodeError>()(
-  "FilePreviewDecodeError",
-  { code: Schema.Literals(["text-binary", "text-not-utf8"]) },
-) {}
+export class FilePreviewDecodeError extends TaggedError<"FilePreviewDecodeError"> {
+  readonly code: "text-binary" | "text-not-utf8";
 
-export const isFilePreviewDecodeError = Schema.is(FilePreviewDecodeError);
+  constructor(fields: { readonly code: "text-binary" | "text-not-utf8" }) {
+    super("FilePreviewDecodeError");
+    this.code = fields.code;
+  }
+}
+export const isFilePreviewDecodeError = (error: unknown): error is FilePreviewDecodeError =>
+  error instanceof FilePreviewDecodeError;
 
 export const FILE_TEXT_SAMPLE_BYTES = 512;
 

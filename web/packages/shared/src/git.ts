@@ -6,8 +6,6 @@ import type {
   VcsStatusResult,
   VcsStatusStreamEvent,
 } from "@t3tools/contracts/git";
-import * as Arr from "effect/Array";
-import * as Result from "effect/Result";
 
 import { foldLatinDiacritics, foldSearchText } from "./path.ts";
 
@@ -419,9 +417,7 @@ export function dedupeRemoteBranchesWithLocalMatches(
   refs: ReadonlyArray<VcsRef>,
 ): ReadonlyArray<VcsRef> {
   const localBranchNames = new Set(
-    Arr.filterMap(refs, (refName) =>
-      refName.isRemote ? Result.failVoid : Result.succeed(refName.name),
-    ),
+    refs.filter((refName) => !refName.isRemote).map((refName) => refName.name),
   );
 
   return refs.filter((refName) => !isOriginRefShadowedByLocal(refName, localBranchNames));

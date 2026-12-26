@@ -1,7 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2";
-import * as Base64 from "effect/encoding/Base64";
-import * as Base64Url from "effect/encoding/Base64Url";
-import * as Result from "effect/Result";
+
+import { decodeBase64, encodeBase64Url } from "./base64.ts";
 
 /**
  * Shared math for T3 Connect host requests. The relay, the host CLI and every
@@ -20,8 +19,8 @@ export function hostKeyThumbprint(publicKeyPem: string): string | null {
     .replace(/-----(BEGIN|END) PUBLIC KEY-----/gu, "")
     .replace(/\s+/gu, "");
   if (body.length === 0) return null;
-  const der = Base64.decode(body);
-  return Result.isSuccess(der) ? Base64Url.encode(hash(der.success)) : null;
+  const der = decodeBase64(body);
+  return der === null ? null : encodeBase64Url(hash(der));
 }
 
 /** Masks an address for host-side output, e.g. `t***@example.com`. */
@@ -33,7 +32,7 @@ export function maskHostRequestAddress(address: string): string {
 
 /** Normalized recipient email digest; neither the relay nor host disk records store plaintext emails. */
 export function hostRequestAddressDigest(address: string): string {
-  return Base64Url.encode(hash(`t3-host-request-address-v1:${address.trim().toLowerCase()}`));
+  return encodeBase64Url(hash(`t3-host-request-address-v1:${address.trim().toLowerCase()}`));
 }
 
 // Crockford base32: no I, L, O or U, so the code is easy to read aloud and compare.

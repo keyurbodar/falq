@@ -85,6 +85,63 @@ test "archives list their entries, up to a limit" {
     }
 }
 
+test "one file of an archive is shown, up to a limit, and none outside it is asked for" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-preview")?
+        defer { let _ = try td.close() }
+        let dir = std.sys.Fs.resolve(td.path())?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let a = zip.Archive.new()
+            a.put("docs/", b"", .Stored)?
+            a.put("docs/plain.md", "# Hi", .Stored)?
+            a.put("docs/packed.txt", std.text.repeat("same words ", 50u64), .Deflated)?
+            a.put("pixel.png", png_of(2u32, 2u32)?.view_of(), .Deflated)?
+            a.put("big.txt", std.text.repeat("0123456789abcdef", 200_000u64), .Deflated)?
+            write_bytes("${dir}/a.zip", a.to_bytes())?
+            let packed = tar_of([("src/a.txt", 700u64), ("big.txt", ARCHIVE_ENTRY_BYTES + 9u64), ("last.txt", 5u64)])?
+            write_bytes("${dir}/a.tar", packed)?
+            write_bytes("${dir}/a.tgz", std.compress.gzip.compress(packed.view_of()))?
+            write_bytes("${dir}/notes.txt.gz", std.compress.gzip.compress("one note"))?
+            save_project(f.db, "p", dir)?
+
+            let plain = preview(srv, "archive-entry", "a.zip&entry=docs/plain.md").json<ArchiveEntryReply>()?
+            assert plain.ok && plain.path == "a.zip" && plain.entry == "docs/plain.md" && plain.text == .Some("# Hi") && plain.base64 is .None && !plain.truncated && plain.size_bytes == 4u64
+            let deflated = preview(srv, "archive-entry", "a.zip&entry=docs/packed.txt").json<ArchiveEntryReply>()?
+            assert deflated.text == .Some(std.text.repeat("same words ", 50u64)) && deflated.size_bytes == 550u64 && deflated.mime.starts_with("text/plain")
+            let pixel = preview(srv, "archive-entry", "a.zip&entry=pixel.png").json<ArchiveEntryReply>()?
+            assert pixel.mime == "image/png" && pixel.text is .None && pixel.base64 is .Some(b) && b.starts_with("iVBOR")
+            let big = preview(srv, "archive-entry", "a.zip&entry=big.txt").json<ArchiveEntryReply>()?
+            assert big.truncated && big.size_bytes == 3_200_000u64 && big.text is .Some(t) && t.len() == ARCHIVE_ENTRY_BYTES
+            for name in ["a.tar", "a.tgz"] {
+                assert preview(srv, "archive-entry", "${name}&entry=src/a.txt").json<ArchiveEntryReply>()?.text == .Some(std.text.repeat("x", 700u64))
+                let cut = preview(srv, "archive-entry", "${name}&entry=big.txt").json<ArchiveEntryReply>()?
+                assert cut.truncated && cut.size_bytes == ARCHIVE_ENTRY_BYTES + 9u64 && cut.text is .Some(t) && t.len() == ARCHIVE_ENTRY_BYTES
+                assert preview(srv, "archive-entry", "${name}&entry=last.txt").json<ArchiveEntryReply>()?.text == .Some("xxxxx")
+            }
+            assert preview(srv, "archive-entry", "notes.txt.gz&entry=notes.txt").json<ArchiveEntryReply>()?.text == .Some("one note")
+
+            for bad in ["", "../a.txt", "docs/../../etc/passwd", "/etc/passwd", "docs%5C..%5Cx", "C:/x", "a%00b"] {
+                assert preview(srv, "archive-entry", "a.zip&entry=${bad}").status == 400u16
+            }
+            for gone in ["none.txt", "docs/", "docs"] { assert preview(srv, "archive-entry", "a.zip&entry=${gone}").status == 404u16 }
+            assert preview(srv, "archive-entry", "../a.zip&entry=x").status == preview(srv, "archive", "../a.zip").status
+            assert srv.get("/api/v1/projects/p/workspace/preview/archive-entry?path=a.zip&entry=docs/plain.md").status == 401u16
+        }
+    }
+}
+
 test "an archive that is broken, disguised or a bomb is refused or cut short" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let f = EdgeFixture.open()?

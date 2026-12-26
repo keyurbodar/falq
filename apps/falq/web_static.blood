@@ -472,18 +472,27 @@ priv fn WebStatic.owns(w: WebStatic, req: http.Request) -> bool {
     if WebPath.parse(req.path()) is .Some(p) { !p.is_reserved() } else { true }
 }
 
-/// Answers `GET` and `HEAD` outside the API from the web app: rate limited by address like every request, but without
-/// a bearer token. Passes everything on when `web` is disabled.
+/// Whether `req` is for the page itself or a file of the build. A page asks for dozens of them at once, and each is answered
+/// from memory, so that they spend no limit and reloading quickly never ends in a 429.
+priv fn is_shell_request(path: WebPath) -> bool { path.first != "mcp" && !path.is_reserved() }
+
+/// Answers `GET` and `HEAD` outside the API from the web app, without a bearer token, and without a limit on how often
+/// unless the path is none of the app's; see [[is_shell_request]]. Passes everything on when `web` is disabled.
 pub layer WebAppExchange(web: WebStatic, limiter: ClientLimiter, m: FalqMetrics): http.Exchange needs { http.Exchange, std.sys.Fs, std.sys.Clock } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        // `handle` limits these: a reply from here would close the connection.
+        // `handle` answers these: a reply from here would close the connection.
         if web.owns(req) { .Proceed } else { http.Exchange.check_head(meta, req) }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if !web.owns(req) { return http.Exchange.handle(meta, mut req, body) }
-        if admit_anonymous(req, limiter, m) is .Some(refusal) { return .Reply(refusal) }
-        let path = WebPath.parse(req.path()) ?? return .Reply(http.Response.status(400u16))
+        let parsed = WebPath.parse(req.path())
+        if parsed is .Some(p) && is_shell_request(p) {
+            m.requests.inc()
+        } else if admit_anonymous(req, limiter, m) is .Some(refusal) {
+            return .Reply(refusal)
+        }
+        let path = parsed ?? return .Reply(http.Response.status(400u16))
         .Reply(web.reply(req, path, std.sys.Clock.now()))
     }
 

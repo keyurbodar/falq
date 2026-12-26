@@ -277,7 +277,57 @@ pub struct McpTextReply {
 
 @derive(std.Json)
 pub struct ModelsCatalogReply {
-    pub models: Vec<agent.CatalogModel>
+    pub models: Vec<ModelInfo>
+}
+
+/// [[agent.CatalogModel]] with the reasoning effort its harness says it uses.
+@derive(std.Json, Eq, Show)
+pub struct ModelInfo {
+    pub id: str
+    pub provider: str
+    pub display_name: str = ""
+    pub owned_by: str = ""
+    pub context_length: u64 = 0u64
+    pub prompt_price: str = ""
+    pub completion_price: str = ""
+    pub cache_read_price: str = ""
+    pub cache_write_price: str = ""
+    pub reasoning_efforts: Vec<str> = []
+    /// One of `reasoning_efforts`, which a fresh session of the harness has; empty when it does not say.
+    pub default_effort: str = ""
+}
+
+/// `m` without its effort.
+priv fn catalog_model(m: ModelInfo) -> agent.CatalogModel {
+    agent.CatalogModel {
+        id: m.id.clone(),
+        provider: m.provider.clone(),
+        display_name: m.display_name.clone(),
+        owned_by: m.owned_by.clone(),
+        context_length: m.context_length,
+        prompt_price: m.prompt_price.clone(),
+        completion_price: m.completion_price.clone(),
+        cache_read_price: m.cache_read_price.clone(),
+        cache_write_price: m.cache_write_price.clone(),
+        reasoning_efforts: m.reasoning_efforts.clone(),
+    }
+}
+
+/// `m` with the effort that `defaults` has for its id.
+priv fn model_info(m: agent.CatalogModel, defaults: Map<str, str>) -> ModelInfo {
+    ModelInfo {
+        id: m.id.clone(),
+        provider: m.provider.clone(),
+        display_name: m.display_name.clone(),
+        owned_by: m.owned_by.clone(),
+        context_length: m.context_length,
+        prompt_price: m.prompt_price.clone(),
+        completion_price: m.completion_price.clone(),
+        cache_read_price: m.cache_read_price.clone(),
+        cache_write_price: m.cache_write_price.clone(),
+        reasoning_efforts: m.reasoning_efforts.clone(),
+        default_effort: defaults.get_cloned(m.id) ?? "",
+    }
 }
 
 @derive(std.Json)
@@ -356,6 +406,37 @@ pub struct DocumentRevisionsReply {
 pub struct ThreadSearchRequest {
     pub query: str
     pub limit: i64 = 25i64
+}
+
+/// A thread that matches a search, with the event that matches best; see [[store.ThreadSearchHit]].
+@derive(std.Json)
+pub struct ThreadSearchMatchWire {
+    pub thread: store.ThreadRow
+    /// Empty when only the title or the brief matches.
+    pub matched_event_id: str
+    pub snippet: str
+    /// The lower, the better.
+    pub rank: f64
+}
+
+@derive(std.Json)
+pub struct ThreadSearchReply {
+    /// Those of `matches`, in the same order, for clients that know no more.
+    pub threads: Vec<store.ThreadRow>
+    /// The best first.
+    pub matches: Vec<ThreadSearchMatchWire>
+}
+
+@derive(std.Json)
+pub struct ThreadEventSearchRequest {
+    pub query: str
+    pub limit: i64 = 50i64
+}
+
+@derive(std.Json)
+pub struct ThreadEventSearchReply {
+    /// The oldest first.
+    pub matches: Vec<store.ThreadEventMatch>
 }
 
 @derive(std.Json)

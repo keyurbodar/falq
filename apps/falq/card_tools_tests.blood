@@ -1,0 +1,153 @@
+/// Cards and todos of external harnesses, which reach them over MCP.
+namespace falq
+
+/// The claims of the running turn `turn:p`, with its token's round trip.
+priv fn card_claims(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
+    add_thread(fx, "p")
+    let _ = submit_turn(fx, caller_job(options))
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(4242u64, std.sync.Ordering.Release) }
+    let _ = fx.turns.claim_turn("turn:p")
+    let .Some(access) = orchestrator_access(fx, caller_job(options), false) else { fail std.NotFound {} }
+    let .Some(claims) = verify_orchestrator_token(fx.orchestrator_secret, access.token, wall_ms() / 1000i64) else { fail std.NotFound {} }
+    claims
+}
+
+/// The cards of thread `p`, once there is one of `kind`.
+priv fn wait_card(fx: FalqRuntime, kind: str, other_than: str = "") -> PendingCard needs { std.sys.Fs } {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    for _ in 0u64..1000u64 {
+        if waiting_card(fx, "p", kind, "") is .Some(c) && c.call_id != other_than { return c }
+        let _ = pause.wait_timeout(5_000_000u64)
+    }
+    PendingCard { thread_id: "", turn_id: "", call_id: "", kind: "", payload_json: "", created_at: 0i64 }
+}
+
+priv fn secret_answer(card: PendingCard, key: str, value: str) -> SecretAnswerRequest { SecretAnswerRequest { call_id: card.call_id.clone(), key: key.clone(), value: value.clone() } }
+
+test "every harness is offered the cards and the todo list once each, a subagent is not, and nobody approves them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions { runtime_mode: agent.RUNTIME_APPROVAL_REQUIRED })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for tool in ["request_secret", "ask_user", "todo_write", "todo_read", "html_render", "ext_docs"] {
+                assert [n.clone() for n in names if n == tool].len() == 1u64
+                assert !is_mutating_orchestrator_tool(tool)
+            }
+            assert !OrchestratorDispatch.call_tool(claims, "todo_write", "{\"items\":[{\"id\":\"1\",\"content\":\"Paint it\",\"status\":\"in_progress\"}]}").is_error
+            let read = OrchestratorDispatch.call_tool(claims, "todo_read", "{}")
+            assert !read.is_error && read.text.contains("Paint it") && read.text.contains("in_progress")
+            assert OrchestratorDispatch.call_tool(claims, "todo_write", "{\"items\":3}").is_error
+        }
+        let kept = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos("p") ?? [] }
+        assert kept.len() == 1u64 && kept[0].content == "Paint it"
+        assert frames_of(fx.hub, "p", "todo_updated").len() == 1u64
+        assert waiting_card(fx, "p", "approval", "") is .None
+        assert orchestrator_access(fx, caller_job(agent.TurnOptions { allowed_tools: ["ask_user"] }), false) is .Some(_)
+    }
+}
+
+test "a question over MCP shows a card and answers with what the person said, while the turn runs on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        let ask = "{\"question\":\"Tea?\",\"options\":[\"yes\",\"no\"]}"
+        provide { OrchestratorDispatchLive(cell) } {
+            for (body, want) in [(QuestionAnswerRequest { call_id: "", answer: "yes" }, "yes"), (QuestionAnswerRequest { call_id: "", answer: "no" }, "no"), (QuestionAnswerRequest { call_id: "", dismissed: true }, "closed the question")] {
+                let (card, phase, ok, again, reply) = scope {
+                    let call = fork { OrchestratorDispatch.call_tool(claims, "ask_user", ask) }
+                    let card = wait_card(fx, "question")
+                    let phase = phase_of(fx, "p-op")
+                    let answer = QuestionAnswerRequest { call_id: card.call_id.clone(), ..body.clone() }
+                    let ok = answer_question_thread(fx, "p", answer).ok
+                    let again = answer_question_thread(fx, "p", answer).ok
+                    (card, phase, ok, again, std.tasks.Task.join_ok(move call))
+                }
+                // The same question later in the turn is asked again, so each round gets its own answer.
+                assert is_mcp_card(card.call_id) && card.payload_json.contains("Tea?") && phase != "waiting_confirm" && ok && !again
+                assert reply.text.contains(want) && reply.is_error == body.dismissed
+            }
+        }
+        let shown = frames_of(fx.hub, "p", "question_requested")
+        assert shown.len() == 3u64 && shown[0].data.contains("\"options\":[\"yes\",\"no\"]") && shown[0].data.contains("\"turn_id\":\"turn:p\"")
+        assert frames_of(fx.hub, "p", "request_resolved").len() == 3u64 && waiting_card(fx, "p", "question", "") is .None
+    }
+}
+
+test "a secret over MCP goes into the vault and never into the reply, each field on its own card, and may be declined" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        let vault_key = store.derive_master_key_32("test")
+        provide { OrchestratorDispatchLive(cell) } {
+            let one = scope {
+                let call = fork { OrchestratorDispatch.call_tool(claims, "request_secret", "{\"key\":\"API\",\"prompt\":\"The key\",\"url\":\"https://keys.example\"}") }
+                let card = wait_card(fx, "secret")
+                let ok = card.payload_json.contains("https://keys.example") && answer_secret_thread(fx, vault_key, "p", secret_answer(card, "API", "hunter2-hunter2")).ok
+                (ok, std.tasks.Task.join_ok(move call))
+            }
+            assert one.0 && !one.1.is_error && one.1.text.contains("\"saved_to_vault\":\"API\"") && !one.1.text.contains("hunter2")
+            assert open_secret(fx.db, vault_key, "API").value == "hunter2-hunter2"
+
+            let form = "{\"key\":\"db\",\"prompt\":\"Login\",\"fields\":[{\"name\":\"user\",\"label\":\"User\"},{\"name\":\"note\",\"label\":\"Note\",\"optional\":true}]}"
+            let two = scope {
+                let call = fork { OrchestratorDispatch.call_tool(claims, "request_secret", form) }
+                let first = wait_card(fx, "secret")
+                let ok = answer_secret_thread(fx, vault_key, "p", secret_answer(first, "db.user", "ann-the-admin")).ok
+                let second = wait_card(fx, "secret", first.call_id)
+                let skipped = answer_secret_thread(fx, vault_key, "p", secret_answer(second, "db.note", "")).ok
+                (ok && skipped && first.payload_json.contains("db.user") && second.payload_json.contains("optional"), std.tasks.Task.join_ok(move call))
+            }
+            assert two.0 && !two.1.is_error && two.1.text.contains("[\"db.user\"]")
+
+            let no = scope {
+                let call = fork { OrchestratorDispatch.call_tool(claims, "ask_secret", "{\"key\":\"X\",\"prompt\":\"p\"}") }
+                let ok = answer_secret_thread(fx, vault_key, "p", secret_answer(wait_card(fx, "secret"), "X", "")).ok
+                (ok, std.tasks.Task.join_ok(move call))
+            }
+            assert no.0 && no.1.is_error && no.1.text.contains("declined") && !open_secret(fx.db, vault_key, "X").found
+
+            // A turn that is cancelled leaves nobody waiting.
+            let gone = scope {
+                let call = fork { OrchestratorDispatch.call_tool(claims, "ask_user", "{\"question\":\"Still there?\"}") }
+                let _ = wait_card(fx, "question")
+                let _ = abort_thread(fx, "p")
+                std.tasks.Task.join_ok(move call)
+            }
+            assert gone.is_error && gone.text.contains(agent.CANCELLED_TOOL_OUTPUT)
+        }
+    }
+}
+
+test "an answer that comes after the call gave up is there for the same call made again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        // As many calls as may wait at once already do, so the next one gives up at once and leaves its card.
+        let busy: Vec<u64> = []
+        for i in 1u64..AGENT_CALL_WORKERS { if begin_wait(fx, CallWait { owner: "o${i}", key: "k", over_mcp: true }) is .Ok(id) { busy.push(id) } }
+        provide { OrchestratorDispatchLive(cell) } {
+            let ask = "{\"question\":\"Tea?\"}"
+            let early = OrchestratorDispatch.call_tool(claims, "ask_user", ask)
+            assert early.is_error && early.text.contains("make the same call again")
+            let card = wait_card(fx, "question")
+            assert OrchestratorDispatch.call_tool(claims, "ask_user", ask).is_error && wait_card(fx, "question").created_at == card.created_at
+            assert answer_question_thread(fx, "p", QuestionAnswerRequest { call_id: card.call_id.clone(), answer: "green" }).ok
+            assert OrchestratorDispatch.call_tool(claims, "ask_user", ask).text == "green"
+        }
+        for id in busy { end_wait(fx, id) }
+    }
+}

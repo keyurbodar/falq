@@ -1,5 +1,5 @@
-/// The routes of git, pull requests and local servers (`FalqScmApi`), apart from the others for the reason
-/// [[FalqWebApi]] is: each service expands on its own.
+/// The routes of git, pull requests, local servers and settings (`FalqScmApi`), apart from the others for the reason
+/// [[FalqWebApi]] is: each service expands on its own. What no longer fits in that one is here too.
 namespace falq
 
 /// What the git routes ask about.
@@ -23,6 +23,18 @@ pub struct GitRefsReply {
 
 @derive(http.Api)
 pub shareable service FalqScmApi {
+    @http.get(path: "/api/v1/settings", body_plan: .Worker)
+    fn get_settings() -> SettingsReply fails { http.Answered }
+
+    /// Stores the settings of the web app, up to 256 KiB. `settings_updated` on `app:events` tells the other clients.
+    @http.put(path: "/api/v1/settings", body_plan: .Worker)
+    fn put_settings(body: SettingsPutRequest) -> SettingsReply fails { http.Answered }
+
+    /// One file of an archive that `preview/archive` lists, by its name there, up to 2 MiB of it.
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/archive-entry", body_plan: .Worker)
+    @http.query_params(path: "path", entry: "entry", cwd: "cwd")
+    fn preview_workspace_archive_entry(id: str, path: str, entry: str, cwd: Option<str>) -> ArchiveEntryReply fails { http.Answered }
+
     /// Every branch, with where it is checked out.
     @http.post(path: "/api/v1/git/refs", body_plan: .Worker)
     fn git_refs(body: GitCwdRequest) -> GitRefsReply
@@ -74,6 +86,30 @@ pub layer FalqScmApiLive(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
 ): FalqScmApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    fn get_settings() -> SettingsReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        SettingsReply { ok: true, settings_json: try { web_settings(fx)? } catch { e => fail store_failed(e) } }
+    }
+
+    fn put_settings(body: SettingsPutRequest) -> SettingsReply fails { http.Answered } {
+        check_json_object("settings_json", body.settings_json, WEB_SETTINGS_MAX_BYTES)?
+        // Published before the store is free again, so events come in the order of the writes.
+        let done = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
+            let res = try s.set_meta(WEB_SETTINGS_KEY, body.settings_json)
+            if res is .Ok(_) {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "settings_updated", std.json.encode(SettingsUpdatedEvent { settings_json: body.settings_json.clone() }))
+            }
+            res
+        }
+        if done is .Err(e) { fail store_failed(e) }
+        SettingsReply { ok: true, settings_json: body.settings_json.clone() }
+    }
+
+    fn preview_workspace_archive_entry(id: str, path: str, entry: str, cwd: Option<str>) -> ArchiveEntryReply fails { http.Answered } {
+        preview_archive_entry(project_path(cell, id, path, cwd ?? "")?, entry)?
+    }
+
     fn git_refs(body: GitCwdRequest) -> GitRefsReply {
         let dir = if body.cwd.is_empty() { git_dir(body.dir) } else { body.cwd.clone() }
         try {

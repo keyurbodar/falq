@@ -148,6 +148,14 @@ priv fn bad_archive(path: str, why: str) -> http.Answered {
 
 /// Lists a zip from its directory, without unpacking any of it.
 priv fn list_zip(data: [u8], path: str, mut out: ArchiveListing) fails { http.Answered } {
+    let archive = open_zip(data, path)?
+    for e in archive.entries() {
+        out.add(ArchivePreviewEntry { name: e.path.clone(), size: e.uncompressed_size, compressed_size: e.raw_compressed.len(), is_dir: e.path.ends_with("/") })
+    }
+}
+
+/// Reads the directory of a zip, and unpacks nothing.
+priv fn open_zip(data: [u8], path: str) -> zip.Archive fails { http.Answered } {
     let opts = zip.Options {
         max_entries: ARCHIVE_PREVIEW_COUNT,
         max_archive_bytes: ARCHIVE_PREVIEW_READ,
@@ -156,12 +164,9 @@ priv fn list_zip(data: [u8], path: str, mut out: ArchiveListing) fails { http.An
         max_inflated_bytes: std.u64.MAX,
         max_inflate_bytes: ARCHIVE_PREVIEW_UNPACK,
     }
-    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+    try { zip.Archive.from_bytes_with(data, opts)? } catch {
         zip.Error.TooManyEntries { limit, .. } => fail answered(413u16, "too_large", "'${path}' has more than ${limit} entries")
         e => fail bad_archive(path, std.text.show(e))
-    }
-    for e in archive.entries() {
-        out.add(ArchivePreviewEntry { name: e.path.clone(), size: e.uncompressed_size, compressed_size: e.raw_compressed.len(), is_dir: e.path.ends_with("/") })
     }
 }
 
@@ -251,6 +256,13 @@ priv fn list_tar(data: [u8], is_packed: bool, path: str, mut out: ArchiveListing
     if !drain_tar(mut r, is_packed, path, mut out)? { fail bad_archive(path, "it ends too early") }
 }
 
+/// What the file in a `.gz` is called.
+priv fn gzip_name(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1u64].clone()
+    name[0u64..name.len() - 3u64].clone()
+}
+
 /// Sizes the one file in a `.gz`, which is named like it.
 priv fn list_gzip(data: [u8], path: str, mut out: ArchiveListing) fails { http.Answered } {
     let feed = GzipFeed.new()
@@ -265,12 +277,11 @@ priv fn list_gzip(data: [u8], path: str, mut out: ArchiveListing) fails { http.A
     } catch {
         e => fail bad_archive(path, std.text.show(e))
     }
-    let parts = path.split("/")
-    let name = parts[parts.len() - 1u64].clone()
-    out.add(ArchivePreviewEntry { name: name[0u64..name.len() - 3u64].clone(), size: feed.made, compressed_size: data.len(), is_dir: false })
+    out.add(ArchivePreviewEntry { name: gzip_name(path), size: feed.made, compressed_size: data.len(), is_dir: false })
 }
 
-priv fn preview_archive(at: ProjectPath, limit: Option<u64>) -> ArchivePreviewReply needs { std.sys.Fs } fails { http.Answered } {
+/// The format and the content of the archive at `at`.
+priv fn read_archive(at: ProjectPath) -> (str, Vec<u8>) needs { std.sys.Fs } fails { http.Answered } {
     let path = at.rel()
     let .Some(format) = archive_kind(path) else { fail answered(415u16, "unsupported_archive", "'${path}' is no .zip, .tar, .tar.gz, .tgz or .gz file") }
     let (_, data) = read_preview_file(at, ARCHIVE_PREVIEW_READ)?
@@ -280,6 +291,12 @@ priv fn preview_archive(at: ProjectPath, limit: Option<u64>) -> ArchivePreviewRe
         _ => is_gzip(data.view_of())
     }
     if !is_named_right { fail answered(415u16, "unsupported_archive", "'${path}' is no ${format} archive, whatever its name says") }
+    (format, data)
+}
+
+priv fn preview_archive(at: ProjectPath, limit: Option<u64>) -> ArchivePreviewReply needs { std.sys.Fs } fails { http.Answered } {
+    let path = at.rel()
+    let (format, data) = read_archive(at)?
     let out = ArchiveListing { limit: limit_of(limit, ARCHIVE_PREVIEW_ROWS, ARCHIVE_PREVIEW_MAX_ROWS) }
     match format {
         "zip" => list_zip(data.view_of(), path, mut out)?
@@ -287,6 +304,186 @@ priv fn preview_archive(at: ProjectPath, limit: Option<u64>) -> ArchivePreviewRe
         _ => list_tar(data.view_of(), format == "tgz", path, mut out)?
     }
     (move out).reply(path, format)
+}
+
+/// The most bytes of one entry that are unpacked and sent.
+priv const ARCHIVE_ENTRY_BYTES: u64 = 2_097_152u64
+
+@derive(std.Json, Eq, Show)
+pub struct ArchiveEntryReply {
+    pub ok: bool
+    pub path: str
+    pub entry: str
+    pub mime: str
+    /// Whether the entry goes on after what is here.
+    pub truncated: bool
+    /// The size of the whole entry. Of a truncated `.gz`, which does not tell, what was unpacked.
+    pub size_bytes: u64
+    /// The content when it is text.
+    pub text: Option<str> = .None
+    /// The content when it is not.
+    pub base64: Option<str> = .None
+}
+
+/// What was unpacked of an entry.
+priv struct EntryContent {
+    pub data: Vec<u8> = []
+    pub size: u64 = 0u64
+    pub is_cut: bool = false
+}
+
+/// Refuses a name that would lead out of the directory an archive is unpacked in. Nothing is written here, but no client
+/// should come to rely on such a name.
+priv fn check_entry_path(entry: str) fails { http.Answered } {
+    let is_drive = entry.len() >= 2u64 && std.bytes.of_str(entry).view_of()[1] == ':'
+    if entry.is_empty() || entry.starts_with("/") || entry.contains("\\") || entry.contains("\0") || is_drive || entry.split("/").any({ part => part == ".." }) {
+        fail answered(400u16, "invalid_entry", "'entry' must be a relative path inside the archive")
+    }
+}
+
+priv fn no_such_entry(path: str, entry: str) -> http.Answered {
+    answered(404u16, "unknown_entry", "'${path}' has no file '${entry}'")
+}
+
+/// The start of what the gzip stream `data` unpacks to.
+priv fn gzip_start(data: [u8]) -> EntryContent fails { std.compress.gzip.Error } {
+    let feed = GzipFeed.new()
+    let out = EntryContent {}
+    let piece: Vec<u8> = []
+    while feed.next(data, mut piece)? {
+        let room = ARCHIVE_ENTRY_BYTES - out.data.len()
+        out.data.append_cloned(piece.slice(0u64, std.num.min(room, piece.len())))
+        if piece.len() > room {
+            out.is_cut = true
+            break
+        }
+    }
+    out.size = feed.made
+    out
+}
+
+/// A gzip stream around deflated data, since only gzip can be unpacked piece by piece.
+priv fn as_gzip(deflated: [u8], crc32: u32, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(deflated.len() + 18u64)
+    out.append_cloned([0x1fu8, 0x8bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8])
+    out.append_move(deflated.to_vec())
+    for word in [crc32.to_u64(), size & 0xffff_ffffu64] {
+        for shift in [0u64, 8u64, 16u64, 24u64] { out.push(((word >> shift) & 255u64).to_u8()) }
+    }
+    out
+}
+
+priv fn zip_entry(data: [u8], path: str, entry: str) -> EntryContent fails { http.Answered } {
+    let archive = open_zip(data, path)?
+    let .Some(at) = archive.find(entry) else { fail no_such_entry(path, entry) }
+    if entry.ends_with("/") { fail no_such_entry(path, entry) }
+    let e = archive.entries()[at]
+    if e.method == .Stored {
+        let kept = std.num.min(e.raw_compressed.len(), ARCHIVE_ENTRY_BYTES)
+        return EntryContent { data: e.raw_compressed.slice(0u64, kept), size: e.uncompressed_size, is_cut: kept < e.raw_compressed.len() }
+    }
+    let wrapped = as_gzip(e.raw_compressed.view_of(), e.crc32, e.uncompressed_size)
+    let out = try { gzip_start(wrapped.view_of())? } catch { err => fail bad_archive(path, std.text.show(err)) }
+    out.size = e.uncompressed_size
+    out
+}
+
+/// A search for one file in a tar.
+priv struct TarSearch {
+    pub entry: str
+    pub found: Option<EntryContent> = .None
+    pub seen: u64 = 0u64
+}
+
+/// Reads what `r` has; true once nothing more is to be read.
+priv fn search_tar(mut r: tar.Reader, path: str, mut s: TarSearch) -> bool fails { http.Answered } {
+    while true {
+        match try { r.next()? } catch { e => fail bad_archive(path, std.text.show(e)) } {
+            .Entry { header } => {
+                s.seen += 1u64
+                if s.seen > ARCHIVE_PREVIEW_COUNT { fail answered(413u16, "too_large", "'${path}' has more than ${ARCHIVE_PREVIEW_COUNT} entries") }
+                if header.path == s.entry && header.kind == .Regular { s.found = .Some(EntryContent { size: header.size }) }
+            }
+            .Data { at, len } => if s.found is .Some(have) {
+                let got = have.clone()
+                let room = ARCHIVE_ENTRY_BYTES - got.data.len()
+                got.data.append_move(r.buffer()[at..at + std.num.min(room, len)].to_vec())
+                got.is_cut = len > room
+                let is_cut = got.is_cut
+                s.found = .Some(got)
+                if is_cut { return true }
+            }
+            .EntryEnd => if s.found is .Some(_) { return true }
+            .End => return true
+            .NeedMore => return false
+        }
+    }
+    true
+}
+
+/// The first file named `entry`. A compressed tar is unpacked only up to it.
+priv fn tar_entry(data: [u8], is_packed: bool, path: str, entry: str) -> EntryContent fails { http.Answered } {
+    let r = tar.Reader.with_options(tar.Options { validate_paths: false })
+    let s = TarSearch { entry: entry.clone() }
+    let is_done = false
+    if is_packed {
+        let feed = GzipFeed.new()
+        let piece: Vec<u8> = []
+        while !is_done && (try { feed.next(data, mut piece)? } catch { e => fail bad_archive(path, std.text.show(e)) }) {
+            r.push(piece.view_of())
+            is_done = search_tar(mut r, path, mut s)?
+            if !is_done && feed.made >= ARCHIVE_PREVIEW_UNPACK { fail answered(413u16, "too_large", "'${entry}' is not in the first ${ARCHIVE_PREVIEW_UNPACK} bytes that '${path}' unpacks to") }
+        }
+    } else {
+        let at = 0u64
+        while !is_done && at < data.len() {
+            let end = std.num.min(at + GZIP_WRITE_STEP, data.len())
+            r.push(data[at..end])
+            at = end
+            is_done = search_tar(mut r, path, mut s)?
+        }
+    }
+    if !is_done {
+        r.finish()
+        if !search_tar(mut r, path, mut s)? { fail bad_archive(path, "it ends too early") }
+    }
+    s.found ?? fail no_such_entry(path, entry)
+}
+
+/// `data` as text, or `.None` when it is not. A character that a cut goes through is left out.
+priv fn entry_text(data: [u8], is_cut: bool) -> Option<str> {
+    if has_nul(data) { return .None }
+    let most = if is_cut { std.num.min(3u64, data.len()) } else { 0u64 }
+    for drop in 0u64..most + 1u64 {
+        if (try std.text.from_utf8_slice(data[0u64..data.len() - drop])) is .Ok(text) { return .Some(text) }
+    }
+    .None
+}
+
+/// Unpacks one file of an archive, and of a compressed tar only what comes before it.
+priv fn preview_archive_entry(at: ProjectPath, entry: str) -> ArchiveEntryReply needs { std.sys.Fs } fails { http.Answered } {
+    check_entry_path(entry)?
+    let path = at.rel()
+    let (format, data) = read_archive(at)?
+    let got = match format {
+        "zip" => zip_entry(data.view_of(), path, entry)?
+        "gz" => {
+            if entry != gzip_name(path) { fail no_such_entry(path, entry) }
+            try { gzip_start(data.view_of())? } catch { e => fail bad_archive(path, std.text.show(e)) }
+        }
+        _ => tar_entry(data.view_of(), format == "tgz", path, entry)?
+    }
+    let text = entry_text(got.data.view_of(), got.is_cut)
+    ArchiveEntryReply {
+        ok: true,
+        path: path,
+        entry: entry.clone(),
+        mime: mime_of(entry, got.data.view_of()),
+        truncated: got.is_cut,
+        size_bytes: got.size,
+        base64: if text is .None { .Some(store.base64_encode(got.data.view_of())) } else { .None },
+        text: text,
+    }
 }
 
 // ---- tables ----

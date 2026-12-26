@@ -24,7 +24,7 @@ pub struct HarnessStatusReply {
     pub snapshot: Option<agent.AcpSessionSnapshot> = .None
     /// What the program calls its version; empty for an ACP agent.
     pub version: str = ""
-    pub models: Vec<agent.CatalogModel> = []
+    pub models: Vec<ModelInfo> = []
     /// What can be sent to it as `/name`.
     pub commands: Vec<HarnessSlashCommand> = []
 }
@@ -33,7 +33,7 @@ pub struct HarnessStatusReply {
 @derive(std.Json)
 priv struct ProbedProgram {
     pub version: str = ""
-    pub models: Vec<agent.CatalogModel> = []
+    pub models: Vec<ModelInfo> = []
     pub commands: Vec<HarnessSlashCommand> = []
 }
 
@@ -42,22 +42,22 @@ priv const PROBE_GRACE_MS: u64 = 5_000u64
 /// How long a boot probe considers a cached provider status fresh (1 hour).
 priv const BOOT_PROBE_MAX_AGE_MS: i64 = 3_600_000i64
 
-/// Builds rich `CatalogModel` entries from an ACP session snapshot: prefers `configOptions[category=="model"]`
-/// (clean base model ids + display names) and attaches effort levels from `thought_level` / `reasoning_effort`
-/// config options when advertised, falling back to `available_models` and `known_reasoning_efforts`.
-pub fn catalog_models_from_acp_snapshot(harness_id: str, snap: agent.AcpSessionSnapshot) -> Vec<agent.CatalogModel> {
+/// Builds rich [[ModelInfo]] entries from an ACP session snapshot: prefers `configOptions[category=="model"]`
+/// (clean base model ids + display names) and attaches the effort levels and the current one of whatever option
+/// [[agent.extract_reasoning_config_option]] finds, falling back to `available_models` and `known_reasoning_efforts`.
+pub fn catalog_models_from_acp_snapshot(harness_id: str, snap: agent.AcpSessionSnapshot) -> Vec<ModelInfo> {
     let opts = std.json.decode<Vec<agent.AcpConfigOptionState>>(snap.config_options_json) ?? []
-    let efforts: Vec<str> = []
+    let reasoning = agent.extract_reasoning_config_option(opts.view_of())
+    let efforts: Vec<str> = if reasoning is .Some(o) { o.values.clone() } else { [] }
+    // Of a session nobody has changed yet, so it is what the harness starts with.
+    let default_effort = if reasoning is .Some(o) && o.values.contains(o.current_value) { o.current_value.clone() } else { "" }
     let model_opt: Option<agent.AcpConfigOptionState> = .None
     for o in opts {
-        if (o.category == "thought_level" || o.category == "reasoning_effort" || o.id == "thought_level" || o.id == "reasoning_effort") && !o.values.is_empty() {
-            efforts = o.values.clone()
-        }
         if (o.category == "model" || o.id == "model") && !o.values.is_empty() && model_opt is .None {
             model_opt = .Some(o.clone())
         }
     }
-    let out: Vec<agent.CatalogModel> = []
+    let out: Vec<ModelInfo> = []
     let seen: Set<str> = Set.new()
     if model_opt is .Some(mo) {
         for i in 0u64..mo.values.len() {
@@ -65,12 +65,13 @@ pub fn catalog_models_from_acp_snapshot(harness_id: str, snap: agent.AcpSessionS
             if raw.is_empty() || !seen.insert(raw.clone()) { continue }
             let disp = if i < mo.value_names.len() && !mo.value_names[i].is_empty() { mo.value_names[i].clone() } else { raw.clone() }
             let eff = if !efforts.is_empty() { efforts.clone() } else { agent.known_reasoning_efforts(raw) }
-            out.push(agent.CatalogModel {
+            out.push(ModelInfo {
                 id: if raw.contains("/") { raw.clone() } else { "${harness_id}/${raw}" },
                 provider: harness_id.clone(),
                 display_name: disp,
                 owned_by: harness_id.clone(),
                 reasoning_efforts: eff,
+                default_effort: default_effort.clone(),
             })
         }
         if !out.is_empty() {
@@ -80,19 +81,20 @@ pub fn catalog_models_from_acp_snapshot(harness_id: str, snap: agent.AcpSessionS
     for m in snap.available_models {
         if m.is_empty() || !seen.insert(m.clone()) { continue }
         let eff = if !efforts.is_empty() { efforts.clone() } else { agent.known_reasoning_efforts(m) }
-        out.push(agent.CatalogModel {
+        out.push(ModelInfo {
             id: if m.contains("/") { m.clone() } else { "${harness_id}/${m}" },
             provider: harness_id.clone(),
             display_name: m.clone(),
             owned_by: harness_id.clone(),
             reasoning_efforts: eff,
+            default_effort: default_effort.clone(),
         })
     }
     out
 }
 
-/// Parses the `control_response` to Claude's `initialize` request into live `CatalogModel` rows.
-pub fn parse_claude_init_models(harness_id: str, line: str) -> Option<Vec<agent.CatalogModel>> {
+/// Parses the `control_response` to Claude's `initialize` request into live [[ModelInfo]] rows.
+pub fn parse_claude_init_models(harness_id: str, line: str) -> Option<Vec<ModelInfo>> {
     let v = (try std.json.Value.parse(line)).ok()?
     if (v.get_view("type")? .as_str() ?? "") != "control_response" {
         return .None
@@ -106,7 +108,7 @@ pub fn parse_claude_init_models(harness_id: str, line: str) -> Option<Vec<agent.
     if !arr.is_array() {
         return .Some([])
     }
-    let out: Vec<agent.CatalogModel> = []
+    let out: Vec<ModelInfo> = []
     let seen: Set<str> = Set.new()
     for i in 0u64..arr.len() {
         let .Some(item) = arr.at_view(i) else { continue }
@@ -130,7 +132,7 @@ pub fn parse_claude_init_models(harness_id: str, line: str) -> Option<Vec<agent.
                 efforts = agent.known_reasoning_efforts(wire_id)
             }
         }
-        out.push(agent.CatalogModel {
+        out.push(ModelInfo {
             id: if wire_id.contains("/") { wire_id.clone() } else { "${harness_id}/${wire_id}" },
             provider: harness_id.clone(),
             display_name: if !disp.is_empty() { disp } else { wire_id.clone() },
@@ -141,8 +143,8 @@ pub fn parse_claude_init_models(harness_id: str, line: str) -> Option<Vec<agent.
     .Some(out)
 }
 
-/// Parses Pi's `get_available_models` RPC response into live `CatalogModel` rows.
-pub fn parse_pi_models_response(harness_id: str, line: str) -> Option<Vec<agent.CatalogModel>> {
+/// Parses Pi's `get_available_models` RPC response into live [[ModelInfo]] rows.
+pub fn parse_pi_models_response(harness_id: str, line: str) -> Option<Vec<ModelInfo>> {
     let v = (try std.json.Value.parse(line)).ok()?
     if (v.get_view("type")? .as_str() ?? "") != "response" {
         return .None
@@ -158,7 +160,7 @@ pub fn parse_pi_models_response(harness_id: str, line: str) -> Option<Vec<agent.
     if !arr.is_array() {
         return .Some([])
     }
-    let out: Vec<agent.CatalogModel> = []
+    let out: Vec<ModelInfo> = []
     let seen: Set<str> = Set.new()
     for i in 0u64..arr.len() {
         let .Some(item) = arr.at_view(i) else { continue }
@@ -181,7 +183,7 @@ pub fn parse_pi_models_response(harness_id: str, line: str) -> Option<Vec<agent.
         if efforts.is_empty() && reasoning {
             efforts = ["low", "medium", "high"]
         }
-        out.push(agent.CatalogModel {
+        out.push(ModelInfo {
             id: "${harness_id}/${wire_id}",
             provider: harness_id.clone(),
             display_name: if !disp.is_empty() { disp } else { raw_id.clone() },
@@ -308,8 +310,8 @@ priv fn probe_pi_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str
     out
 }
 
-priv fn config_harness_models(harness_id: str, ids: Vec<str>) -> Vec<agent.CatalogModel> {
-    [agent.CatalogModel {
+priv fn config_harness_models(harness_id: str, ids: Vec<str>) -> Vec<ModelInfo> {
+    [ModelInfo {
         id: if m.contains("/") { m.clone() } else { "${harness_id}/${m}" },
         provider: harness_id.clone(),
         display_name: m.clone(),

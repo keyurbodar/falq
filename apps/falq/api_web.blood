@@ -19,7 +19,7 @@ pub struct BootstrapReply {
     pub child_threads: Vec<BootstrapThread> = []
     pub machines: Vec<store.MachineRow>
     /// The catalog as last fetched; `models_updated` on `app:events` announces a newer one.
-    pub models: Vec<agent.CatalogModel>
+    pub models: Vec<ModelInfo>
     pub harnesses: Vec<agent.HarnessProbeResult>
     /// Built-in and extension commands, then skills as `skill:<name>`.
     pub commands: Vec<agent.CommandInfo>
@@ -52,7 +52,33 @@ pub struct BootstrapReply {
     pub project_t3_json: Map<str, str> = Map.new()
     /// What `GET /api/v1/extensions` answers.
     pub extensions: Option<std.json.Value> = .None
+    /// The settings of the web app, as `PUT /api/v1/settings` stored them.
+    pub settings_json: str = "{}"
 }
+
+@derive(std.Json)
+pub struct SettingsReply {
+    pub ok: bool
+    /// A JSON object, whose members only the web app knows.
+    pub settings_json: str
+}
+
+@derive(std.Json)
+pub struct SettingsPutRequest {
+    /// Takes the place of all that was stored.
+    pub settings_json: str
+}
+
+/// What `settings_updated` carries.
+@derive(std.Json)
+pub struct SettingsUpdatedEvent {
+    pub settings_json: str
+}
+
+/// Where the settings of the web app are in the store.
+priv const WEB_SETTINGS_KEY: str = "web_settings_json"
+priv const WEB_SETTINGS_MAX_BYTES: u64 = 262_144u64
+priv const PROJECT_UI_META_MAX_BYTES: u64 = 131_072u64
 
 /// Asks what is at several paths of a project at once.
 @derive(std.Json)
@@ -114,6 +140,8 @@ pub struct ProjectPatchRequest {
     pub default_model: Option<str> = .None
     /// What new threads of the project run on; "" for the default.
     pub default_harness: Option<str> = .None
+    /// How clients show the project, as a JSON object of up to 128 KiB. Takes the place of the one before.
+    pub ui_meta_json: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -745,6 +773,22 @@ priv fn answered(status: u16, code: str, message: str) -> http.Answered {
 
 priv fn store_failed(e: bsqlite.Error) -> http.Answered {
     answered(500u16, "store_error", std.text.show(e))
+}
+
+/// Refuses `raw` unless it is a JSON object of at most `max` bytes.
+priv fn check_json_object(field: str, raw: str, max: u64) fails { http.Answered } {
+    if raw.len() > max {
+        fail answered(413u16, "too_large", "'${field}' may hold ${max} bytes and has ${raw.len()}")
+    }
+    if !((try std.json.Value.parse(raw)) is .Ok(v) && v.is_object()) {
+        fail answered(400u16, "invalid_${field}", "'${field}' must be a JSON object")
+    }
+}
+
+/// The stored settings of the web app; `{}` before there are any.
+priv fn web_settings(fx: FalqRuntime) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fx.readers is .Some(rp) && (try rp.get_meta(WEB_SETTINGS_KEY)) is .Ok(found) { return found ?? "{}" }
+    std.sync.Shared.with_mutex<store.Store, Result<Option<str>, bsqlite.Error>>(fx.db) { mut s => try s.get_meta(WEB_SETTINGS_KEY) }? ?? "{}"
 }
 
 priv fn limit_of(asked: Option<u64>, default: u64, most: u64) -> u64 {
@@ -1995,12 +2039,13 @@ pub layer FalqWebApiLive(
             child_threads: rows.children,
             machines: rows.machines,
             // As [[run_config_watcher]] last fetched them; it says so when there are others.
-            models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() },
+            models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<ModelInfo>>(fx.model_cache) { mut mc => mc.models() },
             harnesses: installed_harnesses(fx),
             commands: available_commands(fx, commands),
             harness_commands: harness_commands(fx),
             scratch_workspace_root: scratch_root(fx),
             projects_dir: projects_root(fx),
+            settings_json: web_settings(fx) ?? "{}",
         }
     }
 
@@ -2216,9 +2261,10 @@ pub layer FalqWebApiLive(
         if body.default_harness is .Some(h) && !h.is_empty() && h != "adk" && !is_external_harness(h, fx.current_config()) {
             fail answered(400u16, "unknown_harness", "unknown harness '${h}'")
         }
+        if body.ui_meta_json is .Some(raw) { check_json_object("ui_meta_json", raw, PROJECT_UI_META_MAX_BYTES)? }
         let root: Option<str> = if body.root_path is .Some(path) { .Some(checked_root(path, is_local(old))?) } else { .None }
         let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(db_ref) { mut s =>
-            let res = try s.update_project(id, body.name, root, body.default_model, body.default_harness)
+            let res = try s.update_project(id, body.name, root, body.default_model, body.default_harness, body.ui_meta_json)
             if res is .Ok(.Some(row)) {
                 agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row.clone() }))
             }

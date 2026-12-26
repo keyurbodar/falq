@@ -36,6 +36,18 @@ test "catalog_models_from_acp_snapshot prefers clean configOptions models and th
     assert models[0].reasoning_efforts == ["low", "medium", "high", "xhigh"]
     assert models[1].id == "antigravity/gemini-4-neon"
     assert models[1].display_name == "Gemini 4 Neon"
+    assert models[0].default_effort == "medium" && std.json.encode(models[0]).contains("\"default_effort\":\"medium\"")
+}
+
+test "the effort a harness advertises is found whatever it calls the option, and is empty without one" {
+    let model = agent.AcpConfigOptionState { id: "model", name: "Model", category: "model", kind: "select", current_value: "m", values: ["m"], value_names: ["M"] }
+    let effort = agent.AcpConfigOptionState { id: "reasoning_effort", name: "Reasoning", category: "", kind: "select", current_value: "deep", values: ["quick", "deep"], value_names: ["Quick", "Deep"] }
+    let both: Vec<agent.AcpConfigOptionState> = [model.clone(), effort]
+    let alone: Vec<agent.AcpConfigOptionState> = [model]
+    let with_effort = catalog_models_from_acp_snapshot("any", agent.AcpSessionSnapshot { session_id: "s", config_options_json: std.json.encode(both) })
+    assert with_effort.len() == 1u64 && with_effort[0].default_effort == "deep" && with_effort[0].reasoning_efforts == ["quick", "deep"]
+    let without = catalog_models_from_acp_snapshot("any", agent.AcpSessionSnapshot { session_id: "s", config_options_json: std.json.encode(alone) })
+    assert without.len() == 1u64 && without[0].default_effort.is_empty()
 }
 
 test "catalog_models_from_acp_snapshot falls back to available_models and known_reasoning_efforts" {

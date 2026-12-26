@@ -1,0 +1,204 @@
+/// The tools that ask the person something in a card of the conversation, and the todo list. Falq's own loop and external
+/// harnesses over MCP run the same ones; only how a call waits for its answer differs, and that is the `TurnControl`.
+namespace falq
+
+/// Whether `name` is one of the tools here. None changes anything that an approval guards, so nobody is asked whether they
+/// may be asked.
+priv fn is_card_tool(name: str) -> bool {
+    match name {
+        "request_secret" | "ask_secret" | "ask_user" | "todo_write" | "todo_read" => true
+        _ => false
+    }
+}
+
+/// The specs of the tools here, for a harness that has none of them.
+priv fn card_tool_specs() -> Vec<agent.ToolSpec> {
+    // `html_render` has a richer one of its own.
+    [s.clone() for s in agent.interactive_card_tool_specs() if s.name != HTML_RENDER_TOOL]
+}
+
+/// One of the values a `request_secret` call asks for.
+@derive(std.Json)
+priv struct SecretField {
+    pub name: str
+    pub label: str = ""
+    pub placeholder: str = ""
+    pub optional: bool = false
+}
+
+/// Runs the tool here that `call` names, and is `.None` for any other.
+priv fn run_card_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { agent.TurnControl, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    match call.name {
+        "todo_write" => .Some(run_todo_write(fx, job, call)?)
+        "todo_read" => .Some(std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos(job.thread_id) ?? [] }))
+        "ask_user" => .Some(run_ask_user(fx, job, call)?)
+        "request_secret" | "ask_secret" => .Some(run_request_secret(fx, job, call)?)
+        _ => .None
+    }
+}
+
+priv fn run_todo_write(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let items = todo_items(tool_args(call)?)?
+    let now_ms = wall_ms()
+    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.replace_todos(job.thread_id, items.view_of(), now_ms)).is_ok() }
+    if !ok { fail tool_error(call.name, "failed to update thread todos") }
+    publish_todos(fx, job.thread_id)
+    "{\"ok\":true,\"count\":${items.len()}}"
+}
+
+priv fn run_ask_user(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { agent.TurnControl, std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let answer = agent.TurnControl.request_question(call.id, agent.arg_req_str(a, "question")?, agent.arg_str_vec(a, "options")?)
+    let .Some(said) = answer else {
+        fail unanswered(fx, job, call, "question", call.id, "the user closed the question without answering it")
+    }
+    said
+}
+
+/// Asks for one secret, or for each of the `fields` in turn. The reply names where in the vault they are. A value itself
+/// never gets into a conversation, which is kept and sent to a model.
+priv fn run_request_secret(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { agent.TurnControl, std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let key = agent.arg_req_str(a, "key")?
+    let about: Vec<str> = [agent.arg_req_str(a, "prompt")?]
+    for more in [agent.arg_str(a, "description")?, agent.arg_str(a, "url")?] { if !more.is_empty() { about.push(more.clone()) } }
+    let prompt = std.text.join(about, "\n")
+    let fields = try { std.json.decode<Vec<SecretField>>(agent.arg_raw_json(a, "fields", "[]")?)? } catch {
+        std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'fields' must be an array of {name, label}")
+        agent.ToolError { tool, message } => fail agent.ToolError { tool: tool, message: message }
+    }
+    if fields.is_empty() {
+        if !agent.TurnControl.request_secret(call.id, key, prompt) { fail unanswered(fx, job, call, "secret", call.id, "secret '${key}' was declined or cancelled") }
+        return "{\"ok\":true,\"saved_to_vault\":${std.json.encode(key)}}"
+    }
+    let saved: Vec<str> = []
+    for f in fields {
+        if f.name.trim().is_empty() { fail tool_error(call.name, "a field needs a name") }
+        let (id, at) = ("${call.id}:${f.name}", "${key}.${f.name}")
+        let label = if f.label.is_empty() { f.name.clone() } else { f.label.clone() }
+        let hint = if f.placeholder.is_empty() { "" } else { " (${f.placeholder})" }
+        if agent.TurnControl.request_secret(id, at, "${prompt}\n${label}${hint}${if f.optional { ", optional" } else { "" }}") {
+            saved.push(at)
+        } else if !f.optional || waiting_card(fx, job.thread_id, "secret", id) is .Some(_) || fx.turns.is_cancelled(job.thread_id) {
+            fail unanswered(fx, job, call, "secret", id, "secret '${at}' was declined or cancelled")
+        }
+    }
+    "{\"ok\":true,\"saved_to_vault\":${std.json.encode(saved)}}"
+}
+
+/// Why a card brought no answer: the turn was cancelled, nobody got to it yet, or else `refused`.
+priv fn unanswered(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, kind: str, card_id: str, refused: str) -> agent.ToolError needs { std.sys.Fs } {
+    tool_error(call.name, if !is_caller_live(fx, job) || fx.turns.is_cancelled(job.thread_id) {
+        agent.CANCELLED_TOOL_OUTPUT
+    } else if is_mcp_card(card_id) && waiting_card(fx, job.thread_id, kind, card_id) is .Some(_) {
+        "the user has not answered yet; make the same call again to go on waiting"
+    } else {
+        refused.clone()
+    })
+}
+
+// ---- over MCP ----
+
+/// The start of the call ids of cards that a call over MCP waits on, while the turn itself runs on.
+priv const MCP_CARD_PREFIX: str = "mcp-card:"
+
+priv fn is_mcp_card(call_id: str) -> bool { call_id.starts_with(MCP_CARD_PREFIX) }
+
+priv fn mcp_card_key(turn_id: str, call_id: str) -> str { "card:${card_key(turn_id, call_id)}" }
+
+/// Shows the cards of a call over MCP. The harness may ask for an approval of its own meanwhile, and a turn can be parked on
+/// one card only, so these do not park it. As with an approval, the client gives up before a person may have answered: the
+/// card then stays, and the same call made again, which has the same id, takes the answer.
+priv layer McpCardControl(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob): agent.TurnControl needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    fn is_cancelled() -> bool {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        fx.turns.is_cancelled(job.thread_id)
+    }
+
+    fn drain_steer() -> Vec<str> { [] }
+
+    fn request_confirm(_call_id: str, _tool: str, _args_json: str) -> bool { false }
+
+    fn request_question(call_id: str, question: str, options: Vec<str>) -> Option<str> {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let members = "\"question\":${std.json.encode(question)},\"options\":${std.json.encode(options)}"
+        let answer = await_mcp_card(fx, job, call_id, McpCard { kind: "question", topic: agent.question_topic(call_id), event: "question_requested", members: members })
+        if answer == .Some(DISMISSED_ANSWER) { .None } else { answer }
+    }
+
+    fn request_secret(call_id: str, key: str, prompt: str) -> bool {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let members = "\"key\":${std.json.encode(key)},\"prompt\":${std.json.encode(prompt)}"
+        await_mcp_card(fx, job, call_id, McpCard { kind: "secret", topic: agent.secret_topic(call_id), event: "secret_requested", members: members }) == .Some(agent.SECRET_SAVED)
+    }
+}
+
+priv struct McpCard {
+    pub kind: str
+    pub topic: str
+    pub event: str
+    /// What the card shows, as members of a JSON object.
+    pub members: str
+}
+
+/// The answer to `card`, which is shown unless it is already. `.None` when there is none after [[MAX_MCP_WAIT_MS]] or once
+/// the turn is over.
+priv fn await_mcp_card(fx: FalqRuntime, job: agent.TurnJob, call_id: str, card: McpCard) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let ids = "\"call_id\":${std.json.encode(call_id)}"
+    let is_new = turn_note(fx, job.turn_id, card.topic) is .None && waiting_card(fx, job.thread_id, card.kind, call_id) is .None
+    if is_new {
+        keep_card(fx.db, PendingCard { thread_id: job.thread_id.clone(), turn_id: job.turn_id.clone(), call_id: call_id.clone(), kind: card.kind.clone(), payload_json: "{${ids},${card.members}}", created_at: wall_ms() })
+        publish_thread_event(fx, job.thread_id, card.event, "{\"thread_id\":${std.json.encode(job.thread_id)},\"turn_id\":${std.json.encode(job.turn_id)},${ids},${card.members}}")
+    }
+    let begun = begin_wait(fx, CallWait { owner: job.thread_id.clone(), key: mcp_card_key(job.turn_id, call_id), over_mcp: true })
+    let .Ok(id) = begun else { return turn_note(fx, job.turn_id, card.topic) }
+    defer end_wait(fx, id)
+    let started = std.sys.Clock.now()
+    let answer: Option<str> = .None
+    while is_caller_live(fx, job) && !fx.turns.is_cancelled(job.thread_id) {
+        let flag = arm_wait(fx, id)
+        answer = turn_note(fx, job.turn_id, card.topic)
+        let spent = std.sys.Clock.now() - started
+        if answer is .Some(_) || spent >= MAX_MCP_WAIT_MS * 1_000_000u64 {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            break
+        }
+        let _ = agent.wait_turn_flag(move flag, .Some(std.num.min(MAX_MCP_WAIT_MS * 1_000_000u64 - spent, WAIT_LOOK_NS)))
+    }
+    answer
+}
+
+/// Leaves `answer` for the call that waits on `card`, or for the next one like it. False when somebody was faster.
+priv fn answer_mcp_card(fx: FalqRuntime, card: PendingCard, topic: str, answer: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let waits = pending_cards(mut s, card.thread_id).any({ c => c.turn_id == card.turn_id && c.call_id == card.call_id })
+        waits && (try s.send_workflow_mail(card.turn_id, topic, answer, now_ms)).is_ok() && (try s.resolve_pending_request(card_key(card.turn_id, card.call_id))).is_ok()
+    }
+    if posted { notify_waits(fx, mcp_card_key(card.turn_id, card.call_id)) }
+    posted
+}
+
+/// Runs one of the tools here for a call over MCP; `.None` for any other tool.
+priv fn run_mcp_card_tool(fx: FalqRuntime, cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    if !is_card_tool(call.name) { return .None }
+    let id = "${MCP_CARD_PREFIX}${agent.hash_watch_content("${call.name}\0${call.args_json}")}"
+    let ran: Result<Option<str>, agent.ToolError> = provide { McpCardControl(cell, job) } { try run_card_tool(fx, job, agent.ToolCall { id: id.clone(), ..call.clone() }) }
+    let is_waiting = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => pending_cards(mut s, job.thread_id).any({ c => c.call_id.starts_with(id) }) }
+    // Done with, so that the same question asked later in the turn is a new one.
+    if !is_waiting { forget_answers(fx, job.turn_id, id) }
+    match ran {
+        .Ok(out) => out.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn forget_answers(fx: FalqRuntime, turn_id: str, call_id: str) needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(turn_id)), .Text(std.bytes.of_str(":${call_id}"))]
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        let _ = (try s.db.exec_params("UPDATE workflow_mail SET consumed = 1 WHERE workflow_id = ? AND consumed = 0 AND instr(topic, ?) > 0", params.view_of())).is_ok()
+    }
+}

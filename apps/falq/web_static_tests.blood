@@ -284,7 +284,7 @@ test "no path, however encoded, and no symlink reaches outside the web app" {
     }
 }
 
-test "web app requests spend the limit of their address" {
+test "the page and its files spend no limit, so that quick reloads never get a 429, and the API does" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let f = EdgeFixture.open()?
         defer { f.close() }
@@ -299,8 +299,15 @@ test "web app requests spend the limit of their address" {
             FalqExchange(EDGE_KEY, EDGE_JWT, strict, f.hub, f.m, f.sessions), WebAppExchange(web, strict, f.m),
         } {
             let srv = http.TestServer.new()?
-            assert srv.get("/").status == 200u16 && srv.get("/favicon.ico").status == 200u16
-            assert srv.get("/").status == 429u16
+            for _ in 0u64..50u64 {
+                for (path, status) in [("/", 200u16), ("/${APP_JS}", 200u16), ("/favicon.ico", 200u16), ("/env/thread-1", 200u16), ("/sw.js", 404u16), ("/manifest.webmanifest", 404u16)] {
+                    assert srv.get(path).status == status && srv.call(http.TestReq.head(path)).status == status
+                }
+                // With a key, as a page that is signed in asks for them. No such route is here, and none is limited.
+                assert srv.call(http.TestReq.get("/extensions/ui/a/b/index.js").bearer(EDGE_KEY)).status != 429u16
+            }
+            assert srv.get("/api/v1/none").status == 401u16 && srv.get("/mcp/none").status == 200u16
+            for path in ["/api/v1/none", "/api/v1/threads", "/mcp/none", "/%ff"] { assert srv.get(path).status == 429u16 }
             assert srv.call(http.TestReq.options("/api/v1/threads").header("Origin", DEV_ORIGIN)).status == 429u16
             assert srv.call(http.TestReq.get("/api/v1/threads").bearer(EDGE_KEY)).status == 200u16
         }

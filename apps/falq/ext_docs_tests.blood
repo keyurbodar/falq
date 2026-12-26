@@ -1,0 +1,113 @@
+/// What an agent is told about extensions, what `ext_new` makes, and what `ext_check` finds in it.
+namespace falq
+
+test "every topic of ext_docs has a page, which names all there is to name" {
+    assert ext_docs_page("") == ext_docs_page("overview") && ext_docs_page("nope") is .None
+    for topic in EXT_DOCS_TOPICS {
+        assert ext_docs_page(topic) is .Some(page) && page.starts_with("# ")
+        assert ext_docs_spec().params_json.contains("\"${topic}\"")
+    }
+    let tokens = ext_docs_page("tokens") ?? ""
+    for id in [
+        "shell.app", "shell.workspaceLayout", "shell.sidebar", "shell.sidebarRow", "shell.header", "shell.rightPanel", "shell.statusBar", "shell.commandPalette", "chat.transcript", "chat.message",
+        "chat.messageFooter", "chat.emptyState", "chat.composer", "chat.composerFooter", "renderer.toolCard", "renderer.codeBlock", "renderer.fileViewer", "renderer.messagePart", "ui.icon",
+    ] { assert tokens.contains("| ${id} |") }
+    assert tokens.split("| yes").len() == 8u64 && tokens.contains("<BuiltIn />")
+    let slots = ext_docs_page("slots") ?? ""
+    for id in [
+        "sidebar.header", "sidebar.sections", "sidebar.footer", "header.actions", "message.actions", "composer.controls", "composer.footer", "composer.below", "composer.mentions", "composer.commands",
+        "rightPanel.tabs", "statusBar.left", "statusBar.center", "statusBar.right", "overlays",
+    ] { assert slots.contains("| ${id} |") }
+    // The same names as in the types, so that neither falls behind.
+    for name in tokens.split("| Tokens.")[1u64..20u64] { assert EXT_SDK_DTS.contains("readonly ${name.split(" ")[0]}: Token<") }
+    for name in slots.split("| Slots.")[1u64..16u64] { assert EXT_SDK_DTS.contains("readonly ${name.split(" ")[0]}: Slot<") }
+}
+
+test "ext_docs is there for Falq's own loop and for every harness, asks nobody, and is served over HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let page = run_orchestrator_tool(fx, caller_job(), agent.ToolCall { id: "c", name: EXT_DOCS_TOOL, args_json: "{\"topic\":\"theme\"}" })?
+        assert page.starts_with("# Themes") && page.contains("@layer falq-base, falq-theme, falq-plugin, falq-user;")
+        assert orch(fx, caller_job(), EXT_DOCS_TOOL, "{\"topic\":\"x\"}").contains("recipes")
+        assert offered_tool_specs(ActivePlugins {}, agent.ToolSpecFilter {}).any({ t => t.name == EXT_DOCS_TOOL })
+        assert !offered_tool_specs(ActivePlugins {}, agent.ToolSpecFilter { allowed_tools: ["bash"] }).any({ t => t.name == EXT_DOCS_TOOL })
+        assert script_catalog(ActivePlugins {}).any({ t => t.name == EXT_DOCS_TOOL }) && !is_mutating_orchestrator_tool(EXT_DOCS_TOOL)
+        provide { agent.NoopTurnControl } {
+            provide { EditApprovals(false, "/w") } { assert agent.TurnControl.request_confirm("c", EXT_DOCS_TOOL, "{}") }
+        }
+    }
+}
+
+test "ext_new makes a plugin with the capabilities asked for, both variants of a theme, and types to check it with" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-new")?
+        defer { td.close() ?? () }
+        let home = td.path()
+        assert scaffold_extension(home, "demo", "fullstack", ["commands", "ui_replace", "hooks"]) is .Ok(dir) && dir == "${home}/.falq/extensions/demo"
+        let dir = "${home}/.falq/extensions/demo"
+        let ui = std.sys.Fs.read_text("${dir}/ui/index.tsx")?
+        assert ui.contains("export default definePlugin((sdk) => {") && !ui.contains("setup(")
+        let .Ok(e) = (agent.check_extension("demo", home, "", store.ExtensionsConfig {})) else {
+            assert false
+            return
+        }
+        assert e.caps == agent.ExtensionCaps { kv: true, http: true, commands: true, hooks: true, vault: false, ui_slots: true, ui_replace: true }
+        assert e.hooks == ["before_tool"]
+        let theme = std.json.Value.parse(std.sys.Fs.read_text("${dir}/theme.json")?)?
+        assert theme.get_view("light") is .Some(l) && l.is_object() && theme.get_view("dark") is .Some(d) && d.is_object() && theme.get_view("tokens") is .None
+        assert check_theme_file("${dir}/theme.json").is_empty()
+        assert std.sys.Fs.read_text("${dir}/tsconfig.json")?.contains("\"@falq/sdk\": [\"../.falq-types/sdk.d.ts\"]")
+        let types = "${home}/.falq/extensions/.falq-types"
+        for (name, has) in [("sdk.d.ts", "definePlugin"), ("sdk-react.d.ts", "react.d.ts"), ("react.d.ts", "declare module \"react\""), ("falq-lua.d.lua", "---@meta")] {
+            assert std.sys.Fs.read_text("${types}/${name}")?.contains(has)
+        }
+        // The types are no extension themselves.
+        assert [x.id.clone() for x in agent.discover_extensions("", home, store.ExtensionsConfig {})] == ["demo"]
+
+        assert scaffold_extension(home, "typo", "ui", ["comands"]) is .Err(why) && why.contains("ui_slots")
+        assert !std.sys.Fs.exists("${home}/.falq/extensions/typo")?
+        assert scaffold_extension(home, "plain", "lua") is .Ok(_)
+        assert (agent.check_extension("plain", home, "", store.ExtensionsConfig {})) is .Ok(p) && p.caps == agent.ExtensionCaps { kv: true, http: true }
+    }
+}
+
+test "ext_check says what a theme gets wrong, and gives the compiler types to check a UI against" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-check")?
+        defer { td.close() ?? () }
+        let home = td.path()
+        let file = "${home}/theme.json"
+        for (text, want) in [
+            ("{\"dark\":{\"background\":\"#111\",\"cardForeground\":\"oklch(0.9 0 0)\",\"font-sans\":\"Inter, sans-serif\"}}", ""),
+            ("{\"tokens\":{\"accent\":\"#fff\"}}", "light"),
+            ("{\"light\":[]}", "'light' must be an object"),
+            ("{\"light\":{\"radius\":4}}", "light.radius"),
+            ("{\"light\":{},\"dark\":{\"ring\":\"\"}}", "dark.ring"),
+            ("{\"dark\":{\"ring\":\"url(http://x)\"}}", "dark.ring"),
+            ("{\"dark\":{\"a b\":\"#fff\"}}", "dark.a b"),
+            ("[]", "not a JSON object"),
+            ("{", "not valid JSON"),
+        ] {
+            std.sys.write_text(file, text)?
+            let found = check_theme_file(file)
+            assert if want.is_empty() { found.is_empty() } else { found.len() == 1u64 && found[0].message.contains(want) && found[0].file == "theme.json" }
+        }
+        assert check_theme_file("${home}/none.json").len() == 1u64
+
+        assert scaffold_extension(home, "u", "ui") is .Ok(_)
+        let .Ok(e) = (agent.check_extension("u", home, "", store.ExtensionsConfig {})) else {
+            assert false
+            return
+        }
+        // Stands in for Bun, which would fetch TypeScript.
+        std.sys.Fs.make_dir_all("${home}/bin")?
+        std.sys.write_text("${home}/bin/bun", "#!/bin/sh\ngrep -o '[^/]*[.]d[.]ts' tsconfig.json | head -1 > ${home}/seen\n")?
+        assert std.sys.Process.run_status(std.sys.Command { program: "chmod", args: ["+x", "${home}/bin/bun"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 })?.status is .Code { code: 0u8 }
+        let env: Vec<str> = ["PATH=${home}/bin:/usr/bin:/bin", "HOME=${home}"]
+        let clean = check_ext_parts(home, e, env)?
+        assert clean.types_checked && clean.diagnostics.is_empty() && std.sys.Fs.read_text("${home}/seen")?.trim() == "sdk-react.d.ts"
+        std.sys.Fs.make_dir_all("${e.path}/node_modules/@types/react")?
+        assert check_ext_parts(home, e, env)?.types_checked && std.sys.Fs.read_text("${home}/seen")?.trim() == "sdk.d.ts"
+    }
+}

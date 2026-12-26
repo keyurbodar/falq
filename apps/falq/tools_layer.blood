@@ -1660,6 +1660,7 @@ pub layer FalqServerTools(
 priv fn script_catalog(active: ActivePlugins) -> Vec<agent.CodemodeToolMeta> needs { agent.McpTools } {
     let specs = agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), active.extensions.view_of()).specs
     specs.push(html_render_spec())
+    specs.push(ext_docs_spec())
     specs.append_move(agent.McpTools.direct_tools())
     agent.build_codemode_catalog(specs.view_of())
 }
@@ -1751,21 +1752,6 @@ priv fn run_server_tool(
         announce_memory(fx, job.thread_id, block.key)
         return "{\"ok\":true,\"key\":${std.json.encode(block.key)}}"
     }
-    if call.name == "todo_write" {
-        let items = todo_items(tool_args(call)?)?
-        let now_ms = wall_ms()
-        let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-            (try s.replace_todos(job.thread_id, items.view_of(), now_ms)).is_ok()
-        }
-        if !ok {
-            fail tool_error(call.name, "failed to update thread todos")
-        }
-        publish_todos(fx, job.thread_id)
-        return "{\"ok\":true,\"count\":${items.len()}}"
-    }
-    if call.name == "todo_read" {
-        return std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos(job.thread_id) ?? [] })
-    }
     if call.name == "doc_write" {
         let a = tool_args(call)?
         let row = store.DocumentRow {
@@ -1792,33 +1778,11 @@ priv fn run_server_tool(
             s.list_documents(project_id, 50i64) ?? []
         })
     }
-    if call.name == "ask_user" {
-        let a = tool_args(call)?
-        let question = agent.arg_req_str(a, "question")?
-        let options = agent.arg_str_vec(a, "options")?
-        let ans = provide { agent.HubEventSink(sink_thread, fx.hub) } {
-            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                agent.TurnControl.request_question(call.id, question, options)
-            }
+    if is_card_tool(call.name) {
+        let shown = provide { agent.HubEventSink(sink_thread, fx.hub) } {
+            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } { run_card_tool(fx, job, call)? }
         }
-        let .Some(answer) = ans else {
-            fail tool_error(call.name, if fx.turns.is_cancelled(job.thread_id) { agent.CANCELLED_TOOL_OUTPUT } else { "the user closed the question without answering it" })
-        }
-        return answer
-    }
-    if call.name == "ask_secret" {
-        let a = tool_args(call)?
-        let key = agent.arg_req_str(a, "key")?
-        let prompt = agent.arg_req_str(a, "prompt")?
-        let saved = provide { agent.HubEventSink(sink_thread, fx.hub) } {
-            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                agent.TurnControl.request_secret(call.id, key, prompt)
-            }
-        }
-        if !saved {
-            fail tool_error(call.name, "secret '${key}' was declined or cancelled")
-        }
-        return "{\"ok\":true,\"saved_to_vault\":${std.json.encode(key)}}"
+        if shown is .Some(out) { return out }
     }
     if call.name == "codemode" {
         let a = tool_args(call)?
@@ -2015,7 +1979,7 @@ pub fn run_ext_agent_tool(
             let wants_vault = req_caps.contains("vault")
             let wants_replace = req_caps.contains("ui_replace")
             refuse_workspace_cap_escalation(call.name, cwd, agent.ExtensionCaps { vault: wants_vault, ui_replace: wants_replace })?
-            match scaffold_extension(fx.home_dir, id, template) {
+            match scaffold_extension(fx.home_dir, id, template, req_caps) {
                 .Ok(dir) => {
                     std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
                     .Some("{\"ok\":true,\"id\":${std.json.encode(id)},\"path\":${std.json.encode(dir)},\"template\":${std.json.encode(template)}}")
@@ -2033,31 +1997,18 @@ pub fn run_ext_agent_tool(
                 .Ok(e) => {
                     let exts = installed_extensions(fx, cwd)
                     let report = agent.resolve_token_conflicts(exts.view_of(), cfg.ui.tokens)
-                    let diags: Vec<agent.ExtDiagnostic> = []
-                    if !e.ui.entry.is_empty() {
-                        let sdk_dts = std.path.join(agent.extensions_dir(fx.home_dir), "sdk.d.ts")
-                        if (std.sys.Fs.exists(sdk_dts) ?? false) && agent.find_bun(fx.base_child_env.view_of()) is .Some(bun) {
-                            let builder = agent.ExtBuilder {
-                                data_dir: default_ext_data_dir(fx.home_dir),
-                                bun: bun,
-                                base_env: fx.base_child_env.clone(),
-                            }
-                            match try builder.check_extension_ui(e.path, sdk_dts) {
-                                .Ok(found) => { diags = found }
-                                .Err(err) => fail tool_error(call.name, err.message)
-                            }
-                        }
-                    }
+                    let found = check_ext_parts(fx.home_dir, e, fx.base_child_env)?
                     let w = std.json.Writer.new()
                     w.begin_object()
-                    w.field_bool("ok", diags.is_empty())
+                    w.field_bool("ok", !found.diagnostics.any({ d => d.severity == "error" }))
                     w.field_str("id", e.id)
                     w.field_str("version", e.version)
                     w.field_str("path", e.path)
                     w.key("conflicts")
                     w.value(report.conflicts)
                     w.key("diagnostics")
-                    w.value(diags)
+                    w.value(found.diagnostics)
+                    w.field_bool("types_checked", found.types_checked)
                     w.end_object()
                     .Some(w.finish())
                 }

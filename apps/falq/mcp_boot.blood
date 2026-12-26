@@ -594,11 +594,11 @@ pub fn refresh_live_catalog(fx: FalqRuntime) -> bool needs { std.sys.Fs, std.sys
     let from_providers = agent.discover_all_models(fx.current_config())
     let from_dotfiles = agent.discover_external_dotfile_models(fx.home_dir)
     let now_ms = wall_ms()
-    let (merged, changed) = std.sync.Shared.with_mutex<ModelCatalogCache, (Vec<agent.CatalogModel>, bool)>(fx.model_cache) { mut mc =>
+    let (merged, changed) = std.sync.Shared.with_mutex<ModelCatalogCache, (Vec<ModelInfo>, bool)>(fx.model_cache) { mut mc =>
         mc.fetched_at_ms = now_ms
         let a = mc.catalog.set_provider_models(from_providers)
         let b = mc.catalog.set_dotfile_models(from_dotfiles)
-        (mc.catalog.merged(), a || b)
+        (mc.models(), a || b)
     }
     if changed {
         agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "models_updated", std.json.encode(ModelsCatalogReply { models: merged }))

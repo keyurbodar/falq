@@ -440,6 +440,11 @@ priv fn is_webhook_delivery(req: http.Request) -> bool {
 /// MCP clients also try other methods than POST there, and should hear that those are not supported.
 priv fn is_orchestrator_call(req: http.Request) -> bool { std.bytes.eq(req.path(), "/mcp/orchestrator") }
 
+/// Whether this reads a file of a built extension, whose path names its content.
+priv fn is_extension_asset(req: http.Request) -> bool {
+    (req.method() is .Get | .Head) && (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/extensions/ui/")
+}
+
 /// Whether this is a public guest share link request (`GET /api/v1/guest/{token}`, its page at `/html`, or
 /// `POST /api/v1/guest/{token}/messages`), whose handler authenticates the share token against `guest_shares` directly.
 priv fn is_guest_share_call(req: http.Request) -> bool {
@@ -486,7 +491,9 @@ priv fn admit(
     if !auth.authorized && admitted_cookie(req, limiter, sessions, wall_ns / 1000000i64) is .Some(cookie) {
         auth = VerifiedAuth { token: cookie, client_key: limiter.address_key(req, true), authorized: true }
     }
-    if !within_rate(limiter, m, auth.client_key) {
+    // Asked for with every load of the page, and never changed. Who is not signed in still spends the limit by guessing.
+    let is_free = auth.authorized && is_extension_asset(req)
+    if !is_free && !within_rate(limiter, m, auth.client_key) {
         return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))
     }
     if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_orchestrator_call(req) || is_guest_share_call(req) || auth.authorized {

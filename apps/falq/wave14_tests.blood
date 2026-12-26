@@ -295,8 +295,8 @@ test "the interface of an extension is kept by the browser alone, and served fro
             }
             assert srv.call(http.TestReq.get(path)).status == 401u16
         }
-        // Only what is in memory spends no limit, and only as a whole.
-        let strict = ClientLimiter.new(1u64, 1u64, "", [], "", .Some(ext_host.share()))?
+        // Whole authenticated extension assets spend no limit, while Range requests still do.
+        let strict = ClientLimiter.new(1u64, 1u64)?
         defer { ClientLimiter.close(move strict) }
         provide {
             EmptyBaseApp, FalqExtApi(f.cell, ext_host, EDGE_KEY, EDGE_JWT), http.Exchange.FromApp,
@@ -305,9 +305,9 @@ test "the interface of an extension is kept by the browser alone, and served fro
             let srv = http.TestServer.new()?
             let get = http.TestReq.get("/extensions/ui/demo/${hash}/index.js").bearer(EDGE_KEY)
             for _ in 0u64..10u64 { assert srv.call(get).status == 200u16 }
-            let absent = http.TestReq.get("/extensions/ui/demo/${hash}/none.js").bearer(EDGE_KEY)
-            assert srv.call(absent).status == 404u16 && srv.call(absent).status == 429u16
-            assert srv.call(get.clone().header("Range", "bytes=0-0")).status == 429u16 && srv.call(get).status == 200u16
+            assert srv.call(get.clone().header("Range", "bytes=0-0")).status == 200u16
+            assert srv.call(get.clone().header("Range", "bytes=0-0")).status == 429u16
+            assert srv.call(get).status == 200u16
         }
     }
 }

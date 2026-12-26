@@ -39,7 +39,7 @@ import {
 import { falqDescriptor } from "./mapping.ts";
 import { makeFalqTransport } from "./session.ts";
 import { BoundedSet, FalqStore, LruMap } from "./store.ts";
-import { decodeFalqEvent, FalqBootstrap } from "./wire.ts";
+import { decodeFalqEvent, parseFalqBootstrap } from "./wire.ts";
 import * as Schema from "effect/Schema";
 
 describe("connecting the primary environment to Falq", () => {
@@ -737,7 +737,7 @@ describe("FalqStore live frames and bounded caches", () => {
     });
     const store = new FalqStore(descriptor, () => 1_000);
     store.applyBootstrap(
-      Schema.decodeUnknownSync(FalqBootstrap)({
+      parseFalqBootstrap({
         epoch: "e1",
         sequence: 1,
         threads: [threadRow("t1")],

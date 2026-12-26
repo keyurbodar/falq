@@ -13,10 +13,11 @@ export * from "./presentation.ts";
 export * as ProfileStore from "./profileStore.ts";
 export * from "./routes.ts";
 export { type RouteCheck } from "./driver.ts";
-export * as EnvironmentRegistry from "./registry.ts";
+export * as EnvironmentRegistry from "./registryTag.ts";
 // Flat so consumers' inferred types can name them.
-export { EnvironmentNotRegisteredError, PlatformEnvironmentRemovalError } from "./registry.ts";
-export * as EnvironmentSupervisor from "./supervisor.ts";
+export { EnvironmentNotRegisteredError, PlatformEnvironmentRemovalError } from "./registryTag.ts";
+export * as EnvironmentSupervisor from "./supervisorTag.ts";
+export { falqLayerWithOptions, type FalqConnectionLayerOptions } from "./falqLayer.ts";
 export * as Wakeups from "./wakeups.ts";
 
 // The relay barrel holds the whole relay client. These are the parts the app needs before it loads.

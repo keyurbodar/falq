@@ -14,7 +14,7 @@ import { FalqTestServer, projectRow, threadRow } from "./falqTestServer.ts";
 import { connect, driverLayer, eventually, followShell } from "./falqTestSession.ts";
 import { FALQ_AUTH, falqDescriptor } from "./mapping.ts";
 import { FalqStore } from "./store.ts";
-import { decodeFalqEvent, FalqBootstrap } from "./wire.ts";
+import { decodeFalqEvent, parseFalqBootstrap } from "./wire.ts";
 
 describe("Wave 14 Megacook client-runtime", () => {
   it("sets FALQ_AUTH.sessionCookieName to falq_session", () => {
@@ -328,7 +328,7 @@ describe("Wave 14 Megacook client-runtime", () => {
       const stopBoot = store.listenBootstrapExtensions((ext) => extSnapshots.push(ext));
       const stopEvents = store.listenExtensionEvents((ev) => extEvents.push(ev.event));
 
-      const bootstrap = Schema.decodeUnknownSync(FalqBootstrap)({
+      const bootstrap = parseFalqBootstrap({
         epoch: "epoch-hot",
         sequence: 10,
         projects: [projectRow("p1")],

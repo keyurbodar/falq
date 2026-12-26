@@ -1,10 +1,89 @@
 import DOMPurify from "dompurify";
+import { makeFalqClient } from "@t3tools/client-runtime/falq";
+import * as Effect from "effect/Effect";
 import type { DiagramType, MathResolver } from "pele/lazy";
 import { T, useGT, Var } from "gt-react";
 import { type ReactNode, use, useState } from "react";
 
 import { serializeCodeBlockToMarkdown } from "@t3tools/shared/markdownClipboard";
+import { readPrimaryBearerToken } from "../../environments/primary/accessKey";
+import { readPrimaryEnvironmentTarget } from "../../environments/primary/target";
 import { Button } from "../ui/button";
+
+const BLOOD_MERMAID_HEADER_RE = /^(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?)\b/i;
+const BLOOD_MERMAID_CACHE_MAX = 128;
+const bloodMermaidCache = new Map<string, Promise<string | null>>();
+
+/**
+ * Blood 0.0.23 natively renders flowchart/graph, sequenceDiagram, and stateDiagram(-v2) into
+ * strict XSS-free SVG in <1 ms. Diagrams with TeX math (`$$`) or other kinds (pie, gantt, er,
+ * class) go straight to lazy `pele`.
+ */
+export function isBloodSupportedMermaid(source: string): boolean {
+  if (source.includes("$$")) return false;
+  const lines = source.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("%%")) continue;
+    return BLOOD_MERMAID_HEADER_RE.test(line);
+  }
+  return false;
+}
+
+export function clearBloodMermaidCache(): void {
+  bloodMermaidCache.clear();
+}
+
+export function loadBloodMermaid(
+  trimmedSource: string,
+  deps?: {
+    readonly getHttpBaseUrl?: () => string | null;
+    readonly getBearerToken?: () => Promise<string | null>;
+    readonly render?: (
+      diagram: string,
+      options: { readonly httpBaseUrl: string; readonly token: string | null },
+    ) => Promise<string | null>;
+  },
+): Promise<string | null> {
+  if (!isBloodSupportedMermaid(trimmedSource)) return Promise.resolve(null);
+  const existing = bloodMermaidCache.get(trimmedSource);
+  if (existing !== undefined) {
+    bloodMermaidCache.delete(trimmedSource);
+    bloodMermaidCache.set(trimmedSource, existing);
+    return existing;
+  }
+  const httpBaseUrl =
+    deps?.getHttpBaseUrl !== undefined
+      ? deps.getHttpBaseUrl()
+      : (readPrimaryEnvironmentTarget()?.target.httpBaseUrl ?? null);
+  if (httpBaseUrl === null || httpBaseUrl === "") return Promise.resolve(null);
+
+  const promise = (async (): Promise<string | null> => {
+    try {
+      const token =
+        deps?.getBearerToken !== undefined
+          ? await deps.getBearerToken()
+          : await readPrimaryBearerToken();
+      if (deps?.render !== undefined) {
+        return await deps.render(trimmedSource, { httpBaseUrl, token });
+      }
+      const client = makeFalqClient({ httpBaseUrl, token });
+      const reply = await Effect.runPromise(client.renderMermaid(trimmedSource));
+      return reply.ok && reply.svg.trim().length > 0 ? reply.svg : null;
+    } catch {
+      // 422 / 404 / unsupported / network error -> seamlessly fall back to lazy pele.
+      return null;
+    }
+  })();
+
+  bloodMermaidCache.set(trimmedSource, promise);
+  while (bloodMermaidCache.size > BLOOD_MERMAID_CACHE_MAX) {
+    const oldest = bloodMermaidCache.keys().next();
+    if (oldest.done) break;
+    bloodMermaidCache.delete(oldest.value);
+  }
+  return promise;
+}
 
 type Pele = typeof import("pele/lazy");
 type PeleLoad = { readonly status: "loaded"; readonly pele: Pele } | { readonly status: "failed" };
@@ -159,10 +238,40 @@ export function MermaidDiagram({
   source: string;
   onExpand: (imageUrl: string) => void;
 }) {
+  const trimmedSource = source.trim();
+  const bloodSvg = isBloodSupportedMermaid(trimmedSource)
+    ? use(loadBloodMermaid(trimmedSource))
+    : null;
+
+  if (bloodSvg !== null) {
+    const mountBloodSvg = (container: HTMLSpanElement) => {
+      container.replaceChildren(sanitizeDiagramSvg(bloodSvg));
+      return () => container.replaceChildren();
+    };
+    return (
+      <DiagramFrame source={source} onExpand={onExpand}>
+        <span ref={mountBloodSvg} className="flex w-full justify-center" />
+      </DiagramFrame>
+    );
+  }
+
+  return (
+    <PeleMermaidDiagram source={source} trimmedSource={trimmedSource} onExpand={onExpand} />
+  );
+}
+
+function PeleMermaidDiagram({
+  source,
+  trimmedSource,
+  onExpand,
+}: {
+  source: string;
+  trimmedSource: string;
+  onExpand: (imageUrl: string) => void;
+}) {
   const gt = useGT();
   const [, setAttempt] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
-  const trimmedSource = source.trim();
   const core = use(loadCore());
   const type = core.status === "loaded" ? detectDiagramType(core.pele, trimmedSource) : null;
   const load = core.status === "loaded" && type ? use(loadDiagramType(core.pele, type)) : core;

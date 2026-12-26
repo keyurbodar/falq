@@ -2,1331 +2,3014 @@
  * The JSON shapes Falq's Blood server sends (`apps/falq/{types,api_web,ws}.blood` and
  * `pkg/store/store_rows.blood`). Fields that Blood gives a default are optional here, so a client
  * keeps decoding when the server grows or drops one.
+ *
+ * Pure TypeScript defensive decoders — zero `effect/Schema` overhead on hot WS/HTTP/bootstrap paths.
  */
-import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
-import * as SchemaGetter from "effect/SchemaGetter";
 
-const text = (fallback = "") =>
-  Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(fallback)));
-const int = (fallback = 0) =>
-  Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(fallback)));
-const flag = (fallback = false) =>
-  Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(fallback)));
-const list = <S extends Schema.Top>(item: S) =>
-  Schema.Array(item).pipe(Schema.withDecodingDefault(Effect.succeed([])));
+const FAIL = Symbol("falq.wire.decode.fail");
 
-export const FalqProjectIdentity = Schema.Struct({
-  canonical_key: text(),
-  provider: text("github"),
-  host: text("github.com"),
-  owner: text(),
-  name: text(),
-  web_url: text(),
-});
-export type FalqProjectIdentity = typeof FalqProjectIdentity.Type;
+function fail(): never {
+  throw FAIL;
+}
 
-export const FalqProject = Schema.Struct({
-  id: Schema.String,
-  name: text(),
-  cwd: text(),
-  machine_id: text("local"),
-  setup_script: text(),
-  created_at: int(),
-  updated_at: int(),
-  default_model: text(),
+export type FalqParser<T> = (raw: unknown) => T;
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+function obj(raw: unknown): Record<string, unknown> {
+  return isObj(raw) ? raw : fail();
+}
+
+function reqStr(o: Record<string, unknown>, k: string): string {
+  const v = o[k];
+  return typeof v === "string" ? v : fail();
+}
+
+function reqNum(o: Record<string, unknown>, k: string): number {
+  const v = o[k];
+  return typeof v === "number" && !Number.isNaN(v) ? v : fail();
+}
+
+function reqBool(o: Record<string, unknown>, k: string): boolean {
+  const v = o[k];
+  return typeof v === "boolean" ? v : fail();
+}
+
+function str(o: Record<string, unknown>, k: string, fallback = ""): string {
+  const v = o[k];
+  if (v === undefined) return fallback;
+  return typeof v === "string" ? v : fail();
+}
+
+function num(o: Record<string, unknown>, k: string, fallback = 0): number {
+  const v = o[k];
+  if (v === undefined) return fallback;
+  return typeof v === "number" && !Number.isNaN(v) ? v : fail();
+}
+
+function flag(o: Record<string, unknown>, k: string, fallback = false): boolean {
+  const v = o[k];
+  if (v === undefined) return fallback;
+  return typeof v === "boolean" ? v : fail();
+}
+
+function numOrStr(o: Record<string, unknown>, k: string, fallback: number | string = 0): number | string {
+  const v = o[k];
+  if (v === undefined) return fallback;
+  if (typeof v === "string") return v;
+  if (typeof v === "number" && !Number.isNaN(v)) return v;
+  fail();
+}
+
+function arr<T>(o: Record<string, unknown>, k: string, item: (v: unknown) => T): ReadonlyArray<T> {
+  const v = o[k];
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) fail();
+  const out = new Array<T>(v.length);
+  for (let i = 0; i < v.length; i += 1) out[i] = item(v[i]);
+  return out;
+}
+
+function strArr(o: Record<string, unknown>, k: string): ReadonlyArray<string> {
+  const v = o[k];
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) fail();
+  for (let i = 0; i < v.length; i += 1) {
+    if (typeof v[i] !== "string") fail();
+  }
+  return v as ReadonlyArray<string>;
+}
+
+function numArr(o: Record<string, unknown>, k: string): ReadonlyArray<number> {
+  const v = o[k];
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) fail();
+  for (let i = 0; i < v.length; i += 1) {
+    if (typeof v[i] !== "number" || Number.isNaN(v[i])) fail();
+  }
+  return v as ReadonlyArray<number>;
+}
+
+function unknownArr(o: Record<string, unknown>, k: string): ReadonlyArray<unknown> {
+  const v = o[k];
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) fail();
+  return v;
+}
+
+function rec<T>(o: Record<string, unknown>, k: string, val: (v: unknown) => T): Readonly<Record<string, T>> {
+  const v = o[k];
+  if (v === undefined) return {};
+  if (!isObj(v)) fail();
+  const out: Record<string, T> = {};
+  for (const key of Object.keys(v)) {
+    out[key] = val(v[key]);
+  }
+  return out;
+}
+
+function strRec(o: Record<string, unknown>, k: string): Readonly<Record<string, string>> {
+  const v = o[k];
+  if (v === undefined) return {};
+  if (!isObj(v)) fail();
+  for (const key of Object.keys(v)) {
+    if (typeof v[key] !== "string") fail();
+  }
+  return v as Readonly<Record<string, string>>;
+}
+
+function optNull<T>(o: Record<string, unknown>, k: string, parse: (v: unknown) => T): T | null | undefined {
+  if (!(k in o) || o[k] === undefined) return undefined;
+  if (o[k] === null) return null;
+  return parse(o[k]);
+}
+
+export function tryDecode<T>(parse: FalqParser<T>, raw: unknown): T | null {
+  try {
+    return parse(raw);
+  } catch (e) {
+    if (e === FAIL) return null;
+    throw e;
+  }
+}
+
+export function decodeOrThrow<T>(parse: FalqParser<T>, raw: unknown): T {
+  try {
+    return parse(raw);
+  } catch (e) {
+    if (e === FAIL) throw new Error("Invalid Falq wire payload");
+    throw e;
+  }
+}
+
+// ---- Core entities ----
+
+export interface FalqProjectIdentity {
+  readonly canonical_key: string;
+  readonly provider: string;
+  readonly host: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly web_url: string;
+}
+
+export const parseFalqProjectIdentity: FalqParser<FalqProjectIdentity> = (raw) => {
+  const o = obj(raw);
+  return {
+    canonical_key: str(o, "canonical_key"),
+    provider: str(o, "provider", "github"),
+    host: str(o, "host", "github.com"),
+    owner: str(o, "owner"),
+    name: str(o, "name"),
+    web_url: str(o, "web_url"),
+  };
+};
+
+export interface FalqProject {
+  readonly id: string;
+  readonly name: string;
+  readonly cwd: string;
+  readonly machine_id: string;
+  readonly setup_script: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+  readonly default_model: string;
   /** The agent its new threads start with; empty for Falq's own. */
-  default_harness: text(),
-  repository_identity: Schema.optionalKey(Schema.NullOr(FalqProjectIdentity)),
-});
-export type FalqProject = typeof FalqProject.Type;
+  readonly default_harness: string;
+  readonly repository_identity?: FalqProjectIdentity | null;
+}
 
-export const FalqThread = Schema.Struct({
-  id: Schema.String,
-  title: text(),
-  cwd: text(),
-  model: text(),
-  harness: text(),
-  machine_id: text("local"),
-  interaction_mode: text("default"),
-  runtime_mode: text("full-access"),
-  status: text(),
-  brief: text(),
-  provider_session_ids_json: text("{}"),
-  created_at: int(),
-  updated_at: int(),
-  pinned: flag(),
-  archived: flag(),
-  settled: flag(),
-  snoozed_until_ms: int(),
-  unread: flag(),
-  tags_json: text("[]"),
-  last_visited_at_ms: Schema.optionalKey(Schema.Number),
-  last_run_id: Schema.optionalKey(Schema.String),
-  last_run_status: Schema.optionalKey(Schema.String),
-  last_run_requested_at_ms: Schema.optionalKey(Schema.Number),
-  last_run_completed_at_ms: Schema.optionalKey(Schema.Number),
-  last_run_error: Schema.optionalKey(Schema.String),
-  has_proposed_plan: Schema.optionalKey(Schema.Boolean),
-});
-export type FalqThread = typeof FalqThread.Type;
+export const parseFalqProject: FalqParser<FalqProject> = (raw) => {
+  const o = obj(raw);
+  const repository_identity = optNull(o, "repository_identity", parseFalqProjectIdentity);
+  return {
+    id: reqStr(o, "id"),
+    name: str(o, "name"),
+    cwd: str(o, "cwd"),
+    machine_id: str(o, "machine_id", "local"),
+    setup_script: str(o, "setup_script"),
+    created_at: num(o, "created_at"),
+    updated_at: num(o, "updated_at"),
+    default_model: str(o, "default_model"),
+    default_harness: str(o, "default_harness"),
+    ...(repository_identity !== undefined ? { repository_identity } : {}),
+  };
+};
 
-export const FalqMachine = Schema.Struct({
-  id: Schema.String,
-  name: text(),
-  endpoint: text(),
-  status: text(),
-  enabled: flag(true),
-  updated_at: int(),
-});
-export type FalqMachine = typeof FalqMachine.Type;
+export interface FalqThread {
+  readonly id: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly model: string;
+  readonly harness: string;
+  readonly machine_id: string;
+  readonly interaction_mode: string;
+  readonly runtime_mode: string;
+  readonly status: string;
+  readonly brief: string;
+  readonly provider_session_ids_json: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+  readonly pinned: boolean;
+  readonly archived: boolean;
+  readonly settled: boolean;
+  readonly snoozed_until_ms: number;
+  readonly unread: boolean;
+  readonly tags_json: string;
+  readonly last_visited_at_ms?: number;
+  readonly last_run_id?: string;
+  readonly last_run_status?: string;
+  readonly last_run_requested_at_ms?: number;
+  readonly last_run_completed_at_ms?: number;
+  readonly last_run_error?: string;
+  readonly has_proposed_plan?: boolean;
+}
 
-export const FalqModel = Schema.Struct({
-  id: Schema.String,
-  provider: text(),
-  display_name: text(),
-  owned_by: text(),
-  context_length: int(),
+export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    title: str(o, "title"),
+    cwd: str(o, "cwd"),
+    model: str(o, "model"),
+    harness: str(o, "harness"),
+    machine_id: str(o, "machine_id", "local"),
+    interaction_mode: str(o, "interaction_mode", "default"),
+    runtime_mode: str(o, "runtime_mode", "full-access"),
+    status: str(o, "status"),
+    brief: str(o, "brief"),
+    provider_session_ids_json: str(o, "provider_session_ids_json", "{}"),
+    created_at: num(o, "created_at"),
+    updated_at: num(o, "updated_at"),
+    pinned: flag(o, "pinned"),
+    archived: flag(o, "archived"),
+    settled: flag(o, "settled"),
+    snoozed_until_ms: num(o, "snoozed_until_ms"),
+    unread: flag(o, "unread"),
+    tags_json: str(o, "tags_json", "[]"),
+    ...(o.last_visited_at_ms !== undefined
+      ? { last_visited_at_ms: reqNum(o, "last_visited_at_ms") }
+      : {}),
+    ...(o.last_run_id !== undefined ? { last_run_id: reqStr(o, "last_run_id") } : {}),
+    ...(o.last_run_status !== undefined ? { last_run_status: reqStr(o, "last_run_status") } : {}),
+    ...(o.last_run_requested_at_ms !== undefined
+      ? { last_run_requested_at_ms: reqNum(o, "last_run_requested_at_ms") }
+      : {}),
+    ...(o.last_run_completed_at_ms !== undefined
+      ? { last_run_completed_at_ms: reqNum(o, "last_run_completed_at_ms") }
+      : {}),
+    ...(o.last_run_error !== undefined ? { last_run_error: reqStr(o, "last_run_error") } : {}),
+    ...(o.has_proposed_plan !== undefined
+      ? { has_proposed_plan: reqBool(o, "has_proposed_plan") }
+      : {}),
+  };
+};
+
+export interface FalqMachine {
+  readonly id: string;
+  readonly name: string;
+  readonly endpoint: string;
+  readonly status: string;
+  readonly enabled: boolean;
+  readonly updated_at: number;
+}
+
+export const parseFalqMachine: FalqParser<FalqMachine> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    name: str(o, "name"),
+    endpoint: str(o, "endpoint"),
+    status: str(o, "status"),
+    enabled: flag(o, "enabled", true),
+    updated_at: num(o, "updated_at"),
+  };
+};
+
+export interface FalqModel {
+  readonly id: string;
+  readonly provider: string;
+  readonly display_name: string;
+  readonly owned_by: string;
+  readonly context_length: number;
   /** Reasoning efforts the model takes, lowest first; empty when it has no such setting. */
-  reasoning_efforts: list(Schema.String),
-});
-export type FalqModel = typeof FalqModel.Type;
+  readonly reasoning_efforts: ReadonlyArray<string>;
+}
 
-export const FalqHarness = Schema.Struct({
-  id: Schema.String,
-  driver: text(),
-  binary: text(),
-  installed: flag(),
-  path: text(),
-});
-export type FalqHarness = typeof FalqHarness.Type;
+export const parseFalqModel: FalqParser<FalqModel> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    provider: str(o, "provider"),
+    display_name: str(o, "display_name"),
+    owned_by: str(o, "owned_by"),
+    context_length: num(o, "context_length"),
+    reasoning_efforts: strArr(o, "reasoning_efforts"),
+  };
+};
 
-export const FalqCommand = Schema.Struct({
-  id: Schema.String,
-  description: text(),
-  owner: text(),
-});
-export type FalqCommand = typeof FalqCommand.Type;
+export interface FalqHarness {
+  readonly id: string;
+  readonly driver: string;
+  readonly binary: string;
+  readonly installed: boolean;
+  readonly path: string;
+}
+
+export const parseFalqHarness: FalqParser<FalqHarness> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    driver: str(o, "driver"),
+    binary: str(o, "binary"),
+    installed: flag(o, "installed"),
+    path: str(o, "path"),
+  };
+};
+
+export interface FalqCommand {
+  readonly id: string;
+  readonly description: string;
+  readonly owner: string;
+}
+
+export const parseFalqCommand: FalqParser<FalqCommand> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    description: str(o, "description"),
+    owner: str(o, "owner"),
+  };
+};
 
 /** `relationship` is `fork`, `subagent` or empty for a thread that came from no other. */
-export const FalqLineage = Schema.Struct({
-  thread_id: Schema.String,
-  parent_thread_id: text(),
-  root_thread_id: text(),
-  relationship: text(),
-  is_side_chat: flag(),
-  forked_from_turn_id: text(),
+export interface FalqLineage {
+  readonly thread_id: string;
+  readonly parent_thread_id: string;
+  readonly root_thread_id: string;
+  readonly relationship: string;
+  readonly is_side_chat: boolean;
+  readonly forked_from_turn_id: string;
   /** The worktree Falq made for the thread, and its branch; empty for one it made none for. */
-  worktree_path: text(),
-  worktree_branch: text(),
-});
-export type FalqLineage = typeof FalqLineage.Type;
+  readonly worktree_path: string;
+  readonly worktree_branch: string;
+}
 
-export const FalqThreadPrLink = Schema.Struct({
-  thread_id: text(),
-  host: text("github.com"),
-  repository: text(),
-  number: int(),
-  url: text(),
-  repository_web_url: text(),
-  source: text("manual"),
-  review_target: flag(),
-  linked_at: text(),
-  linked_at_ms: int(),
-  snapshot: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-  stack: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-  watch: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-  ended_watch: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-  snapshot_json: Schema.optionalKey(Schema.String),
-  stack_json: Schema.optionalKey(Schema.String),
-  watch_json: Schema.optionalKey(Schema.String),
-  ended_watch_json: Schema.optionalKey(Schema.String),
-});
-export type FalqThreadPrLink = typeof FalqThreadPrLink.Type;
+export const parseFalqLineage: FalqParser<FalqLineage> = (raw) => {
+  const o = obj(raw);
+  return {
+    thread_id: reqStr(o, "thread_id"),
+    parent_thread_id: str(o, "parent_thread_id"),
+    root_thread_id: str(o, "root_thread_id"),
+    relationship: str(o, "relationship"),
+    is_side_chat: flag(o, "is_side_chat"),
+    forked_from_turn_id: str(o, "forked_from_turn_id"),
+    worktree_path: str(o, "worktree_path"),
+    worktree_branch: str(o, "worktree_branch"),
+  };
+};
 
-export const FalqLocalServer = Schema.Struct({
-  host: text("127.0.0.1"),
-  port: int(),
-  url: text(),
-  process_name: text(),
-  pid: int(),
-  terminal_id: text(),
-  thread_id: text(),
-  source: text(),
-});
-export type FalqLocalServer = typeof FalqLocalServer.Type;
+export interface FalqThreadPrLink {
+  readonly thread_id: string;
+  readonly host: string;
+  readonly repository: string;
+  readonly number: number;
+  readonly url: string;
+  readonly repository_web_url: string;
+  readonly source: string;
+  readonly review_target: boolean;
+  readonly linked_at: string;
+  readonly linked_at_ms: number;
+  readonly snapshot?: unknown;
+  readonly stack?: unknown;
+  readonly watch?: unknown;
+  readonly ended_watch?: unknown;
+  readonly snapshot_json?: string;
+  readonly stack_json?: string;
+  readonly watch_json?: string;
+  readonly ended_watch_json?: string;
+}
 
-export const FalqLocalServersReply = Schema.Struct({
-  servers: list(FalqLocalServer),
-  scanned_at_ms: int(),
-});
-export type FalqLocalServersReply = typeof FalqLocalServersReply.Type;
+export const parseFalqThreadPrLink: FalqParser<FalqThreadPrLink> = (raw) => {
+  const o = obj(raw);
+  return {
+    thread_id: str(o, "thread_id"),
+    host: str(o, "host", "github.com"),
+    repository: str(o, "repository"),
+    number: num(o, "number"),
+    url: str(o, "url"),
+    repository_web_url: str(o, "repository_web_url"),
+    source: str(o, "source", "manual"),
+    review_target: flag(o, "review_target"),
+    linked_at: str(o, "linked_at"),
+    linked_at_ms: num(o, "linked_at_ms"),
+    ...(o.snapshot !== undefined ? { snapshot: o.snapshot } : {}),
+    ...(o.stack !== undefined ? { stack: o.stack } : {}),
+    ...(o.watch !== undefined ? { watch: o.watch } : {}),
+    ...(o.ended_watch !== undefined ? { ended_watch: o.ended_watch } : {}),
+    ...(o.snapshot_json !== undefined ? { snapshot_json: reqStr(o, "snapshot_json") } : {}),
+    ...(o.stack_json !== undefined ? { stack_json: reqStr(o, "stack_json") } : {}),
+    ...(o.watch_json !== undefined ? { watch_json: reqStr(o, "watch_json") } : {}),
+    ...(o.ended_watch_json !== undefined
+      ? { ended_watch_json: reqStr(o, "ended_watch_json") }
+      : {}),
+  };
+};
 
-export const FalqStopLocalServerReply = Schema.Struct({
-  ok: Schema.Boolean,
-  reason: text(),
-});
-export type FalqStopLocalServerReply = typeof FalqStopLocalServerReply.Type;
+export interface FalqLocalServer {
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly process_name: string;
+  readonly pid: number;
+  readonly terminal_id: string;
+  readonly thread_id: string;
+  readonly source: string;
+}
+
+export const parseFalqLocalServer: FalqParser<FalqLocalServer> = (raw) => {
+  const o = obj(raw);
+  return {
+    host: str(o, "host", "127.0.0.1"),
+    port: num(o, "port"),
+    url: str(o, "url"),
+    process_name: str(o, "process_name"),
+    pid: num(o, "pid"),
+    terminal_id: str(o, "terminal_id"),
+    thread_id: str(o, "thread_id"),
+    source: str(o, "source"),
+  };
+};
+
+export interface FalqLocalServersReply {
+  readonly servers: ReadonlyArray<FalqLocalServer>;
+  readonly scanned_at_ms: number;
+}
+
+export const parseFalqLocalServersReply: FalqParser<FalqLocalServersReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    servers: arr(o, "servers", parseFalqLocalServer),
+    scanned_at_ms: num(o, "scanned_at_ms"),
+  };
+};
+
+export interface FalqStopLocalServerReply {
+  readonly ok: boolean;
+  readonly reason: string;
+}
+
+export const parseFalqStopLocalServerReply: FalqParser<FalqStopLocalServerReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    reason: str(o, "reason"),
+  };
+};
 
 /** `lineage` says which thread this one came from. An older server leaves it out. */
-export const FalqBootstrapThread = Schema.Struct({
-  ...FalqThread.fields,
-  lineage: Schema.optionalKey(Schema.NullOr(FalqLineage)),
-});
+export interface FalqBootstrapThread extends FalqThread {
+  readonly lineage?: FalqLineage | null;
+}
 
-export const FalqHealth = Schema.Struct({
-  status: text(),
-  engine: Schema.String,
-  version: text(),
-  environment_id: text(),
+export const parseFalqBootstrapThread: FalqParser<FalqBootstrapThread> = (raw) => {
+  const o = obj(raw);
+  const thread = parseFalqThread(o);
+  const lineage = optNull(o, "lineage", parseFalqLineage);
+  return lineage !== undefined ? { ...thread, lineage } : thread;
+};
+
+export interface FalqHealth {
+  readonly status: string;
+  readonly engine: string;
+  readonly version: string;
+  readonly environment_id: string;
   /** The server's machine, for its name and icon in the app. */
-  hostname: text(),
-  os: text("linux"),
-});
-export type FalqHealth = typeof FalqHealth.Type;
+  readonly hostname: string;
+  readonly os: string;
+}
+
+export const parseFalqHealth: FalqParser<FalqHealth> = (raw) => {
+  const o = obj(raw);
+  return {
+    status: str(o, "status"),
+    engine: reqStr(o, "engine"),
+    version: str(o, "version"),
+    environment_id: str(o, "environment_id"),
+    hostname: str(o, "hostname"),
+    os: str(o, "os", "linux"),
+  };
+};
 
 /** The thread's messages alone; its timeline has the rest too. */
-export const FalqThreadReply = Schema.Struct({
-  found: Schema.Boolean,
-  thread: Schema.optionalKey(Schema.NullOr(FalqThread)),
-  events: list(
-    Schema.Struct({ id: Schema.String, author: text(), text: text(), created_at: int() }),
-  ),
-});
-export type FalqThreadReply = typeof FalqThreadReply.Type;
+export interface FalqThreadReply {
+  readonly found: boolean;
+  readonly thread?: FalqThread | null;
+  readonly events: ReadonlyArray<{
+    readonly id: string;
+    readonly author: string;
+    readonly text: string;
+    readonly created_at: number;
+  }>;
+}
 
-export const FalqTurn = Schema.Struct({
-  id: Schema.String,
-  thread_id: Schema.String,
-  op_id: text(),
-  phase: Schema.String,
-  prompt: text(),
-  pending_call_id: text(),
-  error_msg: text(),
-  created_at: int(),
-  updated_at: int(),
-});
-export type FalqTurn = typeof FalqTurn.Type;
+export const parseFalqThreadReply: FalqParser<FalqThreadReply> = (raw) => {
+  const o = obj(raw);
+  const thread = optNull(o, "thread", parseFalqThread);
+  return {
+    found: reqBool(o, "found"),
+    ...(thread !== undefined ? { thread } : {}),
+    events: arr(o, "events", (item) => {
+      const e = obj(item);
+      return {
+        id: reqStr(e, "id"),
+        author: str(e, "author"),
+        text: str(e, "text"),
+        created_at: num(e, "created_at"),
+      };
+    }),
+  };
+};
+
+export interface FalqTurn {
+  readonly id: string;
+  readonly thread_id: string;
+  readonly op_id: string;
+  readonly phase: string;
+  readonly prompt: string;
+  readonly pending_call_id: string;
+  readonly error_msg: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export const parseFalqTurn: FalqParser<FalqTurn> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    thread_id: reqStr(o, "thread_id"),
+    op_id: str(o, "op_id"),
+    phase: reqStr(o, "phase"),
+    prompt: str(o, "prompt"),
+    pending_call_id: str(o, "pending_call_id"),
+    error_msg: str(o, "error_msg"),
+    created_at: num(o, "created_at"),
+    updated_at: num(o, "updated_at"),
+  };
+};
 
 /** A card that waits for the user. `payload_json` holds what the event that announced it did. */
-export const FalqPendingCard = Schema.Struct({
-  thread_id: text(),
-  turn_id: text(),
-  call_id: Schema.String,
-  kind: Schema.String,
-  payload_json: text("{}"),
-  created_at: int(),
-});
-export type FalqPendingCard = typeof FalqPendingCard.Type;
+export interface FalqPendingCard {
+  readonly thread_id: string;
+  readonly turn_id: string;
+  readonly call_id: string;
+  readonly kind: string;
+  readonly payload_json: string;
+  readonly created_at: number;
+}
 
-export const FalqPendingTurns = Schema.Struct({
-  turns: list(FalqTurn),
-  pending_requests: list(FalqPendingCard),
-});
+export const parseFalqPendingCard: FalqParser<FalqPendingCard> = (raw) => {
+  const o = obj(raw);
+  return {
+    thread_id: str(o, "thread_id"),
+    turn_id: str(o, "turn_id"),
+    call_id: reqStr(o, "call_id"),
+    kind: reqStr(o, "kind"),
+    payload_json: str(o, "payload_json", "{}"),
+    created_at: num(o, "created_at"),
+  };
+};
+
+export interface FalqPendingTurns {
+  readonly turns: ReadonlyArray<FalqTurn>;
+  readonly pending_requests: ReadonlyArray<FalqPendingCard>;
+}
+
+export const parseFalqPendingTurns: FalqParser<FalqPendingTurns> = (raw) => {
+  const o = obj(raw);
+  return {
+    turns: arr(o, "turns", parseFalqTurn),
+    pending_requests: arr(o, "pending_requests", parseFalqPendingCard),
+  };
+};
 
 /** One row of a turn's transcript. A message from before there was a timeline has no `turn_id`. */
-export const FalqTurnItem = Schema.Struct({
-  seq: Schema.Number,
-  id: Schema.String,
-  thread_id: text(),
-  turn_id: text(),
-  kind: Schema.String,
-  call_id: text(),
-  name: text(),
-  content: text(),
-  meta_json: text("{}"),
-  attachment_ids_json: text("[]"),
-  created_at: int(),
-});
-export type FalqTurnItem = typeof FalqTurnItem.Type;
+export interface FalqTurnItem {
+  readonly seq: number;
+  readonly id: string;
+  readonly thread_id: string;
+  readonly turn_id: string;
+  readonly kind: string;
+  readonly call_id: string;
+  readonly name: string;
+  readonly content: string;
+  readonly meta_json: string;
+  readonly attachment_ids_json: string;
+  readonly created_at: number;
+}
 
-export const FalqTimeline = Schema.Struct({
-  items: list(FalqTurnItem),
-  pending_requests: list(FalqPendingCard),
-  next_after_seq: int(),
-});
+export const parseFalqTurnItem: FalqParser<FalqTurnItem> = (raw) => {
+  const o = obj(raw);
+  return {
+    seq: reqNum(o, "seq"),
+    id: reqStr(o, "id"),
+    thread_id: str(o, "thread_id"),
+    turn_id: str(o, "turn_id"),
+    kind: reqStr(o, "kind"),
+    call_id: str(o, "call_id"),
+    name: str(o, "name"),
+    content: str(o, "content"),
+    meta_json: str(o, "meta_json", "{}"),
+    attachment_ids_json: str(o, "attachment_ids_json", "[]"),
+    created_at: num(o, "created_at"),
+  };
+};
+
+export interface FalqTimeline {
+  readonly items: ReadonlyArray<FalqTurnItem>;
+  readonly pending_requests: ReadonlyArray<FalqPendingCard>;
+  readonly next_after_seq: number;
+}
+
+export const parseFalqTimeline: FalqParser<FalqTimeline> = (raw) => {
+  const o = obj(raw);
+  return {
+    items: arr(o, "items", parseFalqTurnItem),
+    pending_requests: arr(o, "pending_requests", parseFalqPendingCard),
+    next_after_seq: num(o, "next_after_seq"),
+  };
+};
 
 /** A follow-up that waits for the thread's turn to end. `attachments_json` lists blob ids. */
-export const FalqQueuedMessage = Schema.Struct({
-  id: Schema.String,
-  thread_id: text(),
-  position: int(),
-  content: text(),
-  attachments_json: text("[]"),
-  model: text(),
-  harness: text(),
-  interaction_mode: text(),
-  runtime_mode: text(),
-  created_at: int(),
-  updated_at: int(),
-});
-export type FalqQueuedMessage = typeof FalqQueuedMessage.Type;
-export const FalqQueue = Schema.Struct({
-  items: list(FalqQueuedMessage),
+export interface FalqQueuedMessage {
+  readonly id: string;
+  readonly thread_id: string;
+  readonly position: number;
+  readonly content: string;
+  readonly attachments_json: string;
+  readonly model: string;
+  readonly harness: string;
+  readonly interaction_mode: string;
+  readonly runtime_mode: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export const parseFalqQueuedMessage: FalqParser<FalqQueuedMessage> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    thread_id: str(o, "thread_id"),
+    position: num(o, "position"),
+    content: str(o, "content"),
+    attachments_json: str(o, "attachments_json", "[]"),
+    model: str(o, "model"),
+    harness: str(o, "harness"),
+    interaction_mode: str(o, "interaction_mode"),
+    runtime_mode: str(o, "runtime_mode"),
+    created_at: num(o, "created_at"),
+    updated_at: num(o, "updated_at"),
+  };
+};
+
+export interface FalqQueue {
+  readonly items: ReadonlyArray<FalqQueuedMessage>;
   /** Nothing starts by itself until the queue is resumed. */
-  held: flag(),
-});
-export type FalqQueue = typeof FalqQueue.Type;
+  readonly held: boolean;
+}
 
-export const FalqTodo = Schema.Struct({
-  id: Schema.String,
-  content: text(),
-  status: text(),
-  priority: text(),
-  updated_at: int(),
-});
-export type FalqTodo = typeof FalqTodo.Type;
-export const FalqTodos = Schema.Struct({ todos: list(FalqTodo) });
+export const parseFalqQueue: FalqParser<FalqQueue> = (raw) => {
+  const o = obj(raw);
+  return {
+    items: arr(o, "items", parseFalqQueuedMessage),
+    held: flag(o, "held"),
+  };
+};
 
-const FalqFileStat = Schema.Struct({
-  path: Schema.String,
-  old_path: text(),
-  additions: int(),
-  deletions: int(),
-  binary: flag(),
+export interface FalqTodo {
+  readonly id: string;
+  readonly content: string;
+  readonly status: string;
+  readonly priority: string;
+  readonly updated_at: number;
+}
+
+export const parseFalqTodo: FalqParser<FalqTodo> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    content: str(o, "content"),
+    status: str(o, "status"),
+    priority: str(o, "priority"),
+    updated_at: num(o, "updated_at"),
+  };
+};
+
+export interface FalqTodos {
+  readonly todos: ReadonlyArray<FalqTodo>;
+}
+
+export const parseFalqTodos: FalqParser<FalqTodos> = (raw) => ({
+  todos: arr(obj(raw), "todos", parseFalqTodo),
 });
+
+interface FalqFileStat {
+  readonly path: string;
+  readonly old_path: string;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly binary: boolean;
+}
+
+const parseFalqFileStat: FalqParser<FalqFileStat> = (raw) => {
+  const o = obj(raw);
+  return {
+    path: reqStr(o, "path"),
+    old_path: str(o, "old_path"),
+    additions: num(o, "additions"),
+    deletions: num(o, "deletions"),
+    binary: flag(o, "binary"),
+  };
+};
 
 /** The end of a thread with all the app shows around it. An unknown thread has no `thread`. */
-export const FalqThreadSnapshot = Schema.Struct({
-  thread: Schema.optionalKey(Schema.NullOr(FalqThread)),
-  lineage: Schema.optionalKey(Schema.NullOr(FalqLineage)),
+export interface FalqThreadSnapshot {
+  readonly thread?: FalqThread | null;
+  readonly lineage?: FalqLineage | null;
   /** Oldest first. */
-  items: list(FalqTurnItem),
+  readonly items: ReadonlyArray<FalqTurnItem>;
   /** Whether items come before these, which `before_seq=<oldest_seq>` asks for. */
-  has_more: flag(),
-  oldest_seq: int(),
-  epoch: text(),
-  offset: int(),
-  pending_turns: list(FalqTurn),
-  pending_requests: list(FalqPendingCard),
-  queue: FalqQueue.pipe(Schema.withDecodingDefault(Effect.succeed({ items: [], held: false }))),
-  todos: list(FalqTodo),
+  readonly has_more: boolean;
+  readonly oldest_seq: number;
+  readonly epoch: string;
+  readonly offset: number;
+  readonly pending_turns: ReadonlyArray<FalqTurn>;
+  readonly pending_requests: ReadonlyArray<FalqPendingCard>;
+  readonly queue: FalqQueue;
+  readonly todos: ReadonlyArray<FalqTodo>;
   /** What the thread fills of its model's context window. */
-  context_tokens: int(),
-  attachments: list(
-    Schema.Struct({
-      id: Schema.String,
-      mime_type: text(),
-      filename: text(),
-      size_bytes: int(),
-    }),
-  ),
+  readonly context_tokens: number;
+  readonly attachments: ReadonlyArray<{
+    readonly id: string;
+    readonly mime_type: string;
+    readonly filename: string;
+    readonly size_bytes: number;
+  }>;
   /** The files the last completed turns changed; `ok` is false once that can no longer be told. */
-  recent_turn_files: list(
-    Schema.Struct({ turn_id: Schema.String, ok: flag(true), files: list(FalqFileStat) }),
-  ),
-});
-export type FalqThreadSnapshot = typeof FalqThreadSnapshot.Type;
+  readonly recent_turn_files: ReadonlyArray<{
+    readonly turn_id: string;
+    readonly ok: boolean;
+    readonly files: ReadonlyArray<FalqFileStat>;
+  }>;
+}
+
+export const parseFalqThreadSnapshot: FalqParser<FalqThreadSnapshot> = (raw) => {
+  const o = obj(raw);
+  const thread = optNull(o, "thread", parseFalqThread);
+  const lineage = optNull(o, "lineage", parseFalqLineage);
+  const queue = o.queue === undefined ? { items: [], held: false } : parseFalqQueue(o.queue);
+  return {
+    ...(thread !== undefined ? { thread } : {}),
+    ...(lineage !== undefined ? { lineage } : {}),
+    items: arr(o, "items", parseFalqTurnItem),
+    has_more: flag(o, "has_more"),
+    oldest_seq: num(o, "oldest_seq"),
+    epoch: str(o, "epoch"),
+    offset: num(o, "offset"),
+    pending_turns: arr(o, "pending_turns", parseFalqTurn),
+    pending_requests: arr(o, "pending_requests", parseFalqPendingCard),
+    queue,
+    todos: arr(o, "todos", parseFalqTodo),
+    context_tokens: num(o, "context_tokens"),
+    attachments: arr(o, "attachments", (item) => {
+      const a = obj(item);
+      return {
+        id: reqStr(a, "id"),
+        mime_type: str(a, "mime_type"),
+        filename: str(a, "filename"),
+        size_bytes: num(a, "size_bytes"),
+      };
+    }),
+    recent_turn_files: arr(o, "recent_turn_files", (item) => {
+      const f = obj(item);
+      return {
+        turn_id: reqStr(f, "turn_id"),
+        ok: flag(f, "ok", true),
+        files: arr(f, "files", parseFalqFileStat),
+      };
+    }),
+  };
+};
 
 /** A delegated task; `task_id` is also the id of the thread that works on it. */
-export const FalqSubagent = Schema.Struct({
-  task_id: Schema.String,
-  parent_thread_id: text(),
-  prompt: text(),
-  status: text("running"),
-  result_text: text(),
-  error_msg: text(),
-  harness: text(),
-  model: text(),
-  title: text(),
-});
-export type FalqSubagent = typeof FalqSubagent.Type;
-export const FalqSubagents = Schema.Struct({ tasks: list(FalqSubagent) });
+export interface FalqSubagent {
+  readonly task_id: string;
+  readonly parent_thread_id: string;
+  readonly prompt: string;
+  readonly status: string;
+  readonly result_text: string;
+  readonly error_msg: string;
+  readonly harness: string;
+  readonly model: string;
+  readonly title: string;
+}
 
-export const FalqFamily = Schema.Struct({
-  threads: list(Schema.Struct({ thread: FalqThread, lineage: FalqLineage })),
+export const parseFalqSubagent: FalqParser<FalqSubagent> = (raw) => {
+  const o = obj(raw);
+  return {
+    task_id: reqStr(o, "task_id"),
+    parent_thread_id: str(o, "parent_thread_id"),
+    prompt: str(o, "prompt"),
+    status: str(o, "status", "running"),
+    result_text: str(o, "result_text"),
+    error_msg: str(o, "error_msg"),
+    harness: str(o, "harness"),
+    model: str(o, "model"),
+    title: str(o, "title"),
+  };
+};
+
+export interface FalqSubagents {
+  readonly tasks: ReadonlyArray<FalqSubagent>;
+}
+
+export const parseFalqSubagents: FalqParser<FalqSubagents> = (raw) => ({
+  tasks: arr(obj(raw), "tasks", parseFalqSubagent),
 });
 
-const FalqUsageTotals = Schema.Struct({
-  input_tokens: int(),
-  output_tokens: int(),
-  cache_read_tokens: int(),
-  cost_usd: text("0"),
+export interface FalqFamily {
+  readonly threads: ReadonlyArray<{
+    readonly thread: FalqThread;
+    readonly lineage: FalqLineage;
+  }>;
+}
+
+export const parseFalqFamily: FalqParser<FalqFamily> = (raw) => ({
+  threads: arr(obj(raw), "threads", (item) => {
+    const t = obj(item);
+    return { thread: parseFalqThread(t.thread), lineage: parseFalqLineage(t.lineage) };
+  }),
 });
-export const FalqThreadUsage = Schema.Struct({
-  thread_id: text(),
-  direct: FalqUsageTotals,
-  children: FalqUsageTotals,
-  total: FalqUsageTotals,
-  child_count: int(),
-});
+
+interface FalqUsageTotals {
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cost_usd: string;
+}
+
+const parseUsageTotals: FalqParser<FalqUsageTotals> = (raw) => {
+  const o = obj(raw);
+  return {
+    input_tokens: num(o, "input_tokens"),
+    output_tokens: num(o, "output_tokens"),
+    cache_read_tokens: num(o, "cache_read_tokens"),
+    cost_usd: str(o, "cost_usd", "0"),
+  };
+};
+
+export interface FalqThreadUsage {
+  readonly thread_id: string;
+  readonly direct: FalqUsageTotals;
+  readonly children: FalqUsageTotals;
+  readonly total: FalqUsageTotals;
+  readonly child_count: number;
+}
+
+export const parseFalqThreadUsage: FalqParser<FalqThreadUsage> = (raw) => {
+  const o = obj(raw);
+  return {
+    thread_id: str(o, "thread_id"),
+    direct: parseUsageTotals(o.direct),
+    children: parseUsageTotals(o.children),
+    total: parseUsageTotals(o.total),
+    child_count: num(o, "child_count"),
+  };
+};
 
 /** What fills the model's context window. */
-export const FalqThreadContext = Schema.Struct({
-  ok: Schema.Boolean,
-  breakdown: Schema.optionalKey(
-    Schema.NullOr(
-      Schema.Struct({
-        model: text(),
-        context_window: int(),
-        total_tokens: int(),
-        usage_pct: int(),
-        buckets: list(Schema.Unknown),
-      }),
-    ),
-  ),
-  error: text(),
-});
+export interface FalqThreadContext {
+  readonly ok: boolean;
+  readonly breakdown?: {
+    readonly model: string;
+    readonly context_window: number;
+    readonly total_tokens: number;
+    readonly usage_pct: number;
+    readonly buckets: ReadonlyArray<unknown>;
+  } | null;
+  readonly error: string;
+}
 
-export const FalqCompactReply = Schema.Struct({
-  ok: Schema.Boolean,
-  turn_id: text(),
-  error: text(),
-});
+export const parseFalqThreadContext: FalqParser<FalqThreadContext> = (raw) => {
+  const o = obj(raw);
+  const breakdown = optNull(o, "breakdown", (bRaw) => {
+    const b = obj(bRaw);
+    return {
+      model: str(b, "model"),
+      context_window: num(b, "context_window"),
+      total_tokens: num(b, "total_tokens"),
+      usage_pct: num(b, "usage_pct"),
+      buckets: unknownArr(b, "buckets"),
+    };
+  });
+  return {
+    ok: reqBool(o, "ok"),
+    ...(breakdown !== undefined ? { breakdown } : {}),
+    error: str(o, "error"),
+  };
+};
 
-export const FalqMergeBackReply = Schema.Struct({
-  ok: Schema.Boolean,
-  parent_thread_id: text(),
-  message: text(),
-  patch_applied: flag(),
-  error: text(),
-});
+export interface FalqCompactReply {
+  readonly ok: boolean;
+  readonly turn_id: string;
+  readonly error: string;
+}
+
+export const parseFalqCompactReply: FalqParser<FalqCompactReply> = (raw) => {
+  const o = obj(raw);
+  return { ok: reqBool(o, "ok"), turn_id: str(o, "turn_id"), error: str(o, "error") };
+};
+
+export interface FalqMergeBackReply {
+  readonly ok: boolean;
+  readonly parent_thread_id: string;
+  readonly message: string;
+  readonly patch_applied: boolean;
+  readonly error: string;
+}
+
+export const parseFalqMergeBackReply: FalqParser<FalqMergeBackReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    parent_thread_id: str(o, "parent_thread_id"),
+    message: str(o, "message"),
+    patch_applied: flag(o, "patch_applied"),
+    error: str(o, "error"),
+  };
+};
 
 /** The result payload inside Blood's `BtwReply` (`apps/falq/side_chat.blood`). */
-export const FalqBtwResult = Schema.Struct({
-  answer: text(),
-  inject_text: text(),
-  status: text(),
-  error: text(),
-  input_tokens: int(),
-  output_tokens: int(),
-  cached_input_tokens: int(),
-  tool_calls: int(),
-});
-export type FalqBtwResult = typeof FalqBtwResult.Type;
+export interface FalqBtwResult {
+  readonly answer: string;
+  readonly inject_text: string;
+  readonly status: string;
+  readonly error: string;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cached_input_tokens: number;
+  readonly tool_calls: number;
+}
 
-const FalqBtwReplyWire = Schema.Struct({
-  ok: Schema.Boolean,
-  topic_id: text(),
-  turn_id: text(),
-  pending: flag(),
-  result: Schema.optionalKey(Schema.NullOr(FalqBtwResult)),
-  error: text(),
-});
+export const parseFalqBtwResult: FalqParser<FalqBtwResult> = (raw) => {
+  const o = obj(raw);
+  return {
+    answer: str(o, "answer"),
+    inject_text: str(o, "inject_text"),
+    status: str(o, "status"),
+    error: str(o, "error"),
+    input_tokens: num(o, "input_tokens"),
+    output_tokens: num(o, "output_tokens"),
+    cached_input_tokens: num(o, "cached_input_tokens"),
+    tool_calls: num(o, "tool_calls"),
+  };
+};
 
 /** An aside asked with `/btw`, answered beside the thread's own turns. */
-export const FalqBtwReply = FalqBtwReplyWire.pipe(
-  Schema.decodeTo(Schema.toType(FalqBtwReplyWire), {
-    decode: SchemaGetter.transform((reply) => ({
-      ...reply,
-      error: reply.error || reply.result?.error || "",
-    })),
-    encode: SchemaGetter.passthrough(),
-  }),
-);
-export type FalqBtwReply = typeof FalqBtwReply.Type;
-export const FalqBtwTopics = Schema.Struct({
-  topics: list(
-    Schema.Struct({
-      topic: Schema.Struct({
-        id: Schema.String,
-        thread_id: text(),
-        title: text(),
-        created_at: int(),
-        updated_at: int(),
+export interface FalqBtwReply {
+  readonly ok: boolean;
+  readonly topic_id: string;
+  readonly turn_id: string;
+  readonly pending: boolean;
+  readonly result?: FalqBtwResult | null;
+  readonly error: string;
+}
+
+export const parseFalqBtwReply: FalqParser<FalqBtwReply> = (raw) => {
+  const o = obj(raw);
+  const result = optNull(o, "result", parseFalqBtwResult);
+  const rawError = str(o, "error");
+  return {
+    ok: reqBool(o, "ok"),
+    topic_id: str(o, "topic_id"),
+    turn_id: str(o, "turn_id"),
+    pending: flag(o, "pending"),
+    ...(result !== undefined ? { result } : {}),
+    error: rawError || result?.error || "",
+  };
+};
+
+export interface FalqBtwTopics {
+  readonly topics: ReadonlyArray<{
+    readonly topic: {
+      readonly id: string;
+      readonly thread_id: string;
+      readonly title: string;
+      readonly created_at: number;
+      readonly updated_at: number;
+    };
+    readonly turns: ReadonlyArray<{
+      readonly id: string;
+      readonly question: string;
+      readonly answer: string;
+      readonly status: string;
+      readonly error: string;
+      readonly inject_text: string;
+    }>;
+  }>;
+}
+
+export const parseFalqBtwTopics: FalqParser<FalqBtwTopics> = (raw) => ({
+  topics: arr(obj(raw), "topics", (item) => {
+    const t = obj(item);
+    const topic = obj(t.topic);
+    return {
+      topic: {
+        id: reqStr(topic, "id"),
+        thread_id: str(topic, "thread_id"),
+        title: str(topic, "title"),
+        created_at: num(topic, "created_at"),
+        updated_at: num(topic, "updated_at"),
+      },
+      turns: arr(t, "turns", (turnRaw) => {
+        const turn = obj(turnRaw);
+        return {
+          id: reqStr(turn, "id"),
+          question: str(turn, "question"),
+          answer: str(turn, "answer"),
+          status: str(turn, "status"),
+          error: str(turn, "error"),
+          inject_text: str(turn, "inject_text"),
+        };
       }),
-      turns: list(
-        Schema.Struct({
-          id: Schema.String,
-          question: text(),
-          answer: text(),
-          status: text(),
-          error: text(),
-          inject_text: text(),
-        }),
-      ),
-    }),
-  ),
+    };
+  }),
 });
 
-export const FalqOk = Schema.Struct({ ok: Schema.Boolean, error: text(), reason: text() });
+export interface FalqOk {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+}
 
-export const FalqSendReply = Schema.Struct({
-  ok: Schema.Boolean,
-  turn_id: text(),
-  deduplicated: flag(),
-  phase: text(),
-  harness: text(),
-  error: text(),
-});
-export type FalqSendReply = typeof FalqSendReply.Type;
+export const parseFalqOk: FalqParser<FalqOk> = (raw) => {
+  const o = obj(raw);
+  return { ok: reqBool(o, "ok"), error: str(o, "error"), reason: str(o, "reason") };
+};
+
+export interface FalqSendReply {
+  readonly ok: boolean;
+  readonly turn_id: string;
+  readonly deduplicated: boolean;
+  readonly phase: string;
+  readonly harness: string;
+  readonly error: string;
+}
+
+export const parseFalqSendReply: FalqParser<FalqSendReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    turn_id: str(o, "turn_id"),
+    deduplicated: flag(o, "deduplicated"),
+    phase: str(o, "phase"),
+    harness: str(o, "harness"),
+    error: str(o, "error"),
+  };
+};
 
 /** `mode` is `steered` into the running turn, or `started` as one of its own. */
-export const FalqPromoteReply = Schema.Struct({
-  ok: Schema.Boolean,
-  mode: text(),
-  error: text(),
-});
+export interface FalqPromoteReply {
+  readonly ok: boolean;
+  readonly mode: string;
+  readonly error: string;
+}
 
-export const FalqSteerReply = Schema.Struct({
-  ok: Schema.Boolean,
-  steered: flag(),
-  turn_id: text(),
-  error: text(),
-});
+export const parseFalqPromoteReply: FalqParser<FalqPromoteReply> = (raw) => {
+  const o = obj(raw);
+  return { ok: reqBool(o, "ok"), mode: str(o, "mode"), error: str(o, "error") };
+};
 
-export const FalqThreadUpdateReply = Schema.Struct({
-  ok: Schema.Boolean,
-  thread: Schema.optionalKey(Schema.NullOr(FalqThread)),
-  error: text(),
-});
+export interface FalqSteerReply {
+  readonly ok: boolean;
+  readonly steered: boolean;
+  readonly turn_id: string;
+  readonly error: string;
+}
 
-export const FalqProjectUpdateReply = Schema.Struct({
-  ok: Schema.Boolean,
-  project: Schema.optionalKey(Schema.NullOr(FalqProject)),
-  error: text(),
-});
+export const parseFalqSteerReply: FalqParser<FalqSteerReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    steered: flag(o, "steered"),
+    turn_id: str(o, "turn_id"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqThreadUpdateReply {
+  readonly ok: boolean;
+  readonly thread?: FalqThread | null;
+  readonly error: string;
+}
+
+export const parseFalqThreadUpdateReply: FalqParser<FalqThreadUpdateReply> = (raw) => {
+  const o = obj(raw);
+  const thread = optNull(o, "thread", parseFalqThread);
+  return {
+    ok: reqBool(o, "ok"),
+    ...(thread !== undefined ? { thread } : {}),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqProjectUpdateReply {
+  readonly ok: boolean;
+  readonly project?: FalqProject | null;
+  readonly error: string;
+}
+
+export const parseFalqProjectUpdateReply: FalqParser<FalqProjectUpdateReply> = (raw) => {
+  const o = obj(raw);
+  const project = optNull(o, "project", parseFalqProject);
+  return {
+    ok: reqBool(o, "ok"),
+    ...(project !== undefined ? { project } : {}),
+    error: str(o, "error"),
+  };
+};
 
 /** A project Falq made or found, such as a new one or the scratch folder. */
-export const FalqProjectReply = Schema.Struct({
-  ok: Schema.Boolean,
-  project: Schema.optionalKey(Schema.NullOr(FalqProject)),
-  scratch_workspace_root: text(),
-  error: text(),
-});
+export interface FalqProjectReply {
+  readonly ok: boolean;
+  readonly project?: FalqProject | null;
+  readonly scratch_workspace_root: string;
+  readonly error: string;
+}
 
-export const FalqCloneReply = Schema.Struct({
-  ok: Schema.Boolean,
-  clone_id: text(),
-  path: text(),
-  error: text(),
-});
+export const parseFalqProjectReply: FalqParser<FalqProjectReply> = (raw) => {
+  const o = obj(raw);
+  const project = optNull(o, "project", parseFalqProject);
+  return {
+    ok: reqBool(o, "ok"),
+    ...(project !== undefined ? { project } : {}),
+    scratch_workspace_root: str(o, "scratch_workspace_root"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqCloneReply {
+  readonly ok: boolean;
+  readonly clone_id: string;
+  readonly path: string;
+  readonly error: string;
+}
+
+export const parseFalqCloneReply: FalqParser<FalqCloneReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    clone_id: str(o, "clone_id"),
+    path: str(o, "path"),
+    error: str(o, "error"),
+  };
+};
 
 /** `paths` start from the project's folder, or the worktree asked about. */
-export const FalqIgnoredFiles = Schema.Struct({
-  ok: Schema.Boolean,
-  paths: list(Schema.String),
-  truncated: flag(),
-  error: text(),
-});
+export interface FalqIgnoredFiles {
+  readonly ok: boolean;
+  readonly paths: ReadonlyArray<string>;
+  readonly truncated: boolean;
+  readonly error: string;
+}
 
-export const FalqPathMetadata = Schema.Struct({
-  ok: Schema.Boolean,
-  path: text(),
-  exists: flag(),
-  is_dir: flag(),
-  is_file: flag(),
-  size_bytes: int(),
-  mtime_ms: int(),
-  error: text(),
-});
-export type FalqPathMetadata = typeof FalqPathMetadata.Type;
+export const parseFalqIgnoredFiles: FalqParser<FalqIgnoredFiles> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    paths: strArr(o, "paths"),
+    truncated: flag(o, "truncated"),
+    error: str(o, "error"),
+  };
+};
 
-export const FalqPathMetadataBatch = Schema.Struct({
-  ok: Schema.Boolean,
-  items: list(FalqPathMetadata),
-  error: text(),
-});
-export type FalqPathMetadataBatch = typeof FalqPathMetadataBatch.Type;
+export interface FalqPathMetadata {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly exists: boolean;
+  readonly is_dir: boolean;
+  readonly is_file: boolean;
+  readonly size_bytes: number;
+  readonly mtime_ms: number;
+  readonly error: string;
+}
 
-export const FalqStorageStats = Schema.Struct({
-  total_bytes: int(),
-  reclaimable_bytes: int(),
-});
-export type FalqStorageStats = typeof FalqStorageStats.Type;
+export const parseFalqPathMetadata: FalqParser<FalqPathMetadata> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    path: str(o, "path"),
+    exists: flag(o, "exists"),
+    is_dir: flag(o, "is_dir"),
+    is_file: flag(o, "is_file"),
+    size_bytes: num(o, "size_bytes"),
+    mtime_ms: num(o, "mtime_ms"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqPathMetadataBatch {
+  readonly ok: boolean;
+  readonly items: ReadonlyArray<FalqPathMetadata>;
+  readonly error: string;
+}
+
+export const parseFalqPathMetadataBatch: FalqParser<FalqPathMetadataBatch> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    items: arr(o, "items", parseFalqPathMetadata),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqStorageStats {
+  readonly total_bytes: number;
+  readonly reclaimable_bytes: number;
+}
+
+export const parseFalqStorageStats: FalqParser<FalqStorageStats> = (raw) => {
+  const o = obj(raw);
+  return {
+    total_bytes: num(o, "total_bytes"),
+    reclaimable_bytes: num(o, "reclaimable_bytes"),
+  };
+};
 
 /** A message a guest left on a shared thread. `status` is `pending`, `sent` or `dismissed`. */
-export const FalqGuestMessage = Schema.Struct({
-  id: Schema.String,
-  share_id: text(),
-  thread_id: text(),
-  author_name: text(),
-  content: text(),
-  status: text("pending"),
-  created_at_ms: int(),
-});
-export type FalqGuestMessage = typeof FalqGuestMessage.Type;
+export interface FalqGuestMessage {
+  readonly id: string;
+  readonly share_id: string;
+  readonly thread_id: string;
+  readonly author_name: string;
+  readonly content: string;
+  readonly status: string;
+  readonly created_at_ms: number;
+}
 
-export const FalqGuestShare = Schema.Struct({
-  share_id: Schema.String,
-  thread_id: text(),
-  label: text(),
-  allow_comments: flag(true),
-  created_at_ms: int(),
-  expires_at_ms: int(),
-  revoked: flag(),
-});
-export type FalqGuestShare = typeof FalqGuestShare.Type;
+export const parseFalqGuestMessage: FalqParser<FalqGuestMessage> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    share_id: str(o, "share_id"),
+    thread_id: str(o, "thread_id"),
+    author_name: str(o, "author_name"),
+    content: str(o, "content"),
+    status: str(o, "status", "pending"),
+    created_at_ms: num(o, "created_at_ms"),
+  };
+};
+
+export interface FalqGuestShare {
+  readonly share_id: string;
+  readonly thread_id: string;
+  readonly label: string;
+  readonly allow_comments: boolean;
+  readonly created_at_ms: number;
+  readonly expires_at_ms: number;
+  readonly revoked: boolean;
+}
+
+export const parseFalqGuestShare: FalqParser<FalqGuestShare> = (raw) => {
+  const o = obj(raw);
+  return {
+    share_id: reqStr(o, "share_id"),
+    thread_id: str(o, "thread_id"),
+    label: str(o, "label"),
+    allow_comments: flag(o, "allow_comments", true),
+    created_at_ms: num(o, "created_at_ms"),
+    expires_at_ms: num(o, "expires_at_ms"),
+    revoked: flag(o, "revoked"),
+  };
+};
 
 /** `token` opens the share; Falq keeps only its hash, so it is told this once. */
-export const FalqGuestShareReply = Schema.Struct({
-  ok: flag(true),
-  share: Schema.optionalKey(Schema.NullOr(FalqGuestShare)),
-  messages: list(FalqGuestMessage),
-  token: text(),
-  url: text(),
-  error: text(),
+export interface FalqGuestShareReply {
+  readonly ok: boolean;
+  readonly share?: FalqGuestShare | null;
+  readonly messages: ReadonlyArray<FalqGuestMessage>;
+  readonly token: string;
+  readonly url: string;
+  readonly error: string;
+}
+
+export const parseFalqGuestShareReply: FalqParser<FalqGuestShareReply> = (raw) => {
+  const o = obj(raw);
+  const share = optNull(o, "share", parseFalqGuestShare);
+  return {
+    ok: flag(o, "ok", true),
+    ...(share !== undefined ? { share } : {}),
+    messages: arr(o, "messages", parseFalqGuestMessage),
+    token: str(o, "token"),
+    url: str(o, "url"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqThreadList {
+  readonly threads: ReadonlyArray<FalqThread>;
+}
+
+export const parseFalqThreadList: FalqParser<FalqThreadList> = (raw) => ({
+  threads: arr(obj(raw), "threads", parseFalqThread),
 });
-export type FalqGuestShareReply = typeof FalqGuestShareReply.Type;
 
-export const FalqThreadList = Schema.Struct({ threads: list(FalqThread) });
+export interface FalqModelsReply {
+  readonly models: ReadonlyArray<FalqModel>;
+}
 
-export const FalqModelsReply = Schema.Struct({ models: list(FalqModel) });
-
-export const FalqDiff = Schema.Struct({ patch: text() });
-
-export const FalqUndoReply = Schema.Struct({
-  ok: Schema.Boolean,
-  restored_files: int(),
-  error: text(),
+export const parseFalqModelsReply: FalqParser<FalqModelsReply> = (raw) => ({
+  models: arr(obj(raw), "models", parseFalqModel),
 });
 
-export const FalqWorkspaceEntries = Schema.Struct({
-  path: text(),
-  entries: list(Schema.Struct({ name: text(), path: Schema.String, kind: Schema.String })),
-  truncated: flag(),
+export interface FalqDiff {
+  readonly patch: string;
+}
+
+export const parseFalqDiff: FalqParser<FalqDiff> = (raw) => ({
+  patch: str(obj(raw), "patch"),
 });
 
-export const FalqWorkspaceSearch = Schema.Struct({
-  results: list(
-    Schema.Struct({ path: Schema.String, score: int(), positions: list(Schema.Number) }),
-  ),
-  truncated: flag(),
-});
+export interface FalqUndoReply {
+  readonly ok: boolean;
+  readonly restored_files: number;
+  readonly error: string;
+}
+
+export const parseFalqUndoReply: FalqParser<FalqUndoReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    restored_files: num(o, "restored_files"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqWorkspaceEntries {
+  readonly path: string;
+  readonly entries: ReadonlyArray<{
+    readonly name: string;
+    readonly path: string;
+    readonly kind: string;
+  }>;
+  readonly truncated: boolean;
+}
+
+export const parseFalqWorkspaceEntries: FalqParser<FalqWorkspaceEntries> = (raw) => {
+  const o = obj(raw);
+  return {
+    path: str(o, "path"),
+    entries: arr(o, "entries", (item) => {
+      const e = obj(item);
+      return { name: str(e, "name"), path: reqStr(e, "path"), kind: reqStr(e, "kind") };
+    }),
+    truncated: flag(o, "truncated"),
+  };
+};
+
+export interface FalqWorkspaceSearch {
+  readonly results: ReadonlyArray<{
+    readonly path: string;
+    readonly score: number;
+    readonly positions: ReadonlyArray<number>;
+  }>;
+  readonly truncated: boolean;
+}
+
+export const parseFalqWorkspaceSearch: FalqParser<FalqWorkspaceSearch> = (raw) => {
+  const o = obj(raw);
+  return {
+    results: arr(o, "results", (item) => {
+      const r = obj(item);
+      return {
+        path: reqStr(r, "path"),
+        score: num(r, "score"),
+        positions: numArr(r, "positions"),
+      };
+    }),
+    truncated: flag(o, "truncated"),
+  };
+};
 
 /** `column` is the 1-based byte the match starts at. */
-export const FalqWorkspaceGrep = Schema.Struct({
-  matches: list(
-    Schema.Struct({
-      path: Schema.String,
-      line: Schema.Number,
-      column: int(1),
-      snippet: text(),
-    }),
-  ),
-  truncated: flag(),
-});
+export interface FalqWorkspaceGrep {
+  readonly matches: ReadonlyArray<{
+    readonly path: string;
+    readonly line: number;
+    readonly column: number;
+    readonly snippet: string;
+  }>;
+  readonly truncated: boolean;
+}
 
-export const FalqWorkspaceFile = Schema.Struct({
-  ok: Schema.Boolean,
-  path: text(),
-  content: text(),
-  size_bytes: int(),
-  is_binary: flag(),
-  mime_type: text(),
-  truncated: flag(),
+export const parseFalqWorkspaceGrep: FalqParser<FalqWorkspaceGrep> = (raw) => {
+  const o = obj(raw);
+  return {
+    matches: arr(o, "matches", (item) => {
+      const m = obj(item);
+      return {
+        path: reqStr(m, "path"),
+        line: reqNum(m, "line"),
+        column: num(m, "column", 1),
+        snippet: str(m, "snippet"),
+      };
+    }),
+    truncated: flag(o, "truncated"),
+  };
+};
+
+export interface FalqWorkspaceFile {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly content: string;
+  readonly size_bytes: number;
+  readonly is_binary: boolean;
+  readonly mime_type: string;
+  readonly truncated: boolean;
   /** Names this content for `if_revision`; empty when the server keeps none. */
-  revision: text(),
-  total_lines: int(),
-  start_line: int(),
-  end_line: int(),
-  error: text(),
-});
+  readonly revision: string;
+  readonly total_lines: number;
+  readonly start_line: number;
+  readonly end_line: number;
+  readonly error: string;
+}
 
-export const FalqMarkdownOutlineHeading = Schema.Struct({
-  level: int(),
-  slug: text(),
-  text: text(),
-  start_line: int(),
-  end_line: int(),
-  byte_start: int(),
-  byte_end: int(),
-});
-export type FalqMarkdownOutlineHeading = typeof FalqMarkdownOutlineHeading.Type;
+export const parseFalqWorkspaceFile: FalqParser<FalqWorkspaceFile> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    path: str(o, "path"),
+    content: str(o, "content"),
+    size_bytes: num(o, "size_bytes"),
+    is_binary: flag(o, "is_binary"),
+    mime_type: str(o, "mime_type"),
+    truncated: flag(o, "truncated"),
+    revision: str(o, "revision"),
+    total_lines: num(o, "total_lines"),
+    start_line: num(o, "start_line"),
+    end_line: num(o, "end_line"),
+    error: str(o, "error"),
+  };
+};
 
-export const FalqWorkspaceMarkdownOutline = Schema.Struct({
-  path: text(),
-  title: text(),
-  total_bytes: int(),
-  total_lines: int(),
-  headings: list(FalqMarkdownOutlineHeading),
-  headings_truncated: flag(),
-});
-export type FalqWorkspaceMarkdownOutline = typeof FalqWorkspaceMarkdownOutline.Type;
+export interface FalqMarkdownOutlineHeading {
+  readonly level: number;
+  readonly slug: string;
+  readonly text: string;
+  readonly start_line: number;
+  readonly end_line: number;
+  readonly byte_start: number;
+  readonly byte_end: number;
+}
 
-export const FalqBrowse = Schema.Struct({
-  path: text(),
-  parent: text(),
-  entries: list(
-    Schema.Struct({ name: text(), path: Schema.String, kind: text("dir"), is_git_repo: flag() }),
-  ),
-  truncated: flag(),
-});
+export const parseFalqMarkdownOutlineHeading: FalqParser<FalqMarkdownOutlineHeading> = (raw) => {
+  const o = obj(raw);
+  return {
+    level: num(o, "level"),
+    slug: str(o, "slug"),
+    text: str(o, "text"),
+    start_line: num(o, "start_line"),
+    end_line: num(o, "end_line"),
+    byte_start: num(o, "byte_start"),
+    byte_end: num(o, "byte_end"),
+  };
+};
 
-export const FalqGitFileChange = Schema.Struct({
-  path: Schema.String,
-  insertions: int(),
-  deletions: int(),
-  staged: flag(),
-  unstaged: flag(),
-  untracked: flag(),
-  conflicted: flag(),
-});
-export type FalqGitFileChange = typeof FalqGitFileChange.Type;
+export interface FalqWorkspaceMarkdownOutline {
+  readonly path: string;
+  readonly title: string;
+  readonly total_bytes: number;
+  readonly total_lines: number;
+  readonly headings: ReadonlyArray<FalqMarkdownOutlineHeading>;
+  readonly headings_truncated: boolean;
+}
 
-export const FalqGitBranchChanges = Schema.Struct({
-  base_ref: text(),
-  insertions: int(),
-  deletions: int(),
-});
-export type FalqGitBranchChanges = typeof FalqGitBranchChanges.Type;
+export const parseFalqWorkspaceMarkdownOutline: FalqParser<FalqWorkspaceMarkdownOutline> = (
+  raw,
+) => {
+  const o = obj(raw);
+  return {
+    path: str(o, "path"),
+    title: str(o, "title"),
+    total_bytes: num(o, "total_bytes"),
+    total_lines: num(o, "total_lines"),
+    headings: arr(o, "headings", parseFalqMarkdownOutlineHeading),
+    headings_truncated: flag(o, "headings_truncated"),
+  };
+};
 
-export const FalqGitPr = Schema.Struct({
-  number: int(),
-  title: text(),
-  url: text(),
-  base_ref: text(),
-  head_ref: text(),
-  state: text("open"),
-  is_draft: flag(),
-  updated_at: text(),
-});
-export type FalqGitPr = typeof FalqGitPr.Type;
+// ---- Blood 0.0.23 Server Mermaid & Workspace Previews ----
 
-const FalqGitRichFields = {
-  cwd: text(),
-  repo_root: text(),
-  branch: text(),
-  detached: flag(),
-  head_oid: text(),
-  is_default_ref: flag(),
-  has_primary_remote: flag(),
-  provider_kind: text(),
-  provider_name: text(),
-  provider_base_url: text(),
-  upstream_ref: text(),
-  has_upstream: flag(),
-  ahead: int(),
-  behind: int(),
-  ahead_of_default: int(),
-  operation_state: text(),
-  stash_count: int(),
-  staged_count: int(),
-  unstaged_count: int(),
-  untracked_count: int(),
-  conflicted_count: int(),
-  insertions: int(),
-  deletions: int(),
-  files_digest: text(),
-  files: list(FalqGitFileChange),
-  branch_changes: Schema.optionalKey(Schema.NullOr(FalqGitBranchChanges)),
-  refs_revision: Schema.Union([Schema.Number, Schema.String]).pipe(
-    Schema.withDecodingDefault(Effect.succeed(0 as number | string)),
-  ),
-  pr: Schema.optionalKey(Schema.NullOr(FalqGitPr)),
-} as const;
+export interface FalqMermaidReply {
+  readonly ok: boolean;
+  readonly svg: string;
+  readonly error: string;
+}
 
-export const FalqGitStatus = Schema.Struct({
-  ok: Schema.Boolean,
-  summary: Schema.optionalKey(
-    Schema.NullOr(
-      Schema.Struct({ repo_root: text(), branch: text(), head_oid: text(), changed_files: int() }),
-    ),
-  ),
-  ...FalqGitRichFields,
-  error: text(),
-});
-export type FalqGitStatus = typeof FalqGitStatus.Type;
+export const parseFalqMermaidReply: FalqParser<FalqMermaidReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    svg: str(o, "svg"),
+    error: str(o, "error"),
+  };
+};
 
-export const FalqGitRefs = Schema.Struct({
-  ok: Schema.Boolean,
-  refs: list(
-    Schema.Struct({
-      name: Schema.String,
-      is_current: flag(),
-      is_remote: flag(),
-      is_default: flag(),
-      upstream_ref: text(),
-      worktree_path: text(),
-      is_at_repo_root: flag(),
+export interface FalqWorkspaceArchiveEntry {
+  readonly path: string;
+  readonly size: number;
+  readonly compressed_size: number;
+  readonly is_dir: boolean;
+  readonly mtime_ms: number;
+}
+
+export interface FalqWorkspaceArchivePreview {
+  readonly ok: boolean;
+  readonly format: string;
+  readonly entries: ReadonlyArray<FalqWorkspaceArchiveEntry>;
+  readonly total_entries: number;
+  readonly truncated: boolean;
+  readonly error: string;
+}
+
+export const parseFalqWorkspaceArchivePreview: FalqParser<FalqWorkspaceArchivePreview> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    format: str(o, "format"),
+    entries: arr(o, "entries", (item) => {
+      const e = obj(item);
+      return {
+        path: str(e, "path"),
+        size: num(e, "size"),
+        compressed_size: num(e, "compressed_size"),
+        is_dir: flag(e, "is_dir"),
+        mtime_ms: num(e, "mtime_ms"),
+      };
     }),
-  ),
-  error: text(),
-});
-export type FalqGitRefs = typeof FalqGitRefs.Type;
+    total_entries: num(o, "total_entries"),
+    truncated: flag(o, "truncated"),
+    error: str(o, "error"),
+  };
+};
 
-export const FalqGitBranchCommits = Schema.Struct({
-  ok: Schema.Boolean,
-  merge_base: text(),
-  commits: list(
-    Schema.Struct({ hash: Schema.String, author: text(), date: text(), subject: text() }),
-  ),
-  error: text(),
-});
-export type FalqGitBranchCommits = typeof FalqGitBranchCommits.Type;
+export interface FalqWorkspaceCsvPreview {
+  readonly ok: boolean;
+  readonly delimiter: string;
+  readonly headers: ReadonlyArray<string>;
+  readonly rows: ReadonlyArray<ReadonlyArray<string>>;
+  readonly total_rows: number;
+  readonly offset: number;
+  readonly truncated: boolean;
+  readonly error: string;
+}
 
-export const FalqGitPrCreateReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  number: int(),
-  title: text(),
-  url: text(),
-  base_ref: text(),
-  head_ref: text(),
-  state: text("open"),
-  is_draft: flag(),
-});
-export type FalqGitPrCreateReply = typeof FalqGitPrCreateReply.Type;
+export const parseFalqWorkspaceCsvPreview: FalqParser<FalqWorkspaceCsvPreview> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    delimiter: str(o, "delimiter", ","),
+    headers: strArr(o, "headers"),
+    rows: arr(o, "rows", (rowRaw) => {
+      if (!Array.isArray(rowRaw)) fail();
+      return rowRaw.map((cell) => (typeof cell === "string" ? cell : String(cell ?? "")));
+    }),
+    total_rows: num(o, "total_rows"),
+    offset: num(o, "offset"),
+    truncated: flag(o, "truncated"),
+    error: str(o, "error"),
+  };
+};
 
-const FalqResolvedPrInfo = Schema.Struct({
-  number: int(),
-  title: text(),
-  url: text(),
-  base_ref: text(),
-  head_ref: text(),
-  state: text("open"),
-  is_draft: flag(),
-  host: text("github.com"),
-  repository: text(),
-});
+export interface FalqSyntaxToken {
+  readonly kind: string;
+  readonly start: number;
+  readonly end: number;
+}
 
-export const FalqGitPrResolveReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  pull_request: Schema.optionalKey(Schema.NullOr(FalqResolvedPrInfo)),
-});
-export type FalqGitPrResolveReply = typeof FalqGitPrResolveReply.Type;
+export interface FalqWorkspaceSyntaxTokens {
+  readonly ok: boolean;
+  readonly lang: string;
+  readonly lines: ReadonlyArray<ReadonlyArray<FalqSyntaxToken>>;
+  readonly error: string;
+}
 
-export const FalqGitPrPrepareThreadReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  branch: text(),
-  worktree_path: text(),
-  pull_request: Schema.optionalKey(Schema.NullOr(FalqResolvedPrInfo)),
-});
-export type FalqGitPrPrepareThreadReply = typeof FalqGitPrPrepareThreadReply.Type;
+export const parseFalqWorkspaceSyntaxTokens: FalqParser<FalqWorkspaceSyntaxTokens> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    lang: str(o, "lang"),
+    lines: arr(o, "lines", (lineRaw) => {
+      if (!Array.isArray(lineRaw)) fail();
+      return lineRaw.map((tokRaw) => {
+        const t = obj(tokRaw);
+        return {
+          kind: str(t, "kind"),
+          start: num(t, "start"),
+          end: num(t, "end"),
+        };
+      });
+    }),
+    error: str(o, "error"),
+  };
+};
 
-export const FalqThreadPrLinksReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  links: list(FalqThreadPrLink),
-});
-export type FalqThreadPrLinksReply = typeof FalqThreadPrLinksReply.Type;
+export interface FalqBrowse {
+  readonly path: string;
+  readonly parent: string;
+  readonly entries: ReadonlyArray<{
+    readonly name: string;
+    readonly path: string;
+    readonly kind: string;
+    readonly is_git_repo: boolean;
+  }>;
+  readonly truncated: boolean;
+}
 
-export const FalqPrSummaryReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  summary: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-});
-export const FalqPrDetailReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  detail: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-});
-export const FalqPrPreviewReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  preview: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-});
-export const FalqPrChecksReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  checks: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-});
-export const FalqPrActivityReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  activity: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-});
-export const FalqPrThreadCommentsReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  result: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-});
-export const FalqPrDiffFileContentsReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  old_contents: text(),
-  new_contents: text(),
-});
-export const FalqPrFilesViewedReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  files: list(Schema.Unknown),
-  truncated: flag(),
-});
-export const FalqPrChangeBreakdownReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  breakdown: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-});
-export const FalqPrCandidatesReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  candidates: list(Schema.Unknown),
-  truncated: flag(),
-});
-export const FalqPrLinkedThreadsReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  thread_ids: list(Schema.String),
-});
-export const FalqSourceControlDiscoverReply = Schema.Struct({
-  ok: Schema.Boolean,
-  error: text(),
-  reason: text(),
-  providers: list(Schema.Unknown),
-});
+export const parseFalqBrowse: FalqParser<FalqBrowse> = (raw) => {
+  const o = obj(raw);
+  return {
+    path: str(o, "path"),
+    parent: str(o, "parent"),
+    entries: arr(o, "entries", (item) => {
+      const e = obj(item);
+      return {
+        name: str(e, "name"),
+        path: reqStr(e, "path"),
+        kind: str(e, "kind", "dir"),
+        is_git_repo: flag(e, "is_git_repo"),
+      };
+    }),
+    truncated: flag(o, "truncated"),
+  };
+};
 
-export const FalqGitBranches = Schema.Struct({
-  ok: Schema.Boolean,
-  branches: list(Schema.Struct({ name: Schema.String, current: flag() })),
-  error: text(),
-});
+// ---- Git & PRs ----
 
-export const FalqGitLog = Schema.Struct({
-  ok: Schema.Boolean,
-  commits: list(
-    Schema.Struct({ hash: Schema.String, author: text(), date: text(), subject: text() }),
-  ),
-  error: text(),
-});
+export interface FalqGitFileChange {
+  readonly path: string;
+  readonly insertions: number;
+  readonly deletions: number;
+  readonly staged: boolean;
+  readonly unstaged: boolean;
+  readonly untracked: boolean;
+  readonly conflicted: boolean;
+}
 
-export const FalqGitDiff = Schema.Struct({
-  ok: Schema.Boolean,
-  patch: text(),
-  truncated: flag(),
-  error: text(),
-});
+export const parseFalqGitFileChange: FalqParser<FalqGitFileChange> = (raw) => {
+  const o = obj(raw);
+  return {
+    path: reqStr(o, "path"),
+    insertions: num(o, "insertions"),
+    deletions: num(o, "deletions"),
+    staged: flag(o, "staged"),
+    unstaged: flag(o, "unstaged"),
+    untracked: flag(o, "untracked"),
+    conflicted: flag(o, "conflicted"),
+  };
+};
+
+export interface FalqGitBranchChanges {
+  readonly base_ref: string;
+  readonly insertions: number;
+  readonly deletions: number;
+}
+
+export const parseFalqGitBranchChanges: FalqParser<FalqGitBranchChanges> = (raw) => {
+  const o = obj(raw);
+  return {
+    base_ref: str(o, "base_ref"),
+    insertions: num(o, "insertions"),
+    deletions: num(o, "deletions"),
+  };
+};
+
+export interface FalqGitPr {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly base_ref: string;
+  readonly head_ref: string;
+  readonly state: string;
+  readonly is_draft: boolean;
+  readonly updated_at: string;
+}
+
+export const parseFalqGitPr: FalqParser<FalqGitPr> = (raw) => {
+  const o = obj(raw);
+  return {
+    number: num(o, "number"),
+    title: str(o, "title"),
+    url: str(o, "url"),
+    base_ref: str(o, "base_ref"),
+    head_ref: str(o, "head_ref"),
+    state: str(o, "state", "open"),
+    is_draft: flag(o, "is_draft"),
+    updated_at: str(o, "updated_at"),
+  };
+};
+
+export interface FalqGitRichFields {
+  readonly cwd: string;
+  readonly repo_root: string;
+  readonly branch: string;
+  readonly detached: boolean;
+  readonly head_oid: string;
+  readonly is_default_ref: boolean;
+  readonly has_primary_remote: boolean;
+  readonly provider_kind: string;
+  readonly provider_name: string;
+  readonly provider_base_url: string;
+  readonly upstream_ref: string;
+  readonly has_upstream: boolean;
+  readonly ahead: number;
+  readonly behind: number;
+  readonly ahead_of_default: number;
+  readonly operation_state: string;
+  readonly stash_count: number;
+  readonly staged_count: number;
+  readonly unstaged_count: number;
+  readonly untracked_count: number;
+  readonly conflicted_count: number;
+  readonly insertions: number;
+  readonly deletions: number;
+  readonly files_digest: string;
+  readonly files: ReadonlyArray<FalqGitFileChange>;
+  readonly branch_changes?: FalqGitBranchChanges | null;
+  readonly refs_revision: number | string;
+  readonly pr?: FalqGitPr | null;
+}
+
+function parseGitRichFields(o: Record<string, unknown>): FalqGitRichFields {
+  const branch_changes = optNull(o, "branch_changes", parseFalqGitBranchChanges);
+  const pr = optNull(o, "pr", parseFalqGitPr);
+  return {
+    cwd: str(o, "cwd"),
+    repo_root: str(o, "repo_root"),
+    branch: str(o, "branch"),
+    detached: flag(o, "detached"),
+    head_oid: str(o, "head_oid"),
+    is_default_ref: flag(o, "is_default_ref"),
+    has_primary_remote: flag(o, "has_primary_remote"),
+    provider_kind: str(o, "provider_kind"),
+    provider_name: str(o, "provider_name"),
+    provider_base_url: str(o, "provider_base_url"),
+    upstream_ref: str(o, "upstream_ref"),
+    has_upstream: flag(o, "has_upstream"),
+    ahead: num(o, "ahead"),
+    behind: num(o, "behind"),
+    ahead_of_default: num(o, "ahead_of_default"),
+    operation_state: str(o, "operation_state"),
+    stash_count: num(o, "stash_count"),
+    staged_count: num(o, "staged_count"),
+    unstaged_count: num(o, "unstaged_count"),
+    untracked_count: num(o, "untracked_count"),
+    conflicted_count: num(o, "conflicted_count"),
+    insertions: num(o, "insertions"),
+    deletions: num(o, "deletions"),
+    files_digest: str(o, "files_digest"),
+    files: arr(o, "files", parseFalqGitFileChange),
+    ...(branch_changes !== undefined ? { branch_changes } : {}),
+    refs_revision: numOrStr(o, "refs_revision", 0),
+    ...(pr !== undefined ? { pr } : {}),
+  };
+}
+
+export interface FalqGitStatus extends FalqGitRichFields {
+  readonly ok: boolean;
+  readonly summary?: {
+    readonly repo_root: string;
+    readonly branch: string;
+    readonly head_oid: string;
+    readonly changed_files: number;
+  } | null;
+  readonly error: string;
+}
+
+export const parseFalqGitStatus: FalqParser<FalqGitStatus> = (raw) => {
+  const o = obj(raw);
+  const summary = optNull(o, "summary", (sRaw) => {
+    const s = obj(sRaw);
+    return {
+      repo_root: str(s, "repo_root"),
+      branch: str(s, "branch"),
+      head_oid: str(s, "head_oid"),
+      changed_files: num(s, "changed_files"),
+    };
+  });
+  return {
+    ok: reqBool(o, "ok"),
+    ...(summary !== undefined ? { summary } : {}),
+    ...parseGitRichFields(o),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqGitRefs {
+  readonly ok: boolean;
+  readonly refs: ReadonlyArray<{
+    readonly name: string;
+    readonly is_current: boolean;
+    readonly is_remote: boolean;
+    readonly is_default: boolean;
+    readonly upstream_ref: string;
+    readonly worktree_path: string;
+    readonly is_at_repo_root: boolean;
+  }>;
+  readonly error: string;
+}
+
+export const parseFalqGitRefs: FalqParser<FalqGitRefs> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    refs: arr(o, "refs", (item) => {
+      const r = obj(item);
+      return {
+        name: reqStr(r, "name"),
+        is_current: flag(r, "is_current"),
+        is_remote: flag(r, "is_remote"),
+        is_default: flag(r, "is_default"),
+        upstream_ref: str(r, "upstream_ref"),
+        worktree_path: str(r, "worktree_path"),
+        is_at_repo_root: flag(r, "is_at_repo_root"),
+      };
+    }),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqGitBranchCommits {
+  readonly ok: boolean;
+  readonly merge_base: string;
+  readonly commits: ReadonlyArray<{
+    readonly hash: string;
+    readonly author: string;
+    readonly date: string;
+    readonly subject: string;
+  }>;
+  readonly error: string;
+}
+
+export const parseFalqGitBranchCommits: FalqParser<FalqGitBranchCommits> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    merge_base: str(o, "merge_base"),
+    commits: arr(o, "commits", (item) => {
+      const c = obj(item);
+      return {
+        hash: reqStr(c, "hash"),
+        author: str(c, "author"),
+        date: str(c, "date"),
+        subject: str(c, "subject"),
+      };
+    }),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqGitPrCreateReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly base_ref: string;
+  readonly head_ref: string;
+  readonly state: string;
+  readonly is_draft: boolean;
+}
+
+export const parseFalqGitPrCreateReply: FalqParser<FalqGitPrCreateReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    number: num(o, "number"),
+    title: str(o, "title"),
+    url: str(o, "url"),
+    base_ref: str(o, "base_ref"),
+    head_ref: str(o, "head_ref"),
+    state: str(o, "state", "open"),
+    is_draft: flag(o, "is_draft"),
+  };
+};
+
+interface FalqResolvedPrInfo {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly base_ref: string;
+  readonly head_ref: string;
+  readonly state: string;
+  readonly is_draft: boolean;
+  readonly host: string;
+  readonly repository: string;
+}
+
+const parseResolvedPrInfo: FalqParser<FalqResolvedPrInfo> = (raw) => {
+  const o = obj(raw);
+  return {
+    number: num(o, "number"),
+    title: str(o, "title"),
+    url: str(o, "url"),
+    base_ref: str(o, "base_ref"),
+    head_ref: str(o, "head_ref"),
+    state: str(o, "state", "open"),
+    is_draft: flag(o, "is_draft"),
+    host: str(o, "host", "github.com"),
+    repository: str(o, "repository"),
+  };
+};
+
+export interface FalqGitPrResolveReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly pull_request?: FalqResolvedPrInfo | null;
+}
+
+export const parseFalqGitPrResolveReply: FalqParser<FalqGitPrResolveReply> = (raw) => {
+  const o = obj(raw);
+  const pull_request = optNull(o, "pull_request", parseResolvedPrInfo);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    ...(pull_request !== undefined ? { pull_request } : {}),
+  };
+};
+
+export interface FalqGitPrPrepareThreadReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly branch: string;
+  readonly worktree_path: string;
+  readonly pull_request?: FalqResolvedPrInfo | null;
+}
+
+export const parseFalqGitPrPrepareThreadReply: FalqParser<FalqGitPrPrepareThreadReply> = (raw) => {
+  const o = obj(raw);
+  const pull_request = optNull(o, "pull_request", parseResolvedPrInfo);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    branch: str(o, "branch"),
+    worktree_path: str(o, "worktree_path"),
+    ...(pull_request !== undefined ? { pull_request } : {}),
+  };
+};
+
+export interface FalqThreadPrLinksReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly links: ReadonlyArray<FalqThreadPrLink>;
+}
+
+export const parseFalqThreadPrLinksReply: FalqParser<FalqThreadPrLinksReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    links: arr(o, "links", parseFalqThreadPrLink),
+  };
+};
+
+function makePrUnknownReplyParser<K extends string>(
+  field: K,
+): FalqParser<
+  { readonly ok: boolean; readonly error: string; readonly reason: string } & {
+    readonly [P in K]?: unknown;
+  }
+> {
+  return (raw) => {
+    const o = obj(raw);
+    const out: Record<string, unknown> = {
+      ok: reqBool(o, "ok"),
+      error: str(o, "error"),
+      reason: str(o, "reason"),
+    };
+    if (field in o && o[field] !== undefined) out[field] = o[field];
+    return out as { readonly ok: boolean; readonly error: string; readonly reason: string } & {
+      readonly [P in K]?: unknown;
+    };
+  };
+}
+
+export const parseFalqPrSummaryReply = makePrUnknownReplyParser("summary");
+export const parseFalqPrDetailReply = makePrUnknownReplyParser("detail");
+export const parseFalqPrPreviewReply = makePrUnknownReplyParser("preview");
+export const parseFalqPrChecksReply = makePrUnknownReplyParser("checks");
+export const parseFalqPrActivityReply = makePrUnknownReplyParser("activity");
+export const parseFalqPrThreadCommentsReply = makePrUnknownReplyParser("result");
+export const parseFalqPrChangeBreakdownReply = makePrUnknownReplyParser("breakdown");
+
+export interface FalqPrDiffFileContentsReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly old_contents: string;
+  readonly new_contents: string;
+}
+
+export const parseFalqPrDiffFileContentsReply: FalqParser<FalqPrDiffFileContentsReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    old_contents: str(o, "old_contents"),
+    new_contents: str(o, "new_contents"),
+  };
+};
+
+export interface FalqPrFilesViewedReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly files: ReadonlyArray<unknown>;
+  readonly truncated: boolean;
+}
+
+export const parseFalqPrFilesViewedReply: FalqParser<FalqPrFilesViewedReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    files: unknownArr(o, "files"),
+    truncated: flag(o, "truncated"),
+  };
+};
+
+export interface FalqPrCandidatesReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly candidates: ReadonlyArray<unknown>;
+  readonly truncated: boolean;
+}
+
+export const parseFalqPrCandidatesReply: FalqParser<FalqPrCandidatesReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    candidates: unknownArr(o, "candidates"),
+    truncated: flag(o, "truncated"),
+  };
+};
+
+export interface FalqPrLinkedThreadsReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly thread_ids: ReadonlyArray<string>;
+}
+
+export const parseFalqPrLinkedThreadsReply: FalqParser<FalqPrLinkedThreadsReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    thread_ids: strArr(o, "thread_ids"),
+  };
+};
+
+export interface FalqSourceControlDiscoverReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly providers: ReadonlyArray<unknown>;
+}
+
+export const parseFalqSourceControlDiscoverReply: FalqParser<FalqSourceControlDiscoverReply> = (
+  raw,
+) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    providers: unknownArr(o, "providers"),
+  };
+};
+
+export interface FalqGitBranches {
+  readonly ok: boolean;
+  readonly branches: ReadonlyArray<{ readonly name: string; readonly current: boolean }>;
+  readonly error: string;
+}
+
+export const parseFalqGitBranches: FalqParser<FalqGitBranches> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    branches: arr(o, "branches", (item) => {
+      const b = obj(item);
+      return { name: reqStr(b, "name"), current: flag(b, "current") };
+    }),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqGitLog {
+  readonly ok: boolean;
+  readonly commits: ReadonlyArray<{
+    readonly hash: string;
+    readonly author: string;
+    readonly date: string;
+    readonly subject: string;
+  }>;
+  readonly error: string;
+}
+
+export const parseFalqGitLog: FalqParser<FalqGitLog> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    commits: arr(o, "commits", (item) => {
+      const c = obj(item);
+      return {
+        hash: reqStr(c, "hash"),
+        author: str(c, "author"),
+        date: str(c, "date"),
+        subject: str(c, "subject"),
+      };
+    }),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqGitDiff {
+  readonly ok: boolean;
+  readonly patch: string;
+  readonly truncated: boolean;
+  readonly patch_hash?: string;
+  readonly error: string;
+}
+
+export const parseFalqGitDiff: FalqParser<FalqGitDiff> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    patch: str(o, "patch"),
+    truncated: flag(o, "truncated"),
+    ...(o.patch_hash !== undefined ? { patch_hash: reqStr(o, "patch_hash") } : {}),
+    error: str(o, "error"),
+  };
+};
 
 /** Falq answers `ok: false` for a path the ref does not hold. */
-export const FalqGitFile = Schema.Struct({
-  ok: Schema.Boolean,
-  content: text(),
-  error: text(),
-});
+export interface FalqGitFile {
+  readonly ok: boolean;
+  readonly content: string;
+  readonly error: string;
+}
 
-export const FalqGitUpstream = Schema.Struct({
-  ok: Schema.Boolean,
-  status: Schema.optionalKey(
-    Schema.NullOr(
-      Schema.Struct({
-        has_primary_remote: flag(),
-        has_upstream: flag(),
-        upstream_ref: text(),
-        ahead: int(),
-        behind: int(),
-      }),
-    ),
-  ),
+export const parseFalqGitFile: FalqParser<FalqGitFile> = (raw) => {
+  const o = obj(raw);
+  return { ok: reqBool(o, "ok"), content: str(o, "content"), error: str(o, "error") };
+};
+
+export interface FalqGitUpstream {
+  readonly ok: boolean;
+  readonly status?: {
+    readonly has_primary_remote: boolean;
+    readonly has_upstream: boolean;
+    readonly upstream_ref: string;
+    readonly ahead: number;
+    readonly behind: number;
+  } | null;
   /** `<remote>/<branch>` names. */
-  remote_branches: list(Schema.String),
-  error: text(),
-});
-export type FalqGitUpstream = typeof FalqGitUpstream.Type;
+  readonly remote_branches: ReadonlyArray<string>;
+  readonly error: string;
+}
 
-export const FalqGitWorktrees = Schema.Struct({
-  ok: Schema.Boolean,
-  worktrees: list(Schema.Struct({ path: Schema.String, head: text(), branch: text() })),
-  error: text(),
+export const parseFalqGitUpstream: FalqParser<FalqGitUpstream> = (raw) => {
+  const o = obj(raw);
+  const status = optNull(o, "status", (sRaw) => {
+    const s = obj(sRaw);
+    return {
+      has_primary_remote: flag(s, "has_primary_remote"),
+      has_upstream: flag(s, "has_upstream"),
+      upstream_ref: str(s, "upstream_ref"),
+      ahead: num(s, "ahead"),
+      behind: num(s, "behind"),
+    };
+  });
+  return {
+    ok: reqBool(o, "ok"),
+    ...(status !== undefined ? { status } : {}),
+    remote_branches: strArr(o, "remote_branches"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqGitWorktrees {
+  readonly ok: boolean;
+  readonly worktrees: ReadonlyArray<{
+    readonly path: string;
+    readonly head: string;
+    readonly branch: string;
+  }>;
+  readonly error: string;
+}
+
+export const parseFalqGitWorktrees: FalqParser<FalqGitWorktrees> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    worktrees: arr(o, "worktrees", (item) => {
+      const w = obj(item);
+      return { path: reqStr(w, "path"), head: str(w, "head"), branch: str(w, "branch") };
+    }),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqBlob {
+  readonly ok: boolean;
+  readonly id: string;
+  readonly sha256: string;
+  readonly mime_type: string;
+  readonly size_bytes: number;
+  readonly url: string;
+  readonly error: string;
+}
+
+export const parseFalqBlob: FalqParser<FalqBlob> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    id: str(o, "id"),
+    sha256: str(o, "sha256"),
+    mime_type: str(o, "mime_type"),
+    size_bytes: num(o, "size_bytes"),
+    url: str(o, "url"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqBlobFile {
+  readonly found: boolean;
+  readonly meta?: { readonly filename: string } | null;
+}
+
+export const parseFalqBlobFile: FalqParser<FalqBlobFile> = (raw) => {
+  const o = obj(raw);
+  const meta = optNull(o, "meta", (mRaw) => ({ filename: str(obj(mRaw), "filename") }));
+  return {
+    found: reqBool(o, "found"),
+    ...(meta !== undefined ? { meta } : {}),
+  };
+};
+
+export interface FalqTerminal {
+  readonly id: string;
+  readonly cwd: string;
+  readonly rows: number;
+  readonly cols: number;
+  readonly pid: number;
+  readonly has_running_subprocess: boolean;
+  readonly label: string;
+  readonly status: string;
+  readonly exit_code?: number | null;
+  readonly exit_signal?: number | string | null;
+}
+
+export const parseFalqTerminal: FalqParser<FalqTerminal> = (raw) => {
+  const o = obj(raw);
+  const exit_code = optNull(o, "exit_code", (v) =>
+    typeof v === "number" && !Number.isNaN(v) ? v : fail(),
+  );
+  const exit_signal = optNull(o, "exit_signal", (v) =>
+    typeof v === "string" || (typeof v === "number" && !Number.isNaN(v)) ? v : fail(),
+  );
+  return {
+    id: reqStr(o, "id"),
+    cwd: str(o, "cwd"),
+    rows: num(o, "rows", 24),
+    cols: num(o, "cols", 80),
+    pid: num(o, "pid"),
+    has_running_subprocess: flag(o, "has_running_subprocess"),
+    label: str(o, "label"),
+    status: str(o, "status", "running"),
+    ...(exit_code !== undefined ? { exit_code } : {}),
+    ...(exit_signal !== undefined ? { exit_signal } : {}),
+  };
+};
+
+export interface FalqTerminals {
+  readonly terminals: ReadonlyArray<FalqTerminal>;
+}
+
+export const parseFalqTerminals: FalqParser<FalqTerminals> = (raw) => ({
+  terminals: arr(obj(raw), "terminals", parseFalqTerminal),
 });
 
-export const FalqBlob = Schema.Struct({
-  ok: Schema.Boolean,
-  id: text(),
-  sha256: text(),
-  mime_type: text(),
-  size_bytes: int(),
-  url: text(),
-  error: text(),
-});
-export type FalqBlob = typeof FalqBlob.Type;
-
-export const FalqBlobFile = Schema.Struct({
-  found: Schema.Boolean,
-  meta: Schema.optionalKey(Schema.NullOr(Schema.Struct({ filename: text() }))),
-});
-
-export const FalqTerminal = Schema.Struct({
-  id: Schema.String,
-  cwd: text(),
-  rows: int(24),
-  cols: int(80),
-  pid: int(),
-  has_running_subprocess: flag(),
-  label: text(),
-  status: text("running"),
-  exit_code: Schema.optionalKey(Schema.NullOr(Schema.Number)),
-  exit_signal: Schema.optionalKey(Schema.NullOr(Schema.Union([Schema.Number, Schema.String]))),
-});
-export type FalqTerminal = typeof FalqTerminal.Type;
-export const FalqTerminals = Schema.Struct({ terminals: list(FalqTerminal) });
-
-export const FalqBootstrap = Schema.Struct({
-  epoch: Schema.String,
-  server_time_ms: int(),
-  sequence: Schema.Number,
-  hostname: text(),
-  os: text(),
-  version: text(),
-  projects: list(FalqProject),
-  project_identities: Schema.Record(Schema.String, FalqProjectIdentity).pipe(
-    Schema.withDecodingDefault(Effect.succeed({})),
-  ),
-  threads: list(FalqBootstrapThread),
+export interface FalqBootstrap {
+  readonly epoch: string;
+  readonly server_time_ms: number;
+  readonly sequence: number;
+  readonly hostname: string;
+  readonly os: string;
+  readonly version: string;
+  readonly projects: ReadonlyArray<FalqProject>;
+  readonly project_identities: Readonly<Record<string, FalqProjectIdentity>>;
+  readonly threads: ReadonlyArray<FalqBootstrapThread>;
   /** The latest subagents and side chats, which `threads` leaves out. */
-  child_threads: list(FalqBootstrapThread),
-  pending_turns: list(FalqTurn),
-  pending_requests: list(FalqPendingCard),
-  subagents: list(FalqSubagent),
-  terminals: list(FalqTerminal),
-  local_servers: list(FalqLocalServer),
-  thread_branches: Schema.Record(Schema.String, Schema.String).pipe(
-    Schema.withDecodingDefault(Effect.succeed({})),
-  ),
-  branch_prs: Schema.Record(Schema.String, FalqGitPr).pipe(
-    Schema.withDecodingDefault(Effect.succeed({})),
-  ),
-  project_t3_json: Schema.Record(Schema.String, Schema.String).pipe(
-    Schema.withDecodingDefault(Effect.succeed({})),
-  ),
-  extensions: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-  thread_pull_requests: list(FalqThreadPrLink),
-  waiting_thread_ids: list(Schema.String),
-  machines: list(FalqMachine),
-  models: list(FalqModel),
-  harnesses: list(FalqHarness),
-  commands: list(FalqCommand),
+  readonly child_threads: ReadonlyArray<FalqBootstrapThread>;
+  readonly pending_turns: ReadonlyArray<FalqTurn>;
+  readonly pending_requests: ReadonlyArray<FalqPendingCard>;
+  readonly subagents: ReadonlyArray<FalqSubagent>;
+  readonly terminals: ReadonlyArray<FalqTerminal>;
+  readonly local_servers: ReadonlyArray<FalqLocalServer>;
+  readonly thread_branches: Readonly<Record<string, string>>;
+  readonly branch_prs: Readonly<Record<string, FalqGitPr>>;
+  readonly project_t3_json: Readonly<Record<string, string>>;
+  readonly extensions?: unknown;
+  readonly thread_pull_requests: ReadonlyArray<FalqThreadPrLink>;
+  readonly waiting_thread_ids: ReadonlyArray<string>;
+  readonly machines: ReadonlyArray<FalqMachine>;
+  readonly models: ReadonlyArray<FalqModel>;
+  readonly harnesses: ReadonlyArray<FalqHarness>;
+  readonly commands: ReadonlyArray<FalqCommand>;
   /** The folder of threads that belong to no project; empty when the server has none. */
-  scratch_workspace_root: text(),
+  readonly scratch_workspace_root: string;
   /** Where new and cloned projects go. */
-  projects_dir: text(),
+  readonly projects_dir: string;
   /** Stable UUID reported by the server for this environment; empty on older servers. */
-  environment_id: text(),
-});
-export type FalqBootstrap = typeof FalqBootstrap.Type;
+  readonly environment_id: string;
+}
 
-export const FalqHarnesses = Schema.Struct({ harnesses: list(FalqHarness) });
-export const FalqHarnessProbe = Schema.Struct({
-  ok: Schema.Boolean,
-  version: text(),
-  models: list(FalqModel),
-  error: text(),
+export const parseFalqBootstrap: FalqParser<FalqBootstrap> = (raw) => {
+  const o = obj(raw);
+  return {
+    epoch: reqStr(o, "epoch"),
+    server_time_ms: num(o, "server_time_ms"),
+    sequence: reqNum(o, "sequence"),
+    hostname: str(o, "hostname"),
+    os: str(o, "os"),
+    version: str(o, "version"),
+    projects: arr(o, "projects", parseFalqProject),
+    project_identities: rec(o, "project_identities", parseFalqProjectIdentity),
+    threads: arr(o, "threads", parseFalqBootstrapThread),
+    child_threads: arr(o, "child_threads", parseFalqBootstrapThread),
+    pending_turns: arr(o, "pending_turns", parseFalqTurn),
+    pending_requests: arr(o, "pending_requests", parseFalqPendingCard),
+    subagents: arr(o, "subagents", parseFalqSubagent),
+    terminals: arr(o, "terminals", parseFalqTerminal),
+    local_servers: arr(o, "local_servers", parseFalqLocalServer),
+    thread_branches: strRec(o, "thread_branches"),
+    branch_prs: rec(o, "branch_prs", parseFalqGitPr),
+    project_t3_json: strRec(o, "project_t3_json"),
+    ...(o.extensions !== undefined ? { extensions: o.extensions } : {}),
+    thread_pull_requests: arr(o, "thread_pull_requests", parseFalqThreadPrLink),
+    waiting_thread_ids: strArr(o, "waiting_thread_ids"),
+    machines: arr(o, "machines", parseFalqMachine),
+    models: arr(o, "models", parseFalqModel),
+    harnesses: arr(o, "harnesses", parseFalqHarness),
+    commands: arr(o, "commands", parseFalqCommand),
+    scratch_workspace_root: str(o, "scratch_workspace_root"),
+    projects_dir: str(o, "projects_dir"),
+    environment_id: str(o, "environment_id"),
+  };
+};
+
+export interface FalqHarnesses {
+  readonly harnesses: ReadonlyArray<FalqHarness>;
+}
+
+export const parseFalqHarnesses: FalqParser<FalqHarnesses> = (raw) => ({
+  harnesses: arr(obj(raw), "harnesses", parseFalqHarness),
 });
+
+export interface FalqHarnessProbe {
+  readonly ok: boolean;
+  readonly version: string;
+  readonly models: ReadonlyArray<FalqModel>;
+  readonly error: string;
+}
+
+export const parseFalqHarnessProbe: FalqParser<FalqHarnessProbe> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    version: str(o, "version"),
+    models: arr(o, "models", parseFalqModel),
+    error: str(o, "error"),
+  };
+};
 
 /** What Falq last learned of each agent by starting it. */
-export const FalqHarnessStatuses = Schema.Struct({
-  harnesses: list(
-    Schema.Struct({
-      harness_id: Schema.String,
-      ok: flag(),
-      error: text(),
-      probed_at_ms: int(),
-      version: text(),
-    }),
-  ),
+export interface FalqHarnessStatuses {
+  readonly harnesses: ReadonlyArray<{
+    readonly harness_id: string;
+    readonly ok: boolean;
+    readonly error: string;
+    readonly probed_at_ms: number;
+    readonly version: string;
+  }>;
+}
+
+export const parseFalqHarnessStatuses: FalqParser<FalqHarnessStatuses> = (raw) => ({
+  harnesses: arr(obj(raw), "harnesses", (item) => {
+    const h = obj(item);
+    return {
+      harness_id: reqStr(h, "harness_id"),
+      ok: flag(h, "ok"),
+      error: str(h, "error"),
+      probed_at_ms: num(h, "probed_at_ms"),
+      version: str(h, "version"),
+    };
+  }),
 });
 
 /** Conversations an agent keeps itself, which a thread can take over. */
-export const FalqHarnessSessions = Schema.Struct({
-  sessions: list(
-    Schema.Struct({ session_id: Schema.String, cwd: text(), title: text(), updated_at: text() }),
-  ),
-  next_cursor: text(),
-});
-export const FalqHarnessSessionReply = Schema.Struct({
-  ok: Schema.Boolean,
-  session_id: text(),
-  thread_id: text(),
-  error: text(),
-});
+export interface FalqHarnessSessions {
+  readonly sessions: ReadonlyArray<{
+    readonly session_id: string;
+    readonly cwd: string;
+    readonly title: string;
+    readonly updated_at: string;
+  }>;
+  readonly next_cursor: string;
+}
 
-export const FalqMcpTools = Schema.Struct({
-  tools: list(Schema.Struct({ server: text(), name: text() })),
-  exposed_tools: list(Schema.Struct({ server: text(), name: text() })),
-});
-export const FalqMcpOAuthStart = Schema.Struct({
-  ok: Schema.Boolean,
-  authorize_url: text(),
-  state: text(),
-  error: text(),
-});
-
-const RegistryDistribution = Schema.Literals(["binary", "npx", "uvx"]);
-/** Agents of the ACP registry that Falq can install. */
-export const FalqAcpRegistry = Schema.Struct({
-  agents: list(
-    Schema.Struct({
-      id: Schema.String,
-      name: text(),
-      version: text(),
-      description: text(),
-      authors: list(Schema.String),
-      license: text(),
-      website: text(),
-      repository: text(),
-      icon: text(),
-      distribution: RegistryDistribution.pipe(
-        Schema.withDecodingDefault(Effect.succeed("npx" as const)),
-      ),
-      installed: flag(),
+export const parseFalqHarnessSessions: FalqParser<FalqHarnessSessions> = (raw) => {
+  const o = obj(raw);
+  return {
+    sessions: arr(o, "sessions", (item) => {
+      const s = obj(item);
+      return {
+        session_id: reqStr(s, "session_id"),
+        cwd: str(s, "cwd"),
+        title: str(s, "title"),
+        updated_at: str(s, "updated_at"),
+      };
     }),
-  ),
+    next_cursor: str(o, "next_cursor"),
+  };
+};
+
+export interface FalqHarnessSessionReply {
+  readonly ok: boolean;
+  readonly session_id: string;
+  readonly thread_id: string;
+  readonly error: string;
+}
+
+export const parseFalqHarnessSessionReply: FalqParser<FalqHarnessSessionReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    session_id: str(o, "session_id"),
+    thread_id: str(o, "thread_id"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqMcpTools {
+  readonly tools: ReadonlyArray<{ readonly server: string; readonly name: string }>;
+  readonly exposed_tools: ReadonlyArray<{ readonly server: string; readonly name: string }>;
+}
+
+const parseMcpToolItem = (item: unknown) => {
+  const t = obj(item);
+  return { server: str(t, "server"), name: str(t, "name") };
+};
+
+export const parseFalqMcpTools: FalqParser<FalqMcpTools> = (raw) => {
+  const o = obj(raw);
+  return {
+    tools: arr(o, "tools", parseMcpToolItem),
+    exposed_tools: arr(o, "exposed_tools", parseMcpToolItem),
+  };
+};
+
+export interface FalqMcpOAuthStart {
+  readonly ok: boolean;
+  readonly authorize_url: string;
+  readonly state: string;
+  readonly error: string;
+}
+
+export const parseFalqMcpOAuthStart: FalqParser<FalqMcpOAuthStart> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    authorize_url: str(o, "authorize_url"),
+    state: str(o, "state"),
+    error: str(o, "error"),
+  };
+};
+
+export type FalqRegistryDistribution = "binary" | "npx" | "uvx";
+
+/** Agents of the ACP registry that Falq can install. */
+export interface FalqAcpRegistry {
+  readonly agents: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly version: string;
+    readonly description: string;
+    readonly authors: ReadonlyArray<string>;
+    readonly license: string;
+    readonly website: string;
+    readonly repository: string;
+    readonly icon: string;
+    readonly distribution: FalqRegistryDistribution;
+    readonly installed: boolean;
+  }>;
+}
+
+export const parseFalqAcpRegistry: FalqParser<FalqAcpRegistry> = (raw) => ({
+  agents: arr(obj(raw), "agents", (item) => {
+    const a = obj(item);
+    const dist = a.distribution;
+    let distribution: FalqRegistryDistribution = "npx";
+    if (dist !== undefined) {
+      if (dist === "binary" || dist === "npx" || dist === "uvx") distribution = dist;
+      else fail();
+    }
+    return {
+      id: reqStr(a, "id"),
+      name: str(a, "name"),
+      version: str(a, "version"),
+      description: str(a, "description"),
+      authors: strArr(a, "authors"),
+      license: str(a, "license"),
+      website: str(a, "website"),
+      repository: str(a, "repository"),
+      icon: str(a, "icon"),
+      distribution,
+      installed: flag(a, "installed"),
+    };
+  }),
 });
 
-export const FalqRoutine = Schema.Struct({
-  id: Schema.String,
-  name: text(),
-  schedule: text(),
-  machine_id: text("local"),
-  prompt: text(),
-  last_hash: text(),
-  enabled: flag(true),
-  consecutive_failures: int(),
-  updated_at: int(),
-  watch_cmd: text(),
-  thread_id: text(),
-  timezone_offset_min: int(),
-  last_output: text(),
-});
-export type FalqRoutine = typeof FalqRoutine.Type;
-export const FalqRoutines = Schema.Struct({ routines: list(FalqRoutine) });
+export interface FalqRoutine {
+  readonly id: string;
+  readonly name: string;
+  readonly schedule: string;
+  readonly machine_id: string;
+  readonly prompt: string;
+  readonly last_hash: string;
+  readonly enabled: boolean;
+  readonly consecutive_failures: number;
+  readonly updated_at: number;
+  readonly watch_cmd: string;
+  readonly thread_id: string;
+  readonly timezone_offset_min: number;
+  readonly last_output: string;
+}
 
-const Usage = Schema.Struct({
-  input_tokens: int(),
-  output_tokens: int(),
-  cache_read_tokens: int(),
-  cost_micro_usd: int(),
-});
-const NO_USAGE = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cost_micro_usd: 0 };
-const usage = Usage.pipe(Schema.withDecodingDefault(Effect.succeed(NO_USAGE)));
+export const parseFalqRoutine: FalqParser<FalqRoutine> = (raw) => {
+  const o = obj(raw);
+  return {
+    id: reqStr(o, "id"),
+    name: str(o, "name"),
+    schedule: str(o, "schedule"),
+    machine_id: str(o, "machine_id", "local"),
+    prompt: str(o, "prompt"),
+    last_hash: str(o, "last_hash"),
+    enabled: flag(o, "enabled", true),
+    consecutive_failures: num(o, "consecutive_failures"),
+    updated_at: num(o, "updated_at"),
+    watch_cmd: str(o, "watch_cmd"),
+    thread_id: str(o, "thread_id"),
+    timezone_offset_min: num(o, "timezone_offset_min"),
+    last_output: str(o, "last_output"),
+  };
+};
 
-/** What a live event's `data` holds, by event name. An event absent here is ignored. */
-const eventData = {
+export interface FalqRoutines {
+  readonly routines: ReadonlyArray<FalqRoutine>;
+}
+
+export const parseFalqRoutines: FalqParser<FalqRoutines> = (raw) => ({
+  routines: arr(obj(raw), "routines", parseFalqRoutine),
+});
+
+// ---- Live WS Events ----
+
+interface FalqUsage {
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cost_micro_usd: number;
+}
+
+const NO_USAGE: FalqUsage = {
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_read_tokens: 0,
+  cost_micro_usd: 0,
+};
+
+function parseUsage(raw: unknown): FalqUsage {
+  if (raw === undefined) return NO_USAGE;
+  const o = obj(raw);
+  return {
+    input_tokens: num(o, "input_tokens"),
+    output_tokens: num(o, "output_tokens"),
+    cache_read_tokens: num(o, "cache_read_tokens"),
+    cost_micro_usd: num(o, "cost_micro_usd"),
+  };
+}
+
+const eventParsers = {
   // Channel events, sent before anything else a subscription gets.
-  epoch_reset: Schema.Struct({ epoch: text() }),
-  history_gap: Schema.Struct({ after: int(), resumes_at: int() }),
-  synchronized: Schema.Struct({ offset: int(), recovered: flag() }),
+  epoch_reset: (raw: unknown) => ({ epoch: str(obj(raw), "epoch") }),
+  history_gap: (raw: unknown) => {
+    const o = obj(raw);
+    return { after: num(o, "after"), resumes_at: num(o, "resumes_at") };
+  },
+  synchronized: (raw: unknown) => {
+    const o = obj(raw);
+    return { offset: num(o, "offset"), recovered: flag(o, "recovered") };
+  },
   // `thread:<id>`
-  text_delta: Schema.Struct({ text: text() }),
-  thinking_delta: Schema.Struct({ text: text() }),
-  tool_output_delta: Schema.Struct({
-    call_id: Schema.String,
-    name: text(),
-    chunk: text(),
-    is_stderr: flag(),
-  }),
-  stream_reset: Schema.Struct({}),
-  tool_started: Schema.Struct({ call_id: Schema.String, name: text(), args_json: text() }),
+  text_delta: (raw: unknown) => ({ text: str(obj(raw), "text") }),
+  thinking_delta: (raw: unknown) => ({ text: str(obj(raw), "text") }),
+  tool_output_delta: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      call_id: reqStr(o, "call_id"),
+      name: str(o, "name"),
+      chunk: str(o, "chunk"),
+      is_stderr: flag(o, "is_stderr"),
+    };
+  },
+  stream_reset: (raw: unknown) => {
+    obj(raw);
+    return {};
+  },
+  tool_started: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      call_id: reqStr(o, "call_id"),
+      name: str(o, "name"),
+      args_json: str(o, "args_json"),
+    };
+  },
   /** `output` is what the tool answered the agent, absent when Falq could not keep it. */
-  tool_finished: Schema.Struct({
-    call_id: Schema.String,
-    name: text(),
-    output: text(),
-    blocked: flag(),
-  }),
-  step_finished: Schema.Struct({ step: int(), tool_calls: int(), usage, cumulative: usage }),
-  turn_finished: Schema.Struct({ steps: int(), ...Usage.fields }),
-  confirm_requested: Schema.Struct({
-    call_id: Schema.String,
-    tool: text(),
-    args_json: text(),
-  }),
-  turn_cancelled: Schema.Struct({ steps: int() }),
-  question_requested: Schema.Struct({
-    thread_id: text(),
-    turn_id: text(),
-    call_id: Schema.String,
-    question: text(),
-    options: list(Schema.String),
-  }),
-  secret_requested: Schema.Struct({
-    thread_id: text(),
-    turn_id: text(),
-    call_id: Schema.String,
-    key: text(),
-    prompt: text(),
-  }),
-  turn_steered: Schema.Struct({
-    thread_id: text(),
-    turn_id: Schema.String,
-    text: text(),
-    created_at: int(),
-  }),
-  compaction_completed: Schema.Struct({
-    thread_id: text(),
-    turn_id: text(),
-    summary: text(),
-    before_tokens: int(),
-    after_tokens: int(),
-  }),
-  context_handoff: Schema.Struct({
-    thread_id: text(),
-    turn_id: text(),
-    from_harness: text(),
-    from_model: text(),
-    to_harness: text(),
-    to_model: text(),
-    status: text("completed"),
-    summary: text(),
-  }),
-  todo_updated: Schema.Struct({ thread_id: text(), ...FalqTodos.fields }),
-  queue_updated: Schema.Struct({ thread_id: text(), items: list(FalqQueuedMessage) }),
-  queue_held: Schema.Struct({ thread_id: text(), held: flag() }),
-  btw_delta: Schema.Struct({
-    thread_id: text(),
-    topic_id: text(),
-    turn_id: text(),
-    delta: text(),
-  }),
-  btw_done: Schema.Struct({
-    thread_id: text(),
-    topic_id: text(),
-    turn_id: text(),
-    status: text(),
-    answer: text(),
-    inject_text: text(),
-    error: text(),
-  }),
+  tool_finished: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      call_id: reqStr(o, "call_id"),
+      name: str(o, "name"),
+      output: str(o, "output"),
+      blocked: flag(o, "blocked"),
+    };
+  },
+  step_finished: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      step: num(o, "step"),
+      tool_calls: num(o, "tool_calls"),
+      usage: parseUsage(o.usage),
+      cumulative: parseUsage(o.cumulative),
+    };
+  },
+  turn_finished: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      steps: num(o, "steps"),
+      input_tokens: num(o, "input_tokens"),
+      output_tokens: num(o, "output_tokens"),
+      cache_read_tokens: num(o, "cache_read_tokens"),
+      cost_micro_usd: num(o, "cost_micro_usd"),
+    };
+  },
+  confirm_requested: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      call_id: reqStr(o, "call_id"),
+      tool: str(o, "tool"),
+      args_json: str(o, "args_json"),
+    };
+  },
+  turn_cancelled: (raw: unknown) => ({ steps: num(obj(raw), "steps") }),
+  question_requested: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      call_id: reqStr(o, "call_id"),
+      question: str(o, "question"),
+      options: strArr(o, "options"),
+    };
+  },
+  secret_requested: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      call_id: reqStr(o, "call_id"),
+      key: str(o, "key"),
+      prompt: str(o, "prompt"),
+    };
+  },
+  turn_steered: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      text: str(o, "text"),
+      created_at: num(o, "created_at"),
+    };
+  },
+  compaction_completed: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      summary: str(o, "summary"),
+      before_tokens: num(o, "before_tokens"),
+      after_tokens: num(o, "after_tokens"),
+    };
+  },
+  context_handoff: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      from_harness: str(o, "from_harness"),
+      from_model: str(o, "from_model"),
+      to_harness: str(o, "to_harness"),
+      to_model: str(o, "to_model"),
+      status: str(o, "status", "completed"),
+      summary: str(o, "summary"),
+    };
+  },
+  todo_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      todos: arr(o, "todos", parseFalqTodo),
+    };
+  },
+  queue_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      items: arr(o, "items", parseFalqQueuedMessage),
+    };
+  },
+  queue_held: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      held: flag(o, "held"),
+    };
+  },
+  btw_delta: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      topic_id: str(o, "topic_id"),
+      turn_id: str(o, "turn_id"),
+      delta: str(o, "delta"),
+    };
+  },
+  btw_done: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      topic_id: str(o, "topic_id"),
+      turn_id: str(o, "turn_id"),
+      status: str(o, "status"),
+      answer: str(o, "answer"),
+      inject_text: str(o, "inject_text"),
+      error: str(o, "error"),
+    };
+  },
   // `thread:<id>` and `app:events`
-  turn_settled: Schema.Struct({
-    turn_id: Schema.String,
-    thread_id: text(),
-    phase: Schema.String,
-    text: text(),
-    error: text(),
-    completed_at: int(),
-    has_proposed_plan: flag(),
-  }),
-  request_resolved: Schema.Struct({
-    thread_id: text(),
-    turn_id: text(),
-    call_id: Schema.String,
-    kind: text(),
-  }),
+  turn_settled: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      turn_id: reqStr(o, "turn_id"),
+      thread_id: str(o, "thread_id"),
+      phase: reqStr(o, "phase"),
+      text: str(o, "text"),
+      error: str(o, "error"),
+      completed_at: num(o, "completed_at"),
+      has_proposed_plan: flag(o, "has_proposed_plan"),
+    };
+  },
+  request_resolved: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      call_id: reqStr(o, "call_id"),
+      kind: str(o, "kind"),
+    };
+  },
   // `app:events`
-  thread_wait_changed: Schema.Struct({
-    thread_id: Schema.String,
-    waiting: flag(),
-  }),
-  thread_updated: Schema.Struct({
-    thread: FalqThread,
-    lineage: Schema.optionalKey(Schema.NullOr(FalqLineage)),
-    pull_requests: Schema.optionalKey(Schema.Array(FalqThreadPrLink)),
-  }),
-  thread_removed: Schema.Struct({ thread_id: Schema.String }),
-  project_updated: Schema.Struct({ project: FalqProject }),
-  project_removed: Schema.Struct({ project_id: Schema.String }),
-  turn_started: Schema.Struct({
-    turn_id: Schema.String,
-    thread_id: text(),
-    phase: text(),
-    prompt: text(),
-    created_at: int(),
-  }),
-  approval_pending: Schema.Struct({
-    thread_id: Schema.String,
-    turn_id: text(),
-    call_id: Schema.String,
-    tool: text(),
-  }),
-  subagent_started: Schema.Struct({
-    task_id: Schema.String,
-    parent_thread_id: text(),
-    prompt: text(),
-    harness: text(),
-    model: text(),
-    title: text(),
-  }),
-  subagent_progress: Schema.Struct({
-    task_id: Schema.String,
-    parent_thread_id: text(),
-    progress: text(),
-  }),
-  subagent_finished: Schema.Struct({
-    task_id: Schema.String,
-    parent_thread_id: text(),
-    status: text("completed"),
-    result_text: text(),
-    error: text(),
-    harness: text(),
-    model: text(),
-    title: text(),
-  }),
-  vcs_status_changed: Schema.Struct({
-    project_id: text(),
-    changed_files: int(),
-    ...FalqGitRichFields,
-  }),
+  thread_wait_changed: (raw: unknown) => {
+    const o = obj(raw);
+    return { thread_id: reqStr(o, "thread_id"), waiting: flag(o, "waiting") };
+  },
+  thread_updated: (raw: unknown) => {
+    const o = obj(raw);
+    const lineage = optNull(o, "lineage", parseFalqLineage);
+    const pull_requests =
+      o.pull_requests !== undefined ? arr(o, "pull_requests", parseFalqThreadPrLink) : undefined;
+    return {
+      thread: parseFalqThread(o.thread),
+      ...(lineage !== undefined ? { lineage } : {}),
+      ...(pull_requests !== undefined ? { pull_requests } : {}),
+    };
+  },
+  thread_removed: (raw: unknown) => ({ thread_id: reqStr(obj(raw), "thread_id") }),
+  project_updated: (raw: unknown) => ({ project: parseFalqProject(obj(raw).project) }),
+  project_removed: (raw: unknown) => ({ project_id: reqStr(obj(raw), "project_id") }),
+  turn_started: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      turn_id: reqStr(o, "turn_id"),
+      thread_id: str(o, "thread_id"),
+      phase: str(o, "phase"),
+      prompt: str(o, "prompt"),
+      created_at: num(o, "created_at"),
+    };
+  },
+  approval_pending: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: reqStr(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+      call_id: reqStr(o, "call_id"),
+      tool: str(o, "tool"),
+    };
+  },
+  subagent_started: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      task_id: reqStr(o, "task_id"),
+      parent_thread_id: str(o, "parent_thread_id"),
+      prompt: str(o, "prompt"),
+      harness: str(o, "harness"),
+      model: str(o, "model"),
+      title: str(o, "title"),
+    };
+  },
+  subagent_progress: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      task_id: reqStr(o, "task_id"),
+      parent_thread_id: str(o, "parent_thread_id"),
+      progress: str(o, "progress"),
+    };
+  },
+  subagent_finished: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      task_id: reqStr(o, "task_id"),
+      parent_thread_id: str(o, "parent_thread_id"),
+      status: str(o, "status", "completed"),
+      result_text: str(o, "result_text"),
+      error: str(o, "error"),
+      harness: str(o, "harness"),
+      model: str(o, "model"),
+      title: str(o, "title"),
+    };
+  },
+  vcs_status_changed: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      project_id: str(o, "project_id"),
+      changed_files: num(o, "changed_files"),
+      ...parseGitRichFields(o),
+    };
+  },
   /** `workspace_id` is the project's id, and `kind` can be `rescan` for a whole folder. */
-  workspace_changed: Schema.Struct({ workspace_id: text(), path: text(), kind: text() }),
+  workspace_changed: (raw: unknown) => {
+    const o = obj(raw);
+    return { workspace_id: str(o, "workspace_id"), path: str(o, "path"), kind: str(o, "kind") };
+  },
   /** `status` is `started`, `output` with a `chunk`, `completed` or `failed`. */
-  worktree_setup: Schema.Struct({
-    project_id: text(),
-    path: text(),
-    terminal_id: text(),
-    thread_id: text(),
-    worktree_path: text(),
-    status: text(),
-    chunk: text(),
-    error: text(),
-  }),
+  worktree_setup: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      project_id: str(o, "project_id"),
+      path: str(o, "path"),
+      terminal_id: str(o, "terminal_id"),
+      thread_id: str(o, "thread_id"),
+      worktree_path: str(o, "worktree_path"),
+      status: str(o, "status"),
+      chunk: str(o, "chunk"),
+      error: str(o, "error"),
+    };
+  },
   /** `status` is `queued`, `cloning`, `completed` with a `project_id`, `failed` or `cancelled`. */
-  project_clone_progress: Schema.Struct({
-    clone_id: Schema.String,
-    url: text(),
-    status: text(),
-    path: text(),
-    project_id: text(),
-    error: text(),
-  }),
-  routine_fired: Schema.Struct({ routine_id: Schema.String }),
-  harness_updated: Schema.Struct({ harness_id: Schema.String, ok: flag() }),
-  terminal_updated: Schema.Struct({
-    terminal_id: Schema.String,
-    kind: text(),
-    cwd: text(),
-    pid: int(),
-    rows: int(),
-    cols: int(),
-    has_running_subprocess: flag(),
-    label: text(),
-    exit_code: Schema.optionalKey(Schema.NullOr(Schema.Number)),
-    exit_signal: Schema.optionalKey(Schema.NullOr(Schema.Union([Schema.Number, Schema.String]))),
-  }),
-  local_servers_updated: Schema.Struct({
-    servers: list(FalqLocalServer),
-    scanned_at_ms: int(),
-  }),
-  pull_request_refreshed: Schema.Struct({
-    host: text(),
-    repository: text(),
-    number: int(),
-    kind: text(),
-    thread_ids: list(Schema.String),
-  }),
-  machine_status_changed: Schema.Struct({ machine_id: Schema.String, status: text() }),
-  models_updated: FalqModelsReply,
-  extensions_reloaded: Schema.Struct({
-    epoch: int(),
-    reason: text(),
-    ext_id: text(),
-  }),
-  marks_updated: Schema.Struct({
-    ext_id: text(),
-    kind: text(),
-    entity: text(),
-    name: text(),
-    deleted: flag(),
-  }),
-  ext_kv_updated: Schema.Struct({
-    ext_id: text(),
-    key: text(),
-    deleted: flag(),
-  }),
+  project_clone_progress: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      clone_id: reqStr(o, "clone_id"),
+      url: str(o, "url"),
+      status: str(o, "status"),
+      path: str(o, "path"),
+      project_id: str(o, "project_id"),
+      error: str(o, "error"),
+    };
+  },
+  routine_fired: (raw: unknown) => ({ routine_id: reqStr(obj(raw), "routine_id") }),
+  harness_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return { harness_id: reqStr(o, "harness_id"), ok: flag(o, "ok") };
+  },
+  terminal_updated: (raw: unknown) => {
+    const o = obj(raw);
+    const exit_code = optNull(o, "exit_code", (v) =>
+      typeof v === "number" && !Number.isNaN(v) ? v : fail(),
+    );
+    const exit_signal = optNull(o, "exit_signal", (v) =>
+      typeof v === "string" || (typeof v === "number" && !Number.isNaN(v)) ? v : fail(),
+    );
+    return {
+      terminal_id: reqStr(o, "terminal_id"),
+      kind: str(o, "kind"),
+      cwd: str(o, "cwd"),
+      pid: num(o, "pid"),
+      rows: num(o, "rows"),
+      cols: num(o, "cols"),
+      has_running_subprocess: flag(o, "has_running_subprocess"),
+      label: str(o, "label"),
+      ...(exit_code !== undefined ? { exit_code } : {}),
+      ...(exit_signal !== undefined ? { exit_signal } : {}),
+    };
+  },
+  local_servers_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      servers: arr(o, "servers", parseFalqLocalServer),
+      scanned_at_ms: num(o, "scanned_at_ms"),
+    };
+  },
+  pull_request_refreshed: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      host: str(o, "host"),
+      repository: str(o, "repository"),
+      number: num(o, "number"),
+      kind: str(o, "kind"),
+      thread_ids: strArr(o, "thread_ids"),
+    };
+  },
+  machine_status_changed: (raw: unknown) => {
+    const o = obj(raw);
+    return { machine_id: reqStr(o, "machine_id"), status: str(o, "status") };
+  },
+  models_updated: parseFalqModelsReply,
+  extensions_reloaded: (raw: unknown) => {
+    const o = obj(raw);
+    return { epoch: num(o, "epoch"), reason: str(o, "reason"), ext_id: str(o, "ext_id") };
+  },
+  marks_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      ext_id: str(o, "ext_id"),
+      kind: str(o, "kind"),
+      entity: str(o, "entity"),
+      name: str(o, "name"),
+      deleted: flag(o, "deleted"),
+    };
+  },
+  ext_kv_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return { ext_id: str(o, "ext_id"), key: str(o, "key"), deleted: flag(o, "deleted") };
+  },
 } as const;
 
-type EventData = typeof eventData;
+type EventParsers = typeof eventParsers;
 export type FalqEvent = {
-  readonly [Name in keyof EventData]: {
+  readonly [Name in keyof EventParsers]: {
     readonly event: Name;
-    readonly data: EventData[Name]["Type"];
+    readonly data: ReturnType<EventParsers[Name]>;
   };
-}[keyof EventData];
+}[keyof EventParsers];
 
 export type FalqExtensionEvent = Extract<
   FalqEvent,
@@ -1352,37 +3035,40 @@ export interface FalqHotSnapshotV1 {
 }
 export type FalqHotSnapshotPayload = FalqHotSnapshotV1;
 
-const eventDecoders = new Map(
-  Object.entries(eventData).map(([name, schema]) => [
-    name,
-    Schema.decodeUnknownOption(schema as Schema.Codec<unknown, unknown>),
-  ]),
-);
+const eventParserMap = new Map<string, (raw: unknown) => unknown>(Object.entries(eventParsers));
 
 /** The typed event, or null for one this client does not know or cannot read. */
 export function decodeFalqEvent(event: string, data: unknown): FalqEvent | null {
-  const decode = eventDecoders.get(event);
-  if (decode === undefined) return null;
-  const decoded = decode(data ?? {});
-  return decoded._tag === "Some" ? ({ event, data: decoded.value } as FalqEvent) : null;
+  const parse = eventParserMap.get(event);
+  if (parse === undefined) return null;
+  const decoded = tryDecode(parse, data ?? {});
+  return decoded !== null ? ({ event, data: decoded } as FalqEvent) : null;
 }
 
-const decodeRecord = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
-);
 /** The object in a `*_json` field, empty when it holds none. */
 export function readJsonRecord(json: string): Readonly<Record<string, unknown>> {
-  const record = decodeRecord(json);
-  return record._tag === "Some" ? record.value : {};
+  if (json === "" || json === "{}") return {};
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return isObj(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
-const decodeStrings = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Array(Schema.String)),
-);
 /** The texts in a `*_json` field, none when it holds no list of them. */
 export function readJsonStrings(json: string): ReadonlyArray<string> {
-  const strings = decodeStrings(json);
-  return strings._tag === "Some" ? strings.value : [];
+  if (json === "" || json === "[]") return [];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) return [];
+    for (let i = 0; i < parsed.length; i += 1) {
+      if (typeof parsed[i] !== "string") return [];
+    }
+    return parsed as ReadonlyArray<string>;
+  } catch {
+    return [];
+  }
 }
 
 export const FALQ_APP_CHANNEL = "app:events";

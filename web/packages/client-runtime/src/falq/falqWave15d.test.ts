@@ -15,7 +15,7 @@ import { falqEnvironments, falqStoreOf } from "./registry.ts";
 import { FalqWsTransport } from "./socket.ts";
 import { FalqStore } from "./store.ts";
 import { FalqTerminals } from "./terminals.ts";
-import { decodeFalqEvent, FalqBootstrap } from "./wire.ts";
+import { decodeFalqEvent, parseFalqBootstrap } from "./wire.ts";
 import {
   FalqTestServer,
   projectRow,
@@ -40,7 +40,7 @@ afterEach(() => {
 });
 
 const emptyBootstrap = (overrides: Record<string, unknown> = {}) =>
-  Schema.decodeUnknownSync(FalqBootstrap)({
+  parseFalqBootstrap({
     epoch: "e1",
     sequence: 10,
     projects: [projectRow("p1", { cwd: "/repo" })],

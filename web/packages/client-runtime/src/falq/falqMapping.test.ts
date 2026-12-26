@@ -20,15 +20,15 @@ import {
   toFalqModes,
 } from "./mapping.ts";
 import { falqFilePatch, readFalqPatch, revertFalqPatch } from "./patch.ts";
-import { FalqBootstrap, FalqProject, FalqThread, threadIdOfTurn } from "./wire.ts";
+import { parseFalqBootstrap, parseFalqProject, parseFalqThread, threadIdOfTurn } from "./wire.ts";
 
 const thread = (id: string, fields: object = {}) =>
-  Schema.decodeUnknownSync(FalqThread)(threadRow(id, fields));
+  parseFalqThread(threadRow(id, fields));
 const project = (id: string, fields: object = {}) =>
-  Schema.decodeUnknownSync(FalqProject)(projectRow(id, fields));
+  parseFalqProject(projectRow(id, fields));
 
 describe("Falq bootstrap mapping", () => {
-  const bootstrap = Schema.decodeUnknownSync(FalqBootstrap)({
+  const bootstrap = parseFalqBootstrap({
     epoch: "e",
     sequence: 7,
     server_time_ms: 5_000,

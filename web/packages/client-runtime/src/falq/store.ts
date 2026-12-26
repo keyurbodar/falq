@@ -2,7 +2,6 @@
  * What this client knows of one Falq server: the bootstrap snapshot kept current by `app:events`.
  * It outlives connections, so a reconnect resumes from its cursors instead of loading again.
  */
-import * as Schema from "effect/Schema";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { EditorId } from "@t3tools/contracts/editor";
@@ -56,7 +55,7 @@ import {
 } from "./thread.ts";
 import {
   FALQ_APP_CHANNEL,
-  FalqBootstrap,
+  type FalqBootstrap,
   type FalqEvent,
   type FalqExtensionEvent,
   type FalqGitPr,
@@ -73,7 +72,9 @@ import {
   type FalqThreadPrLink,
   falqThreadChannel,
   type FalqTurn,
+  parseFalqBootstrap,
   threadIdOfTurn,
+  tryDecode,
 } from "./wire.ts";
 
 export interface FalqStoreHooks {
@@ -318,7 +319,7 @@ export class FalqStore {
     readonly extensions?: unknown;
   }): void {
     if (this.epoch !== "") return;
-    const decoded = Schema.decodeUnknownOption(FalqBootstrap)({
+    const decoded = tryDecode(parseFalqBootstrap, {
       epoch: snapshot.epoch,
       sequence: snapshot.sequence,
       projects: snapshot.projects,
@@ -327,8 +328,8 @@ export class FalqStore {
       branch_prs: snapshot.branchPrs,
       ...(snapshot.extensions != null ? { extensions: snapshot.extensions } : {}),
     });
-    if (decoded._tag === "Some") {
-      this.hydrateFromBootstrap(decoded.value);
+    if (decoded !== null) {
+      this.hydrateFromBootstrap(decoded);
     }
   }
 
@@ -1020,7 +1021,18 @@ export class FalqStore {
   setBranchPullRequest(cwd: string, pr: ThreadLinkedPullRequest | null, emit = true): void {
     if (cwd === "") return;
     const key = folderKey(cwd);
-    if (JSON.stringify(this.#branchPrs.get(key) ?? null) === JSON.stringify(pr)) return;
+    const prev = this.#branchPrs.get(key) ?? null;
+    if (
+      prev === pr ||
+      (prev !== null &&
+        pr !== null &&
+        prev.projectId === pr.projectId &&
+        prev.repository === pr.repository &&
+        prev.number === pr.number &&
+        prev.url === pr.url)
+    ) {
+      return;
+    }
     this.#branchPrs.set(key, pr);
     if (!emit) return;
     for (const row of this.threads()) {

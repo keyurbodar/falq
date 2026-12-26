@@ -1,5 +1,6 @@
 import * as ClientState from "@t3tools/client-runtime/state/client-state";
-import { Connection, type ConnectionTarget } from "@t3tools/client-runtime/connection";
+import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
+import { falqLayerWithOptions } from "@t3tools/client-runtime/connection/falq-layer";
 import { makeFalqTransport } from "@t3tools/client-runtime/falq";
 import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import type { ServerConfigSubscriptionOptions } from "@t3tools/client-runtime/state/server";
@@ -66,9 +67,27 @@ const layerSnapshotLoader = Layer.mergeAll(
 
 const layerClientState = ClientState.layer();
 
+const layerFalqConnection = falqLayerWithOptions({
+  ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
+  pingInterval: "10 seconds",
+  primaryTransport: makeFalqTransport({
+    bearerToken: Effect.promise(readPrimaryBearerToken).pipe(Effect.map(Option.fromNullishOr)),
+    webSocket: openFalqSocket,
+    onAuthRejected: (rejectedToken) => {
+      handlePrimaryAuthRejected(rejectedToken);
+      // The key is kept when a newer one was saved meanwhile.
+      if (readStoredAccessKey() === null) clearHotSnapshot();
+    },
+    hotSnapshot: {
+      read: (owner) => readHotSnapshot(owner),
+      save: (owner, patch) => saveHotSnapshot(() => owner, patch),
+    },
+  }),
+});
+
 type ConnectionLayerSource =
   | typeof layerClientState
-  | typeof Connection.layer
+  | typeof layerFalqConnection
   | typeof layerSnapshotLoader
   | typeof Runtime.layer
   | typeof ConnectionPlatform.layer
@@ -77,25 +96,7 @@ type ConnectionLayerSource =
 
 const layerProvidedClientConnection = layerClientState.pipe(
   Layer.provideMerge(layerSnapshotLoader),
-  Layer.provideMerge(
-    Connection.layerWithOptions({
-      ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
-      pingInterval: "10 seconds",
-      primaryTransport: makeFalqTransport({
-        bearerToken: Effect.promise(readPrimaryBearerToken).pipe(Effect.map(Option.fromNullishOr)),
-        webSocket: openFalqSocket,
-        onAuthRejected: (rejectedToken) => {
-          handlePrimaryAuthRejected(rejectedToken);
-          // The key is kept when a newer one was saved meanwhile.
-          if (readStoredAccessKey() === null) clearHotSnapshot();
-        },
-        hotSnapshot: {
-          read: (owner) => readHotSnapshot(owner),
-          save: (owner, patch) => saveHotSnapshot(() => owner, patch),
-        },
-      }),
-    }),
-  ),
+  Layer.provideMerge(layerFalqConnection),
   Layer.provideMerge(
     Layer.mergeAll(
       Runtime.layer,

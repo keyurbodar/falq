@@ -1,7 +1,5 @@
 /** Falq's HTTP API (`/api/v1/...`), typed. */
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 
 import { FalqRequestError, FalqUnsupportedError, isMissingRoute } from "./errors.ts";
 import { falqHttpUrl, type FalqQuery } from "./url.ts";
@@ -78,12 +76,14 @@ const NON_MUTATING_POST_EXACT = new Set([
   "/api/v1/pull-requests/reviewer-candidates",
   "/api/v1/pull-requests/label-candidates",
   "/api/v1/pull-requests/linked-threads",
+  "/api/v1/mermaid/render",
 ]);
 
 const THREAD_SNAPSHOT_RE = /^\/api\/v1\/threads\/[^/]+\/snapshot$/;
 const THREAD_FAMILY_RE = /^\/api\/v1\/threads\/[^/]+\/family$/;
 const PROJECT_METADATA_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/metadata$/;
 const PROJECT_METADATA_BATCH_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/metadata\/batch$/;
+const PROJECT_SYNTAX_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/syntax$/;
 
 function readCoalescePolicy(method: string, pathname: string): CoalescePolicy {
   if (method === "GET") {
@@ -111,7 +111,9 @@ function invalidationPrefixesFor(method: string, pathname: string): ReadonlyArra
   if (method === "GET") return [];
   if (
     method === "POST" &&
-    (NON_MUTATING_POST_EXACT.has(pathname) || PROJECT_METADATA_BATCH_RE.test(pathname))
+    (NON_MUTATING_POST_EXACT.has(pathname) ||
+      PROJECT_METADATA_BATCH_RE.test(pathname) ||
+      PROJECT_SYNTAX_RE.test(pathname))
   ) {
     return [];
   }
@@ -479,21 +481,26 @@ const segment = encodeURIComponent;
  * Falq's handlers answer `{code, message}` and its body checks `{title, status, detail}`; a proxy
  * in front of it may answer anything.
  */
-const decodeFailure = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      code: Schema.optionalKey(Schema.String),
-      message: Schema.optionalKey(Schema.String),
-      detail: Schema.optionalKey(Schema.String),
-    }),
-  ),
-);
-
 function describeFailure(status: number, body: string): { code: string; message: string } {
-  const failure = Option.getOrUndefined(decodeFailure(body));
+  let code: string | undefined;
+  let message: string | undefined;
+  let detail: string | undefined;
+  if (body.length > 0 && body.charCodeAt(0) === 123 /* '{' */) {
+    try {
+      const parsed: unknown = JSON.parse(body);
+      if (typeof parsed === "object" && parsed !== null) {
+        const record = parsed as Record<string, unknown>;
+        if (typeof record.code === "string") code = record.code;
+        if (typeof record.message === "string") message = record.message;
+        if (typeof record.detail === "string") detail = record.detail;
+      }
+    } catch {
+      // Non-JSON proxy body; fall back to HTTP status.
+    }
+  }
   return {
-    code: failure?.code ?? `http_${status}`,
-    message: failure?.message ?? failure?.detail ?? `Falq answered with HTTP ${status}.`,
+    code: code ?? `http_${status}`,
+    message: message ?? detail ?? `Falq answered with HTTP ${status}.`,
   };
 }
 
@@ -541,11 +548,11 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     });
   });
 
-  const request = <S extends Schema.ConstraintDecoder<unknown>>(
-    schema: S,
+  const request = <T>(
+    parse: Wire.FalqParser<T>,
     path: string,
     init?: RequestOptions,
-  ): Effect.Effect<S["Type"], FalqRequestError> =>
+  ): Effect.Effect<T, FalqRequestError> =>
     Effect.tryPromise({
       try: async () => {
         const method = init?.method ?? "GET";
@@ -607,7 +614,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           },
         );
         try {
-          return Schema.decodeUnknownSync(schema)(rawJson);
+          return Wire.decodeOrThrow(parse, rawJson);
         } catch (cause) {
           throw new FalqRequestError({
             path,
@@ -632,17 +639,17 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
 
   /** Many Falq endpoints answer 200 with `ok: false` and a reason. */
   const accepted = <
-    S extends Schema.ConstraintDecoder<{
+    T extends {
       readonly ok: boolean;
       readonly error: string;
       readonly reason?: string;
-    }>,
+    },
   >(
-    schema: S,
+    parse: Wire.FalqParser<T>,
     path: string,
     init?: RequestOptions,
-  ): Effect.Effect<S["Type"], FalqRequestError> =>
-    request(schema, path, init).pipe(
+  ): Effect.Effect<T, FalqRequestError> =>
+    request(parse, path, init).pipe(
       Effect.flatMap((reply) =>
         reply.ok
           ? Effect.succeed(reply)
@@ -673,13 +680,13 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
 
   return {
     coalescer,
-    health: request(Wire.FalqHealth, "/api/v1/health"),
-    bootstrap: request(Wire.FalqBootstrap, "/api/v1/bootstrap"),
-    pendingTurns: request(Wire.FalqPendingTurns, "/api/v1/turns/pending"),
-    refreshModels: request(Wire.FalqModelsReply, "/api/v1/models/refresh", { method: "POST" }),
+    health: request(Wire.parseFalqHealth, "/api/v1/health"),
+    bootstrap: request(Wire.parseFalqBootstrap, "/api/v1/bootstrap"),
+    pendingTurns: request(Wire.parseFalqPendingTurns, "/api/v1/turns/pending"),
+    refreshModels: request(Wire.parseFalqModelsReply, "/api/v1/models/refresh", { method: "POST" }),
 
     createProject: (row: Wire.FalqProject) =>
-      accepted(Wire.FalqOk, "/api/v1/projects", { method: "POST", json: row }),
+      accepted(Wire.parseFalqOk, "/api/v1/projects", { method: "POST", json: row }),
     updateProject: (
       id: string,
       patch: {
@@ -689,7 +696,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly default_harness?: string;
       },
     ) =>
-      accepted(Wire.FalqProjectUpdateReply, `/api/v1/projects/${segment(id)}`, {
+      accepted(Wire.parseFalqProjectUpdateReply, `/api/v1/projects/${segment(id)}`, {
         method: "PATCH",
         json: patch,
       }),
@@ -701,7 +708,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     }) =>
       optional(
         "making a new project folder",
-        accepted(Wire.FalqProjectReply, "/api/v1/projects/create-new", {
+        accepted(Wire.parseFalqProjectReply, "/api/v1/projects/create-new", {
           method: "POST",
           json: input,
         }),
@@ -709,13 +716,13 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     /** The project of threads that have none of their own. */
     ensureScratch: optional(
       "threads without a project",
-      accepted(Wire.FalqProjectReply, "/api/v1/projects/ensure-scratch", { method: "POST" }),
+      accepted(Wire.parseFalqProjectReply, "/api/v1/projects/ensure-scratch", { method: "POST" }),
     ),
     /** Turns an isolated scratch thread folder into a real project. */
     createProjectFromThread: (thread_id: string) =>
       optional(
         "turning a scratch thread into a project",
-        accepted(Wire.FalqProjectReply, "/api/v1/projects/from-thread", {
+        accepted(Wire.parseFalqProjectReply, "/api/v1/projects/from-thread", {
           method: "POST",
           json: { thread_id },
         }),
@@ -728,20 +735,19 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     }) =>
       optional(
         "cloning a repository",
-        accepted(Wire.FalqCloneReply, "/api/v1/projects/clone", { method: "POST", json: input }),
+        accepted(Wire.parseFalqCloneReply, "/api/v1/projects/clone", { method: "POST", json: input }),
       ),
     cancelClone: (cloneId: string) =>
       optional(
         "cancelling a clone",
-        accepted(Wire.FalqOk, `/api/v1/projects/clone/${segment(cloneId)}/cancel`, {
+        accepted(Wire.parseFalqOk, `/api/v1/projects/clone/${segment(cloneId)}/cancel`, {
           method: "POST",
         }),
       ),
     ignoredFiles: (projectId: string, input: InFolder = {}) =>
       optional(
         "listing ignored files",
-        accepted(
-          Wire.FalqIgnoredFiles,
+        accepted(Wire.parseFalqIgnoredFiles,
           `/api/v1/projects/${segment(projectId)}/workspace/ignored-files`,
           { query: { ...input } },
         ),
@@ -749,8 +755,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     pathMetadata: (projectId: string, input: InFolder & { readonly path: string }) =>
       optional(
         "describing a file",
-        accepted(
-          Wire.FalqPathMetadata,
+        accepted(Wire.parseFalqPathMetadata,
           `/api/v1/projects/${segment(projectId)}/workspace/metadata`,
           { query: { ...input } },
         ),
@@ -759,9 +764,64 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       optional(
         "reading a markdown outline",
         request(
-          Wire.FalqWorkspaceMarkdownOutline,
+          Wire.parseFalqWorkspaceMarkdownOutline,
           `/api/v1/projects/${segment(projectId)}/workspace/markdown-outline`,
           { query: { ...input, path } },
+        ),
+      ),
+    /** Renders a Mermaid diagram (flowchart, sequence, state) into strict XSS-free SVG via Blood 0.0.23. */
+    renderMermaid: (diagram: string) =>
+      optional(
+        "rendering Mermaid diagrams",
+        request(Wire.parseFalqMermaidReply, "/api/v1/mermaid/render", {
+          method: "POST",
+          json: { diagram },
+        }),
+      ),
+    /** Previews entries of a `.zip`/`.tar`/`.tar.gz` archive server-side without downloading the raw blob. */
+    workspaceArchivePreview: (projectId: string, path: string, limit?: number) =>
+      optional(
+        "previewing an archive",
+        request(
+          Wire.parseFalqWorkspaceArchivePreview,
+          `/api/v1/projects/${segment(projectId)}/workspace/preview/archive`,
+          { query: { path, ...(limit !== undefined ? { limit } : {}) } },
+        ),
+      ),
+    /** Previews paginated rows of a CSV/TSV file server-side without downloading the raw blob. */
+    workspaceCsvPreview: (projectId: string, path: string, offset?: number, limit?: number) =>
+      optional(
+        "previewing a CSV file",
+        request(
+          Wire.parseFalqWorkspaceCsvPreview,
+          `/api/v1/projects/${segment(projectId)}/workspace/preview/csv`,
+          {
+            query: {
+              path,
+              ...(offset !== undefined ? { offset } : {}),
+              ...(limit !== undefined ? { limit } : {}),
+            },
+          },
+        ),
+      ),
+    /** Returns the URL for a server-generated thumbnail of a workspace image. */
+    workspaceThumbnailUrl: (projectId: string, path: string, maxDim?: number) =>
+      falqHttpUrl(
+        options.httpBaseUrl,
+        `/api/v1/projects/${segment(projectId)}/workspace/preview/thumbnail`,
+        { path, ...(maxDim !== undefined ? { max_dim: maxDim } : {}) },
+      ),
+    /** Requests server-side syntax tokens for a workspace file or code snippet. */
+    workspaceSyntaxTokens: (
+      projectId: string,
+      input: { readonly path?: string; readonly lang?: string; readonly code: string },
+    ) =>
+      optional(
+        "highlighting syntax",
+        request(
+          Wire.parseFalqWorkspaceSyntaxTokens,
+          `/api/v1/projects/${segment(projectId)}/workspace/syntax`,
+          { method: "POST", json: input },
         ),
       ),
     pathMetadataBatch: (
@@ -774,8 +834,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
             items: [] as ReadonlyArray<Wire.FalqPathMetadata>,
             error: "",
           })
-        : accepted(
-            Wire.FalqPathMetadataBatch,
+        : accepted(Wire.parseFalqPathMetadataBatch,
             `/api/v1/projects/${segment(projectId)}/workspace/metadata/batch`,
             { method: "POST", json: { cwd: input.cwd ?? "", paths: input.paths } },
           ).pipe(
@@ -787,8 +846,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
                   (path) =>
                     optional(
                       "describing a file",
-                      accepted(
-                        Wire.FalqPathMetadata,
+                      accepted(Wire.parseFalqPathMetadata,
                         `/api/v1/projects/${segment(projectId)}/workspace/metadata`,
                         {
                           query: {
@@ -810,34 +868,34 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     }) =>
       optional(
         "opening files in an editor",
-        accepted(Wire.FalqOk, "/api/v1/shell/open-in-editor", { method: "POST", json: input }),
+        accepted(Wire.parseFalqOk, "/api/v1/shell/open-in-editor", { method: "POST", json: input }),
       ),
     storageStats: optional(
       "storage statistics",
-      request(Wire.FalqStorageStats, "/api/v1/storage/stats"),
+      request(Wire.parseFalqStorageStats, "/api/v1/storage/stats"),
     ),
     reclaimStorage: optional(
       "reclaiming storage",
-      request(Wire.FalqStorageStats, "/api/v1/storage/reclaim", { method: "POST" }),
+      request(Wire.parseFalqStorageStats, "/api/v1/storage/reclaim", { method: "POST" }),
     ),
     setVaultSecret: (key: string, value: string) =>
       optional(
         "storing secrets",
-        accepted(Wire.FalqOk, "/api/v1/vault/set", { method: "POST", json: { key, value } }),
+        accepted(Wire.parseFalqOk, "/api/v1/vault/set", { method: "POST", json: { key, value } }),
       ),
     deleteVaultSecret: (key: string) =>
-      accepted(Wire.FalqOk, `/api/v1/vault/${segment(key)}`, { method: "DELETE" }),
+      accepted(Wire.parseFalqOk, `/api/v1/vault/${segment(key)}`, { method: "DELETE" }),
     deleteProject: (id: string) =>
-      accepted(Wire.FalqOk, `/api/v1/projects/${segment(id)}`, { method: "DELETE" }),
+      accepted(Wire.parseFalqOk, `/api/v1/projects/${segment(id)}`, { method: "DELETE" }),
 
-    thread: (id: string) => request(Wire.FalqThreadReply, thread(id)),
+    thread: (id: string) => request(Wire.parseFalqThreadReply, thread(id)),
     createThread: (row: Wire.FalqThread) =>
-      accepted(Wire.FalqOk, "/api/v1/threads", { method: "POST", json: row }),
+      accepted(Wire.parseFalqOk, "/api/v1/threads", { method: "POST", json: row }),
     updateThread: (id: string, patch: FalqThreadPatch) =>
-      accepted(Wire.FalqThreadUpdateReply, thread(id), { method: "PATCH", json: patch }),
-    deleteThread: (id: string) => accepted(Wire.FalqOk, thread(id), { method: "DELETE" }),
+      accepted(Wire.parseFalqThreadUpdateReply, thread(id), { method: "PATCH", json: patch }),
+    deleteThread: (id: string) => accepted(Wire.parseFalqOk, thread(id), { method: "DELETE" }),
     timeline: (id: string, after_seq: number, limit: number) =>
-      request(Wire.FalqTimeline, thread(id, "/timeline"), { query: { after_seq, limit } }),
+      request(Wire.parseFalqTimeline, thread(id, "/timeline"), { query: { after_seq, limit } }),
     /**
      * The last `tail` items of a thread, those before `beforeSeq` if given, with all else the app
      * shows of it. An unknown thread answers without a `thread`.
@@ -848,7 +906,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     ) =>
       optional(
         "reading a thread at once",
-        request(Wire.FalqThreadSnapshot, thread(id, "/snapshot"), {
+        request(Wire.parseFalqThreadSnapshot, thread(id, "/snapshot"), {
           query: { tail: input.tail ?? FALQ_SNAPSHOT_TAIL, before_seq: input.beforeSeq },
         }),
       ),
@@ -856,7 +914,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     rewindThread: (id: string, keep_through_turn_id: string) =>
       optional(
         "rewinding a conversation",
-        accepted(Wire.FalqOk, thread(id, "/rewind"), {
+        accepted(Wire.parseFalqOk, thread(id, "/rewind"), {
           method: "POST",
           json: { keep_through_turn_id },
         }),
@@ -867,7 +925,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     ) =>
       optional(
         "sharing a thread with a guest",
-        accepted(Wire.FalqGuestShareReply, thread(id, "/guest-share"), {
+        accepted(Wire.parseFalqGuestShareReply, thread(id, "/guest-share"), {
           method: "POST",
           json: input,
         }),
@@ -875,7 +933,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     closeGuestShare: (id: string) =>
       optional(
         "closing a guest link",
-        accepted(Wire.FalqOk, thread(id, "/guest-share"), { method: "DELETE" }),
+        accepted(Wire.parseFalqOk, thread(id, "/guest-share"), { method: "DELETE" }),
       ),
     /** Notes the name a guest gave when they opened the link. */
     redeemGuestShare: (
@@ -884,7 +942,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     ) =>
       optional(
         "guests with a name",
-        accepted(Wire.FalqOk, thread(id, "/guest-share/redeem"), { method: "POST", json: input }),
+        accepted(Wire.parseFalqOk, thread(id, "/guest-share/redeem"), { method: "POST", json: input }),
       ),
     addGuestMessage: (
       id: string,
@@ -897,105 +955,105 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     ) =>
       optional(
         "messages from guests",
-        accepted(Wire.FalqOk, thread(id, "/guest-share/messages"), { method: "POST", json: input }),
+        accepted(Wire.parseFalqOk, thread(id, "/guest-share/messages"), { method: "POST", json: input }),
       ),
     dismissGuestMessage: (id: string, messageId: string) =>
       optional(
         "messages from guests",
-        accepted(Wire.FalqOk, thread(id, `/guest-share/messages/${segment(messageId)}/dismiss`), {
+        accepted(Wire.parseFalqOk, thread(id, `/guest-share/messages/${segment(messageId)}/dismiss`), {
           method: "POST",
         }),
       ),
-    todos: (id: string) => request(Wire.FalqTodos, thread(id, "/todos")),
-    threadFamily: (id: string) => request(Wire.FalqFamily, thread(id, "/family")),
-    threadUsage: (id: string) => request(Wire.FalqThreadUsage, thread(id, "/usage")),
-    threadContext: (id: string) => request(Wire.FalqThreadContext, thread(id, "/context")),
+    todos: (id: string) => request(Wire.parseFalqTodos, thread(id, "/todos")),
+    threadFamily: (id: string) => request(Wire.parseFalqFamily, thread(id, "/family")),
+    threadUsage: (id: string) => request(Wire.parseFalqThreadUsage, thread(id, "/usage")),
+    threadContext: (id: string) => request(Wire.parseFalqThreadContext, thread(id, "/context")),
     compactThread: (id: string, instructions: string) =>
       optional(
         "compacting a thread",
-        accepted(Wire.FalqCompactReply, thread(id, "/compact"), {
+        accepted(Wire.parseFalqCompactReply, thread(id, "/compact"), {
           method: "POST",
           json: { instructions },
         }),
       ),
     mergeBack: (id: string, input: { readonly summary: string; readonly apply_patch: boolean }) =>
-      accepted(Wire.FalqMergeBackReply, thread(id, "/merge-back"), { method: "POST", json: input }),
-    btwTopics: (id: string) => request(Wire.FalqBtwTopics, thread(id, "/btw")),
+      accepted(Wire.parseFalqMergeBackReply, thread(id, "/merge-back"), { method: "POST", json: input }),
+    btwTopics: (id: string) => request(Wire.parseFalqBtwTopics, thread(id, "/btw")),
     askBtw: (id: string, input: FalqBtwInput) =>
-      accepted(Wire.FalqBtwReply, thread(id, "/btw"), {
+      accepted(Wire.parseFalqBtwReply, thread(id, "/btw"), {
         method: "POST",
         json: { async_run: true, ...input },
       }),
     deleteBtw: (id: string, topicId: string) =>
-      accepted(Wire.FalqOk, thread(id, `/btw/${segment(topicId)}`), { method: "DELETE" }),
+      accepted(Wire.parseFalqOk, thread(id, `/btw/${segment(topicId)}`), { method: "DELETE" }),
     forkThread: (id: string, input: FalqForkInput) =>
-      accepted(Wire.FalqThreadUpdateReply, thread(id, "/fork"), { method: "POST", json: input }),
+      accepted(Wire.parseFalqThreadUpdateReply, thread(id, "/fork"), { method: "POST", json: input }),
     searchThreads: (query: string, limit: number) =>
-      request(Wire.FalqThreadList, "/api/v1/threads/search", {
+      request(Wire.parseFalqThreadList, "/api/v1/threads/search", {
         method: "POST",
         json: { query, limit },
       }),
 
     send: (id: string, input: FalqSendInput) =>
-      accepted(Wire.FalqSendReply, thread(id, "/send"), {
+      accepted(Wire.parseFalqSendReply, thread(id, "/send"), {
         method: "POST",
         json: { ...input, sync: false },
       }),
     steer: (id: string, input: { readonly prompt: string; readonly op_id: string }) =>
-      accepted(Wire.FalqSteerReply, thread(id, "/steer"), { method: "POST", json: input }),
+      accepted(Wire.parseFalqSteerReply, thread(id, "/steer"), { method: "POST", json: input }),
     /** `hold_queue` keeps the follow-ups waiting instead of starting the next one. */
     abort: (id: string, input: { readonly hold_queue: boolean }) =>
-      accepted(Wire.FalqOk, thread(id, "/abort"), { method: "POST", json: input }),
+      accepted(Wire.parseFalqOk, thread(id, "/abort"), { method: "POST", json: input }),
     forceStop: (id: string) =>
       optional(
         "force-stopping a thread",
-        accepted(Wire.FalqOk, thread(id, "/force-stop"), { method: "POST", json: {} }),
+        accepted(Wire.parseFalqOk, thread(id, "/force-stop"), { method: "POST", json: {} }),
       ),
     confirm: (id: string, input: FalqConfirmInput) =>
-      accepted(Wire.FalqOk, thread(id, "/confirm"), { method: "POST", json: input }),
+      accepted(Wire.parseFalqOk, thread(id, "/confirm"), { method: "POST", json: input }),
     answer: (id: string, input: FalqAnswerInput) =>
-      accepted(Wire.FalqOk, thread(id, "/answer"), { method: "POST", json: input }),
+      accepted(Wire.parseFalqOk, thread(id, "/answer"), { method: "POST", json: input }),
     secret: (id: string, call_id: string, key: string, value: string) =>
-      accepted(Wire.FalqOk, thread(id, "/secret"), {
+      accepted(Wire.parseFalqOk, thread(id, "/secret"), {
         method: "POST",
         json: { call_id, key, value },
       }),
 
-    queue: (id: string) => request(Wire.FalqQueue, thread(id, "/queue")),
+    queue: (id: string) => request(Wire.parseFalqQueue, thread(id, "/queue")),
     enqueue: (id: string, input: FalqQueueInput) =>
-      request(Wire.FalqQueuedMessage, thread(id, "/queue"), { method: "POST", json: input }),
+      request(Wire.parseFalqQueuedMessage, thread(id, "/queue"), { method: "POST", json: input }),
     updateQueued: (id: string, queueId: string, patch: FalqQueuePatch) =>
-      request(Wire.FalqQueue, thread(id, `/queue/${segment(queueId)}`), {
+      request(Wire.parseFalqQueue, thread(id, `/queue/${segment(queueId)}`), {
         method: "PATCH",
         json: patch,
       }),
     deleteQueued: (id: string, queueId: string) =>
-      accepted(Wire.FalqOk, thread(id, `/queue/${segment(queueId)}`), { method: "DELETE" }),
+      accepted(Wire.parseFalqOk, thread(id, `/queue/${segment(queueId)}`), { method: "DELETE" }),
     /** Sends the follow-up now: into the running turn, or as a turn of its own. */
     promoteQueued: (id: string, queueId: string) =>
-      accepted(Wire.FalqPromoteReply, thread(id, `/queue/${segment(queueId)}/promote`), {
+      accepted(Wire.parseFalqPromoteReply, thread(id, `/queue/${segment(queueId)}/promote`), {
         method: "POST",
         json: {},
       }),
     /** Lets follow-ups that `hold_queue` kept waiting start again. */
     resumeQueue: (id: string) =>
-      request(Wire.FalqQueue, thread(id, "/queue/resume"), { method: "POST" }),
+      request(Wire.parseFalqQueue, thread(id, "/queue/resume"), { method: "POST" }),
 
-    subagents: request(Wire.FalqSubagents, "/api/v1/subagents"),
+    subagents: request(Wire.parseFalqSubagents, "/api/v1/subagents"),
     cancelSubagent: (taskId: string) =>
-      accepted(Wire.FalqOk, `/api/v1/subagents/${segment(taskId)}/cancel`, { method: "POST" }),
+      accepted(Wire.parseFalqOk, `/api/v1/subagents/${segment(taskId)}/cancel`, { method: "POST" }),
 
-    harnesses: request(Wire.FalqHarnesses, "/api/v1/harnesses"),
+    harnesses: request(Wire.parseFalqHarnesses, "/api/v1/harnesses"),
     probeHarness: (id: string) =>
       optional(
         "probing an agent",
-        accepted(Wire.FalqHarnessProbe, `/api/v1/harnesses/${segment(id)}/probe`, {
+        accepted(Wire.parseFalqHarnessProbe, `/api/v1/harnesses/${segment(id)}/probe`, {
           method: "POST",
         }),
       ),
     harnessStatuses: optional(
       "the state of agents",
-      request(Wire.FalqHarnessStatuses, "/api/v1/harnesses/status"),
+      request(Wire.parseFalqHarnessStatuses, "/api/v1/harnesses/status"),
     ),
     /** The conversations an agent keeps itself for the folder. */
     harnessSessions: (
@@ -1004,7 +1062,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     ) =>
       optional(
         "the conversations of an agent",
-        request(Wire.FalqHarnessSessions, `/api/v1/harnesses/${segment(id)}/sessions`, {
+        request(Wire.parseFalqHarnessSessions, `/api/v1/harnesses/${segment(id)}/sessions`, {
           query: { ...input },
         }),
       ),
@@ -1015,7 +1073,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     ) =>
       optional(
         "taking over a conversation of an agent",
-        accepted(Wire.FalqHarnessSessionReply, `/api/v1/harnesses/${segment(id)}/sessions`, {
+        accepted(Wire.parseFalqHarnessSessionReply, `/api/v1/harnesses/${segment(id)}/sessions`, {
           method: "POST",
           json: { ...input, action: "resume" },
         }),
@@ -1023,15 +1081,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     deleteHarnessSession: (id: string, sessionId: string) =>
       optional(
         "deleting a conversation of an agent",
-        accepted(Wire.FalqOk, `/api/v1/harnesses/${segment(id)}/sessions/${segment(sessionId)}`, {
+        accepted(Wire.parseFalqOk, `/api/v1/harnesses/${segment(id)}/sessions/${segment(sessionId)}`, {
           method: "DELETE",
         }),
       ),
-    mcpTools: optional("MCP servers", request(Wire.FalqMcpTools, "/api/v1/mcp/tools")),
+    mcpTools: optional("MCP servers", request(Wire.parseFalqMcpTools, "/api/v1/mcp/tools")),
     startMcpSignIn: (server: string) =>
       optional(
         "signing in to an MCP server",
-        accepted(Wire.FalqMcpOAuthStart, `/api/v1/mcp/${segment(server)}/oauth/start`, {
+        accepted(Wire.parseFalqMcpOAuthStart, `/api/v1/mcp/${segment(server)}/oauth/start`, {
           method: "POST",
           json: {},
         }),
@@ -1039,40 +1097,40 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     finishMcpSignIn: (server: string, input: { readonly code: string; readonly state: string }) =>
       optional(
         "signing in to an MCP server",
-        accepted(Wire.FalqOk, `/api/v1/mcp/${segment(server)}/oauth/callback`, { query: input }),
+        accepted(Wire.parseFalqOk, `/api/v1/mcp/${segment(server)}/oauth/callback`, { query: input }),
       ),
     acpRegistry: optional(
       "the ACP registry",
-      request(Wire.FalqAcpRegistry, "/api/v1/acp-registry"),
+      request(Wire.parseFalqAcpRegistry, "/api/v1/acp-registry"),
     ),
     installAcpAgent: (id: string) =>
       optional(
         "installing an agent",
-        accepted(Wire.FalqOk, "/api/v1/acp-registry/install", { method: "POST", json: { id } }),
+        accepted(Wire.parseFalqOk, "/api/v1/acp-registry/install", { method: "POST", json: { id } }),
       ),
-    routines: request(Wire.FalqRoutines, "/api/v1/routines"),
+    routines: request(Wire.parseFalqRoutines, "/api/v1/routines"),
     saveRoutine: (row: Wire.FalqRoutine) =>
-      accepted(Wire.FalqOk, "/api/v1/routines", { method: "POST", json: row }),
+      accepted(Wire.parseFalqOk, "/api/v1/routines", { method: "POST", json: row }),
     deleteRoutine: (id: string) =>
       optional(
         "deleting a routine",
-        accepted(Wire.FalqOk, `/api/v1/routines/${segment(id)}`, { method: "DELETE" }),
+        accepted(Wire.parseFalqOk, `/api/v1/routines/${segment(id)}`, { method: "DELETE" }),
       ),
     runRoutine: (id: string) =>
       optional(
         "running a routine now",
-        accepted(Wire.FalqOk, `/api/v1/routines/${segment(id)}/run`, { method: "POST" }),
+        accepted(Wire.parseFalqOk, `/api/v1/routines/${segment(id)}/run`, { method: "POST" }),
       ),
-    threadDiff: (id: string) => request(Wire.FalqDiff, thread(id, "/diff")),
+    threadDiff: (id: string) => request(Wire.parseFalqDiff, thread(id, "/diff")),
     turnDiff: (turnId: string) =>
-      request(Wire.FalqDiff, `/api/v1/checkpoints/${segment(turnId)}/diff`),
+      request(Wire.parseFalqDiff, `/api/v1/checkpoints/${segment(turnId)}/diff`),
     undoTurn: (turnId: string) =>
-      accepted(Wire.FalqUndoReply, `/api/v1/checkpoints/${segment(turnId)}/undo`, {
+      accepted(Wire.parseFalqUndoReply, `/api/v1/checkpoints/${segment(turnId)}/undo`, {
         method: "POST",
       }),
 
     /** Folders of the server's machine, starting at its home directory without a `path`. */
-    browse: (path?: string) => request(Wire.FalqBrowse, "/api/v1/fs/browse", { query: { path } }),
+    browse: (path?: string) => request(Wire.parseFalqBrowse, "/api/v1/fs/browse", { query: { path } }),
     workspaceEntries: (
       project_id: string,
       input: InFolder & {
@@ -1081,14 +1139,14 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly depth?: number;
       } = {},
     ) =>
-      request(Wire.FalqWorkspaceEntries, "/api/v1/workspace/entries", {
+      request(Wire.parseFalqWorkspaceEntries, "/api/v1/workspace/entries", {
         query: { project_id, ...input },
       }),
     workspaceSearch: (
       project_id: string,
       input: InFolder & { readonly q: string; readonly limit?: number },
     ) =>
-      request(Wire.FalqWorkspaceSearch, "/api/v1/workspace/search", {
+      request(Wire.parseFalqWorkspaceSearch, "/api/v1/workspace/search", {
         query: { project_id, ...input },
       }),
     /** `q` is a regular expression. */
@@ -1096,7 +1154,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       project_id: string,
       input: InFolder & { readonly q: string; readonly limit?: number },
     ) =>
-      request(Wire.FalqWorkspaceGrep, "/api/v1/workspace/grep", {
+      request(Wire.parseFalqWorkspaceGrep, "/api/v1/workspace/grep", {
         query: { project_id, ...input },
       }),
     /** A file over Falq's size limit answers `ok: false` with its size. */
@@ -1108,7 +1166,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly line_count?: number;
       },
     ) =>
-      request(Wire.FalqWorkspaceFile, "/api/v1/workspace/file", {
+      request(Wire.parseFalqWorkspaceFile, "/api/v1/workspace/file", {
         query: { project_id, ...input },
       }),
     writeFile: (
@@ -1120,17 +1178,17 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly if_revisions?: ReadonlyArray<string>;
       },
     ) =>
-      accepted(Wire.FalqOk, "/api/v1/workspace/file", {
+      accepted(Wire.parseFalqOk, "/api/v1/workspace/file", {
         method: "PUT",
         json: { project_id, ...input },
       }),
 
     gitStatus: (dir: string) =>
-      request(Wire.FalqGitStatus, git("status"), { method: "POST", json: { dir } }),
+      request(Wire.parseFalqGitStatus, git("status"), { method: "POST", json: { dir } }),
     gitRefs: (cwd: string) =>
       optional(
         "listing git refs",
-        accepted(Wire.FalqGitRefs, git("refs"), { method: "POST", json: { cwd } }),
+        accepted(Wire.parseFalqGitRefs, git("refs"), { method: "POST", json: { cwd } }),
       ),
     gitBranchCommits: (input: {
       readonly cwd: string;
@@ -1139,7 +1197,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     }) =>
       optional(
         "listing branch commits",
-        accepted(Wire.FalqGitBranchCommits, git("branch-commits"), {
+        accepted(Wire.parseFalqGitBranchCommits, git("branch-commits"), {
           method: "POST",
           json: input,
         }),
@@ -1154,7 +1212,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     }) => {
       const { base_ref, baseRef, ...rest } = input;
       const resolvedBaseRef = baseRef ?? base_ref;
-      return accepted(Wire.FalqGitPrCreateReply, git("pr/create"), {
+      return accepted(Wire.parseFalqGitPrCreateReply, git("pr/create"), {
         method: "POST",
         json: {
           ...rest,
@@ -1163,36 +1221,41 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       });
     },
     gitPrResolve: (input: { readonly cwd: string; readonly reference: string }) =>
-      accepted(Wire.FalqGitPrResolveReply, git("pr/resolve"), { method: "POST", json: input }),
+      accepted(Wire.parseFalqGitPrResolveReply, git("pr/resolve"), { method: "POST", json: input }),
     gitPrPrepareThread: (input: {
       readonly cwd: string;
       readonly reference: string;
       readonly mode: string;
     }) =>
-      accepted(Wire.FalqGitPrPrepareThreadReply, git("pr/prepare-thread"), {
+      accepted(Wire.parseFalqGitPrPrepareThreadReply, git("pr/prepare-thread"), {
         method: "POST",
         json: input,
       }),
     gitBranches: (dir: string) =>
-      accepted(Wire.FalqGitBranches, git("branches"), { method: "POST", json: { dir } }),
+      accepted(Wire.parseFalqGitBranches, git("branches"), { method: "POST", json: { dir } }),
     gitLog: (dir: string, limit = 20) =>
-      accepted(Wire.FalqGitLog, git("log"), { method: "POST", json: { dir, limit } }),
+      accepted(Wire.parseFalqGitLog, git("log"), { method: "POST", json: { dir, limit } }),
     /**
      * Everything not committed yet, untracked files included; with `base_ref` what the branch added
      * since it left that ref, and with `commit_sha` what one commit changed.
      */
     gitDiff: (
       dir: string,
-      input: { readonly base_ref?: string; readonly commit_sha?: string } = {},
-    ) => accepted(Wire.FalqGitDiff, git("diff"), { method: "POST", json: { dir, ...input } }),
+      input: {
+        readonly base_ref?: string;
+        readonly commit_sha?: string;
+        readonly ignore_whitespace?: boolean;
+        readonly patch_hash?: string;
+      } = {},
+    ) => accepted(Wire.parseFalqGitDiff, git("diff"), { method: "POST", json: { dir, ...input } }),
     gitFileAtRef: (dir: string, git_ref: string, path: string) =>
-      request(Wire.FalqGitFile, git("file-at-ref"), {
+      request(Wire.parseFalqGitFile, git("file-at-ref"), {
         method: "POST",
         json: { dir, git_ref, path },
       }),
     gitUpstream: (dir: string) =>
-      accepted(Wire.FalqGitUpstream, git("upstream"), { method: "POST", json: { dir } }),
-    gitInit: (dir: string) => accepted(Wire.FalqOk, git("init"), { method: "POST", json: { dir } }),
+      accepted(Wire.parseFalqGitUpstream, git("upstream"), { method: "POST", json: { dir } }),
+    gitInit: (dir: string) => accepted(Wire.parseFalqOk, git("init"), { method: "POST", json: { dir } }),
     gitCreateBranch: (
       dir: string,
       input: {
@@ -1200,25 +1263,25 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly base_ref?: string;
         readonly switch_to: boolean;
       },
-    ) => accepted(Wire.FalqOk, git("branch/create"), { method: "POST", json: { dir, ...input } }),
+    ) => accepted(Wire.parseFalqOk, git("branch/create"), { method: "POST", json: { dir, ...input } }),
     gitWorktrees: (dir: string) =>
-      accepted(Wire.FalqGitWorktrees, git("worktrees"), { method: "POST", json: { dir } }),
+      accepted(Wire.parseFalqGitWorktrees, git("worktrees"), { method: "POST", json: { dir } }),
     gitStage: (cwd: string, paths: ReadonlyArray<string> | "all") =>
-      accepted(Wire.FalqOk, git("stage"), {
+      accepted(Wire.parseFalqOk, git("stage"), {
         method: "POST",
         json: paths === "all" ? { cwd, all: true } : { cwd, paths },
       }),
     gitUnstage: (cwd: string, paths: ReadonlyArray<string> | "all") =>
-      accepted(Wire.FalqOk, git("unstage"), {
+      accepted(Wire.parseFalqOk, git("unstage"), {
         method: "POST",
         json: paths === "all" ? { cwd, all: true } : { cwd, paths },
       }),
     /** On success `error` carries the new commit's hash. */
     gitCommit: (dir: string, message: string, paths: ReadonlyArray<string> = []) =>
-      accepted(Wire.FalqOk, git("commit"), { method: "POST", json: { dir, message, paths } }),
+      accepted(Wire.parseFalqOk, git("commit"), { method: "POST", json: { dir, message, paths } }),
     gitCheckout: (cwd: string, branch: string, create = false) =>
-      accepted(Wire.FalqOk, git("checkout"), { method: "POST", json: { cwd, branch, create } }),
-    gitPull: (cwd: string) => accepted(Wire.FalqOk, git("pull"), { method: "POST", json: { cwd } }),
+      accepted(Wire.parseFalqOk, git("checkout"), { method: "POST", json: { cwd, branch, create } }),
+    gitPull: (cwd: string) => accepted(Wire.parseFalqOk, git("pull"), { method: "POST", json: { cwd } }),
     gitPush: (
       cwd: string,
       input: {
@@ -1226,31 +1289,31 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly branch?: string;
         readonly set_upstream?: boolean;
       } = {},
-    ) => accepted(Wire.FalqOk, git("push"), { method: "POST", json: { cwd, ...input } }),
+    ) => accepted(Wire.parseFalqOk, git("push"), { method: "POST", json: { cwd, ...input } }),
     gitCreateWorktree: (input: {
       readonly repo_dir: string;
       readonly path: string;
       readonly branch: string;
       readonly base_ref?: string;
       readonly reset_existing?: boolean;
-    }) => accepted(Wire.FalqOk, git("worktree/create"), { method: "POST", json: input }),
+    }) => accepted(Wire.parseFalqOk, git("worktree/create"), { method: "POST", json: input }),
     /** Without `force`, git keeps a worktree that has uncommitted changes. */
     gitRemoveWorktree: (repo_dir: string, path: string, force: boolean) =>
-      accepted(Wire.FalqOk, git("worktree/remove"), {
+      accepted(Wire.parseFalqOk, git("worktree/remove"), {
         method: "POST",
         json: { repo_dir, path, branch: "", force },
       }),
 
     uploadBlob: (file: Blob, input: { readonly name: string; readonly mimeType: string }) =>
-      accepted(Wire.FalqBlob, FALQ_BLOB_UPLOAD_PATH, {
+      accepted(Wire.parseFalqBlob, FALQ_BLOB_UPLOAD_PATH, {
         method: "POST",
         body: file,
         headers: falqBlobHeaders(input),
       }),
     /** The file with its bytes, as base64; `falqBlobPath` serves them as they are. */
-    blob: (id: string) => request(Wire.FalqBlobFile, `/api/v1/blobs/${segment(id)}`),
+    blob: (id: string) => request(Wire.parseFalqBlobFile, `/api/v1/blobs/${segment(id)}`),
     deleteBlob: (id: string) =>
-      accepted(Wire.FalqOk, `/api/v1/blobs/${segment(id)}`, { method: "DELETE" }),
+      accepted(Wire.parseFalqOk, `/api/v1/blobs/${segment(id)}`, { method: "DELETE" }),
     /** The type and size of a stored file, without its bytes. Null once it is deleted. */
     blobInfo: (id: string) =>
       send(falqBlobPath(id), { headers: { range: "bytes=0-0" } }).pipe(
@@ -1291,7 +1354,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     bytes: (path: string) =>
       send(path).pipe(Effect.flatMap((response) => Effect.promise(() => response.blob()))),
 
-    terminals: request(Wire.FalqTerminals, "/api/v1/terminals"),
+    terminals: request(Wire.parseFalqTerminals, "/api/v1/terminals"),
     openTerminal: (input: {
       readonly id: string;
       readonly cwd: string;
@@ -1299,20 +1362,20 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       readonly cols: number;
       /** For a server that opens terminals on other machines; one that does not leaves it out. */
       readonly machine_id?: string;
-    }) => request(Wire.FalqTerminal, "/api/v1/terminals/open", { method: "POST", json: input }),
+    }) => request(Wire.parseFalqTerminal, "/api/v1/terminals/open", { method: "POST", json: input }),
     /** Drops the scrollback Falq replays to whoever attaches. */
     clearTerminal: (id: string) =>
-      accepted(Wire.FalqOk, `/api/v1/terminals/${segment(id)}/clear`, { method: "POST" }),
+      accepted(Wire.parseFalqOk, `/api/v1/terminals/${segment(id)}/clear`, { method: "POST" }),
     closeTerminal: (id: string) =>
-      accepted(Wire.FalqOk, `/api/v1/terminals/${segment(id)}`, { method: "DELETE" }),
+      accepted(Wire.parseFalqOk, `/api/v1/terminals/${segment(id)}`, { method: "DELETE" }),
 
     // ---- local servers ----
     localServers: optional(
       "discovering local servers",
-      request(Wire.FalqLocalServersReply, "/api/v1/local-servers"),
+      request(Wire.parseFalqLocalServersReply, "/api/v1/local-servers"),
     ),
     stopLocalServer: (input: { readonly pid: number; readonly port: number }) =>
-      request(Wire.FalqStopLocalServerReply, "/api/v1/local-servers/stop", {
+      request(Wire.parseFalqStopLocalServerReply, "/api/v1/local-servers/stop", {
         method: "POST",
         json: input,
       }),
@@ -1320,127 +1383,127 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     // ---- pull requests & source control ----
     discoverSourceControl: optional(
       "discovering source control",
-      accepted(Wire.FalqSourceControlDiscoverReply, "/api/v1/source-control/discover", {
+      accepted(Wire.parseFalqSourceControlDiscoverReply, "/api/v1/source-control/discover", {
         method: "POST",
         json: {},
       }),
     ),
     prSummary: (payload: unknown) =>
-      accepted(Wire.FalqPrSummaryReply, "/api/v1/pull-requests/summary", {
+      accepted(Wire.parseFalqPrSummaryReply, "/api/v1/pull-requests/summary", {
         method: "POST",
         json: payload,
       }),
     prDetail: (payload: unknown) =>
-      accepted(Wire.FalqPrDetailReply, "/api/v1/pull-requests/detail", {
+      accepted(Wire.parseFalqPrDetailReply, "/api/v1/pull-requests/detail", {
         method: "POST",
         json: payload,
       }),
     prPreview: (payload: unknown) =>
-      accepted(Wire.FalqPrPreviewReply, "/api/v1/pull-requests/preview", {
+      accepted(Wire.parseFalqPrPreviewReply, "/api/v1/pull-requests/preview", {
         method: "POST",
         json: payload,
       }),
     prChecks: (payload: unknown) =>
-      accepted(Wire.FalqPrChecksReply, "/api/v1/pull-requests/checks", {
+      accepted(Wire.parseFalqPrChecksReply, "/api/v1/pull-requests/checks", {
         method: "POST",
         json: payload,
       }),
     prActivity: (payload: unknown) =>
-      accepted(Wire.FalqPrActivityReply, "/api/v1/pull-requests/activity", {
+      accepted(Wire.parseFalqPrActivityReply, "/api/v1/pull-requests/activity", {
         method: "POST",
         json: payload,
       }),
     prThreadComments: (payload: unknown) =>
-      accepted(Wire.FalqPrThreadCommentsReply, "/api/v1/pull-requests/thread-comments", {
+      accepted(Wire.parseFalqPrThreadCommentsReply, "/api/v1/pull-requests/thread-comments", {
         method: "POST",
         json: payload,
       }),
     prDiffFileContents: (payload: unknown) =>
-      accepted(Wire.FalqPrDiffFileContentsReply, "/api/v1/pull-requests/diff-file-contents", {
+      accepted(Wire.parseFalqPrDiffFileContentsReply, "/api/v1/pull-requests/diff-file-contents", {
         method: "POST",
         json: payload,
       }),
     prFilesViewed: (payload: unknown) =>
-      accepted(Wire.FalqPrFilesViewedReply, "/api/v1/pull-requests/files-viewed", {
+      accepted(Wire.parseFalqPrFilesViewedReply, "/api/v1/pull-requests/files-viewed", {
         method: "POST",
         json: payload,
       }),
     prSetFilesViewed: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/set-files-viewed", {
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/set-files-viewed", {
         method: "POST",
         json: payload,
       }),
     prChangeBreakdown: (payload: unknown) =>
-      accepted(Wire.FalqPrChangeBreakdownReply, "/api/v1/pull-requests/change-breakdown", {
+      accepted(Wire.parseFalqPrChangeBreakdownReply, "/api/v1/pull-requests/change-breakdown", {
         method: "POST",
         json: payload,
       }),
     prAction: (payload: unknown) =>
-      accepted(Wire.FalqPrSummaryReply, "/api/v1/pull-requests/action", {
+      accepted(Wire.parseFalqPrSummaryReply, "/api/v1/pull-requests/action", {
         method: "POST",
         json: payload,
       }),
     prUpdate: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/update", { method: "POST", json: payload }),
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/update", { method: "POST", json: payload }),
     prComment: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/comment", { method: "POST", json: payload }),
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/comment", { method: "POST", json: payload }),
     prUpdateComment: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/update-comment", {
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/update-comment", {
         method: "POST",
         json: payload,
       }),
     prSubmitReview: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/submit-review", {
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/submit-review", {
         method: "POST",
         json: payload,
       }),
     prReply: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/reply", { method: "POST", json: payload }),
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/reply", { method: "POST", json: payload }),
     prResolve: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/resolve", { method: "POST", json: payload }),
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/resolve", { method: "POST", json: payload }),
     prReaction: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/reaction", { method: "POST", json: payload }),
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/reaction", { method: "POST", json: payload }),
     prReviewerCandidates: (payload: unknown) =>
-      accepted(Wire.FalqPrCandidatesReply, "/api/v1/pull-requests/reviewer-candidates", {
+      accepted(Wire.parseFalqPrCandidatesReply, "/api/v1/pull-requests/reviewer-candidates", {
         method: "POST",
         json: payload,
       }),
     prRequestReviewers: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/request-reviewers", {
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/request-reviewers", {
         method: "POST",
         json: payload,
       }),
     prLabelCandidates: (payload: unknown) =>
-      accepted(Wire.FalqPrCandidatesReply, "/api/v1/pull-requests/label-candidates", {
+      accepted(Wire.parseFalqPrCandidatesReply, "/api/v1/pull-requests/label-candidates", {
         method: "POST",
         json: payload,
       }),
     prSetLabels: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/set-labels", { method: "POST", json: payload }),
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/set-labels", { method: "POST", json: payload }),
     prLinkedThreads: (payload: unknown) =>
-      accepted(Wire.FalqPrLinkedThreadsReply, "/api/v1/pull-requests/linked-threads", {
+      accepted(Wire.parseFalqPrLinkedThreadsReply, "/api/v1/pull-requests/linked-threads", {
         method: "POST",
         json: payload,
       }),
     prInvalidate: (payload: unknown) =>
-      accepted(Wire.FalqOk, "/api/v1/pull-requests/invalidate", { method: "POST", json: payload }),
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/invalidate", { method: "POST", json: payload }),
     linkThreadPr: (id: string, payload: unknown) =>
-      accepted(Wire.FalqThreadPrLinksReply, thread(id, "/pull-requests/link"), {
+      accepted(Wire.parseFalqThreadPrLinksReply, thread(id, "/pull-requests/link"), {
         method: "POST",
         json: payload,
       }),
     unlinkThreadPr: (id: string, payload: unknown) =>
-      accepted(Wire.FalqThreadPrLinksReply, thread(id, "/pull-requests/unlink"), {
+      accepted(Wire.parseFalqThreadPrLinksReply, thread(id, "/pull-requests/unlink"), {
         method: "POST",
         json: payload,
       }),
     syncThreadPr: (id: string, payload: unknown) =>
-      accepted(Wire.FalqThreadPrLinksReply, thread(id, "/pull-requests/sync"), {
+      accepted(Wire.parseFalqThreadPrLinksReply, thread(id, "/pull-requests/sync"), {
         method: "POST",
         json: payload,
       }),
     watchThreadPr: (id: string, payload: unknown) =>
-      accepted(Wire.FalqThreadPrLinksReply, thread(id, "/pull-requests/watch"), {
+      accepted(Wire.parseFalqThreadPrLinksReply, thread(id, "/pull-requests/watch"), {
         method: "POST",
         json: payload,
       }),

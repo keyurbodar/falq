@@ -2131,6 +2131,26 @@ export class FalqThreadModel {
     return part?.kind === "secret" && part.state === "pending" ? part : undefined;
   }
 
+  #sameForkedFrom(
+    a: OrchestrationV2AppThread["forkedFrom"],
+    b: OrchestrationV2AppThread["forkedFrom"],
+  ): boolean {
+    if (a === b) return true;
+    if (a === null || b === null || a.type !== b.type) return false;
+    switch (a.type) {
+      case "run":
+        return b.type === "run" && a.threadId === b.threadId && a.runId === b.runId;
+      case "node":
+        return b.type === "node" && a.nodeId === b.nodeId;
+      case "provider_thread":
+        return (
+          b.type === "provider_thread" &&
+          a.providerThreadId === b.providerThreadId &&
+          a.providerTurnId === b.providerTurnId
+        );
+    }
+  }
+
   setThread(
     thread: OrchestrationV2AppThread,
     cwd: string,
@@ -2140,7 +2160,7 @@ export class FalqThreadModel {
     this.#context = { thread, cwd, contextWindow };
     if (!this.loaded) return;
     // The row that marks a fork is told of only in a snapshot.
-    if (JSON.stringify(before) !== JSON.stringify(thread.forkedFrom)) this.#emitSnapshot();
+    if (!this.#sameForkedFrom(before, thread.forkedFrom)) this.#emitSnapshot();
     else {
       this.#emit([
         { type: "thread.metadata-updated", payload: thread },

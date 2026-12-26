@@ -341,23 +341,8 @@ function unexpectedFailure(target: ConnectionTarget): TracedAttemptFailure {
   };
 }
 
-export class EnvironmentSupervisor extends Context.Service<
-  EnvironmentSupervisor,
-  {
-    readonly target: ConnectionTarget;
-    readonly state: SubscriptionRef.SubscriptionRef<SupervisorConnectionState>;
-    readonly session: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession.RpcSession>>;
-    /** Socket that is synchronizing initial config; lets shell sync pipeline on open. */
-    readonly openingSession?: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession.RpcSession>>;
-    readonly prepared: SubscriptionRef.SubscriptionRef<Option.Option<PreparedConnection>>;
-    readonly connect: Effect.Effect<void>;
-    readonly disconnect: Effect.Effect<void>;
-    readonly retryNow: Effect.Effect<void>;
-    /** Verifies the live session's HTTP origin and switches to a ready alternate route if it stopped answering. */
-    readonly checkHttpOrigin?: Effect.Effect<void>;
-    readonly updateEntry?: (entry: ConnectionCatalogEntry) => Effect.Effect<void>;
-  }
->()("@t3tools/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
+import { EnvironmentSupervisor } from "./supervisorTag.ts";
+export { EnvironmentSupervisor };
 
 export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   entry: ConnectionCatalogEntry,

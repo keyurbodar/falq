@@ -1,13 +1,30 @@
 import { Debouncer } from "@tanstack/react-pacer";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { clampHtmlRenderFitHeight } from "@t3tools/shared/htmlRender";
-import * as Schema from "effect/Schema";
 
-import { readLocalStorageValue, writeLocalStorageValue } from "~/hooks/useLocalStorage";
+import {
+  jsonCodec,
+  readLocalStorageValue,
+  writeLocalStorageValue,
+} from "~/hooks/useLocalStorage";
 
 const STORAGE_KEY = "t3code:html-render-heights:v1";
 const MAX_MEASUREMENTS = 200;
-const Measurements = Schema.Array(Schema.Tuple([Schema.String, Schema.Int]));
+const Measurements = jsonCodec<Array<readonly [string, number]>>((raw) => {
+  if (!Array.isArray(raw)) throw new TypeError("Expected array");
+  return raw.map((entry) => {
+    if (
+      !Array.isArray(entry) ||
+      entry.length !== 2 ||
+      typeof entry[0] !== "string" ||
+      typeof entry[1] !== "number" ||
+      !Number.isInteger(entry[1])
+    ) {
+      throw new TypeError("Expected [string, int] tuple");
+    }
+    return [entry[0], entry[1]] as const;
+  });
+});
 
 const pending = new Map<string, number>();
 

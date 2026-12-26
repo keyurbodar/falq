@@ -1,7 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { SidebarOutlet, StatusBarOutlet } from "~/plugins/shellOutlets";
 import { useGT } from "gt-react";
-import * as Schema from "effect/Schema";
 import {
   useEffect,
   useState,
@@ -19,7 +18,7 @@ import {
   threadUndoClaimsShortcut,
   undoLatestThreadAction,
 } from "../hooks/showThreadUndoNotice";
-import { getLocalStorageItem, removeLocalStorageItem } from "../hooks/useLocalStorage";
+import { getLocalStorageItem, numberCodec, removeLocalStorageItem } from "../hooks/useLocalStorage";
 import {
   isRichTextBoldShortcut,
   isSidebarToggleShortcut,
@@ -120,7 +119,7 @@ function readWindowFullscreen(): boolean {
 function readInitialThreadSidebarWidth(): number {
   try {
     return resolveInitialThreadSidebarWidth(
-      getLocalStorageItem(THREAD_SIDEBAR_WIDTH_STORAGE_KEY, Schema.Finite),
+      getLocalStorageItem(THREAD_SIDEBAR_WIDTH_STORAGE_KEY, numberCodec),
     );
   } catch (error) {
     console.error("Could not read persisted thread sidebar width.", error);

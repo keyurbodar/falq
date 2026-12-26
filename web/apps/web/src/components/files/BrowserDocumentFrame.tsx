@@ -46,8 +46,13 @@ import { createPositionMemory, PreviewPositionKey } from "./previewPosition";
 import type { PdfViewState } from "./PdfViewer";
 
 import { useOpenLink } from "~/browser/useOpenLink";
-import { ExpandedImageDialog } from "~/components/chat/ExpandedImageDialog";
 import type { ExpandedImagePreview } from "~/components/chat/ExpandedImagePreview";
+
+const LazyExpandedImageDialog = lazy(() =>
+  import("~/components/chat/ExpandedImageDialog").then((mod) => ({
+    default: mod.ExpandedImageDialog,
+  })),
+);
 import { useHtmlRenderReveal } from "~/hooks/useHtmlRenderReveal";
 import { useHtmlRenderTheme } from "~/hooks/useHtmlRenderTheme";
 import { shortcutConflictKey } from "~/keybindings";
@@ -563,7 +568,9 @@ export function HtmlRenderDocument(props: {
         style={loaded ? { colorScheme: theme.appearance } : undefined}
       />
       {expandedImage !== null ? (
-        <ExpandedImageDialog preview={expandedImage} onClose={() => setExpandedImage(null)} />
+        <Suspense fallback={null}>
+          <LazyExpandedImageDialog preview={expandedImage} onClose={() => setExpandedImage(null)} />
+        </Suspense>
       ) : null}
     </>
   );

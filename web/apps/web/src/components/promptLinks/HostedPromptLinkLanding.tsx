@@ -7,7 +7,6 @@ import {
 } from "@t3tools/shared/promptLinks";
 import { parseThreadLinkPrompt } from "@t3tools/shared/promptLinksCopy";
 import { useRouter } from "@tanstack/react-router";
-import * as Schema from "effect/Schema";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
@@ -15,7 +14,7 @@ import { useFormattingLocale } from "../../i18n/I18nProvider";
 import type { MessageResolver } from "../../i18n/messages";
 
 import { DESKTOP_DOWNLOAD_URL } from "~/branding";
-import { useLocalStorage } from "~/hooks/useLocalStorage";
+import { literalCodec, nullableCodec, useLocalStorage } from "~/hooks/useLocalStorage";
 import { isHostedStaticApp } from "~/hostedPairing";
 import { useEnvironments } from "~/state/environments";
 
@@ -26,8 +25,8 @@ import { Checkbox } from "../ui/checkbox";
 import { StandalonePage, StandalonePageHeader } from "../ui/standalone-page";
 
 const OPENER_STORAGE_KEY = "t3code:prompt-link-opener";
-const Opener = Schema.NullOr(Schema.Literals(["app", "browser"]));
-type Opener = typeof Opener.Type;
+const Opener = nullableCodec(literalCodec(["app", "browser"]));
+type Opener = "app" | "browser" | null;
 
 // A reload, a tab the browser discarded, and Back all return to the same history entry, while
 // following the link again creates a new one. Only the new visit should launch the app.

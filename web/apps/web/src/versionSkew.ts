@@ -6,11 +6,10 @@ import type {
 import type { ServerConfig } from "@t3tools/contracts/server";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
-import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
 
 import { APP_VERSION } from "./branding";
-import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
+import { getLocalStorageItem, jsonCodec, setLocalStorageItem } from "./hooks/useLocalStorage";
 import type { MessageResolver } from "./i18n/messages";
 
 export interface VersionMismatch {
@@ -31,11 +30,20 @@ export function dismissServerUpdateFailure(state: ServerUpdateState): void {
   if (state.status === "failed") dismissedServerUpdateFailures.add(state);
 }
 
-const VersionMismatchDismissalsSchema = Schema.Struct({
-  keys: Schema.Array(Schema.String),
-});
+interface VersionMismatchDismissals {
+  readonly keys: readonly string[];
+}
 
-type VersionMismatchDismissals = typeof VersionMismatchDismissalsSchema.Type;
+const VersionMismatchDismissalsSchema = jsonCodec<VersionMismatchDismissals>((raw) => {
+  if (typeof raw !== "object" || raw === null || !("keys" in raw)) {
+    throw new TypeError("Expected VersionMismatchDismissals object");
+  }
+  const { keys } = raw as { keys: unknown };
+  if (!Array.isArray(keys) || !keys.every((k): k is string => typeof k === "string")) {
+    throw new TypeError("Expected string array for keys");
+  }
+  return { keys };
+});
 
 function normalizeVersion(version: string | null | undefined): string | null {
   const trimmed = version?.trim();

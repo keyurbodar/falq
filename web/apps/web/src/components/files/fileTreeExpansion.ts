@@ -1,7 +1,6 @@
 import type { ProjectEntry } from "@t3tools/contracts/project";
-import * as Schema from "effect/Schema";
 
-import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
+import { getLocalStorageItem, jsonCodec, setLocalStorageItem } from "~/hooks/useLocalStorage";
 
 export interface FileTreeExpansionModel {
   getItem(path: string): unknown;
@@ -121,9 +120,25 @@ const EXPANDED_DIRECTORIES_STORAGE_KEY = "t3code.fileTreeExpandedDirectories";
 const MAX_STORED_ROOTS = 20;
 // Every restored folder is listed when the panel mounts, so a root keeps the folders nearest it.
 const MAX_STORED_PATHS_PER_ROOT = 100;
-const StoredExpandedDirectories = Schema.Array(
-  Schema.Struct({ root: Schema.String, paths: Schema.Array(Schema.String) }),
-);
+const StoredExpandedDirectories = jsonCodec<
+  readonly { readonly root: string; readonly paths: readonly string[] }[]
+>((raw) => {
+  if (!Array.isArray(raw)) throw new TypeError("Expected array");
+  return raw.map((entry) => {
+    if (typeof entry !== "object" || entry === null) {
+      throw new TypeError("Expected object entry");
+    }
+    const { root, paths } = entry as { root?: unknown; paths?: unknown };
+    if (
+      typeof root !== "string" ||
+      !Array.isArray(paths) ||
+      !paths.every((p): p is string => typeof p === "string")
+    ) {
+      throw new TypeError("Expected { root: string, paths: string[] }");
+    }
+    return { root, paths };
+  });
+});
 
 function readStoredExpandedDirectories() {
   try {

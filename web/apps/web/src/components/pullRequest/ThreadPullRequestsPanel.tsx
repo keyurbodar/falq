@@ -30,7 +30,6 @@ function canStartThreadPullRequestWatch(
     thread.lineage.relationshipToParent !== "subagent"
   );
 }
-import * as Schema from "effect/Schema";
 import {
   ArrowDownUpIcon,
   ArrowUpRightIcon,
@@ -50,7 +49,7 @@ import {
   encodePullRequestDragPayload,
 } from "~/components/chat/composerMentionDrag";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
-import { useLocalStorage } from "~/hooks/useLocalStorage";
+import { literalCodec, useLocalStorage } from "~/hooks/useLocalStorage";
 import type { Unresolved } from "~/i18n/messages";
 import { pullRequestLinkPanelTarget, useOpenPrLink } from "~/lib/openPullRequestLink";
 import { preloadPullRequestDetailPanel } from "../chat/rightPanelSurfacePreload";
@@ -109,7 +108,7 @@ const SOURCE_LABELS: Record<ThreadPullRequestLink["source"], string | Msg> = {
 };
 
 const SORT_STORAGE_KEY = "t3code.linkedPullRequestsSort";
-const SortSchema = Schema.Literals(LINKED_PULL_REQUEST_SORTS);
+const SortSchema = literalCodec(LINKED_PULL_REQUEST_SORTS);
 const [readySort, blockedSort, updatedSort] = SORT_OPTIONS;
 const LINKED_SORT_OPTIONS = [
   readySort,

@@ -16,12 +16,11 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import * as Arr from "effect/Array";
-import * as Schema from "effect/Schema";
 import { msg, part, plural, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, TrendingUpIcon } from "lucide-react";
 import { useRef, type ReactNode, type RefObject } from "react";
 
-import { useLocalStorage } from "../../hooks/useLocalStorage";
+import { jsonCodec, useLocalStorage } from "../../hooks/useLocalStorage";
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
@@ -47,12 +46,21 @@ import {
   resolveThreadHttpQuotas,
 } from "./ThreadDetailsUsage.logic";
 
-const LegacyCollapsedLimitGroups = Schema.Array(Schema.String);
-const isLegacyCollapsed = Schema.is(LegacyCollapsedLimitGroups);
-const CollapsedLimitGroups = Schema.Union([
-  LegacyCollapsedLimitGroups,
-  Schema.Record(Schema.String, Schema.Boolean),
-]);
+const isLegacyCollapsed = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.every((item): item is string => typeof item === "string");
+
+const CollapsedLimitGroups = jsonCodec<readonly string[] | Record<string, boolean>>((raw) => {
+  if (isLegacyCollapsed(raw)) return raw;
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    const out: Record<string, boolean> = {};
+    for (const [key, val] of Object.entries(raw)) {
+      if (typeof val !== "boolean") throw new TypeError("Expected boolean record value");
+      out[key] = val;
+    }
+    return out;
+  }
+  throw new TypeError("Expected string array or boolean record");
+});
 
 const PACE_LABEL: Record<LimitPace, string> = {
   ahead: msg("Ahead of pace"),

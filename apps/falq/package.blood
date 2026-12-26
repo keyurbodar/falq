@@ -25,6 +25,12 @@ Package {
         Dep { name: "regex", source: .Blood }
         Dep { name: "md", source: .Blood }
         Dep { name: "html", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

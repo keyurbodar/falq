@@ -378,6 +378,8 @@ pub struct GitDirRequest {
     pub base_ref: str = ""
     /// Diffs only: what this one commit changed. Wins over `base_ref`.
     pub commit_sha: str = ""
+    /// Diffs only: leaves out lines in which only white space changed, like `git diff -w`.
+    pub ignore_whitespace: bool = false
 }
 
 @derive(std.Json)
@@ -394,6 +396,8 @@ pub struct GitDiffReply {
     pub error: str = ""
     /// For the diff of a commit or a range.
     pub files: Vec<store.GitFileStat> = []
+    /// Names the content of `patch`, in 16 hex digits; empty when not `ok`.
+    pub patch_hash: str = ""
 }
 
 @derive(std.Json)
@@ -460,7 +464,13 @@ pub struct GitStatusReply {
     /// The pull request of the branch, as far as it is known.
     @std.Json(omit_empty: true)
     pub pr: Option<GitPrWire> = .None
+    /// See [[wire_rev]]; of everything else in the reply.
+    pub rev: u64 = 0u64
 }
+
+/// A number that is the same for the same `text`, for clients to compare instead of the content. It never is 0, and fits
+/// the 53 bits that JavaScript keeps of a number.
+priv fn wire_rev(text: str) -> u64 { std.num.max(durable.content_hash64(text) & 0x1F_FFFF_FFFF_FFFFu64, 1u64) }
 
 @derive(std.Json)
 pub struct ConfigReloadReply {

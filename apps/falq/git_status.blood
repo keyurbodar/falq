@@ -39,6 +39,12 @@ priv fn known_branch_pr(db: std.sync.Shared<std.sync.Mutex<store.Store>>, reader
 
 /// What `/git/status` answers.
 priv fn describe_git_status(fx: FalqRuntime, dir: str) -> GitStatusReply needs { std.sys.Fs } {
+    let reply = read_git_status(fx, dir)
+    reply.rev = wire_rev(std.json.encode(reply))
+    reply
+}
+
+priv fn read_git_status(fx: FalqRuntime, dir: str) -> GitStatusReply needs { std.sys.Fs } {
     let status = fx.git_status.rich_status(dir)
     if !status.is_repo {
         let why = try { let _ = store.git_summary_safe(dir)?; "" } catch { store.ScmError { message, .. } => message.clone() }

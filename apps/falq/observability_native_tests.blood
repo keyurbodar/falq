@@ -372,9 +372,11 @@ test "the API limits each client apart, and serves traces, logs, metrics and dia
                 assert drawn.status == 200u16
                 let reply = drawn.json<MermaidReply>()?
                 assert reply.ok && reply.svg.contains("<svg")
-                for (bad, why) in [("flowchart TD\n  A[Start --> B", "line 2"), ("nonsense", "not supported"), ("", "empty")] {
+                let kept = draw(srv, "flowchart TD\n  A[Start] --> B[End]")
+                assert kept.status == 200u16 && kept.json<MermaidReply>()?.svg == reply.svg
+                for (bad, status, why) in [("flowchart TD\n  A[Start --> B", 400u16, "line 2"), ("nonsense", 422u16, "unsupported_diagram"), ("gantt\n  title Plan", 422u16, "unsupported_diagram"), ("", 400u16, "empty")] {
                     let refused = draw(srv, bad)
-                    assert refused.status == 400u16 && (std.text.from_utf8_slice(refused.body.view_of()) ?? "").contains(why)
+                    assert refused.status == status && (std.text.from_utf8_slice(refused.body.view_of()) ?? "").contains(why)
                 }
             }
         }

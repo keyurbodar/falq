@@ -1,0 +1,84 @@
+/// What `/git/diff` answers, with and without changes of white space.
+namespace falq
+
+/// Arguments that keep what the configuration of a repository says out of a patch.
+priv fn plain_diff_args(command: Vec<str>, rest: Vec<str>) -> Vec<str> {
+    let out = command.clone()
+    out.append_move(["-w", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"])
+    out.append_cloned(rest)
+    out.push("--")
+    out
+}
+
+/// The full hash of the commit `rev` names, which git takes neither for an option nor for a range.
+priv fn commit_hash(dir: str, rev: str) -> str needs { std.sys.Fs, std.sys.Process } fails { store.ScmError } {
+    store.run_hardened_git(dir, "diff", ["rev-parse", "--verify", "--end-of-options", "${rev}^{commit}"])?.trim()
+}
+
+/// Reads `--numstat -z`: `added TAB deleted TAB path NUL`. A rename leaves the path empty and has `old NUL new NUL` after it,
+/// and a binary file counts `-`.
+priv fn read_numstat(raw: str) -> Vec<store.GitFileStat> {
+    let fields = raw.split("\0")
+    let out: Vec<store.GitFileStat> = []
+    let i = 0u64
+    while i < fields.len() {
+        let parts = std.text.splitn(fields[i], "\t", 3u64)
+        i += 1u64
+        if parts.len() != 3u64 { continue }
+        let stat = store.GitFileStat { path: parts[2].clone(), additions: std.num.parse_u64(parts[0]) ?? 0u64, deletions: std.num.parse_u64(parts[1]) ?? 0u64, binary: parts[0] == "-" }
+        if stat.path.is_empty() && i + 1u64 < fields.len() {
+            stat.old_path = fields[i].clone()
+            stat.path = fields[i + 1u64].clone()
+            i += 2u64
+        }
+        out.push(stat)
+    }
+    out
+}
+
+/// [[store.git_diff_range]] and [[store.git_commit_diff]] without changes of white space.
+priv fn commit_diff_ignoring_space(dir: str, body: GitDirRequest) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } fails { store.ScmError } {
+    let (command, revs): (Vec<str>, Vec<str>) = if body.commit_sha.is_empty() {
+        let base = commit_hash(dir, body.base_ref)?
+        let head = commit_hash(dir, "HEAD")?
+        let fork = try { store.run_hardened_git(dir, "diff", ["merge-base", base.clone(), head.clone()])?.trim() } catch { store.ScmError { .. } => base }
+        (["diff"], [fork, head])
+    } else {
+        (["show", "--format=", "--no-show-signature", "--diff-merges=first-parent"], [commit_hash(dir, body.commit_sha)?])
+    }
+    let rest: Vec<str> = ["--numstat", "-z", "--patch"]
+    rest.append_move(revs)
+    let raw = store.run_hardened_git(dir, "diff", plain_diff_args(command, rest))?
+    // An empty record ends the counts.
+    let end = raw.find("\0\0") ?? return GitDiffReply { ok: true, files: read_numstat(raw) }
+    GitDiffReply { ok: true, patch: raw[end + 2u64..raw.len()].clone(), files: read_numstat(raw[0u64..end].clone()) }
+}
+
+/// The uncommitted changes without those of white space. An untracked file is all new, so all of it is shown.
+priv fn loose_diff_ignoring_space(dir: str, staged: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { store.ScmError } {
+    let patch = store.run_hardened_git(dir, "diff", plain_diff_args(["diff"], if staged { ["--cached"] } else { [] }))?
+    if !staged { patch.push(store.git_untracked_patch(dir)?) }
+    patch
+}
+
+/// The answer but for its hash.
+priv fn read_git_diff(dir: str, body: GitDirRequest) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } {
+    let is_committed = !body.commit_sha.is_empty() || !body.base_ref.is_empty()
+    try {
+        if is_committed && body.ignore_whitespace { return commit_diff_ignoring_space(dir, body)? }
+        if is_committed {
+            let found = if body.commit_sha.is_empty() { store.git_diff_range(dir, body.base_ref) } else { store.git_commit_diff(dir, body.commit_sha) }
+            return GitDiffReply { ok: found.ok, patch: found.patch, error: found.error, files: found.files }
+        }
+        GitDiffReply { ok: true, patch: if body.ignore_whitespace { loose_diff_ignoring_space(dir, body.staged)? } else { store.git_diff(dir, body.staged)? } }
+    } catch {
+        store.ScmError { message, .. } => GitDiffReply { ok: false, error: message }
+    }
+}
+
+/// [[durable.content_hash64]] of `patch` in 16 hex digits, since JavaScript has no number for it.
+priv fn patch_hash_of(patch: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_hex(durable.content_hash64(patch), 16u64, .Lower)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

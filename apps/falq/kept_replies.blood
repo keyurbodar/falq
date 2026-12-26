@@ -1,0 +1,25 @@
+/// Results that are costly to make, kept in memory for when they are asked for again.
+namespace falq
+
+/// The latest `V`s by the text they were made from, at most a number of entries and of bytes. A key finds only what was
+/// made from the same text, and not from another with the same hash.
+pub struct KeptReplies<V> {
+    /// One, or none when the limits make no sense; then nothing is kept.
+    priv held: Vec<cache.Cache<str, V>>
+}
+
+pub fn KeptReplies.new<V>(max_entries: u64, max_bytes: u64) -> KeptReplies<V> {
+    let made: Result<cache.Cache<str, V>, cache.Error> = try cache.Cache.new<str, V>(cache.Config { max_entries: max_entries, max_weight: max_bytes })
+    let out: KeptReplies<V> = KeptReplies { held: [] }
+    if move made is .Ok(c) { out.held.push(move c) }
+    out
+}
+
+pub fn KeptReplies.find<V: Clone>(mut k: KeptReplies<V>, key: str) -> Option<V> {
+    if k.held.is_empty() { .None } else { k.held[0].get(key) }
+}
+
+/// `bytes` is the size of `v`.
+pub fn KeptReplies.keep<V>(mut k: KeptReplies<V>, key: str, move v: V, bytes: u64) {
+    if !k.held.is_empty() { let _ = k.held[0].put_weighted(key.clone(), move v, key.len() + bytes) }
+}

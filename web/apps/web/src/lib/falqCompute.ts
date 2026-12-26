@@ -3,6 +3,7 @@ import {
   registerBloodVtBackend,
   VT_CELL_WORDS,
   VT_META_WORDS,
+  VT_RUN_WORDS,
   type BloodVtBackend,
   type BloodVtFrame,
 } from "@t3tools/terminal-ghostty/runtime";
@@ -59,6 +60,14 @@ interface FalqComputeExports {
     dirtyRowsPtr: number,
     metaPtr: number,
   ) => number;
+  readonly falq_vt_read_runs: (
+    handle: number,
+    row: number,
+    runsPtr: number,
+    runsCap: number,
+    textPtr: number,
+    textCap: number,
+  ) => number;
   readonly falq_vt_grapheme: (
     handle: number,
     col: number,
@@ -67,6 +76,8 @@ interface FalqComputeExports {
     outCap: number,
   ) => number;
   readonly falq_vt_take_replies: (handle: number, outPtr: number, outCap: number) => number;
+  readonly falq_vt_take_osc_events: (handle: number, outPtr: number, outCap: number) => number;
+  readonly falq_vt_prompt_row: (handle: number, row: number, forward: number) => number;
   readonly falq_vt_encode_mouse: (
     handle: number,
     button: number,
@@ -140,6 +151,7 @@ class Scratch {
 const input = new Scratch();
 const output = new Scratch();
 const frameBuffer = new Scratch();
+const runBuffer = new Scratch();
 
 /** Writes `parts` back to back into the input buffer and returns a pointer and length for each. */
 function writeInput(ex: FalqComputeExports, parts: ReadonlyArray<string | Uint8Array>): number[] {
@@ -342,7 +354,18 @@ function vt(): FalqComputeExports {
 
 const META_BYTES = VT_META_WORDS * 4;
 const NO_BYTES = new Uint8Array(0);
+/** Far more than the clusters the engine keeps can fill; ends the retries if a read keeps failing. */
+const MAX_ROW_TEXT_BYTES = 1 << 20;
 let frame: BloodVtFrame | null = null;
+let runViews: { readonly runs: Uint32Array; readonly text: Uint8Array } | null = null;
+
+function feedBytes(handle: number, bytes: Uint8Array): void {
+  const ex = vt();
+  const ptr = input.reserve(ex, bytes.length);
+  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+  ex.falq_vt_feed(handle, ptr, bytes.length);
+  input.trim(ex);
+}
 
 export const vtBackend: BloodVtBackend = {
   ensureReady: async () => (await initFalqCompute()) !== null,
@@ -350,7 +373,9 @@ export const vtBackend: BloodVtBackend = {
   free: (handle) => {
     vt().falq_vt_free(handle);
   },
+  feedBytes,
   feed: (handle, data) => {
+    if (typeof data !== "string") return feedBytes(handle, data);
     const ex = vt();
     const [ptr, length] = writeInput(ex, [data]) as [number, number];
     ex.falq_vt_feed(handle, ptr, length);
@@ -404,10 +429,37 @@ export const vtBackend: BloodVtBackend = {
     }
     return frame;
   },
+  readRuns: (handle, row, cols) => {
+    const ex = vt();
+    const runWords = cols * VT_RUN_WORDS;
+    for (let textBytes = cols * 4; textBytes <= MAX_ROW_TEXT_BYTES; textBytes *= 4) {
+      const runsPtr = runBuffer.reserve(ex, runWords * 4 + textBytes);
+      const textPtr = runsPtr + runWords * 4;
+      const count = ex.falq_vt_read_runs(handle, row, runsPtr, runWords, textPtr, textBytes);
+      if (count < 0) continue;
+      const { buffer } = ex.memory;
+      if (
+        runViews?.runs.buffer !== buffer ||
+        runViews.runs.byteOffset !== runsPtr ||
+        runViews.runs.length !== runWords ||
+        runViews.text.length !== textBytes
+      ) {
+        runViews = {
+          runs: new Uint32Array(buffer, runsPtr, runWords),
+          text: new Uint8Array(buffer, textPtr, textBytes),
+        };
+      }
+      return { count, runs: runViews.runs, text: runViews.text };
+    }
+    return null;
+  },
   grapheme: (handle, col, row) =>
     readText(vt(), (ptr, cap) => vt().falq_vt_grapheme(handle, col, row, ptr, cap)) ?? "",
   takeReplies: (handle) =>
     readText(vt(), (ptr, cap) => vt().falq_vt_take_replies(handle, ptr, cap)) ?? "",
+  takeOscEvents: (handle) =>
+    readOutput(vt(), (ptr, cap) => vt().falq_vt_take_osc_events(handle, ptr, cap)) ?? NO_BYTES,
+  promptRow: (handle, row, forward) => vt().falq_vt_prompt_row(handle, row, forward ? 1 : 0),
   encodeMouse: (handle, button, col, row, kind, mods) =>
     readOutput(vt(), (ptr, cap) =>
       vt().falq_vt_encode_mouse(handle, button, col, row, kind, mods, ptr, cap),

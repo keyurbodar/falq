@@ -6,8 +6,9 @@ It is intentionally not an xterm compatibility layer.
 - `runtime.ts` compiles the WebAssembly modules once and gives each terminal its own instance.
   WebAssembly memory never shrinks, so only dropping the instance frees a closed terminal.
 - `vendor/ghostty-write-pty.wasm` is a tiny callback trampoline for terminal-generated PTY replies.
-- `core.ts` owns per-terminal Ghostty handles and translates the C ABI into render snapshots.
-- `renderer.ts` batches backgrounds and style runs into a Canvas 2D frame.
+- `core.ts` owns the terminal handles and turns each changed row into same-style runs. A row builds
+  its `cells` only when something reads them, which drawing does not.
+- `renderer.ts` draws those runs into a Canvas 2D frame.
 - `surface.ts` owns browser input, IME, selection, scrolling, sizing, links, and cursor blinking.
 - `host.ts` is what the surface takes from its app: labels, resize batching, the font probe.
   apps/web sets it in `apps/web/src/terminal/ghostty/host.ts`; other apps get plain defaults.
@@ -22,4 +23,5 @@ It is intentionally not an xterm compatibility layer.
 Keep browser behavior here and terminal transport in the existing client runtime. Do not add React
 state to the render loop. Both WASM artifacts are ordinary read-only assets, not executables.
 
-The tests stay in `apps/web/src/terminal/ghostty/`, which runs them under its browser setup.
+`runs.test.ts` covers runs, raw bytes and program events here. The other tests stay in
+`apps/web/src/terminal/ghostty/`, which runs them under its browser setup.

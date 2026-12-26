@@ -15,8 +15,10 @@ import {
   GhosttyTerminalCore,
   ghosttyColorsEqual,
   type GhosttyCell,
+  type GhosttyProgress,
   type GhosttyScrollbar,
   type GhosttySnapshot,
+  type GhosttyTerminalEvent,
   type GhosttyTheme,
 } from "./core";
 import {
@@ -229,6 +231,8 @@ function terminalCellText(cell: GhosttyCell): string {
   return cell.text || " ";
 }
 
+const ASCII = /^[\0-\x7f]*$/;
+
 let accessibleLineIds = 0;
 
 // The core replaces a row object whenever the row changes, so text can be cached by identity.
@@ -237,10 +241,16 @@ const accessibleRows = new WeakMap<GhosttySnapshot["rowData"][number], string>()
 function accessibleRowText(row: GhosttySnapshot["rowData"][number]): string {
   const cached = accessibleRows.get(row);
   if (cached !== undefined) return cached;
-  const text = row.cells.map((cell) => (cell.invisible ? " " : terminalCellText(cell))).join("");
+  const text =
+    row.visibleText ??
+    row.cells.map((cell) => (cell.invisible ? " " : terminalCellText(cell))).join("");
   const line = row.wrapsToNext ? text : text.trimEnd() + "\n";
   accessibleRows.set(row, line);
   return line;
+}
+
+function rowWidth(row: GhosttySnapshot["rowData"][number]): number {
+  return row.width ?? row.cells.length;
 }
 
 /** The cursor's line, joined across soft wraps, and the cursor's offset in it. */
@@ -260,8 +270,14 @@ function terminalCursorLine(
   for (let y = start; y <= end; y += 1) {
     if (y === cursorY) {
       caret = text.length;
-      for (const cell of cursorRow.cells.slice(0, cursorX)) {
-        caret += cell.invisible ? 1 : terminalCellText(cell).length;
+      // ASCII has a character per column, so the cells are not needed.
+      const { visibleText } = cursorRow;
+      if (visibleText !== undefined && ASCII.test(visibleText)) {
+        caret += Math.min(cursorX, visibleText.length);
+      } else {
+        for (const cell of cursorRow.cells.slice(0, cursorX)) {
+          caret += cell.invisible ? 1 : terminalCellText(cell).length;
+        }
       }
     }
     text += accessibleRowText(rows[y]!);
@@ -637,6 +653,15 @@ export interface GhosttyTerminalSurfaceOptions {
   readonly onBinary: (data: string) => void;
   /** The terminal's own answers to queries from the PTY (DA, DSR, DECRQM), never typed input. */
   readonly onReply: (data: string) => void;
+  /**
+   * Text a program copies with OSC 52, at most 12 KiB. Without this the surface copies it itself,
+   * but only while it is visible and focused, so background output cannot replace the clipboard.
+   */
+  readonly onClipboardWrite?: (text: string) => void;
+  /** Shell integration marks (OSC 133) as they arrive, with the exit code of a finished command. */
+  readonly onPromptMark?: (event: Extract<GhosttyTerminalEvent, { type: "prompt" }>) => void;
+  /** A program's progress (OSC 9;4); `null` once it hides it. */
+  readonly onProgress?: (progress: GhosttyProgress | null) => void;
   readonly onResize: (cols: number, rows: number) => void;
   readonly onSelectionChange: () => void;
   readonly beforeKey: (event: KeyboardEvent) => boolean;
@@ -901,6 +926,7 @@ export class GhosttyTerminalSurface {
     context.fillStyle = `rgb(${options.theme.background.r}, ${options.theme.background.g}, ${options.theme.background.b})`;
     context.fillRect(0, 0, canvas.width, canvas.height);
     const stopObservingI18n = host.subscribeLabels(updateAccessibleNames);
+    let surface: GhosttyTerminalSurface | undefined;
     try {
       await updateAccessibleNames();
       const fontSize = terminalFontSize(options.font?.size);
@@ -926,8 +952,9 @@ export class GhosttyTerminalSurface {
         metrics.height,
         options.theme,
         options.onReply,
+        (event) => surface?.handleProgramEvent(event),
       );
-      const surface = new GhosttyTerminalSurface(
+      surface = new GhosttyTerminalSurface(
         mount,
         canvas,
         input,
@@ -970,7 +997,7 @@ export class GhosttyTerminalSurface {
     this.fit();
   }
 
-  write(data: string): void {
+  write(data: string | Uint8Array): void {
     if (this.disposed) return;
     this.findCache = null;
     this.core.write(
@@ -985,7 +1012,7 @@ export class GhosttyTerminalSurface {
     this.requestRender();
   }
 
-  resetAndWrite(data: string): void {
+  resetAndWrite(data: string | Uint8Array): void {
     if (this.disposed) return;
     this.cancelSynchronizedRenderTimer();
     this.lastMouseMotionData = null;
@@ -1350,6 +1377,29 @@ export class GhosttyTerminalSurface {
     this.forceFullRender = true;
     this.scrollbarDirty = true;
     this.requestRender();
+  }
+
+  /**
+   * Scrolls the nearest shell prompt above or below the top row to the top. False without shell
+   * integration or when there is none in that direction.
+   */
+  scrollToPrompt(direction: "previous" | "next"): boolean {
+    const state = this.readScrollbarState();
+    const row = state && this.core.promptRow(state.offset, direction);
+    if (state === null || row === null) return false;
+    this.scrollViewport(row - state.offset);
+    return true;
+  }
+
+  private handleProgramEvent(event: GhosttyTerminalEvent): void {
+    if (this.disposed) return;
+    if (event.type === "prompt") this.options.onPromptMark?.(event);
+    else if (event.type === "progress") this.options.onProgress?.(event.progress);
+    else if (this.options.onClipboardWrite) this.options.onClipboardWrite(event.text);
+    else if (this.visible && this.focused) {
+      // Browsers can refuse a copy without a recent gesture; there is nobody to tell.
+      void this.view.navigator.clipboard?.writeText(event.text).catch(() => {});
+    }
   }
 
   isAtBottom(): boolean {
@@ -2126,7 +2176,7 @@ export class GhosttyTerminalSurface {
       if (
         !previous ||
         previous.text !== row.text ||
-        previous.cells.length !== row.cells.length ||
+        rowWidth(previous) !== rowWidth(row) ||
         previous.isWrapContinuation !== row.isWrapContinuation ||
         previous.wrapsToNext !== row.wrapsToNext
       )

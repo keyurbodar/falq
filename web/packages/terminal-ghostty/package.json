@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "effect-tsgo tsc --noEmit"
+    "typecheck": "effect-tsgo tsc --noEmit",
+    "test": "vp test run"
   },
   "exports": {
     "./core": "./src/core.ts",
@@ -17,5 +18,8 @@
   },
   "dependencies": {
     "@t3tools/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "vite-plus": "catalog:"
   }
 }

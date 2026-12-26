@@ -47,6 +47,11 @@ export interface FalqTerminalListener {
   readonly onReady: (frame: Extract<FalqTerminalServerFrame, { type: "ready" }>) => void;
   /** The first chunk redraws the current screen; later ones are live output. */
   readonly onOutput: (text: string) => void;
+  /**
+   * Takes output as the bytes the PTY wrote, instead of `onOutput`. A character can span two calls;
+   * the terminal engine joins it, so nothing has to decode the stream first.
+   */
+  readonly onOutputBytes?: (bytes: Uint8Array<ArrayBuffer>) => void;
   readonly onExit: (message: string) => void;
   readonly onError: (message: string) => void;
   /** The socket closed without an exit; the terminal itself keeps running. */
@@ -90,6 +95,10 @@ export class FalqTerminalSocket {
     };
     this.#socket.onmessage = ({ data }) => {
       if (data instanceof ArrayBuffer) {
+        if (listener.onOutputBytes !== undefined) {
+          if (data.byteLength > 0) listener.onOutputBytes(new Uint8Array(data));
+          return;
+        }
         const text = decoder.decode(data, { stream: true });
         if (text !== "") listener.onOutput(text);
         return;

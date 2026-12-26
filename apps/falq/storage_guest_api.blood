@@ -5,6 +5,7 @@ priv const MAX_GUEST_AUTHOR_BYTES: u64 = 128u64
 priv const MAX_GUEST_CONTENT_BYTES: u64 = 16_384u64
 priv const MAX_GUEST_LABEL_BYTES: u64 = 256u64
 priv const GUEST_TIMELINE_LIMIT: i64 = 200i64
+priv const EXPORT_PAGE_ITEMS: i64 = 500i64
 /// The most comments one share takes, dismissed ones included.
 priv const MAX_SHARE_MESSAGES: u64 = 20u64
 /// The most comments of one share that may wait for the owner.
@@ -321,6 +322,62 @@ priv fn read_guest_thread(fx: FalqRuntime, token: str) -> GuestThreadReply needs
         items: items,
         messages: visible_msgs,
     }
+}
+
+/// The page of [[read_guest_thread]]: what was said, without the comments of other guests.
+priv fn read_guest_page(fx: FalqRuntime, token: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    let view = read_guest_thread(fx, token)?
+    let said = [page_message(it.kind, it.content) for it in view.items]
+    thread_text_response(render_guest_html_page(view.title, excerpt_of(said.view_of()), said.view_of()), "text/html")?
+}
+
+/// What was said in a thread, plans included, oldest first. Tool calls, thinking, cards and secrets stay out, as for guests.
+priv fn exported_messages(fx: FalqRuntime, id: str) -> Vec<GuestMessageHtml> needs { std.sys.Fs } fails { http.Answered } {
+    let out: Vec<GuestMessageHtml> = []
+    let after = 0i64
+    let size = 0u64
+    loop {
+        let read = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.TurnItemRow>, bsqlite.Error>>(fx.db) { mut s =>
+            try {
+                if after == 0i64 { backfill_timeline(mut s, id)? }
+                .Ok(s.list_turn_items(id, after, EXPORT_PAGE_ITEMS)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        let rows = match read {
+            .Ok(rows) => rows
+            .Err(e) => fail store_failed(e)
+        }
+        for it in rows {
+            after = it.seq
+            if !is_guest_visible(it.kind) && it.kind != "proposed_plan" { continue }
+            let next = page_message(it.kind, redact(fx, it.content))
+            // In plan mode the answer is the plan, and is kept as both.
+            if !out.is_empty() && !next.is_user && out[out.len() - 1u64].text == next.text { continue }
+            size += next.text.len()
+            if size > MAX_RAW_REPLY_BYTES { fail answered(413u16, "too_large", "the thread is over ${MAX_RAW_REPLY_BYTES} bytes") }
+            out.push(next)
+        }
+        if rows.len().to_i64() < EXPORT_PAGE_ITEMS { return out }
+    }
+}
+
+/// The transcript of a thread as a file: a page for `html`, the default, or Markdown for `md`.
+priv fn export_thread(fx: FalqRuntime, id: str, format: str) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
+    if format != "html" && format != "md" {
+        fail answered(400u16, "invalid_format", "format must be html or md")
+    }
+    let title = redact(fx, existing_thread(fx, id)?.title)
+    let said = exported_messages(fx, id)?
+    let reply = if format == "html" {
+        thread_text_response(render_guest_html_page(title, excerpt_of(said.view_of()), said.view_of()), "text/html")?
+    } else {
+        let text = "# ${one_line(std.bytes.of_str(title).view_of())}\n"
+        for m in said { text.push("\n## ${m.author}\n\n${m.text.trim()}\n") }
+        thread_text_response(move text, "text/markdown")?
+    }
+    (move reply).with_header("Content-Disposition", "attachment; filename=\"thread.${format}\"")
 }
 
 priv fn post_guest_message(fx: FalqRuntime, token: str, body: GuestMessagePostRequest) -> GuestMessagePostReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {

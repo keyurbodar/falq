@@ -447,8 +447,8 @@ priv fn is_webhook_delivery(req: http.Request) -> bool {
 /// MCP clients also try other methods than POST there, and should hear that those are not supported.
 priv fn is_orchestrator_call(req: http.Request) -> bool { std.bytes.eq(req.path(), "/mcp/orchestrator") }
 
-/// Whether this is a public guest share link request (`GET /api/v1/guest/{token}` or `POST /api/v1/guest/{token}/messages`),
-/// whose handler authenticates the share token against `guest_shares` directly.
+/// Whether this is a public guest share link request (`GET /api/v1/guest/{token}`, its page at `/html`, or
+/// `POST /api/v1/guest/{token}/messages`), whose handler authenticates the share token against `guest_shares` directly.
 priv fn is_guest_share_call(req: http.Request) -> bool {
     let prefix = "/api/v1/guest/"
     let path = std.text.from_utf8_slice(req.path()) ?? return false
@@ -457,7 +457,8 @@ priv fn is_guest_share_call(req: http.Request) -> bool {
     }
     let tail = path[prefix.len()..path.len()].clone()
     if req.method() == .Get {
-        return !tail.contains("/")
+        let tok = if tail.ends_with("/html") { tail[0u64..tail.len() - 5u64].clone() } else { tail.clone() }
+        return !tok.is_empty() && !tok.contains("/")
     }
     if req.method() == .Post && tail.ends_with("/messages") {
         let tok = tail[0u64..tail.len() - 9u64].clone()

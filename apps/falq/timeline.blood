@@ -54,6 +54,14 @@ priv fn keep_edit_diff(mut i: store.TurnItemRow) {
     if !hunks.is_empty() { i.meta_json = "{\"diff_str\":${std.json.encode(hunks)}}" }
 }
 
+/// Puts the first heading of a plan into the `title` of its item's `meta_json`. The secrets in `i.content` must be replaced
+/// before.
+priv fn keep_plan_title(mut i: store.TurnItemRow) {
+    if i.kind != "proposed_plan" || i.meta_json != "{}" { return }
+    let title = extract_md_title(i.content)
+    if !title.is_empty() { i.meta_json = "{\"title\":${std.json.encode(title)}}" }
+}
+
 priv fn clip_item(text: str) -> str {
     if text.len() <= ITEM_MAX_BYTES { text.clone() } else { "${text[0u64..text.floor_char_boundary(ITEM_MAX_BYTES)]}\n[Truncated: ${text.len()} bytes in full.]" }
 }
@@ -201,6 +209,7 @@ priv fn store_items(
     for i in mut rows {
         // From the whole text: what is clipped is no JSON any more.
         keep_edit_diff(mut i)
+        keep_plan_title(mut i)
         i.content = clip_item(i.content)
     }
     append_items(db_ref, logs, rows.view_of())

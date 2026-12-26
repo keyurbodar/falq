@@ -1,0 +1,608 @@
+/// Markdown for clients and pages: titles, excerpts, outlines, chunks of huge documents, and shared threads as HTML.
+namespace falq
+
+/// How much is parsed at once when the start of a document may be enough.
+priv const MD_FEED_BYTES: u64 = 16_384u64
+priv const MAX_MD_TITLE_BYTES: u64 = 256u64
+/// The most headings an outline lists.
+priv const MAX_MD_HEADINGS: u64 = 20_000u64
+priv const DEFAULT_CHUNK_CHARS: u64 = 4_096u64
+/// HTML elements whose content may be Markdown with blank lines in it. A chunk never ends within one.
+priv const MD_WRAPPERS: [str; 3] = ["details", "table", "div"]
+
+/// What one participant of a shared thread said.
+pub struct GuestMessageHtml {
+    pub author: str
+    /// Markdown.
+    pub text: str
+    pub is_user: bool = false
+}
+
+// ---- text ----
+
+/// `raw` on one line: every run of whitespace and control characters is one space.
+priv fn one_line(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let gap = false
+    for b in raw {
+        if b <= 32u8 || b == 127u8 {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap { out.push_byte(' ') }
+        gap = false
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+/// What a reader sees of inline Markdown, on one line.
+priv fn inline_text(mut sc: md.Inlines, raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    sc.parse(raw) { ev =>
+        match ev {
+            .Text { text } | .Code { text } | .Autolink { text, .. } => out.push_bytes(text)
+            .Break { .. } => out.push_byte(' ')
+            _ => ()
+        }
+    }
+    one_line(out.view_of())
+}
+
+/// `s` cut to `max` bytes, at the last space of the second half when there is one, with an ellipsis for what is gone.
+priv fn clip_words(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    if max < 3u64 { return "" }
+    let end = s.floor_char_boundary(max - 3u64)
+    let raw: [u8] = s
+    let at = end
+    while at > end / 2u64 && raw[at] != ' ' { at -= 1u64 }
+    if at > end / 2u64 { end = at }
+    "${s[0u64..end]}…"
+}
+
+/// `s` as HTML text or as a quoted attribute, without control characters.
+priv fn escape_html(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for b in raw {
+        match b {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            '\'' => out.push_str("&#39;")
+            _ => if b >= 32u8 && b != 127u8 { out.push_byte(b) } else if b == '\n' || b == '\t' { out.push_byte(' ') }
+        }
+    }
+    out.into_str_lossy()
+}
+
+// ---- frontmatter ----
+
+/// The end of the line at `from` without its line ending and trailing blanks, and the start of the next.
+priv fn line_bounds(raw: [u8], from: u64) -> (u64, u64) {
+    let nl = std.bytes.find_byte(raw, from, raw.len(), 10u8)
+    let end = nl
+    while end > from && raw[end - 1u64] <= 32u8 { end -= 1u64 }
+    (end, std.num.min(nl + 1u64, raw.len()))
+}
+
+/// Where the document starts after its YAML frontmatter; 0 when it has none.
+priv fn frontmatter_end(raw: [u8]) -> u64 {
+    let start = if raw.len() >= 3u64 && raw[0] == 0xefu8 && raw[1] == 0xbbu8 && raw[2] == 0xbfu8 { 3u64 } else { 0u64 }
+    let (end, at) = line_bounds(raw, start)
+    if !std.bytes.eq(raw[start..end], b"---") { return 0u64 }
+    while at < raw.len() {
+        let (stop, next) = line_bounds(raw, at)
+        let line = raw[at..stop]
+        if std.bytes.eq(line, b"---") || std.bytes.eq(line, b"...") { return next }
+        at = next
+    }
+    0u64
+}
+
+// ---- titles and excerpts ----
+
+/// Parses `raw` a part at a time until `on_batch` has seen enough, which it says with `true`.
+priv fn parse_until(raw: [u8], on_batch: (md.Batch, mut md.Inlines) -> bool) {
+    let stream = md.EventStream.new(.Gfm)
+    let done = false
+    let at = 0u64
+    while at < raw.len() && !done {
+        let end = std.num.min(at + MD_FEED_BYTES, raw.len())
+        stream.feed(raw[at..end]) { batch, mut sc => if !done { done = on_batch(batch, mut sc) } }
+        at = end
+    }
+    if !done {
+        stream.finish() { batch, mut sc => if !done { done = on_batch(batch, mut sc) } }
+    }
+}
+
+/// The text of the first heading of `src` that has any; "" when there is none.
+pub fn extract_md_title(src: str) -> str {
+    let raw: [u8] = src
+    let title = ""
+    parse_until(raw[frontmatter_end(raw)..raw.len()]) { batch, mut sc =>
+        for event in batch.events {
+            if title.is_empty() && event is .Heading { text, .. } { title = inline_text(mut sc, text.slice(batch.text)) }
+        }
+        !title.is_empty()
+    }
+    clip_words(title, MAX_MD_TITLE_BYTES)
+}
+
+/// The prose of `src` on one line of at most `max_bytes`, without code, tables and HTML.
+pub fn md_plain_excerpt(src: str, max_bytes: u64) -> str {
+    let raw: [u8] = src
+    let out = ""
+    parse_until(raw[frontmatter_end(raw)..raw.len()]) { batch, mut sc =>
+        for event in batch.events {
+            if out.len() > max_bytes { break }
+            let said = match event {
+                .Heading { text, .. } | .Para { text, .. } => inline_text(mut sc, text.slice(batch.text))
+                _ => continue
+            }
+            if !out.is_empty() && !said.is_empty() { out.push(" ") }
+            out.push(said)
+        }
+        out.len() > max_bytes
+    }
+    clip_words(out, max_bytes)
+}
+
+// ---- outline ----
+
+/// Lines as the file route counts them: each newline ends one.
+priv fn count_lines(raw: [u8]) -> u64 {
+    let newlines = std.bytes.count_byte(raw, 10u8)
+    if raw.is_empty() || raw[raw.len() - 1u64] == 10u8 { newlines } else { newlines + 1u64 }
+}
+
+/// Counts lines up to offsets that only grow, so that a whole document is counted once.
+@derive(Copy)
+priv struct LineCursor {
+    pub at: u64 = 0u64
+    pub line: u64 = 1u64
+}
+
+/// The line, from 1, that offset `to` is on.
+priv fn LineCursor.line_at(mut c: LineCursor, raw: [u8], to: u64) -> u64 {
+    if to > c.at {
+        c.line += std.bytes.count_byte(raw[c.at..to], 10u8)
+        c.at = to
+    }
+    c.line
+}
+
+/// The lines, from 1, of the first and the last byte of `span`.
+priv fn LineCursor.lines_of(mut c: LineCursor, raw: [u8], span: md.Span) -> (u64, u64) {
+    let first = c.line_at(raw, span.start)
+    (first, c.line_at(raw, if span.is_empty() { span.start } else { span.end - 1u64 }))
+}
+
+priv struct OutlineBuilder {
+    pub headings: Vec<MarkdownHeadingWire> = []
+    /// How often each slug was taken.
+    pub slugs: Map<str, u64> = Map.new()
+    pub lines: LineCursor = LineCursor {}
+}
+
+/// `text` as `md.to_html` makes it an id, but keeping letters that are not ASCII.
+priv fn slug_of(text: str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let dash = false
+    for b in raw {
+        if b == ' ' || b == '-' {
+            dash = !out.is_empty()
+            continue
+        }
+        if b < 128u8 && !std.text.is_ascii_alnum(b) && b != '_' { continue }
+        if dash { out.push_byte('-') }
+        dash = false
+        out.push_byte(std.text.ascii_lower(b))
+    }
+    if out.is_empty() { "section" } else { out.into_str_lossy() }
+}
+
+/// A slug for `text` that no earlier heading has.
+priv fn OutlineBuilder.take_slug(mut o: OutlineBuilder, text: str) -> str {
+    let base = slug_of(text)
+    let n = o.slugs.get_cloned(base) ?? 0u64
+    let slug = if n == 0u64 { base.clone() } else { "${base}-${n}" }
+    while n > 0u64 && o.slugs.contains(slug) {
+        n += 1u64
+        slug = "${base}-${n}"
+    }
+    o.slugs.insert(base, n + 1u64)
+    if n > 0u64 { o.slugs.insert(slug.clone(), 1u64) }
+    slug
+}
+
+priv fn OutlineBuilder.add(mut o: OutlineBuilder, raw: [u8], level: u64, text: str, span: md.Span) {
+    if o.headings.len() > MAX_MD_HEADINGS { return }
+    let (start_line, end_line) = o.lines.lines_of(raw, span)
+    let slug = o.take_slug(text)
+    o.headings.push(MarkdownHeadingWire { level: level, slug: slug, text: text.clone(), start_line: start_line, end_line: end_line, byte_start: span.start, byte_end: span.end })
+}
+
+/// Where the source of event `i` is in the whole document, which `base` bytes of frontmatter come before.
+priv fn source_of(batch: md.Batch, i: u64, base: u64) -> md.Span {
+    let span = batch.sources[i]
+    md.Span { start: span.start + base, end: span.end + base }
+}
+
+/// The headings of `src` in order, those in quotes and lists included, with lines from 1 and byte offsets into `src`. Stops
+/// at one more than [[MAX_MD_HEADINGS]].
+pub fn md_outline_entries(src: str) -> Vec<MarkdownHeadingWire> {
+    let raw: [u8] = src
+    let base = frontmatter_end(raw)
+    let out = OutlineBuilder {}
+    parse_until(raw[base..raw.len()]) { batch, mut sc =>
+        for i in 0u64..batch.events.len() {
+            if batch.events[i] is .Heading { level, text } {
+                out.add(raw, level, inline_text(mut sc, text.slice(batch.text)), source_of(batch, i, base))
+            }
+        }
+        out.headings.len() > MAX_MD_HEADINGS
+    }
+    let OutlineBuilder { headings, .. } = out
+    headings
+}
+
+/// Drops the heading over [[MAX_MD_HEADINGS]], and says whether there was one.
+priv fn cap_headings(mut headings: Vec<MarkdownHeadingWire>) -> bool {
+    let is_over = headings.len() > MAX_MD_HEADINGS
+    headings.truncate(MAX_MD_HEADINGS)
+    is_over
+}
+
+priv fn title_of(headings: [MarkdownHeadingWire]) -> str {
+    for h in headings {
+        if !h.text.is_empty() { return clip_words(h.text, MAX_MD_TITLE_BYTES) }
+    }
+    ""
+}
+
+/// What the outline route says about the file `path` that holds `src`.
+priv fn outline_reply(path: str, src: str) -> MarkdownOutlineReply {
+    let headings = md_outline_entries(src)
+    let is_over = cap_headings(mut headings)
+    MarkdownOutlineReply {
+        path: path.clone(),
+        title: title_of(headings.view_of()),
+        total_bytes: src.len(),
+        total_lines: count_lines(std.bytes.of_str(src).view_of()),
+        headings: headings,
+        headings_truncated: is_over,
+    }
+}
+
+// ---- chunks ----
+
+/// What the events of a document say about where it can be cut.
+priv struct ChunkScan {
+    pub outline: OutlineBuilder
+    /// How many quotes and lists are open.
+    pub depth: u64 = 0u64
+    /// The start of the line of every block that is in no other.
+    pub starts: Vec<u64> = []
+    /// The end of the last block that holds no others. What is between two of those can only be link definitions.
+    pub leaf_end: u64
+    pub definitions: str = ""
+    pub probe: md.EventStream
+    pub fences: Vec<md.Span> = []
+    /// Where each open element of [[MD_WRAPPERS]] starts.
+    pub open_tags: Vec<Vec<u64>> = [[], [], []]
+    /// What must stay in one chunk.
+    pub guards: Vec<md.Span> = []
+}
+
+priv fn has_definition_mark(raw: [u8]) -> bool {
+    let at = 0u64
+    while at + 1u64 < raw.len() {
+        at = std.bytes.find_byte(raw, at, raw.len(), ']')
+        if at + 1u64 < raw.len() && raw[at + 1u64] == ':' { return true }
+        at += 1u64
+    }
+    false
+}
+
+/// `raw` without the quote and list markers at the start of its lines.
+priv fn strip_containers(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at = 0u64
+    while at < raw.len() {
+        let (end, next) = line_bounds(raw, at)
+        while at < end && (raw[at] <= 32u8 || raw[at] == '>' || ((raw[at] == '-' || raw[at] == '*' || raw[at] == '+') && at + 1u64 < end && raw[at + 1u64] <= 32u8)) { at += 1u64 }
+        let digits = at
+        while digits < end && std.text.is_ascii_digit(raw[digits]) { digits += 1u64 }
+        if digits > at && digits + 1u64 < end && (raw[digits] == '.' || raw[digits] == ')') && raw[digits + 1u64] == ' ' {
+            at = digits + 1u64
+            while at < end && raw[at] <= 32u8 { at += 1u64 }
+        }
+        out.push_bytes(raw[at..end])
+        out.push_byte('\n')
+        at = next
+    }
+    out.into_str_lossy()
+}
+
+/// Whether `text` is nothing but link definitions, which make no events.
+priv fn defines_only(mut probe: md.EventStream, text: str) -> bool {
+    let seen = false
+    probe.reset()
+    probe.feed(text) { _batch, mut _sc => seen = true }
+    probe.finish() { batch, mut _sc => if !batch.events.is_empty() { seen = true } }
+    !seen
+}
+
+/// Keeps the link definitions in `raw[from..to]`, which is between two blocks.
+priv fn ChunkScan.keep_definitions(mut s: ChunkScan, raw: [u8], from: u64, to: u64) {
+    if from >= to || !has_definition_mark(raw[from..to]) { return }
+    let text = std.text.from_utf8_lossy(raw[from..to])
+    if !defines_only(mut s.probe, text) {
+        text = strip_containers(raw[from..to])
+        if !defines_only(mut s.probe, text) { return }
+    }
+    s.definitions.push(text.trim())
+    s.definitions.push("\n")
+}
+
+/// The index in [[MD_WRAPPERS]] of the tag whose name starts at `at`.
+priv fn wrapper_at(raw: [u8], at: u64) -> Option<u64> {
+    for i in 0u64..MD_WRAPPERS.len() {
+        let name: [u8] = MD_WRAPPERS[i]
+        let end = at + name.len()
+        if end > raw.len() || !std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(raw[at..end]), MD_WRAPPERS[i]) { continue }
+        if end == raw.len() || raw[end] <= 32u8 || raw[end] == '>' || raw[end] == '/' { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the comment that starts at `at` ends.
+priv fn comment_end(raw: [u8], at: u64) -> u64 {
+    let i = at + 4u64
+    while i < raw.len() {
+        i = std.bytes.find_byte(raw, i, raw.len(), '>')
+        if i < raw.len() && raw[i - 1u64] == '-' && raw[i - 2u64] == '-' { return i + 1u64 }
+        i += 1u64
+    }
+    raw.len()
+}
+
+/// Notes the wrappers that open and close in the HTML block `span`.
+priv fn ChunkScan.scan_tags(mut s: ChunkScan, raw: [u8], span: md.Span) {
+    let html = raw[0u64..span.end]
+    let at = span.start
+    loop {
+        at = std.bytes.find_byte(html, at, html.len(), '<')
+        if at + 1u64 >= html.len() { return }
+        if html.len() - at >= 4u64 && std.bytes.eq(html[at..at + 4u64], b"<!--") {
+            at = comment_end(html, at)
+            continue
+        }
+        let closes = html[at + 1u64] == '/'
+        if wrapper_at(html, at + (if closes { 2u64 } else { 1u64 })) is .Some(tag) {
+            if !closes {
+                s.open_tags[tag].push(at)
+            } else if !s.open_tags[tag].is_empty() {
+                let top = s.open_tags[tag].len() - 1u64
+                s.guards.push(md.Span { start: s.open_tags[tag][top], end: span.end })
+                s.open_tags[tag].truncate(top)
+            }
+        }
+        at += 1u64
+    }
+}
+
+/// Notes what stays together from `$$` to `$$`: Markdown takes what is between for blocks of its own.
+priv fn ChunkScan.scan_math(mut s: ChunkScan, raw: [u8], base: u64) {
+    let open: Option<u64> = .None
+    let fence = 0u64
+    let line = base
+    let at = base
+    loop {
+        at = std.bytes.find_byte(raw, at, raw.len(), '$')
+        if at + 1u64 >= raw.len() { return }
+        if raw[at + 1u64] != '$' {
+            at += 1u64
+            continue
+        }
+        while fence < s.fences.len() && s.fences[fence].end <= at { fence += 1u64 }
+        if fence < s.fences.len() && s.fences[fence].start <= at {
+            at = s.fences[fence].end
+            line = at
+            continue
+        }
+        let start = line_start(raw, at, line)
+        let (end, next) = line_bounds(raw, at)
+        if open is .Some(from) {
+            if raw[end - 1u64] == '$' && raw[end - 2u64] == '$' {
+                s.guards.push(md.Span { start: from, end: end })
+                open = .None
+            }
+        } else if is_blank(raw[start..at]) && !has_math_mark(raw[at + 2u64..end]) {
+            open = .Some(start)
+        }
+        at = next
+        line = next
+    }
+}
+
+priv fn is_blank(raw: [u8]) -> bool {
+    for b in raw {
+        if b > 32u8 { return false }
+    }
+    true
+}
+
+priv fn has_math_mark(raw: [u8]) -> bool {
+    for i in 1u64..raw.len() {
+        if raw[i] == '$' && raw[i - 1u64] == '$' { return true }
+    }
+    false
+}
+
+/// The start of the line that `at` is on, which is not before `least`.
+priv fn line_start(raw: [u8], at: u64, least: u64) -> u64 {
+    let i = at
+    while i > least && raw[i - 1u64] != '\n' && raw[i - 1u64] != '\r' { i -= 1u64 }
+    i
+}
+
+/// Takes in a block that holds no others.
+priv fn ChunkScan.add_leaf(mut s: ChunkScan, raw: [u8], block: md.Block, span: md.Span) {
+    s.keep_definitions(raw, s.leaf_end, span.start)
+    s.leaf_end = std.num.max(s.leaf_end, span.end)
+    if s.depth == 0u64 && block is .Raw { .. } { s.scan_tags(raw, span) }
+    if block is .Code { .. } && !span.is_empty() && (raw[span.start] == '`' || raw[span.start] == '~') { s.fences.push(span) }
+}
+
+priv fn ChunkScan.add_batch(mut s: ChunkScan, raw: [u8], base: u64, batch: md.Batch, mut sc: md.Inlines) {
+    for i in 0u64..batch.events.len() {
+        let block = batch.events[i]
+        let span = source_of(batch, i, base)
+        if s.depth == 0u64 { s.starts.push(line_start(raw, span.start, base)) }
+        match block {
+            .Quote { count } => s.depth += count
+            .Item { position: .First { .. }, .. } => s.depth += 1u64
+            .EndQuote { count } | .EndList { count, .. } => s.depth -= count
+            .Item { .. } | .EndItem => ()
+            _ => s.add_leaf(raw, block, span)
+        }
+        if block is .Heading { level, text } { s.outline.add(raw, level, inline_text(mut sc, text.slice(batch.text)), span) }
+    }
+}
+
+/// The starts a chunk may have after the first, without those inside of what must stay together.
+priv fn ChunkScan.cuts(mut s: ChunkScan) -> Vec<u64> {
+    s.guards.sort_by_key({ g => g.start })
+    let out: Vec<u64> = []
+    let next = 0u64
+    let held = 0u64
+    for i in 1u64..s.starts.len() {
+        let at = s.starts[i]
+        while next < s.guards.len() && s.guards[next].start < at {
+            held = std.num.max(held, s.guards[next].end)
+            next += 1u64
+        }
+        if at >= held { out.push(at) }
+    }
+    out
+}
+
+priv fn count_chars(raw: [u8]) -> u64 {
+    let n = 0u64
+    for b in raw {
+        if b & 0xc0u8 != 0x80u8 { n += 1u64 }
+    }
+    n
+}
+
+/// Cuts `src` between blocks into chunks of about `target_chars` characters, or 4096 for 0. A block is never cut, so one
+/// may be longer. The chunks together are all of `src` after its frontmatter. Each renders as it would in the document
+/// when `definitions` come before it, where the first of two for one label wins.
+pub fn md_split_chunks_native(src: str, target_chars: u64) -> MarkdownChunksReply {
+    let raw: [u8] = src
+    let base = frontmatter_end(raw)
+    let target = if target_chars == 0u64 { DEFAULT_CHUNK_CHARS } else { target_chars }
+    let scan = ChunkScan { outline: OutlineBuilder {}, leaf_end: base, probe: md.EventStream.new(.Gfm) }
+    let stream = md.EventStream.new(.Gfm)
+    stream.feed(raw[base..raw.len()]) { batch, mut sc => scan.add_batch(raw, base, batch, mut sc) }
+    stream.finish() { batch, mut sc => scan.add_batch(raw, base, batch, mut sc) }
+    scan.keep_definitions(raw, scan.leaf_end, raw.len())
+    scan.scan_math(raw, base)
+
+    let spans: Vec<md.Span> = []
+    let from = base
+    let prev = base
+    let size = 0u64
+    let cuts = scan.cuts()
+    cuts.push(raw.len())
+    for at in cuts {
+        let more = count_chars(raw[prev..at])
+        if size > 0u64 && size + more > target {
+            spans.push(md.Span { start: from, end: prev })
+            from = prev
+            size = 0u64
+        }
+        size += more
+        prev = at
+    }
+    if from < raw.len() { spans.push(md.Span { start: from, end: raw.len() }) }
+
+    let lines = LineCursor {}
+    let chunks: Vec<MarkdownChunkWire> = []
+    for span in spans {
+        let (start_line, end_line) = lines.lines_of(raw, span)
+        chunks.push(MarkdownChunkWire { text: src[span.start..span.end].clone(), start_line: start_line, end_line: end_line, byte_start: span.start, byte_end: span.end })
+    }
+    let ChunkScan { outline, definitions, .. } = scan
+    let OutlineBuilder { headings, .. } = outline
+    let is_over = cap_headings(mut headings)
+    MarkdownChunksReply {
+        title: title_of(headings.view_of()),
+        total_bytes: raw.len(),
+        total_lines: count_lines(raw),
+        headings: headings,
+        headings_truncated: is_over,
+        frontmatter: src[0u64..base].clone(),
+        definitions: definitions,
+        chunks: chunks,
+    }
+}
+
+// ---- pages ----
+
+priv const GUEST_PAGE_CSS: str = ":root{color-scheme:light dark;--bg:#fff;--fg:#1c1c1e;--dim:#6b6b70;--line:#e4e4e7;--soft:#f5f5f6;--link:#0b62d6}@media(prefers-color-scheme:dark){:root{--bg:#141415;--fg:#ececee;--dim:#9a9aa1;--line:#2c2c30;--soft:#1f1f22;--link:#7ab3ff}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}main{max-width:46rem;margin:0 auto;padding:2rem 1rem}h1.title{font-size:1.5rem;line-height:1.3;margin:0 0 1.5rem}article{border-top:1px solid var(--line);padding:1rem 0}article.user{background:var(--soft);border:0;border-radius:.75rem;padding:.75rem 1rem;margin:1rem 0}header{color:var(--dim);font-size:.8125rem;font-weight:600}a{color:var(--link)}img{max-width:100%}pre{background:var(--soft);border:1px solid var(--line);border-radius:.5rem;padding:.75rem;overflow-x:auto;overflow-wrap:normal}code{font:.875em ui-monospace,monospace}table{display:block;overflow-x:auto;border-collapse:collapse}th,td{border:1px solid var(--line);padding:.25rem .625rem}blockquote{margin:0;padding-left:1rem;border-left:3px solid var(--line);color:var(--dim)}"
+
+/// A page of its own with `messages`, for browsers and for the cards other services show for a link. It runs no scripts,
+/// and HTML in a message is shown as text.
+pub fn render_guest_html_page(title: str, excerpt: str, messages: [GuestMessageHtml]) -> str {
+    let name = escape_html(if title.trim().is_empty() { "Shared thread" } else { title })
+    let about = escape_html(excerpt)
+    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"robots\" content=\"noindex\">\n<meta name=\"referrer\" content=\"no-referrer\">\n"
+    out.push("<title>${name}</title>\n<meta name=\"description\" content=\"${about}\">\n<meta property=\"og:type\" content=\"article\">\n<meta property=\"og:title\" content=\"${name}\">\n<meta property=\"og:description\" content=\"${about}\">\n")
+    out.push("<style>${GUEST_PAGE_CSS}</style>\n</head>\n<body>\n<main>\n<h1 class=\"title\">${name}</h1>\n")
+    for m in messages {
+        out.push(if m.is_user { "<article class=\"user\">\n<header>" } else { "<article>\n<header>" })
+        out.push(escape_html(m.author))
+        out.push("</header>\n")
+        out.push(md.to_html_with(m.text, md.Options.gfm()))
+        out.push("</article>\n")
+    }
+    out.push("</main>\n</body>\n</html>\n")
+    out
+}
+
+priv const PAGE_CSP: str = "default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; frame-ancestors 'none'"
+
+/// Text of a thread, which no cache may keep and whose address, a secret for guests, no link or image may pass on.
+priv fn thread_text_response(move body: str, mime: str) -> http.Response fails { http.Answered } {
+    if body.len() > MAX_RAW_REPLY_BYTES {
+        fail answered(413u16, "too_large", "the thread is over ${MAX_RAW_REPLY_BYTES} bytes")
+    }
+    http.Response.text(200u16, move body)
+        .with_content_type("${mime}; charset=utf-8")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", PAGE_CSP)
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// What a page about `messages` says of itself: the start of the first answer, or of the first message without one.
+priv fn excerpt_of(messages: [GuestMessageHtml]) -> str {
+    for m in messages {
+        if m.is_user { continue }
+        let said = md_plain_excerpt(m.text, 200u64)
+        if !said.is_empty() { return said }
+    }
+    if messages.is_empty() { "" } else { md_plain_excerpt(messages[0].text, 200u64) }
+}
+
+priv fn page_message(kind: str, content: str) -> GuestMessageHtml {
+    let is_user = kind == "user" || kind == "steer"
+    GuestMessageHtml { author: if is_user { "User" } else if kind == "proposed_plan" { "Proposed plan" } else { "Assistant" }, text: content.clone(), is_user: is_user }
+}

@@ -91,6 +91,7 @@ priv fn converge_web_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails
     ensure_text_column(mut db, "threads", "last_run_error", "")?
     ensure_text_column(mut db, "projects", "default_model", "")?
     ensure_text_column(mut db, "projects", "default_harness", "")?
+    ensure_text_column(mut db, "projects", "ui_meta_json", "{}")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON file_checkpoints(thread_id, created_at)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_path ON file_checkpoints(path)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vcs_checkpoints (turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, scope_id TEXT NOT NULL, baseline_ref TEXT NOT NULL, post_ref TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, created_at_ms INTEGER NOT NULL, UNIQUE (thread_id, ordinal))")?
@@ -111,20 +112,34 @@ priv fn format_uuid_v4(raw: [u8]) -> str {
 
 /// Returns this server's stable persistent UUID `environment_id`, creating and storing one on first boot.
 pub fn Store.get_or_create_environment_id(mut s: Store) -> str needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
-    let key_params: Vec<bsqlite.OwnedVal> = [sql_text("environment_id")]
-    let existing = s.db.query_params("SELECT value FROM falq_meta WHERE key = ? LIMIT 1", key_params.view_of())?
-    if !existing.rows.is_empty() {
-        let val = val_text(existing.rows[0].vals[0])
-        if !val.is_empty() {
-            return val
-        }
+    if s.get_meta("environment_id")? is .Some(known) && !known.is_empty() {
+        return known.clone()
     }
     let bytes = std.sys.Random.bytes(16u64) ?? [0x46u8, 0x41u8, 0x4cu8, 0x51u8, 0x01u8, 0x02u8, 0x43u8, 0x04u8, 0x85u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8]
     let generated = format_uuid_v4(bytes.view_of())
     let ins: Vec<bsqlite.OwnedVal> = [sql_text("environment_id"), sql_text(generated)]
     let _ = s.db.exec_params("INSERT OR IGNORE INTO falq_meta (key, value) VALUES (?, ?)", ins.view_of())?
-    let check = s.db.query_params("SELECT value FROM falq_meta WHERE key = ? LIMIT 1", key_params.view_of())?
-    if !check.rows.is_empty() { val_text(check.rows[0].vals[0]) } else { generated }
+    s.get_meta("environment_id")? ?? generated
+}
+
+/// The server-wide value saved under `key`; `.None` when nothing has been.
+pub fn Store.get_meta(mut s: Store, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_get_meta(mut s.db, key)?
+}
+
+/// Saves `value` under `key`, over what was there.
+pub fn Store.set_meta(mut s: Store, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(key), sql_text(value)]
+    let _ = s.db.exec_params(
+        "INSERT INTO falq_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params.view_of(),
+    )?
+}
+
+priv fn db_get_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(key)]
+    let rs = db.query_params("SELECT value FROM falq_meta WHERE key = ? LIMIT 1", params.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(val_text(rs.rows[0].vals[0])) }
 }
 
 priv fn sql_bool(b: bool) -> bsqlite.OwnedVal {
@@ -381,6 +396,11 @@ pub fn Store.prune_mcp_tools_not_in(mut s: Store, active_servers: [str]) -> u64 
     removed
 }
 
+/// The columns [[decode_project_row]] reads, in its order.
+priv const PROJECT_COLUMNS: str = "id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness, ui_meta_json"
+
+/// Saves a project. One whose `ui_meta_json` is the default `{}` keeps what is stored; [[Store.update_project]] can
+/// reset it.
 pub fn Store.upsert_project(mut s: Store, p: ProjectRow) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(p.id),
@@ -392,9 +412,10 @@ pub fn Store.upsert_project(mut s: Store, p: ProjectRow) needs { std.sys.Fs } fa
         .Int(p.updated_at),
         sql_text(p.default_model),
         sql_text(p.default_harness),
+        sql_text(if p.ui_meta_json.is_empty() { "{}" } else { p.ui_meta_json }),
     ]
     let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO projects (id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO projects (${PROJECT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, cwd = excluded.cwd, machine_id = excluded.machine_id, setup_script = excluded.setup_script, created_at = excluded.created_at, updated_at = excluded.updated_at, default_model = excluded.default_model, default_harness = excluded.default_harness, ui_meta_json = CASE WHEN excluded.ui_meta_json = '{}' THEN projects.ui_meta_json ELSE excluded.ui_meta_json END",
         params.view_of(),
     )?
 }
@@ -405,7 +426,7 @@ pub fn Store.list_projects(mut s: Store) -> Vec<ProjectRow> needs { std.sys.Fs }
 
 priv fn db_list_projects(mut db: bsqlite.Database) -> Vec<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params(
-        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness FROM projects ORDER BY updated_at DESC",
+        "SELECT ${PROJECT_COLUMNS} FROM projects ORDER BY updated_at DESC",
         [],
     )?
     let out: Vec<ProjectRow> = Vec.with_capacity(rs.rows.len())
@@ -425,18 +446,13 @@ priv fn decode_project_row(vals: [bsqlite.OwnedVal]) -> ProjectRow {
         created_at: val_int(vals[5]),
         updated_at: val_int(vals[6]),
         default_model: val_text(vals[7]),
-        // [[ReaderPool.get_project]] selects no harness.
-        default_harness: if vals.len() > 8u64 { val_text(vals[8]) } else { "" },
+        default_harness: val_text(vals[8]),
+        ui_meta_json: val_text(vals[9]),
     }
 }
 
 pub fn Store.get_project(mut s: Store, id: str) -> Option<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-    let rs = s.db.query_params(
-        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness FROM projects WHERE id = ?",
-        params.view_of(),
-    )?
-    if rs.rows.is_empty() { .None } else { .Some(decode_project_row(rs.rows[0].vals.view_of())) }
+    db_get_project(mut s.db, id)?
 }
 
 /// Sets the given fields of a project, `root_path` being its `cwd`, and moves `updated_at` forward. Answers the
@@ -448,17 +464,19 @@ pub fn Store.update_project(
     root_path: Option<str> = .None,
     default_model: Option<str> = .None,
     default_harness: Option<str> = .None,
+    ui_meta_json: Option<str> = .None,
 ) -> Option<ProjectRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
         sql_opt_text(name),
         sql_opt_text(root_path),
         sql_opt_text(default_model),
         sql_opt_text(default_harness),
+        sql_opt_text(ui_meta_json),
         .Int(std.sys.Clock.wall().ns / 1_000_000i64),
         sql_text(id),
     ]
     let _ = s.db.exec_params(
-        "UPDATE projects SET name = COALESCE(?, name), cwd = COALESCE(?, cwd), default_model = COALESCE(?, default_model), default_harness = COALESCE(?, default_harness), updated_at = MAX(updated_at + 1, ?) WHERE id = ?",
+        "UPDATE projects SET name = COALESCE(?, name), cwd = COALESCE(?, cwd), default_model = COALESCE(?, default_model), default_harness = COALESCE(?, default_harness), ui_meta_json = COALESCE(?, ui_meta_json), updated_at = MAX(updated_at + 1, ?) WHERE id = ?",
         params.view_of(),
     )?
     s.get_project(id)?

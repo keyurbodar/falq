@@ -295,18 +295,39 @@ pub struct CatalogModel {
     pub reasoning_efforts: Vec<str> = []
 }
 
-/// Supported reasoning effort levels for known reasoning-capable models; empty when unsupported or unknown.
+/// Whether a GPT model takes `xhigh`: 5.2 and later, and Codex Max.
+priv fn gpt_takes_xhigh(k: str) -> bool {
+    if k.starts_with("gpt-6") || k.contains("codex-max") {
+        return true
+    }
+    let rest = k.strip_prefix("gpt-5.") ?? return false
+    let minor = rest.split("-")[0].clone()
+    (std.num.parse_u64(minor) ?? 0u64) >= 2u64
+}
+
+/// The Gemini models that think, by the start of their names.
+priv const GEMINI_THINKING_PREFIXES: [str; 7] = ["gemini-2.5", "gemini-3", "gemini-4", "gemini-helium", "gemini-neon", "gemini-carbon", "gemini-hydrogen"]
+
+/// The reasoning effort levels of a model known to reason; empty when it does not or is unknown. Only a guess for when
+/// the harness or provider advertises none: see [[extract_reasoning_config_option]].
 pub fn known_reasoning_efforts(model: str) -> Vec<str> {
-    let k = pricing_key(model)
+    let key = pricing_key(model)
+    let is_thinking = key.starts_with("claude-") && key.ends_with("-thinking")
+    let k = if is_thinking { pricing_key(key.strip_suffix("-thinking") ?? key) } else { key }
     match k {
         "claude-opus-5-6" | "claude-opus-5-5" | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6"
         | "claude-sonnet-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-sonnet-4-6"
         | "claude-fable-5-2" | "claude-fable-5-1" | "claude-fable-5"
         | "claude-mythos-5-2" | "claude-mythos-5-1" | "claude-mythos-5" => ["low", "medium", "high", "max"]
         "muse-ember-1.1" | "muse-ember-1"
-        | "deepseek-v4.1-flash" | "deepseek-r1" | "deepseek-reasoner"
-        | "o3" | "o3-mini" | "o3-pro" | "o4-mini" => ["low", "medium", "high"]
-        _ => if k.starts_with("gpt-5") || k.starts_with("gpt-6") || k.starts_with("gemini-3") || k.starts_with("gemini-4") {
+        | "deepseek-v4.1-flash" | "deepseek-r1" | "deepseek-reasoner" => ["low", "medium", "high"]
+        // The first o1 models take no effort.
+        "o1-mini" | "o1-preview" => []
+        _ => if gpt_takes_xhigh(k) {
+            ["low", "medium", "high", "xhigh"]
+        } else if is_thinking || k.starts_with("claude-opus-4") || k.starts_with("claude-sonnet-4") || k.starts_with("gpt-5")
+            || ["o1", "o3", "o4"].any({ o => k == o || k.starts_with("${o}-") })
+            || (GEMINI_THINKING_PREFIXES.to_vec().any({ p => k.starts_with(p) }) && !k.contains("-image") && !k.contains("-tts")) {
             ["low", "medium", "high"]
         } else {
             []

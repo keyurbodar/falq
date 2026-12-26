@@ -797,3 +797,12 @@ test "a status cache answers as a fresh read does, and compares again only after
         }
     }
 }
+
+test "numstat records give counts, binary files and both names of a rename" {
+    assert parse_numstat("3\t1\ta b.txt\0-\t-\tlogo.png\x000\t0\t\0old.rs\0new.rs\0") == [
+        GitFileStat { path: "a b.txt", additions: 3u64, deletions: 1u64 },
+        GitFileStat { path: "logo.png", additions: 0u64, deletions: 0u64, binary: true },
+        GitFileStat { path: "new.rs", old_path: "old.rs", additions: 0u64, deletions: 0u64 },
+    ]
+    assert parse_numstat("").is_empty()
+}

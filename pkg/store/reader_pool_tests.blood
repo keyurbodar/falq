@@ -102,3 +102,57 @@ test "many checkpoints are looked up in one call" {
         assert found.len() == 1200u64 && found.get_cloned("t1199") is .Some(cp) && cp.ordinal == 1200i64
     }
 }
+
+test "meta values read back through Store and ReaderPool, and the last one written wins" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-meta")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/meta.db"
+        let env_id = {
+            let db = Store.open(path)?
+            defer { db.close() }
+            let pool = ReaderPool.open(path, 2u64)?
+            defer { pool.close() }
+            assert db.get_meta("server_settings")? == .None && pool.get_meta("server_settings")? == .None
+            for value in ["{\"a\":1}", "", "{\"it's\":\"é\"}"] {
+                db.set_meta("server_settings", value)?
+                assert db.get_meta("server_settings")? == .Some(value.clone()) && pool.get_meta("server_settings")? == .Some(value.clone())
+            }
+            db.get_or_create_environment_id()?
+        }
+        let db = Store.open(path)?
+        defer { db.close() }
+        assert db.get_meta("server_settings")? == .Some("{\"it's\":\"é\"}")
+        assert !env_id.is_empty() && db.get_or_create_environment_id()? == env_id && db.get_meta("environment_id")? == .Some(env_id)
+    }
+}
+
+test "a project's UI metadata survives an upsert without any, in every reader" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ui-meta")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/ui.db"
+        let db = Store.open(path)?
+        defer { db.close() }
+        let pool = ReaderPool.open(path, 2u64)?
+        defer { pool.close() }
+        let plain = ProjectRow { id: "p", name: "One", cwd: "/one", machine_id: "local", setup_script: "make", created_at: 1i64, updated_at: 1i64, default_harness: "codex" }
+        db.upsert_project(plain)?
+        assert db.get_project("p")? == .Some(plain.clone()) && plain.ui_meta_json == "{}"
+
+        let red = "{\"color\":\"red\"}"
+        assert db.update_project("p", .None, .None, .None, .None, .Some(red.clone()))? is .Some(set) && set.ui_meta_json == red && set.name == "One"
+        // What an older client sends has no metadata, and may say so with an empty string.
+        for blank in ["{}", ""] {
+            db.upsert_project(ProjectRow { name: "Two", updated_at: 9i64, ui_meta_json: blank.clone(), ..plain.clone() })?
+            let want = ProjectRow { name: "Two", updated_at: 9i64, ui_meta_json: red.clone(), ..plain.clone() }
+            assert db.get_project("p")? == .Some(want.clone()) && pool.get_project("p")? == .Some(want.clone())
+            assert db.list_projects()? == [want.clone()] && pool.list_projects()? == [want.clone()] && pool.workspace_snapshot(1i64)?.projects == [want]
+        }
+        assert db.update_project("p", .Some("Three"))? is .Some(named) && named.ui_meta_json == red
+
+        db.upsert_project(ProjectRow { ui_meta_json: "{\"color\":\"blue\"}", ..plain.clone() })?
+        assert pool.get_project("p")? is .Some(blue) && blue.ui_meta_json == "{\"color\":\"blue\"}"
+        assert db.update_project("p", .None, .None, .None, .None, .Some("{}"))? is .Some(reset) && reset.ui_meta_json == "{}"
+    }
+}

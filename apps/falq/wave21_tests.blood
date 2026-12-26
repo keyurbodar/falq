@@ -426,7 +426,9 @@ test "one level of a directory shows and marks what git ignores, and many direct
 // ---- terminals and the scratch project ----
 
 priv fn standby_dir(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>) -> str {
-    std.sync.Shared.with_mutex<agent.TerminalHubState, str>(terms) { mut st => if st.standby is .Some(s) { s.cwd.clone() } else { "" } }
+    std.sync.Shared.with_mutex<agent.TerminalHubState, str>(terms) { mut st =>
+        if st.standby.is_empty() { "" } else { st.standby[st.standby.len() - 1u64].cwd.clone() }
+    }
 }
 
 test "a shell waits for the first terminal where the latest thread works, and is replaced once it is taken" {

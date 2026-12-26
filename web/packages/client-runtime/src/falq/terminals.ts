@@ -102,6 +102,16 @@ export class FalqTerminalHistory {
   }
 
   write(text: string): void {
+    if (text.length > this.#maxBytes) {
+      const step = Math.max(HISTORY_CHUNK_LENGTH, Math.floor(this.#maxBytes / 2));
+      for (let off = 0; off < text.length; off += step) {
+        const piece = text.slice(off, off + step);
+        this.#chunks.push(piece);
+        this.#length += piece.length;
+      }
+      if (this.#length > this.#maxBytes * 1.5) this.#dropOldest();
+      return;
+    }
     const last = this.#chunks.length - 1;
     if (last >= 0 && this.#chunks[last]!.length + text.length <= HISTORY_CHUNK_LENGTH) {
       this.#chunks[last] += text;

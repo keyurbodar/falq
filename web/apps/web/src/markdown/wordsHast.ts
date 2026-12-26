@@ -1916,8 +1916,24 @@ function applyFootnoteMode(hast: Root, mode: NonNullable<MarkdownExtensions["foo
 }
 
 const WORDS_HAST_CACHE_MAX_ENTRIES = 256;
-const WORDS_HAST_CACHE_MAX_CHARS = 4 * 1024 * 1024;
-const WORDS_HAST_CACHE_MAX_ENTRY_CHARS = 1024 * 1024;
+const WORDS_HAST_CACHE_MAX_CHARS = 512 * 1024;
+const WORDS_HAST_CACHE_MAX_ENTRY_CHARS = 128 * 1024;
+
+function estimateHastWeight(keyLength: number, markdownLength: number, root: Root): number {
+  let nodes = 0;
+  const stack: Array<unknown> = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    nodes += 1;
+    if (node !== null && typeof node === "object" && "children" in node) {
+      const children = (node as { readonly children?: unknown }).children;
+      if (Array.isArray(children)) {
+        for (const child of children) stack.push(child);
+      }
+    }
+  }
+  return keyLength + markdownLength + nodes * 64;
+}
 
 interface WordsHastCacheEntry {
   readonly root: Root;
@@ -2048,7 +2064,7 @@ export function wordsHast(markdown: string, options: WordsHastOptions): Root {
   }
   const hast = computeWordsHast(markdown, options);
   if (cacheKey !== null) {
-    setWordsHastCacheEntry(cacheKey, hast, markdown.length);
+    setWordsHastCacheEntry(cacheKey, hast, estimateHastWeight(cacheKey.length, markdown.length, hast));
   }
   return hast;
 }

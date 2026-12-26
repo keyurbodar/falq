@@ -1,18 +1,20 @@
-import { type ComponentProps, type ReactNode } from "react";
+import { useEffect, type ComponentProps } from "react";
 import { useThreadFind } from "./useThreadFind";
 import { ThreadFindBar } from "./ThreadFindBar";
-import { ThreadFindBarContext, ThreadFindTimelineContext } from "./ThreadFindProvider";
+import type { ThreadFindState } from "./ThreadFindProvider";
 
-export function ThreadFindActiveProvider({
-  children,
+export function ThreadFindActiveController({
+  onChange,
   ...options
-}: Parameters<typeof useThreadFind>[0] & { children: ReactNode }) {
+}: Parameters<typeof useThreadFind>[0] & {
+  readonly onChange: (state: ThreadFindState) => void;
+}) {
   const find = useThreadFind(options);
-  return (
-    <ThreadFindBarContext value={find.barProps}>
-      <ThreadFindTimelineContext value={find.timelineProps}>{children}</ThreadFindTimelineContext>
-    </ThreadFindBarContext>
-  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Publish lazy find controller state to the stable ThreadFindCanvas context without remounting ChatCanvas.
+  useEffect(() => {
+    onChange({ barProps: find.barProps, timelineProps: find.timelineProps });
+  }, [onChange, find.barProps, find.timelineProps]);
+  return null;
 }
 
 export function ThreadFindBarHost({

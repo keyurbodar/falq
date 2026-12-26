@@ -26,10 +26,16 @@ let editorPromise: Promise<ComponentType<ComposerPromptEditorProps>> | null = nu
 
 function loadTiptapEditor(): Promise<ComponentType<ComposerPromptEditorProps>> {
   if (!editorPromise) {
-    editorPromise = import("./ComposerPromptEditorTiptap").then((mod) => {
-      loadedEditor = mod.ComposerPromptEditorTiptap;
-      return loadedEditor;
-    });
+    editorPromise = import("./ComposerPromptEditorTiptap")
+      .then((mod) => {
+        loadedEditor = mod.ComposerPromptEditorTiptap;
+        return loadedEditor;
+      })
+      .catch((error: unknown) => {
+        // Clear cached failure so subsequent mount/focus attempts can retry.
+        editorPromise = null;
+        throw error;
+      });
   }
   return editorPromise;
 }
@@ -64,11 +70,15 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
   useEffect(() => {
     if (EditorComponent) return;
     let cancelled = false;
-    void loadTiptapEditor().then((Comp) => {
-      if (!cancelled) {
-        setEditorComponent(() => Comp);
-      }
-    });
+    void loadTiptapEditor()
+      .then((Comp) => {
+        if (!cancelled) {
+          setEditorComponent(() => Comp);
+        }
+      })
+      .catch(() => {
+        // Stay on the functional textarea shell; next focus/mount will retry.
+      });
     return () => {
       cancelled = true;
     };
@@ -278,12 +288,12 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
           }
           data-workspace-unavailable={workspaceUnavailable ? "true" : undefined}
           className={cn(
-            "composer-tiptap -m-1 block h-[round(up,calc(2lh+--spacing(2)),1px)] max-h-52 min-h-[round(up,calc(2lh+--spacing(2)),1px)] w-[calc(100%+--spacing(2))] resize-none overflow-y-auto border-0 p-1 whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none [field-sizing:content]",
+            "composer-tiptap -m-1 block max-h-52 min-h-[round(up,calc(2lh+--spacing(2)),1px)] w-[calc(100%+--spacing(2))] resize-none overflow-y-auto border-0 p-1 whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none [field-sizing:content]",
             className,
           )}
           onFocus={() => {
             hadFocusRef.current = true;
-            void loadTiptapEditor();
+            void loadTiptapEditor().catch(() => {});
           }}
           onBlur={() => {
             hadFocusRef.current = false;

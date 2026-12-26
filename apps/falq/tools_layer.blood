@@ -1659,6 +1659,7 @@ pub layer FalqServerTools(
 /// The tools a codemode script can list.
 priv fn script_catalog(active: ActivePlugins) -> Vec<agent.CodemodeToolMeta> needs { agent.McpTools } {
     let specs = agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), active.extensions.view_of()).specs
+    specs.push(html_render_spec())
     specs.append_move(agent.McpTools.direct_tools())
     agent.build_codemode_catalog(specs.view_of())
 }
@@ -1911,12 +1912,15 @@ priv fn turn_skills_index(fx: FalqRuntime, cwd: str, active: ActivePlugins, own_
     agent.render_skills_index(skills.view_of())
 }
 
-/// The skill `name` of the workspace or the user, else of an extension.
+/// The skill `name` of the workspace or the user, else of an extension, else of a directory that another harness reads.
 priv fn read_turn_skill(fx: FalqRuntime, cwd: str, active: ActivePlugins, name: str) -> agent.SkillDoc needs { std.sys.Fs } fails { agent.ToolError } {
-    if (try agent.read_skill_in(skill_root(fx, cwd), fx.home_dir, name)) is .Ok(own) {
+    let root = skill_root(fx, cwd)
+    if (try agent.read_skill_in(root, fx.home_dir, name)) is .Ok(own) {
         return own.clone()
     }
-    agent.read_skill_in("", "", name, active.skill_dirs())?
+    let more = active.skill_dirs()
+    more.append_move(extra_skill_dirs(root, fx.home_dir))
+    agent.read_skill_in("", "", name, more)?
 }
 
 pub layer SqliteStepStore(

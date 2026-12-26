@@ -189,8 +189,9 @@ priv fn watcher_tasks(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     watch_dir: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, pty.PtySys, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.os.Libc, pty.PtySys, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     scope {
+        let t_shell = fork { prewarm_first_terminal(cell, terms, watch_dir) }
         let t_cfg = fork { run_config_watcher(cell, stop) }
         let t_setups = fork { worktree_setup_task(cell, terms, stop) }
         let t_clones = fork { clone_task(cell, stop) }
@@ -199,6 +200,7 @@ priv fn watcher_tasks(
         let t_vcs = fork { vcs_task(cell, watch_dir, stop) }
         let t_prs = fork { std.tasks.for_n_unordered(PR_READERS, PR_READERS, { _i => run_pr_refreshes(cell, stop) }) }
         run_extension_watcher(cell, ext_host, stop, .None)
+        std.tasks.Task.join_ok(move t_shell)
         std.tasks.Task.join_ok(move t_cfg)
         std.tasks.Task.join_ok(move t_setups)
         std.tasks.Task.join_ok(move t_clones)
@@ -713,6 +715,8 @@ priv fn run_falq(
         defer { FalqRuntime.close(move fx) }
         // Nobody listens yet.
         if ask is .None { provide { http.SseHub.None, agent.LiveFanout.None } { reset_stale_tunnels(shared, fx.readers, registry, hub) } }
+        let renamed = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s => try rename_old_scratch(mut s) }
+        if renamed is .Err(e) { log_event(logs, .Warn, "falq.serve", "cannot rename the scratch project: ${std.text.show(e)}") }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         let ext_host = fx.ext_host.share()

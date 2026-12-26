@@ -217,6 +217,21 @@ priv fn create_project(fx: FalqRuntime, body: ProjectCreateRequest) -> store.Pro
     row
 }
 
+/// What the project of threads without one is called.
+priv const SCRATCH_NAME: str = "No project"
+
+/// The name of the stored scratch project `p`: the one a person gave it, unless it is what earlier versions called it.
+priv fn scratch_name(p: store.ProjectRow) -> str {
+    if p.name == "Scratch" || p.name.is_empty() { SCRATCH_NAME } else { p.name.clone() }
+}
+
+/// Gives a scratch project that an earlier version made its present name.
+priv fn rename_old_scratch(mut s: store.Store) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(p) = s.get_project(SCRATCH_PROJECT)? else { return }
+    let name = scratch_name(p)
+    if p.name != name { s.upsert_project(store.ProjectRow { name: name, updated_at: wall_ms(), ..p })? }
+}
+
 /// The project of threads that have none of their own, with its directory.
 priv fn ensure_scratch_project(fx: FalqRuntime) -> store.ProjectRow needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let root = scratch_root(fx)
@@ -227,10 +242,11 @@ priv fn ensure_scratch_project(fx: FalqRuntime) -> store.ProjectRow needs { std.
     let known = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(fx.db) { mut s => try s.get_project(SCRATCH_PROJECT) }
     let found = try { known? } catch { e => fail store_failed(e) }
     let now_ms = wall_ms()
-    let row = local_project(SCRATCH_PROJECT, "Scratch", dir, now_ms)
+    let row = local_project(SCRATCH_PROJECT, SCRATCH_NAME, dir, now_ms)
     if found is .Some(p) {
-        if p.cwd == dir { return p }
-        row = store.ProjectRow { cwd: dir, updated_at: now_ms, ..p.clone() }
+        let name = scratch_name(p)
+        if p.cwd == dir && p.name == name { return p }
+        row = store.ProjectRow { name: name, cwd: dir, updated_at: now_ms, ..p.clone() }
     }
     try { save_and_announce(fx, row)? } catch { e => fail store_failed(e) }
     row

@@ -250,6 +250,12 @@ pub shareable service FalqOpsApi {
     @http.get(path: "/api/v1/harnesses/status", body_plan: .Worker)
     fn harness_status() -> HarnessStatusesReply
 
+    /// The skills and commands there are for work in the directory `cwd`, with a person's own and the harnesses'. Without
+    /// `cwd` those of no project.
+    @http.get(path: "/api/v1/harnesses/catalog", body_plan: .Worker)
+    @http.query_params(cwd: "cwd")
+    fn harness_catalog(cwd: Option<str>) -> HarnessCatalogReply fails { http.Answered }
+
     /// The conversations the agent has stored for `cwd`, or for the directory of `thread_id`.
     @http.get(path: "/api/v1/harnesses/{id}/sessions", body_plan: .Worker)
     @http.query_params(thread_id: "thread_id", cwd: "cwd", cursor: "cursor")
@@ -279,7 +285,8 @@ pub shareable service FalqOpsApi {
 
     /// The orchestrator tools for external harnesses, over MCP. The token of a turn is its only credential, so the edge
     /// lets it through without a bearer token of the server.
-    @http.post(path: "/mcp/orchestrator", public: true, body_plan: .Worker)
+    /// A call of `html_render` holds a page of up to 2 MiB, which JSON makes longer.
+    @http.post(path: "/mcp/orchestrator", public: true, body_plan: .Worker, max_body: 8388608)
     @http.request(req)
     fn orchestrator_mcp(req: http.Request) -> http.Response
 
@@ -996,6 +1003,12 @@ pub layer FalqOpsApiLive(
         HarnessStatusesReply { harnesses: harness_statuses(fx) }
     }
 
+    fn harness_catalog(cwd: Option<str>) -> HarnessCatalogReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        harness_catalog(fx, cwd ?? "")?
+    }
+
     fn harness_sessions(id: str, thread_id: Option<str>, cwd: Option<str>, cursor: Option<str>) -> agent.AcpSessionPage fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1119,7 +1132,7 @@ pub layer FalqOpsApiLive(
         let now_ms = wall_ms()
         let saved: Result<store.BlobMeta, str> = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, str>>(db_ref, { mut s =>
             try {
-                .Ok(s.put_blob(body.mime_type, body.filename, bytes.view_of(), now_ms)?)
+                .Ok(s.put_blob(uploaded_mime(body.mime_type), body.filename, bytes.view_of(), now_ms)?)
             } catch {
                 err => .Err(std.text.show(err))
             }

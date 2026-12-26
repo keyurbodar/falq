@@ -115,10 +115,11 @@ priv fn hop_options(origin: agent.TurnOptions, from_thread: str, interaction_mod
 }
 
 /// Answers for the person who chose `auto-accept-edits`: yes to tools that only read, and to changes of files in `cwd`.
-/// Everything else is asked. Does nothing unless `is_on`.
+/// Everything else is asked. Unless `is_on`, only `html_render` is not asked about, since it does nothing but show something. Only
+/// for Falq's own loop, whose tool names are real: an agent over ACP puts whatever it likes in their place.
 pub layer EditApprovals(is_on: bool, cwd: str): agent.TurnControl needs { agent.TurnControl, std.sys.Fs } {
     fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
-        (is_on && is_accepted_edit(tool, args_json, cwd)) || agent.TurnControl.request_confirm(call_id, tool, args_json)
+        tool == HTML_RENDER_TOOL || (is_on && is_accepted_edit(tool, args_json, cwd)) || agent.TurnControl.request_confirm(call_id, tool, args_json)
     }
 
     ..

@@ -409,7 +409,7 @@ pub fn serve_terminal(
     open: realtime.TunnelPtyOpen,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     wake: std.sync.Shared<std.sync.Channel<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } {
     let (fd, buffered) = conn.into_fd()
     defer std.sys.Net.close_quiet(move fd)
     let write_lock = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
@@ -435,11 +435,11 @@ pub fn serve_terminal(
         ws_send_close(fd, write_lock, 1000u16, "terminal exited")
         return
     }
-    if (machine_id.is_empty() || machine_id == "local") && !open.cwd.is_empty() {
-        std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.prewarm_standby(open.cwd) })
-    }
+    let is_here = (machine_id.is_empty() || machine_id == "local") && !open.cwd.is_empty()
     scope {
         let writer = fork { write_terminal_feed(fd, write_lock, feed) }
+        // For the next terminal, so this one does not wait for it.
+        let refill = fork { if is_here { refill_standby(terms, open.cwd) } }
         ws_read_loop(fd, write_lock, buffered.view_of(), TERMINAL_IDLE_NS, { => !feed.is_closed() }, { msg =>
             let outcome: Result<(), str> = match decode_terminal_client(msg) {
                 .Ok(ctl) => agent.control_terminal(terms, id, ctl)
@@ -456,7 +456,47 @@ pub fn serve_terminal(
         leave_terminal(terms, id, att)
         feed.close()
         std.tasks.Task.join_ok(move writer)
+        std.tasks.Task.join_ok(move refill)
     }
+}
+
+/// Has an idle shell in `cwd` ready for the next terminal opened there. The shell starts while other terminals go on: the lock
+/// of `terms` is held only to take the present one out and to put the new one in.
+priv fn refill_standby(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, cwd: str) needs { pty.PtySys, std.os.Libc, std.sys.Random } {
+    let .Ok(spare) = try agent.TerminalHubState.new() else { return }
+    std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms) { mut st =>
+        spare.base_env = st.base_env.clone()
+        std.mem.swap(mut st.standby, mut spare.standby)
+    }
+    spare.prewarm_standby(cwd)
+    std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms) { mut st => std.mem.swap(mut st.standby, mut spare.standby) }
+    // Another terminal may have put one in meanwhile.
+    spare.close_all()
+}
+
+/// The latest threads whose directories are tried; that of a thread may be gone.
+priv const FIRST_TERMINAL_THREADS: i64 = 20i64
+
+/// Where a person most likely opens a terminal first: where the latest thread works, else the latest project, else `fallback`.
+/// "" when none of them is there.
+priv fn first_terminal_dir(fx: FalqRuntime, fallback: str) -> str needs { std.sys.Fs } {
+    let latest = std.sync.Shared.with_mutex<store.Store, Vec<(store.ThreadRow, Option<store.ThreadLineage>)>>(fx.db) { mut s => s.list_threads_with_lineage(false, FIRST_TERMINAL_THREADS) ?? [] }
+    let dirs = [t.cwd.clone() for (t, _) in latest if t.machine_id.is_empty() || t.machine_id == "local"]
+    // The last changed come first.
+    for p in projects_of(fx.db, fx.readers) { if is_local(p) && p.id != SCRATCH_PROJECT { dirs.push(p.cwd.clone()) } }
+    dirs.push(fallback.clone())
+    for dir in dirs {
+        if std.path.is_abs(dir) && (try std.sys.Fs.stat(dir)) is .Ok(st) && st.kind == .Dir { return dir.clone() }
+    }
+    ""
+}
+
+/// Starts the idle shell of the first terminal, before anybody asks for one.
+priv fn prewarm_first_terminal(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, watch_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Random } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    let dir = first_terminal_dir(fx, watch_dir)
+    if !dir.is_empty() { refill_standby(terms, dir) }
 }
 
 /// How often the terminals are looked at for what they run, and how often right after one opened or got input.

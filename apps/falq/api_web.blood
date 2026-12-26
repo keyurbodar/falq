@@ -23,6 +23,8 @@ pub struct BootstrapReply {
     pub harnesses: Vec<agent.HarnessProbeResult>
     /// Built-in and extension commands, then skills as `skill:<name>`.
     pub commands: Vec<agent.CommandInfo>
+    /// What each harness takes as `/name`, by its id, as last heard. `harness_updated` on `app:events` tells of changes.
+    pub harness_commands: Map<str, Vec<HarnessSlashCommand>> = Map.new()
     /// Where threads without a project work. Empty without a home directory, as is `projects_dir`.
     pub scratch_workspace_root: str = ""
     /// Where new and cloned projects go.
@@ -169,6 +171,36 @@ pub struct WorkspaceEntry {
     pub path: str
     /// `file`, `dir`, `symlink` or `other`.
     pub kind: str
+    /// Whether git leaves it out. Only the listing of a single level has such entries at all.
+    pub ignored: bool = false
+}
+
+/// The directories `paths` of a project, each to be listed one level deep.
+@derive(std.Json)
+pub struct WorkspaceEntriesBatchRequest {
+    pub project_id: str
+    /// The worktree they are in; the directory of the project when empty.
+    pub cwd: str = ""
+    /// Relative to it, "" for itself. At most [[MAX_METADATA_PATHS]].
+    pub paths: Vec<str>
+}
+
+@derive(std.Json)
+pub struct WorkspaceEntriesBatchItem {
+    /// As it was asked for.
+    pub path: str
+    /// False for one that is no directory, or cannot be read.
+    pub ok: bool
+    pub entries: Vec<WorkspaceEntry> = []
+    pub truncated: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct WorkspaceEntriesBatchReply {
+    pub ok: bool
+    /// One for each path asked for, in the same order.
+    pub items: Vec<WorkspaceEntriesBatchItem> = []
 }
 
 @derive(std.Json)
@@ -563,10 +595,15 @@ pub shareable service FalqWebApi {
     @http.get(path: "/api/v1/checkpoints/{turn_id}/diff", body_plan: .Worker)
     fn turn_diff(turn_id: str) -> DiffReply fails { http.Answered }
 
-    /// The entries of one directory, or down to `depth` levels below it; 0 is every level.
+    /// The entries of one directory, or down to `depth` levels below it; 0 is every level. One level has up to 2000 entries
+    /// and marks what git ignores; every level has up to 20000 files, and leaves out what git ignores and build output.
     @http.get(path: "/api/v1/workspace/entries", body_plan: .Worker)
     @http.query_params(project_id: "project_id", path: "path", limit: "limit", depth: "depth", cwd: "cwd")
     fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>, cwd: Option<str>) -> WorkspaceEntriesReply fails { http.Answered }
+
+    /// The entries of up to 128 directories of one project or worktree, one level each.
+    @http.post(path: "/api/v1/workspace/entries/batch", body_plan: .Worker)
+    fn workspace_entries_batch(body: WorkspaceEntriesBatchRequest) -> WorkspaceEntriesBatchReply fails { http.Answered }
 
     @http.get(path: "/api/v1/workspace/search", body_plan: .Worker)
     @http.query_params(project_id: "project_id", q: "q", limit: "limit", cwd: "cwd")
@@ -770,8 +807,9 @@ priv fn find_commands(fx: FalqRuntime, root: str, stored: Vec<agent.PluginManife
             out.push(agent.CommandInfo { id: "${p.id}:${name}", description: c.description.clone(), owner: p.id.clone() })
         }
     }
-    let bundled = [e.skills_dir.clone() for e in enabled_extensions(installed.view_of(), stored.view_of()) if !e.skills_dir.is_empty()]
-    for s in agent.discover_skills_in(root, fx.home_dir, bundled) {
+    let more = [e.skills_dir.clone() for e in enabled_extensions(installed.view_of(), stored.view_of()) if !e.skills_dir.is_empty()]
+    more.append_move(extra_skill_dirs(root, fx.home_dir))
+    for s in agent.discover_skills_in(root, fx.home_dir, more) {
         if !s.hide {
             out.push(agent.CommandInfo { id: "skill:${s.name}", description: s.description.clone(), owner: "skill" })
         }
@@ -1086,106 +1124,6 @@ priv fn read_small_text(path: str, max: u64) -> Option<str> needs { std.sys.Fs }
     (try std.text.from_utf8_slice(data.view_of())).ok()
 }
 
-/// A walk below `dir` that leaves out what `.gitignore` and its like name, `.git`, and directories of build output.
-priv fn project_walk(dir: str, depth: u64) -> walk.Walk {
-    let opts = walk.Options.new([dir.clone()])
-    opts.gitignore = .Always
-    opts.hidden = true
-    opts.max_depth = depth
-    opts.excludes = [walk.Glob.parse("node_modules/"), walk.Glob.parse("target/"), walk.Glob.parse(".blood/")]
-    walk.Walk.new(opts)
-}
-
-/// The files of the project at `root` relative to it, at most [[MAX_WALKED_FILES]], and whether there are more.
-priv fn project_files(root: str) -> (Vec<str>, bool) needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    let w = project_walk(root, 0u64)
-    while w.next() is .Some(e) {
-        if e.kind != .File || e.rel.is_empty() {
-            continue
-        }
-        if out.len() >= MAX_WALKED_FILES {
-            return (out, true)
-        }
-        out.push(e.rel)
-    }
-    (out, false)
-}
-
-priv fn list_entries(at: ProjectPath, limit: u64, depth: u64) -> WorkspaceEntriesReply needs { std.sys.Fs } {
-    let base = at.rel()
-    let out = WorkspaceEntriesReply { path: base.clone(), entries: [], truncated: false }
-    let w = project_walk(at.real, depth)
-    while w.next() is .Some(e) {
-        if e.rel.is_empty() {
-            continue
-        }
-        if out.entries.len() >= limit {
-            out.truncated = true
-            break
-        }
-        out.entries.push(WorkspaceEntry {
-            name: e.name,
-            path: if base.is_empty() { e.rel } else { "${base}/${e.rel}" },
-            kind: match e.kind {
-                .File => "file"
-                .Dir => "dir"
-                .Symlink => "symlink"
-                .Other => "other"
-            },
-        })
-    }
-    out
-}
-
-/// A directory listing and what it was made from.
-priv struct DirListing {
-    /// The tree generation of the [[PromptDiscoveryCache]].
-    pub generation: u64
-    /// When the directory itself last changed. It covers what the watcher ignores or has not reported yet.
-    pub stamp: str
-    pub loaded_ns: u64
-    pub reply: WorkspaceEntriesReply
-}
-
-/// Directory listings kept at once.
-priv const MAX_CACHED_DIRS: u64 = 256u64
-
-/// [[list_entries]] of the directory `at`, whose metadata is `st`, from `dirs` when nothing in the project changed since.
-/// Keeps only what the watcher covers, and at most [[DISCOVERY_MAX_AGE_MS]].
-priv fn list_entries_cached(
-    discovery: std.sync.Shared<PromptDiscoveryCache>,
-    dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>>,
-    at: ProjectPath,
-    st: std.sys.Stat,
-    limit: u64,
-    depth: u64,
-) -> WorkspaceEntriesReply needs { std.sys.Fs, std.sys.Clock } {
-    let key = "${depth}|${limit}|${at.root}|${at.real}"
-    let stamp = "${st.inode}|${st.modified.ns}|${st.changed.ns}"
-    let now = std.sys.Clock.now()
-    // Read before the walk: a change during it must not count for its result.
-    let (generation, covered) = std.sync.Shared.with<PromptDiscoveryCache, (u64, bool)>(discovery) { c =>
-        (c.tree.load(std.sync.Ordering.Acquire), covers_dir(c, at.real))
-    }
-    if !covered { return list_entries(at, limit, depth) }
-    let known = std.sync.Shared.with_mutex<Map<str, DirListing>, Option<WorkspaceEntriesReply>>(dirs) { mut all =>
-        if all.get_view(key) is .Some(d) && d.generation == generation && d.stamp == stamp && now.saturating_sub(d.loaded_ns) < DISCOVERY_MAX_AGE_MS * 1_000_000u64 {
-            .Some(d.reply.clone())
-        } else {
-            .None
-        }
-    }
-    if known is .Some(reply) { return reply }
-    let reply = list_entries(at, limit, depth)
-    let made = DirListing { generation: generation, stamp: stamp, loaded_ns: now, reply: reply.clone() }
-    std.sync.Shared.with_mutex<Map<str, DirListing>, ()>(dirs) { mut all =>
-        if all.len() >= MAX_CACHED_DIRS && !all.contains(key) { all.clear() }
-        all.insert(key.clone(), made.clone())
-    }
-    reply
-}
-
 /// What is in the directory `path`, which must be absolute. Leaves out what cannot be read.
 priv fn browse_dir(path: str, with_files: bool) -> BrowseReply needs { std.sys.Fs } fails { http.Answered } {
     let raw: [u8] = path
@@ -1241,17 +1179,6 @@ priv fn match_positions(mut m: fuzzy.Matcher, query: str, path: str) -> Vec<u64>
     let out = seen.items_view().to_vec()
     out.sort()
     out
-}
-
-priv fn search_files(root: str, query: str, limit: u64) -> WorkspaceSearchReply needs { std.sys.Fs } {
-    let (files, more) = project_files(root)
-    let m = fuzzy.Matcher.new(.Smart)
-    let out: Vec<WorkspaceSearchHit> = []
-    for r in m.rank_lines(query, files.view_of(), limit, .Fuzzy) {
-        let path = files[r.index].clone()
-        out.push(WorkspaceSearchHit { positions: match_positions(mut m, query, path), path: path, score: r.score })
-    }
-    WorkspaceSearchReply { results: out, truncated: more }
 }
 
 /// `line` around the match at `lo`, cut to [[SNIPPET_BYTES]] between characters.
@@ -1627,7 +1554,7 @@ priv fn plain_mime(mime: str) -> str {
 
 /// Headers that let a page show content someone else wrote without running it, whatever its type. An error has none of
 /// that content, so it stays as it is.
-priv fn guard_raw(move r: http.Response, etag: str, cache: str) -> http.Response {
+priv fn guard_raw(move r: http.Response, etag: str, cache: str, csp: str = RAW_CSP) -> http.Response {
     if !(r.status == 200u16 || r.status == 206u16 || r.status == 304u16) {
         return r
     }
@@ -1636,7 +1563,7 @@ priv fn guard_raw(move r: http.Response, etag: str, cache: str) -> http.Response
         .with_header("Cache-Control", cache)
         .with_header("Accept-Ranges", "bytes")
         .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Content-Security-Policy", "sandbox")
+        .with_header("Content-Security-Policy", csp)
 }
 
 priv fn raw_part(status: u16, start: u64, total: u64, mime: str, move data: Vec<u8>) -> http.Response {
@@ -2028,6 +1955,7 @@ pub layer FalqWebApiLive(
 ): FalqWebApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let commands: std.sync.Shared<std.sync.Mutex<CommandCache>> = std.sync.Shared.new_mutex<CommandCache>(CommandCache {})
     let dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>> = std.sync.Shared.new_mutex<Map<str, DirListing>>(Map.new())
+    let indexes: std.sync.Shared<std.sync.Mutex<FileIndexCache>> = std.sync.Shared.new_mutex<FileIndexCache>(FileIndexCache {})
     let lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>> = std.sync.Shared.new_mutex<Map<str, LineIndex>>(Map.new())
     let turn_files: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>> = std.sync.Shared.new_mutex<Map<str, TurnFilesSummary>>(Map.new())
     let thumbs: std.sync.Shared<std.sync.Mutex<KeptReplies<Thumbnail>>> = std.sync.Shared.new_mutex<KeptReplies<Thumbnail>>(KeptReplies.new<Thumbnail>(THUMBS_KEPT, THUMBS_KEPT_BYTES))
@@ -2070,6 +1998,7 @@ pub layer FalqWebApiLive(
             models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() },
             harnesses: installed_harnesses(fx),
             commands: available_commands(fx, commands),
+            harness_commands: harness_commands(fx),
             scratch_workspace_root: scratch_root(fx),
             projects_dir: projects_root(fx),
         }
@@ -2444,19 +2373,35 @@ pub layer FalqWebApiLive(
 
     fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>, cwd: Option<str>) -> WorkspaceEntriesReply fails { http.Answered } {
         let at = project_path(cell, project_id, path ?? "", cwd ?? "")?
-        let st = try { std.sys.Fs.stat(at.real)? } catch {
-            e => fail io_answer(e, at.rel())
+        let st = stat_dir(at)?
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let levels = depth ?? 1u64
+        if levels == 0u64 {
+            let most = limit_of(limit, MAX_INDEXED_FILES, MAX_INDEXED_FILES)
+            return list_tree(fx.discovery_cache, indexes, at, st, most)
         }
-        if st.kind != .Dir {
-            fail answered(400u16, "not_a_directory", "'${at.rel()}' is not a directory")
+        try { list_entries_cached(fx.discovery_cache, dirs, at, st, limit_of(limit, MAX_ENTRIES, MAX_ENTRIES), levels)? } catch { e => fail io_answer(e, at.rel()) }
+    }
+
+    fn workspace_entries_batch(body: WorkspaceEntriesBatchRequest) -> WorkspaceEntriesBatchReply fails { http.Answered } {
+        if body.paths.len() > MAX_METADATA_PATHS {
+            fail answered(400u16, "too_many_paths", "at most ${MAX_METADATA_PATHS} paths can be asked for at once")
         }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        list_entries_cached(fx.discovery_cache, dirs, at, st, limit_of(limit, MAX_ENTRIES, MAX_ENTRIES), depth ?? 1u64)
+        let root = project_root(fx, body.project_id, body.cwd)?
+        WorkspaceEntriesBatchReply { ok: true, items: [batch_listing(fx.discovery_cache, dirs, root, path) for path in body.paths] }
     }
 
     fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>, cwd: Option<str>) -> WorkspaceSearchReply fails { http.Answered } {
-        search_files(project_path(cell, project_id, "", cwd ?? "")?.root, (q ?? "").trim(), limit_of(limit, 50u64, MAX_SEARCH_HITS))
+        let at = project_path(cell, project_id, "", cwd ?? "")?
+        let st = stat_dir(at)?
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let query = (q ?? "").trim()
+        let most = limit_of(limit, 50u64, MAX_SEARCH_HITS)
+        search_tree(fx.discovery_cache, indexes, at.real, st, query, most)
     }
 
     fn workspace_grep(project_id: str, q: str, limit: Option<u64>, cwd: Option<str>) -> WorkspaceGrepReply fails { http.Answered } {
@@ -2500,7 +2445,7 @@ pub layer FalqWebApiLive(
             .Some(fits)
         } else if body.if_revision is .Some(one) { .Some([one.clone()]) } else { .None }
         // The watcher would say so too, only later.
-        defer std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate_tree() }
+        defer std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate_tree(at.root) }
         write_project_file(fx, at, body.content, wanted)?
     }
 
@@ -2578,7 +2523,7 @@ pub layer FalqWebApiLive(
                     .Reply { answer } => answer.clone()
                     .Send { status, start, len } => raw_part(status, start, total, mime, blob.data.slice(start, start + len))
                 }
-                guard_raw(move answer, etag, "private, max-age=31536000, immutable")
+                guard_raw(move answer, etag, "private, max-age=31536000, immutable", blob_csp(blob.meta.mime_type))
             }
             .Ok(.None) => fail answered(404u16, "unknown_blob", "no blob '${id}'")
             .Err(e) => fail store_failed(e)

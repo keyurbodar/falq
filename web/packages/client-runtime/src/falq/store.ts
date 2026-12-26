@@ -238,6 +238,7 @@ export interface FalqLocalServerSnapshot {
 
 export class FalqStore {
   readonly cursors: FalqCursors = new Map();
+  readonly #prChecks = new Map<string, { readonly checks: unknown; readonly updatedAtMs: number }>();
   descriptor: ExecutionEnvironmentDescriptor;
   hooks: FalqStoreHooks = NO_HOOKS;
   /** The epoch of the bootstrap this holds; empty until there is one to trust. */
@@ -829,6 +830,16 @@ export class FalqStore {
     }
   }
 
+  setPrChecks(host: string, repository: string, number: number, checks: unknown): void {
+    const key = `${(host.trim() || "github.com").toLowerCase()}:${repository.trim().toLowerCase()}:${number}`;
+    this.#prChecks.set(key, { checks, updatedAtMs: this.#now() });
+  }
+
+  prChecks(host: string | undefined, repository: string, number: number): unknown | undefined {
+    const key = `${(host?.trim() || "github.com").toLowerCase()}:${repository.trim().toLowerCase()}:${number}`;
+    return this.#prChecks.get(key)?.checks;
+  }
+
   applyEvent(event: FalqEvent, cursor: FalqCursor): void {
     if (this.#held === null) this.#apply(event);
     else this.#held.push({ event, cursor });
@@ -892,6 +903,18 @@ export class FalqStore {
         this.#coalescer?.invalidate("/api/v1/workspace/file");
         this.#coalescer?.invalidate("/api/v1/projects/");
         this.#coalescer?.invalidate("/api/v1/git/status");
+        return;
+      case "pr_checks_updated":
+        this.#coalescer?.invalidate("/api/v1/pull-requests/checks");
+        this.#coalescer?.invalidate("/api/v1/pull-requests/view");
+        if (event.data.repository !== "" && event.data.number > 0 && event.data.checks !== undefined) {
+          this.setPrChecks(
+            event.data.host,
+            event.data.repository,
+            event.data.number,
+            event.data.checks,
+          );
+        }
         return;
       case "extensions_reloaded":
       case "marks_updated":

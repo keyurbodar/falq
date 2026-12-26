@@ -1,17 +1,30 @@
 /** How a thread's history is read with one request for its end and the rest behind it. */
 import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
-import type { OrchestrationV2ThreadDetailSnapshot } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2ThreadDetailSnapshot,
+  OrchestrationV2ThreadHistoryPage,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 
 import type { PreparedConnection } from "../connection/model.ts";
-import { type FalqClient, makeFalqClient } from "./client.ts";
+import { type FalqClient, FALQ_SNAPSHOT_TAIL, makeFalqClient } from "./client.ts";
 import { falqDescriptor } from "./mapping.ts";
 import { falqEnvironments } from "./registry.ts";
 import { FalqStore } from "./store.ts";
-import type { FalqEvent, FalqThreadSnapshot, FalqTurnItem } from "./wire.ts";
+import { decodeFalqDeferredWorkCursor } from "./thread.ts";
+import type {
+  FalqDeferredTurnWork,
+  FalqEvent,
+  FalqThreadSnapshot,
+  FalqTurnItem,
+} from "./wire.ts";
 
 /** The most items Falq answers a snapshot with. */
 const SNAPSHOT_PAGE = 500;
+/** Default number of turns requested per Blood `/history` page. */
+const HISTORY_PAGE_TURNS = 20;
+/** Max fallback snapshot pages scanned for `around_item_id` or `view=work` on legacy servers. */
+const LEGACY_SCAN_MAX_PAGES = 6;
 
 /** A stored file as the app shows it with a message. Null for one that has no bytes. */
 export function falqAttachment(
@@ -174,6 +187,9 @@ export function loadFalqThreadTail(
       );
     }
     if (snapshot.context_tokens > 0) model.setContextUsage(snapshot.context_tokens);
+    if (snapshot.deferred_turns !== undefined && snapshot.deferred_turns.length > 0) {
+      model.setDeferredTurns(snapshot.deferred_turns);
+    }
     model.setHistoryPagination(
       tail.rest !== null,
       tail.rest === null ? null : String(tail.rest.beforeSeq),
@@ -249,4 +265,308 @@ export const readFalqThread = Effect.fnUntraced(function* (
     isKnown ? known.epoch : store.epoch,
     (known ?? store).nextSequence(),
   );
+});
+
+export interface FalqThreadHistoryPageInput {
+  readonly threadId: string;
+  readonly cursor: string;
+  readonly throughEntryId?: string | undefined;
+  readonly throughStart?: boolean | undefined;
+  readonly view?: "work" | undefined;
+  readonly detach?: boolean | undefined;
+  readonly deferTurns?: boolean | undefined;
+}
+
+function parseBeforeSeq(cursor: string): number | undefined {
+  const parsed = Number(cursor);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function makeScratchHistoryStore(
+  prepared: PreparedConnection,
+  known: FalqStore | undefined,
+  threadId: string,
+): FalqStore {
+  const store = new FalqStore(
+    prepared.descriptor ??
+      falqDescriptor(prepared.httpBaseUrl, { status: "", engine: "", version: "" }),
+  );
+  for (const project of known?.projects() ?? []) store.setProject(project);
+  const existingThread = known?.thread(threadId);
+  if (existingThread !== undefined) {
+    store.setThread(existingThread);
+  } else {
+    const now = Date.now();
+    store.setThread({
+      id: threadId,
+      title: "",
+      cwd: "",
+      model: "",
+      harness: "",
+      machine_id: "local",
+      interaction_mode: "default",
+      runtime_mode: "full-access",
+      status: "idle",
+      brief: "",
+      provider_session_ids_json: "{}",
+      created_at: now,
+      updated_at: now,
+      pinned: false,
+      archived: false,
+      settled: false,
+      snoozed_until_ms: 0,
+      unread: false,
+      tags_json: "[]",
+    });
+  }
+  if (known !== undefined) {
+    for (const [id, file] of known.attachments) store.attachments.set(id, file);
+  }
+  return store;
+}
+
+function projectHistoryItems(input: {
+  readonly store: FalqStore;
+  readonly threadId: string;
+  readonly items: ReadonlyArray<FalqTurnItem>;
+  readonly deferredTurns?: ReadonlyArray<FalqDeferredTurnWork> | undefined;
+  readonly recentTurnFiles?: FalqThreadSnapshot["recent_turn_files"] | undefined;
+  readonly baseOrdinal?: number | undefined;
+  readonly snapshotSequence: number;
+  readonly nextCursor: string | null;
+  readonly hasMoreHistory: boolean;
+  readonly deferredTurn?: boolean | undefined;
+  readonly detached?: boolean | undefined;
+}): OrchestrationV2ThreadHistoryPage {
+  const { store, threadId, items } = input;
+  store.openModel(threadId);
+  store.updateModel(threadId, (model) => {
+    model.load({
+      items,
+      from: undefined,
+      cards: [],
+      pending: [],
+      queue: { items: [], held: false },
+      todos: [],
+      held: [],
+      since: [],
+    });
+    for (const { turn_id: turnId, ok, files } of input.recentTurnFiles ?? []) {
+      if (!ok) continue;
+      model.setFiles(
+        turnId,
+        files.map((file) => ({
+          path: file.path,
+          kind: file.old_path !== "" && file.old_path !== file.path ? "renamed" : "modified",
+          additions: file.additions,
+          deletions: file.deletions,
+        })),
+      );
+    }
+    if (input.deferredTurns !== undefined && input.deferredTurns.length > 0) {
+      model.setDeferredTurns(input.deferredTurns);
+    }
+    if (input.baseOrdinal !== undefined && input.baseOrdinal >= 1) {
+      model.rebaseTurnOrdinals(input.baseOrdinal);
+    }
+  });
+  const projection = store.model(threadId)!.projection();
+  return {
+    snapshotSequence: input.snapshotSequence,
+    items: projection.visibleTurnItems,
+    nextCursor: input.hasMoreHistory ? input.nextCursor : null,
+    hasMoreHistory: input.hasMoreHistory,
+    ...(projection.messages.length > 0 ? { messages: projection.messages } : {}),
+    ...(projection.subagents.length > 0 ? { subagents: projection.subagents } : {}),
+    ...(input.deferredTurn === true ? { deferredTurn: true as const } : {}),
+    ...(input.detached === true ? { detached: true as const } : {}),
+  };
+}
+
+/**
+ * Reads one paginated history slice or verbatim turn work for a Falq thread directly from Blood:
+ * 1. `view === "work"`: `GET /api/v1/threads/{id}/turns/{turn_id}/work` (fallback to `/snapshot`).
+ * 2. `throughEntryId`: `GET /api/v1/threads/{id}/history?around_item_id=...` (fallback to bounded `/snapshot` scan).
+ * 3. Upward scroll page: `GET /api/v1/threads/{id}/history?before_seq=...&turns=20&defer_older_work=1`
+ *    (gracefully falling back to 1 page of `GET /api/v1/threads/{id}/snapshot?tail=80&before_seq=...`).
+ */
+export const readFalqThreadHistoryPage = Effect.fnUntraced(function* (
+  prepared: PreparedConnection,
+  input: FalqThreadHistoryPageInput,
+  clientOverride?: FalqClient,
+) {
+  const environment = falqEnvironments.get(prepared.environmentId);
+  const known = environment?.store;
+  const client =
+    clientOverride ??
+    makeFalqClient({
+      httpBaseUrl: prepared.httpBaseUrl,
+      token:
+        prepared.httpAuthorization?._tag === "Bearer" ? prepared.httpAuthorization.token : null,
+    });
+  const scratch = makeScratchHistoryStore(prepared, known, input.threadId);
+  const snapshotSequence = known !== undefined ? known.sequence : 0;
+
+  // Mode 1: Unfold collapsed "Worked for ... >" turn (100% verbatim tool/thinking items).
+  if (input.view === "work") {
+    const decoded = decodeFalqDeferredWorkCursor(input.cursor);
+    const turnId = decoded?.turnId ?? input.cursor;
+    const baseOrdinal = decoded?.turnOrdinal ?? 1;
+    const isMissingHistoryRoute = (
+      error: { readonly _tag: string; readonly status?: number },
+    ) =>
+      error._tag === "FalqUnsupportedError" ||
+      (error._tag === "FalqRequestError" && (error.status === 404 || error.status === 405));
+    const workReply = yield* client.threadTurnWork(input.threadId, turnId).pipe(
+      Effect.catchIf(isMissingHistoryRoute, () => Effect.succeed(null)),
+    );
+    let items: ReadonlyArray<FalqTurnItem>;
+    if (workReply !== null) {
+      noteFalqAttachments(scratch, workReply);
+      if (known !== undefined) noteFalqAttachments(known, workReply);
+      items = workReply.items;
+    } else {
+      // Legacy fallback: bounded snapshot scan for this turn's items.
+      const collected: Array<FalqTurnItem> = [];
+      let beforeSeq: number | undefined = undefined;
+      for (let pageIndex = 0; pageIndex < LEGACY_SCAN_MAX_PAGES; pageIndex += 1) {
+        const snap: FalqThreadSnapshot = yield* client.threadSnapshot(input.threadId, {
+          tail: SNAPSHOT_PAGE,
+          ...(beforeSeq === undefined ? {} : { beforeSeq }),
+        });
+        noteFalqAttachments(scratch, snap);
+        const matching = snap.items.filter((item) => item.turn_id === turnId);
+        if (matching.length > 0) {
+          collected.unshift(...matching);
+          if (matching[0]?.kind === "user" || snap.items[0]?.turn_id !== turnId) break;
+        }
+        if (!snap.has_more || snap.items.length === 0) break;
+        beforeSeq = snap.oldest_seq;
+      }
+      items = collected;
+    }
+    return projectHistoryItems({
+      store: scratch,
+      threadId: input.threadId,
+      items,
+      baseOrdinal,
+      snapshotSequence,
+      nextCursor: null,
+      hasMoreHistory: false,
+      deferredTurn: true,
+    });
+  }
+
+  const deferOlderWork = input.deferTurns !== false;
+  const beforeSeq = parseBeforeSeq(input.cursor);
+
+  const isMissingHistoryRoute = (
+    error: { readonly _tag: string; readonly status?: number },
+  ) =>
+    error._tag === "FalqUnsupportedError" ||
+    (error._tag === "FalqRequestError" && (error.status === 404 || error.status === 405));
+
+  // Mode 2: Jump to a specific item (Cmd+F / citation) via `around_item_id`.
+  if (input.throughEntryId !== undefined && input.throughEntryId !== "") {
+    const around = yield* client
+      .threadHistory(input.threadId, {
+        aroundItemId: input.throughEntryId,
+        turns: HISTORY_PAGE_TURNS,
+        deferOlderWork,
+      })
+      .pipe(Effect.catchIf(isMissingHistoryRoute, () => Effect.succeed(null)));
+    if (around !== null) {
+      noteFalqAttachments(scratch, around);
+      if (known !== undefined) noteFalqAttachments(known, around);
+      const hasMore = around.has_more && around.items.length > 0 && around.oldest_seq > 0;
+      const nextCursor =
+        hasMore ? (around.next_cursor ?? String(around.oldest_seq)) : null;
+      return projectHistoryItems({
+        store: scratch,
+        threadId: input.threadId,
+        items: around.items,
+        deferredTurns: around.deferred_turns,
+        recentTurnFiles: around.recent_turn_files,
+        snapshotSequence,
+        nextCursor,
+        hasMoreHistory: hasMore,
+        detached: around.detached ?? input.detach === true,
+      });
+    }
+    // Legacy fallback: bounded snapshot page scan toward `throughEntryId`.
+    let collected: Array<FalqTurnItem> = [];
+    let scanBeforeSeq = beforeSeq;
+    let hasMore = false;
+    let oldestSeq = 0;
+    for (let pageIndex = 0; pageIndex < LEGACY_SCAN_MAX_PAGES; pageIndex += 1) {
+      const snap: FalqThreadSnapshot = yield* client.threadSnapshot(input.threadId, {
+        tail: SNAPSHOT_PAGE,
+        ...(scanBeforeSeq === undefined ? {} : { beforeSeq: scanBeforeSeq }),
+      });
+      noteFalqAttachments(scratch, snap);
+      if (known !== undefined) noteFalqAttachments(known, snap);
+      collected = [...snap.items, ...collected];
+      hasMore = snap.has_more && snap.items.length > 0;
+      oldestSeq = snap.oldest_seq;
+      if (snap.items.some((item) => item.id === input.throughEntryId)) break;
+      if (!hasMore) break;
+      scanBeforeSeq = snap.oldest_seq;
+    }
+    const nextCursor = hasMore && oldestSeq > 0 ? String(oldestSeq) : null;
+    return projectHistoryItems({
+      store: scratch,
+      threadId: input.threadId,
+      items: collected,
+      snapshotSequence,
+      nextCursor,
+      hasMoreHistory: nextCursor !== null,
+      detached: input.detach === true,
+    });
+  }
+
+  // Mode 3: Normal upward scroll page.
+  const history = yield* client
+    .threadHistory(input.threadId, {
+      ...(beforeSeq === undefined ? {} : { beforeSeq }),
+      turns: HISTORY_PAGE_TURNS,
+      deferOlderWork,
+    })
+    .pipe(Effect.catchIf(isMissingHistoryRoute, () => Effect.succeed(null)));
+
+  if (history !== null) {
+    noteFalqAttachments(scratch, history);
+    if (known !== undefined) noteFalqAttachments(known, history);
+    const hasMore = history.has_more && history.items.length > 0 && history.oldest_seq > 0;
+    const nextCursor = hasMore ? (history.next_cursor ?? String(history.oldest_seq)) : null;
+    return projectHistoryItems({
+      store: scratch,
+      threadId: input.threadId,
+      items: history.items,
+      deferredTurns: history.deferred_turns,
+      recentTurnFiles: history.recent_turn_files,
+      snapshotSequence,
+      nextCursor,
+      hasMoreHistory: nextCursor !== null,
+    });
+  }
+
+  // Legacy fallback: 1 crisp page of `/snapshot?tail=80&before_seq=<cursor>` (never loops to start).
+  const snap = yield* client.threadSnapshot(input.threadId, {
+    tail: FALQ_SNAPSHOT_TAIL,
+    ...(beforeSeq === undefined ? {} : { beforeSeq }),
+  });
+  noteFalqAttachments(scratch, snap);
+  if (known !== undefined) noteFalqAttachments(known, snap);
+  const hasMore = snap.has_more && snap.items.length > 0 && snap.oldest_seq > 0;
+  const nextCursor = hasMore ? String(snap.oldest_seq) : null;
+  return projectHistoryItems({
+    store: scratch,
+    threadId: input.threadId,
+    items: snap.items,
+    deferredTurns: snap.deferred_turns,
+    recentTurnFiles: snap.recent_turn_files,
+    snapshotSequence,
+    nextCursor,
+    hasMoreHistory: nextCursor !== null,
+  });
 });

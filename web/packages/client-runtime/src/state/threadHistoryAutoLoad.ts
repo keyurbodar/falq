@@ -71,6 +71,7 @@ export type ThreadHistoryAutoLoadState =
     }
   | {
       readonly phase: "paused-error";
+      readonly pausedAtMs: number;
       readonly lastScroll: ThreadHistoryScrollSample | null;
     };
 
@@ -116,6 +117,7 @@ const THREAD_HISTORY_VELOCITY_LOOKAHEAD_SECONDS = 0.6;
 export const THREAD_HISTORY_MAX_CONSECUTIVE_AUTO_LOADS = 4;
 export const THREAD_HISTORY_LOAD_START_TIMEOUT_MS = 1_500;
 export const THREAD_HISTORY_SETTLE_TIMEOUT_MS = 500;
+export const THREAD_HISTORY_ERROR_RETRY_COOLDOWN_MS = 2_000;
 
 const MAX_TRACKED_VELOCITY_PX_PER_SEC = 8_000;
 const VELOCITY_RESET_GAP_MS = 400;
@@ -318,12 +320,69 @@ export function transitionThreadHistoryAutoLoad(
   }
 
   if (boundary.error !== null) {
+    if (
+      state.phase === "paused-error" &&
+      !viewport.suppressed &&
+      !boundary.loading &&
+      viewport.timestampMs - state.pausedAtMs >= THREAD_HISTORY_ERROR_RETRY_COOLDOWN_MS &&
+      (event.type === "scroll" || event.type === "intent-up")
+    ) {
+      if (event.type === "intent-up") {
+        const sample = makeStillSample(viewport);
+        const prefetchDistance = resolveThreadHistoryPrefetchDistance(viewport.viewportSize, 0);
+        const target = pickAutoLoadTarget({
+          direction: "up",
+          viewport,
+          boundary,
+          prefetchDistance,
+        });
+        if (target !== null) {
+          return startRequesting({
+            target,
+            direction: "up",
+            consecutiveLoads: 1,
+            boundary,
+            viewport,
+            lastScroll: sample,
+          });
+        }
+      } else {
+        const { sample, direction } = advanceScrollSample(state.lastScroll, viewport);
+        if (direction === "up") {
+          const speed = Math.max(0, -sample.velocityPxPerSec);
+          const maxScrollOffset = Math.max(0, viewport.contentSize - viewport.viewportSize);
+          const prefetchDistance = resolveThreadHistoryPrefetchDistance(
+            viewport.viewportSize,
+            speed,
+            maxScrollOffset,
+          );
+          const target = pickAutoLoadTarget({
+            direction: "up",
+            viewport,
+            ...(state.lastScroll === null ? {} : { previousOffset: state.lastScroll.offset }),
+            boundary,
+            prefetchDistance,
+          });
+          if (target !== null) {
+            return startRequesting({
+              target,
+              direction: "up",
+              consecutiveLoads: 1,
+              boundary,
+              viewport,
+              lastScroll: sample,
+            });
+          }
+        }
+      }
+    }
     const sample = viewport.suppressed
       ? null
       : event.type === "scroll" || event.type === "layout-settled"
         ? makeStillSample(viewport)
         : state.lastScroll;
-    return { state: { phase: "paused-error", lastScroll: sample }, effect: null };
+    const pausedAtMs = state.phase === "paused-error" ? state.pausedAtMs : viewport.timestampMs;
+    return { state: { phase: "paused-error", pausedAtMs, lastScroll: sample }, effect: null };
   }
 
   if (state.phase === "paused-error") {

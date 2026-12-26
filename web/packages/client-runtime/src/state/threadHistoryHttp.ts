@@ -5,7 +5,9 @@ import * as Option from "effect/Option";
 
 import type { RemoteEnvironmentAuthorization } from "../authorization/service.ts";
 import type { PreparedConnection } from "../connection/model.ts";
+import { readFalqThreadHistoryPage } from "../falq/snapshot.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
+import { RemoteEnvironmentAuthFetchError } from "../rpc/http.ts";
 import {
   executeAuthenticatedEnvironmentHttpRequest,
   withOrchestrationProtocolHeader,
@@ -30,6 +32,27 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
   readonly remoteAuthorization?: Option.Option<RemoteEnvironmentAuthorization["Service"]>;
   readonly timeoutMs?: number;
 }) {
+  if (input.prepared.transport === "falq") {
+    return yield* readFalqThreadHistoryPage(input.prepared, {
+      threadId: input.threadId,
+      cursor: input.cursor,
+      throughEntryId: input.throughEntryId,
+      throughStart: input.throughStart,
+      view: input.view,
+      detach: input.detach,
+      deferTurns: input.deferTurns,
+    }).pipe(
+      Effect.timeout(input.timeoutMs ?? DEFAULT_THREAD_HISTORY_TIMEOUT_MS),
+      Effect.mapError(
+        (cause) =>
+          new RemoteEnvironmentAuthFetchError({
+            message:
+              cause instanceof Error ? cause.message : "Could not load earlier thread history.",
+            cause,
+          }),
+      ),
+    );
+  }
   const endpoint = {
     params: { threadId: input.threadId },
     query: {

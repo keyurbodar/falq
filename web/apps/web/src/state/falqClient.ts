@@ -195,3 +195,27 @@ export function fetchFalqWorkspaceCsvPreview(input: {
     ),
   );
 }
+
+export function fetchFalqWorkspaceFileLines(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly startLine: number;
+  readonly lineCount: number;
+  readonly cwd?: string | undefined;
+  readonly grep?: string | undefined;
+}) {
+  return Effect.runPromise(
+    makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token }).workspaceFileLines(
+      input.projectId,
+      {
+        path: input.path,
+        start_line: input.startLine,
+        line_count: input.lineCount,
+        ...(input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {}),
+        ...(input.grep !== undefined && input.grep !== "" ? { grep: input.grep } : {}),
+      },
+    ),
+  );
+}

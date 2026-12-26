@@ -33,6 +33,7 @@ import { falqRejection } from "./errors.ts";
 import { type Handlers, listening } from "./rpc.ts";
 import type { FalqStore } from "./store.ts";
 import { projectIdOf } from "./store.ts";
+import type { FalqPrViewReply } from "./wire.ts";
 
 const GITHUB_PROVIDER = SourceControlProviderKind.make("github");
 
@@ -85,6 +86,111 @@ export function pullRequestHandlers(context: {
   const resolveViewer = (host: string): string =>
     discoveredViewers.get(host.toLowerCase()) ?? defaultViewer ?? "viewer";
 
+  const PR_VIEW_TTL_MS = 2_000;
+  const prViewInflight = new Map<string, Promise<FalqPrViewReply | null>>();
+  const prViewCache = new Map<
+    string,
+    { readonly reply: FalqPrViewReply; readonly expiresAtMs: number }
+  >();
+  let prViewUnsupported = false;
+
+  const prViewKeyOf = (input: {
+    readonly projectId: ProjectId;
+    readonly host?: string | undefined;
+    readonly repository: string;
+    readonly number: number;
+  }) =>
+    `${input.projectId}:${(input.host?.trim() || "github.com").toLowerCase()}:${input.repository.trim().toLowerCase()}:${input.number}`;
+
+  const invalidatePrViewCache = () => {
+    prViewCache.clear();
+    prViewInflight.clear();
+  };
+
+  store.listenEvents((event) => {
+    if (event.event === "pull_request_refreshed" || event.event === "pr_checks_updated") {
+      invalidatePrViewCache();
+    }
+  });
+
+  /**
+   * 1-RTT combined PR view (`POST /api/v1/pull-requests/view`), coalesced across concurrent
+   * `summary`/`detail`/`preview`/`checks`/`activity`/`filesViewed` reads when opening a PR,
+   * with automatic fallback to individual calls on HTTP 404/405.
+   */
+  const fetchPrView = (input: {
+    readonly projectId: ProjectId;
+    readonly host?: string | undefined;
+    readonly repository: string;
+    readonly number: number;
+  }): Effect.Effect<FalqPrViewReply | null> => {
+    if (prViewUnsupported) return Effect.succeed(null);
+    const key = prViewKeyOf(input);
+    const cached = prViewCache.get(key);
+    if (cached !== undefined && Date.now() < cached.expiresAtMs) {
+      return Effect.succeed(cached.reply);
+    }
+    const existing = prViewInflight.get(key);
+    if (existing !== undefined) {
+      return Effect.promise(() => existing);
+    }
+    const payload = withCwd({
+      projectId: input.projectId,
+      ...(input.host !== undefined ? { host: input.host } : {}),
+      repository: input.repository,
+      number: input.number,
+    });
+    const promise = Effect.runPromise(
+      client.pullRequestView(payload).pipe(
+        Effect.tap((reply) =>
+          Effect.sync(() => {
+            prViewCache.set(key, { reply, expiresAtMs: Date.now() + PR_VIEW_TTL_MS });
+            if (reply.checks !== undefined) {
+              store.setPrChecks(
+                input.host ?? "github.com",
+                input.repository,
+                input.number,
+                reply.checks,
+              );
+            }
+          }),
+        ),
+        Effect.catchTag("FalqUnsupportedError", () =>
+          Effect.sync(() => {
+            prViewUnsupported = true;
+            return null;
+          }),
+        ),
+        Effect.catch(() => Effect.succeed(null)),
+      ),
+    ).finally(() => {
+      if (prViewInflight.get(key) === promise) prViewInflight.delete(key);
+    });
+    prViewInflight.set(key, promise);
+    return Effect.promise(() => promise);
+  };
+
+  const mapFilesViewed = (
+    files: ReadonlyArray<unknown>,
+    truncated: boolean,
+  ): { readonly files: Array<PullRequestFileViewed>; readonly truncated: boolean } => ({
+    files: files.flatMap((entry): Array<PullRequestFileViewed> => {
+      if (typeof entry !== "object" || entry === null) return [];
+      const item = entry as Record<string, unknown>;
+      const path = typeof item.path === "string" ? item.path : "";
+      if (path === "") return [];
+      const rawState = typeof item.state === "string" ? item.state.toLowerCase() : "";
+      const state: PullRequestFileViewed["state"] =
+        rawState === "viewed"
+          ? "viewed"
+          : rawState === "dismissed"
+            ? "dismissed"
+            : "unviewed";
+      return [{ path, state }];
+    }),
+    truncated,
+  });
+
   return {
     // ---- list / filter fallbacks ----
     [WS_METHODS.pullRequestsList]: () =>
@@ -128,49 +234,84 @@ export function pullRequestHandlers(context: {
 
     // ---- reads ----
     [WS_METHODS.pullRequestsSummary]: (input) =>
-      client.prSummary(withCwd(input)).pipe(
-        Effect.flatMap(({ summary }) =>
-          summary == null
-            ? Effect.fail(prOpError("summary")({ message: "Pull request summary unavailable." }))
-            : Effect.succeed(summary as PullRequestSummary),
+      fetchPrView(input).pipe(
+        Effect.flatMap((view) =>
+          view?.summary != null
+            ? Effect.succeed(view.summary as PullRequestSummary)
+            : client.prSummary(withCwd(input)).pipe(
+                Effect.flatMap(({ summary }) =>
+                  summary == null
+                    ? Effect.fail(prOpError("summary")({ message: "Pull request summary unavailable." }))
+                    : Effect.succeed(summary as PullRequestSummary),
+                ),
+              ),
         ),
         Effect.mapError((error) =>
           error._tag === "PullRequestOperationError" ? error : prOpError("summary")(error),
         ),
       ),
     [WS_METHODS.pullRequestsDetail]: (input) =>
-      client.prDetail(withCwd(input)).pipe(
-        Effect.flatMap(({ detail }) =>
-          detail == null
-            ? Effect.fail(prOpError("detail")({ message: "Pull request detail unavailable." }))
-            : Effect.succeed(detail as PullRequestDetail),
+      fetchPrView(input).pipe(
+        Effect.flatMap((view) =>
+          view?.detail != null
+            ? Effect.succeed(view.detail as PullRequestDetail)
+            : client.prDetail(withCwd(input)).pipe(
+                Effect.flatMap(({ detail }) =>
+                  detail == null
+                    ? Effect.fail(prOpError("detail")({ message: "Pull request detail unavailable." }))
+                    : Effect.succeed(detail as PullRequestDetail),
+                ),
+              ),
         ),
         Effect.mapError((error) =>
           error._tag === "PullRequestOperationError" ? error : prOpError("detail")(error),
         ),
       ),
     [WS_METHODS.pullRequestsPreview]: (input) =>
-      client.prPreview(withCwd(input)).pipe(
-        Effect.flatMap(({ preview }) =>
-          preview == null
-            ? Effect.fail(prOpError("preview")({ message: "Pull request preview unavailable." }))
-            : Effect.succeed(preview as PullRequestPreview),
+      fetchPrView(input).pipe(
+        Effect.flatMap((view) =>
+          view?.preview != null
+            ? Effect.succeed(view.preview as PullRequestPreview)
+            : client.prPreview(withCwd(input)).pipe(
+                Effect.flatMap(({ preview }) =>
+                  preview == null
+                    ? Effect.fail(prOpError("preview")({ message: "Pull request preview unavailable." }))
+                    : Effect.succeed(preview as PullRequestPreview),
+                ),
+              ),
         ),
         Effect.mapError((error) =>
           error._tag === "PullRequestOperationError" ? error : prOpError("preview")(error),
         ),
       ),
-    [WS_METHODS.pullRequestsChecks]: (input) =>
-      client.prChecks(withCwd(input)).pipe(
-        Effect.map(({ checks }) => (checks ?? null) as PullRequestChecks | null),
+    [WS_METHODS.pullRequestsChecks]: (input) => {
+      const pushed = store.prChecks(input.host, input.repository, input.number);
+      if (pushed !== undefined) {
+        return Effect.succeed(pushed as PullRequestChecks | null);
+      }
+      return fetchPrView(input).pipe(
+        Effect.flatMap((view) =>
+          view?.checks !== undefined
+            ? Effect.succeed((view.checks ?? null) as PullRequestChecks | null)
+            : client.prChecks(withCwd(input)).pipe(
+                Effect.map(({ checks }) => (checks ?? null) as PullRequestChecks | null),
+              ),
+        ),
         Effect.mapError(prOpError("checks")),
-      ),
+      );
+    },
     [WS_METHODS.pullRequestsActivity]: (input) =>
-      client.prActivity(withCwd(input)).pipe(
-        Effect.flatMap(({ activity }) =>
-          activity == null
-            ? Effect.fail(prOpError("activity")({ message: "Pull request activity unavailable." }))
-            : Effect.succeed(activity as PullRequestActivity),
+      fetchPrView(input).pipe(
+        Effect.flatMap((view) =>
+          view?.activity != null
+            ? Effect.succeed(view.activity as PullRequestActivity)
+            : client.prActivity(withCwd(input)).pipe(
+                Effect.flatMap(({ activity }) =>
+                  activity == null
+                    ? Effect.fail(prOpError("activity")({ message: "Pull request activity unavailable." }))
+                    : Effect.succeed(activity as PullRequestActivity),
+                ),
+              ),
         ),
         Effect.mapError((error) =>
           error._tag === "PullRequestOperationError" ? error : prOpError("activity")(error),
@@ -193,24 +334,14 @@ export function pullRequestHandlers(context: {
         Effect.mapError(prOpError("diffFileContents")),
       ),
     [WS_METHODS.pullRequestsFilesViewed]: (input) =>
-      client.prFilesViewed(withCwd(input)).pipe(
-        Effect.map(({ files, truncated }) => ({
-          files: files.flatMap((entry): Array<PullRequestFileViewed> => {
-            if (typeof entry !== "object" || entry === null) return [];
-            const item = entry as Record<string, unknown>;
-            const path = typeof item.path === "string" ? item.path : "";
-            if (path === "") return [];
-            const rawState = typeof item.state === "string" ? item.state.toLowerCase() : "";
-            const state: PullRequestFileViewed["state"] =
-              rawState === "viewed"
-                ? "viewed"
-                : rawState === "dismissed"
-                  ? "dismissed"
-                  : "unviewed";
-            return [{ path, state }];
-          }),
-          truncated,
-        })),
+      fetchPrView(input).pipe(
+        Effect.flatMap((view) =>
+          view?.files_viewed !== undefined
+            ? Effect.succeed(mapFilesViewed(view.files_viewed, view.files_viewed_truncated ?? false))
+            : client
+                .prFilesViewed(withCwd(input))
+                .pipe(Effect.map(({ files, truncated }) => mapFilesViewed(files, truncated))),
+        ),
         Effect.mapError(prOpError("filesViewed")),
       ),
     [WS_METHODS.pullRequestsChangeBreakdown]: (input) =>
@@ -317,10 +448,12 @@ export function pullRequestHandlers(context: {
       client
         .prSetLabels(withCwd(input))
         .pipe(Effect.asVoid, Effect.mapError(prOpError("setLabels"))),
-    [WS_METHODS.pullRequestsInvalidate]: (input) =>
-      client
+    [WS_METHODS.pullRequestsInvalidate]: (input) => {
+      invalidatePrViewCache();
+      return client
         .prInvalidate(input.reference === undefined ? input : { ...input, reference: withCwd(input.reference) })
-        .pipe(Effect.asVoid, Effect.mapError(prOpError("invalidate"))),
+        .pipe(Effect.asVoid, Effect.mapError(prOpError("invalidate")));
+    },
     [WS_METHODS.pullRequestsReportState]: () => Effect.void,
 
     // ---- live refresh streams ----
@@ -330,11 +463,11 @@ export function pullRequestHandlers(context: {
         const REFRESH_COALESCE_MS = 50;
         const timers = new Map<string, ReturnType<typeof setTimeout>>();
         const stop = store.listenEvents((event) => {
-          if (event.event !== "pull_request_refreshed") return;
+          if (event.event !== "pull_request_refreshed" && event.event !== "pr_checks_updated") return;
           const host = event.data.host.trim() || "github.com";
           const repository = event.data.repository.trim();
           const number = event.data.number;
-          const kind = event.data.kind;
+          const kind = event.event === "pr_checks_updated" ? "checks-rerun" : event.data.kind;
           const key = scoped ? `${host.toLowerCase()}:${repository.toLowerCase()}:${number}` : "*";
           const existing = timers.get(key);
           if (existing !== undefined) clearTimeout(existing);

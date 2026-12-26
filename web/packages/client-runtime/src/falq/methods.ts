@@ -49,6 +49,7 @@ import * as Stream from "effect/Stream";
 
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
+  cacheFalqInlineSyntax,
   FALQ_BLOB_UPLOAD_PATH,
   falqBlobPath,
   type FalqClient,
@@ -544,9 +545,10 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
   const { client, store, terminals, openThread } = context;
 
   /**
-   * Searches a thread's history: uses in-memory turn items when the entire thread is loaded,
-   * and queries Blood's FTS5 endpoint (`POST /api/v1/threads/{id}/search`) when the thread has
-   * unloaded history (`hasMoreHistory`), with graceful fallback to in-memory or `client.thread`.
+   * Searches a thread's history: always queries Blood's FTS5 endpoint
+   * (`POST /api/v1/threads/{id}/search`) first so exact `item_id`/`occurrence_count`/`offsets`
+   * are used for both short and long threads, with local fallback only if the server route is
+   * unavailable.
    */
   const searchThreadImpl = Effect.fnUntraced(function* (input: OrchestrationV2SearchThreadInput) {
     let model = store.model(input.threadId);
@@ -559,9 +561,6 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     const trimmed = input.query.trim();
     if (trimmed === "") {
       return buildSearchThreadResult([], 0, input, store.sequence);
-    }
-    if (model !== undefined && model.loaded && !model.hasMoreHistory) {
-      return searchTurnItems(model.projection().turnItems, input, store.sequence);
     }
     const serverReply = yield* client.searchThreadEvents(input.threadId, trimmed, 200).pipe(
       Effect.catch(() => Effect.succeed(null)),
@@ -580,13 +579,24 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       const entries: Array<SearchMatchEntry> = [];
       let totalMatches = 0;
       for (const hit of serverReply.matches) {
-        const loaded = loadedTextById.get(hit.event_id);
+        const entryId =
+          hit.item_id !== undefined && hit.item_id !== "" ? hit.item_id : hit.event_id;
+        if (entryId === "") continue;
+        const loaded = loadedTextById.get(entryId) ?? loadedTextById.get(hit.event_id);
+        const serverCount =
+          hit.occurrence_count !== undefined && hit.occurrence_count > 0
+            ? hit.occurrence_count
+            : hit.offsets !== undefined && hit.offsets.length > 0
+              ? hit.offsets.length
+              : null;
         const count =
-          loaded !== undefined
-            ? Math.max(1, countSubstringOccurrences(loaded.text, needleLower))
-            : Math.max(1, countSubstringOccurrences(hit.snippet, needleLower));
+          serverCount !== null
+            ? serverCount
+            : loaded !== undefined
+              ? Math.max(1, countSubstringOccurrences(loaded.text, needleLower))
+              : Math.max(1, countSubstringOccurrences(hit.snippet, needleLower));
         entries.push({
-          entryId: hit.event_id,
+          entryId,
           runId: loaded?.runId ?? null,
           startIndex: totalMatches,
           count,
@@ -688,9 +698,10 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
   /** A text file's content. One over Falq's limit is cut short. */
   const readText = Effect.fnUntraced(function* (cwd: string, path: string) {
     const { project, folder, relative } = yield* locatePath(cwd, path);
-    const file = yield* client.readFile(project.id, { path: relative, ...folder });
+    const file = yield* client.readFile(project.id, { path: relative, ...folder, syntax: true });
     if (file.is_binary) return yield* falqRejection("This file is not text.");
     if (file.ok) {
+      cacheFalqInlineSyntax(project.id, relative, file.content, file.syntax);
       return {
         contents: file.content,
         byteLength: file.size_bytes,

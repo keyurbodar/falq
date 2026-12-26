@@ -769,6 +769,29 @@ const parseFalqFileStat: FalqParser<FalqFileStat> = (raw) => {
   };
 };
 
+export interface FalqDeferredTurnWork {
+  readonly turn_id: string;
+  readonly first_seq: number;
+  readonly last_seq: number;
+  readonly tool_count: number;
+  readonly thinking_count: number;
+  readonly started_at: number;
+  readonly ended_at: number;
+}
+
+export const parseFalqDeferredTurnWork: FalqParser<FalqDeferredTurnWork> = (raw) => {
+  const o = obj(raw);
+  return {
+    turn_id: reqStr(o, "turn_id"),
+    first_seq: num(o, "first_seq"),
+    last_seq: num(o, "last_seq"),
+    tool_count: num(o, "tool_count"),
+    thinking_count: num(o, "thinking_count"),
+    started_at: num(o, "started_at"),
+    ended_at: num(o, "ended_at"),
+  };
+};
+
 /** The end of a thread with all the app shows around it. An unknown thread has no `thread`. */
 export interface FalqThreadSnapshot {
   readonly thread?: FalqThread | null;
@@ -798,6 +821,7 @@ export interface FalqThreadSnapshot {
     readonly ok: boolean;
     readonly files: ReadonlyArray<FalqFileStat>;
   }>;
+  readonly deferred_turns?: ReadonlyArray<FalqDeferredTurnWork>;
   readonly rev: number;
 }
 
@@ -806,6 +830,8 @@ export const parseFalqThreadSnapshot: FalqParser<FalqThreadSnapshot> = (raw) => 
   const thread = optNull(o, "thread", parseFalqThread);
   const lineage = optNull(o, "lineage", parseFalqLineage);
   const queue = o.queue === undefined ? { items: [], held: false } : parseFalqQueue(o.queue);
+  const deferred_turns =
+    o.deferred_turns === undefined ? undefined : arr(o, "deferred_turns", parseFalqDeferredTurnWork);
   return {
     ...(thread !== undefined ? { thread } : {}),
     ...(lineage !== undefined ? { lineage } : {}),
@@ -836,7 +862,90 @@ export const parseFalqThreadSnapshot: FalqParser<FalqThreadSnapshot> = (raw) => 
         files: arr(f, "files", parseFalqFileStat),
       };
     }),
+    ...(deferred_turns !== undefined ? { deferred_turns } : {}),
     rev: num(o, "rev"),
+  };
+};
+
+/** One page of older thread history from `GET /api/v1/threads/{id}/history`. */
+export interface FalqThreadHistoryReply {
+  readonly items: ReadonlyArray<FalqTurnItem>;
+  readonly has_more: boolean;
+  readonly oldest_seq: number;
+  readonly next_cursor?: string | null;
+  readonly detached?: boolean;
+  readonly deferred_turns?: ReadonlyArray<FalqDeferredTurnWork>;
+  readonly attachments: ReadonlyArray<{
+    readonly id: string;
+    readonly mime_type: string;
+    readonly filename: string;
+    readonly size_bytes: number;
+  }>;
+  readonly recent_turn_files: ReadonlyArray<{
+    readonly turn_id: string;
+    readonly ok: boolean;
+    readonly files: ReadonlyArray<FalqFileStat>;
+  }>;
+}
+
+export const parseFalqThreadHistoryReply: FalqParser<FalqThreadHistoryReply> = (raw) => {
+  const o = obj(raw);
+  const deferred_turns =
+    o.deferred_turns === undefined ? undefined : arr(o, "deferred_turns", parseFalqDeferredTurnWork);
+  const next_cursor = optNull(o, "next_cursor", (v) => (typeof v === "string" ? v : fail()));
+  return {
+    items: arr(o, "items", parseFalqTurnItem),
+    has_more: flag(o, "has_more"),
+    oldest_seq: num(o, "oldest_seq"),
+    ...(next_cursor !== undefined ? { next_cursor } : {}),
+    ...(o.detached !== undefined ? { detached: reqBool(o, "detached") } : {}),
+    ...(deferred_turns !== undefined ? { deferred_turns } : {}),
+    attachments: arr(o, "attachments", (item) => {
+      const a = obj(item);
+      return {
+        id: reqStr(a, "id"),
+        mime_type: str(a, "mime_type"),
+        filename: str(a, "filename"),
+        size_bytes: num(a, "size_bytes"),
+      };
+    }),
+    recent_turn_files: arr(o, "recent_turn_files", (item) => {
+      const f = obj(item);
+      return {
+        turn_id: reqStr(f, "turn_id"),
+        ok: flag(f, "ok", true),
+        files: arr(f, "files", parseFalqFileStat),
+      };
+    }),
+  };
+};
+
+/** Full verbatim work items for one turn from `GET /api/v1/threads/{id}/turns/{turn_id}/work`. */
+export interface FalqThreadTurnWorkReply {
+  readonly turn_id: string;
+  readonly items: ReadonlyArray<FalqTurnItem>;
+  readonly attachments: ReadonlyArray<{
+    readonly id: string;
+    readonly mime_type: string;
+    readonly filename: string;
+    readonly size_bytes: number;
+  }>;
+}
+
+export const parseFalqThreadTurnWorkReply: FalqParser<FalqThreadTurnWorkReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    turn_id: str(o, "turn_id"),
+    items: arr(o, "items", parseFalqTurnItem),
+    attachments: arr(o, "attachments", (item) => {
+      const a = obj(item);
+      return {
+        id: reqStr(a, "id"),
+        mime_type: str(a, "mime_type"),
+        filename: str(a, "filename"),
+        size_bytes: num(a, "size_bytes"),
+      };
+    }),
   };
 };
 
@@ -1413,9 +1522,12 @@ export const parseFalqThreadSearchReply: FalqParser<FalqThreadSearchReply> = (ra
 
 export interface FalqThreadEventMatch {
   readonly event_id: string;
+  readonly item_id?: string;
   readonly role: string;
   readonly snippet: string;
   readonly created_at: number;
+  readonly occurrence_count?: number;
+  readonly offsets?: ReadonlyArray<number>;
 }
 
 export interface FalqThreadEventSearchReply {
@@ -1424,11 +1536,18 @@ export interface FalqThreadEventSearchReply {
 
 export const parseFalqThreadEventMatch: FalqParser<FalqThreadEventMatch> = (raw) => {
   const o = obj(raw);
+  const item_id = str(o, "item_id");
+  const occurrence_count =
+    o.occurrence_count === undefined ? undefined : reqNum(o, "occurrence_count");
+  const offsets = o.offsets === undefined ? undefined : numArr(o, "offsets");
   return {
     event_id: str(o, "event_id"),
+    ...(item_id !== "" ? { item_id } : {}),
     role: str(o, "role"),
     snippet: str(o, "snippet"),
     created_at: num(o, "created_at"),
+    ...(occurrence_count !== undefined ? { occurrence_count } : {}),
+    ...(offsets !== undefined ? { offsets } : {}),
   };
 };
 
@@ -1597,11 +1716,14 @@ export interface FalqWorkspaceFile {
   readonly total_lines: number;
   readonly start_line: number;
   readonly end_line: number;
+  /** Optional inline Blood syntax tokens when requested with `?syntax=1`. */
+  readonly syntax?: FalqWorkspaceSyntaxTokens | null;
   readonly error: string;
 }
 
 export const parseFalqWorkspaceFile: FalqParser<FalqWorkspaceFile> = (raw) => {
   const o = obj(raw);
+  const syntax = optNull(o, "syntax", parseFalqWorkspaceSyntaxTokens);
   return {
     ok: reqBool(o, "ok"),
     path: str(o, "path"),
@@ -1614,6 +1736,46 @@ export const parseFalqWorkspaceFile: FalqParser<FalqWorkspaceFile> = (raw) => {
     total_lines: num(o, "total_lines"),
     start_line: num(o, "start_line"),
     end_line: num(o, "end_line"),
+    ...(syntax !== undefined ? { syntax } : {}),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqWorkspaceFileLinesReply {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly total_lines: number;
+  readonly start_line: number;
+  readonly end_line: number;
+  readonly lines: ReadonlyArray<string>;
+  readonly size_bytes: number;
+  readonly has_more: boolean;
+  readonly matches?: ReadonlyArray<{ readonly line: number; readonly text: string }>;
+  readonly error: string;
+}
+
+export const parseFalqWorkspaceFileLinesReply: FalqParser<FalqWorkspaceFileLinesReply> = (raw) => {
+  const o = obj(raw);
+  const matches =
+    o.matches === undefined
+      ? undefined
+      : arr(o, "matches", (item) => {
+          const m = obj(item);
+          return {
+            line: num(m, "line"),
+            text: str(m, "text"),
+          };
+        });
+  return {
+    ok: flag(o, "ok", true),
+    path: str(o, "path"),
+    total_lines: num(o, "total_lines"),
+    start_line: num(o, "start_line"),
+    end_line: num(o, "end_line"),
+    lines: strArr(o, "lines"),
+    size_bytes: num(o, "size_bytes"),
+    has_more: flag(o, "has_more"),
+    ...(matches !== undefined ? { matches } : {}),
     error: str(o, "error"),
   };
 };
@@ -2336,6 +2498,37 @@ export const parseFalqPrActivityReply = makePrUnknownReplyParser("activity");
 export const parseFalqPrThreadCommentsReply = makePrUnknownReplyParser("result");
 export const parseFalqPrChangeBreakdownReply = makePrUnknownReplyParser("breakdown");
 
+export interface FalqPrViewReply {
+  readonly ok: boolean;
+  readonly error: string;
+  readonly reason: string;
+  readonly summary?: unknown;
+  readonly detail?: unknown;
+  readonly preview?: unknown;
+  readonly checks?: unknown;
+  readonly activity?: unknown;
+  readonly files_viewed?: ReadonlyArray<unknown>;
+  readonly files_viewed_truncated?: boolean;
+}
+
+export const parseFalqPrViewReply: FalqParser<FalqPrViewReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    error: str(o, "error"),
+    reason: str(o, "reason"),
+    ...(o.summary !== undefined ? { summary: o.summary } : {}),
+    ...(o.detail !== undefined ? { detail: o.detail } : {}),
+    ...(o.preview !== undefined ? { preview: o.preview } : {}),
+    ...(o.checks !== undefined ? { checks: o.checks } : {}),
+    ...(o.activity !== undefined ? { activity: o.activity } : {}),
+    ...(o.files_viewed !== undefined ? { files_viewed: unknownArr(o, "files_viewed") } : {}),
+    ...(o.files_viewed_truncated !== undefined
+      ? { files_viewed_truncated: reqBool(o, "files_viewed_truncated") }
+      : {}),
+  };
+};
+
 export interface FalqPrDiffFileContentsReply {
   readonly ok: boolean;
   readonly error: string;
@@ -2475,21 +2668,66 @@ export const parseFalqGitLog: FalqParser<FalqGitLog> = (raw) => {
   };
 };
 
+export interface FalqGitDiffFile {
+  readonly path: string;
+  readonly previous_path: string;
+  readonly change_type: string;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly binary: boolean;
+}
+
+export const parseFalqGitDiffFile: FalqParser<FalqGitDiffFile> = (raw) => {
+  const o = obj(raw);
+  const previousPath = str(o, "previous_path") || str(o, "old_path");
+  const changeType = str(o, "change_type") || str(o, "change") || str(o, "status");
+  return {
+    path: reqStr(o, "path"),
+    previous_path: previousPath,
+    change_type: changeType,
+    additions: num(o, "additions") || num(o, "insertions"),
+    deletions: num(o, "deletions"),
+    binary: flag(o, "binary"),
+  };
+};
+
 export interface FalqGitDiff {
   readonly ok: boolean;
   readonly patch: string;
   readonly truncated: boolean;
   readonly patch_hash?: string;
+  readonly files?: ReadonlyArray<FalqGitDiffFile>;
   readonly error: string;
 }
 
 export const parseFalqGitDiff: FalqParser<FalqGitDiff> = (raw) => {
   const o = obj(raw);
+  const files = o.files === undefined ? undefined : arr(o, "files", parseFalqGitDiffFile);
   return {
     ok: reqBool(o, "ok"),
     patch: str(o, "patch"),
     truncated: flag(o, "truncated"),
     ...(o.patch_hash !== undefined ? { patch_hash: reqStr(o, "patch_hash") } : {}),
+    ...(files !== undefined ? { files } : {}),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqGitDiffFileContentsReply {
+  readonly ok: boolean;
+  readonly old_contents: string;
+  readonly new_contents: string;
+  readonly error: string;
+}
+
+export const parseFalqGitDiffFileContentsReply: FalqParser<FalqGitDiffFileContentsReply> = (
+  raw,
+) => {
+  const o = obj(raw);
+  return {
+    ok: reqBool(o, "ok"),
+    old_contents: str(o, "old_contents"),
+    new_contents: str(o, "new_contents"),
     error: str(o, "error"),
   };
 };
@@ -3373,6 +3611,18 @@ const eventParsers = {
       repository: str(o, "repository"),
       number: num(o, "number"),
       kind: str(o, "kind"),
+      thread_ids: strArr(o, "thread_ids"),
+    };
+  },
+  pr_checks_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      host: str(o, "host", "github.com"),
+      repository: str(o, "repository"),
+      number: num(o, "number"),
+      status: str(o, "status"),
+      conclusion: str(o, "conclusion"),
+      ...(o.checks !== undefined ? { checks: o.checks } : {}),
       thread_ids: strArr(o, "thread_ids"),
     };
   },

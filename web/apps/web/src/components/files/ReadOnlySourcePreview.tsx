@@ -1,7 +1,10 @@
 import type { CodeViewItem, File as FileInstance, FileDiff, PostRenderPhase } from "@pierre/diffs";
 import type { FileOptions } from "@pierre/diffs/react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { FalqWorkspaceSyntaxTokens } from "@t3tools/client-runtime/falq";
+import {
+  getCachedFalqInlineSyntax,
+  type FalqWorkspaceSyntaxTokens,
+} from "@t3tools/client-runtime/falq";
 import { type ClipboardEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";
@@ -250,6 +253,8 @@ export default function ReadOnlySourcePreview(props: {
   readonly name: string;
   readonly text: string;
   readonly cacheKey?: string;
+  /** Optional inline Blood syntax tokens piggybacked on `workspace/file?syntax=1`. */
+  readonly initialBloodSyntax?: FalqWorkspaceSyntaxTokens | null | undefined;
   readonly onPostRender?: FileOptions<unknown, undefined>["onPostRender"];
   /** A preview's own wrap toggle; omitted follows the word wrap setting. */
   readonly wordWrap?: boolean;
@@ -274,9 +279,20 @@ export default function ReadOnlySourcePreview(props: {
       ? `${props.projectId}:${props.name}:${text.length}:${text.slice(0, 64)}`
       : null;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch server-side Blood syntax tokens for supported languages, with fallback to Pierre.
+  const inlineBloodSyntax =
+    props.initialBloodSyntax != null &&
+    props.initialBloodSyntax.ok &&
+    props.initialBloodSyntax.supported &&
+    props.initialBloodSyntax.lines.length > 0 &&
+    props.initialBloodSyntax.lines.length <= BLOOD_SYNTAX_MAX_LINES
+      ? props.initialBloodSyntax
+      : bloodSyntaxKey !== null && props.projectId
+        ? getCachedFalqInlineSyntax(props.projectId, props.name, text)
+        : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch server-side Blood syntax tokens for supported languages when not already piggybacked on workspace/file?syntax=1.
   useEffect(() => {
-    if (bloodSyntaxKey === null || !props.projectId) return;
+    if (bloodSyntaxKey === null || !props.projectId || inlineBloodSyntax !== null) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -306,10 +322,11 @@ export default function ReadOnlySourcePreview(props: {
     return () => {
       cancelled = true;
     };
-  }, [bloodSyntaxKey, props.environmentId, props.projectId, props.name, text]);
+  }, [bloodSyntaxKey, inlineBloodSyntax, props.environmentId, props.projectId, props.name, text]);
 
   const activeBloodTokens =
-    bloodSyntaxKey !== null && bloodTokens?.key === bloodSyntaxKey ? bloodTokens.data : null;
+    inlineBloodSyntax ??
+    (bloodSyntaxKey !== null && bloodTokens?.key === bloodSyntaxKey ? bloodTokens.data : null);
   const wrapper = useRef<HTMLDivElement>(null);
   const [scrollContainer, setScrollContainer] = useState<HTMLElement | null>(null);
   const [bloodScrollContainer, setBloodScrollContainer] = useState<HTMLDivElement | null>(null);

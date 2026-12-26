@@ -1,5 +1,7 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import {
+  useCallback,
   useEffectEvent,
   useEffect,
   useImperativeHandle,
@@ -9,6 +11,7 @@ import {
 } from "react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { toastManager } from "~/components/ui/toast";
+import { fetchFalqWorkspaceFileLines, resolveFalqEnvironmentTarget } from "~/state/falqClient";
 
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { Spinner } from "~/components/ui/spinner";
@@ -81,6 +84,10 @@ function rememberFirstScreen(src: string, text: string, complete: boolean) {
 }
 
 export default function LargeTextViewer(props: {
+  readonly environmentId?: EnvironmentId | null;
+  readonly projectId?: string | null | undefined;
+  readonly relativePath?: string | undefined;
+  readonly cwd?: string | null | undefined;
   readonly name: string;
   readonly src?: string;
   readonly text?: string;
@@ -105,6 +112,96 @@ export default function LargeTextViewer(props: {
   const readMessages = useEffectEvent(() => messages);
   const handleLoad = useEffectEvent(() => props.onLoad?.());
   const handleDownloadError = useEffectEvent(() => props.onDownloadError?.());
+  const [serverLinesState, setServerLinesState] = useState<{
+    readonly totalLines: number;
+    readonly sizeBytes: number;
+    readonly pages: ReadonlyMap<number, ReadonlyArray<ReadonlyArray<string>>>;
+  } | null>(null);
+  const [serverLinesFailed, setServerLinesFailed] = useState(false);
+  const serverLinesInflightRef = useRef(new Set<number>());
+  const canUseServerLines =
+    props.delimiter === null &&
+    !serverLinesFailed &&
+    typeof props.projectId === "string" &&
+    props.projectId !== "" &&
+    typeof props.relativePath === "string" &&
+    props.relativePath !== "";
+
+  const fetchServerLinePage = useCallback(
+    async (
+      page: number,
+      projectId: string,
+      relativePath: string,
+      cwd: string | undefined,
+      signal?: AbortSignal,
+    ) => {
+      if (serverLinesInflightRef.current.has(page)) return;
+      serverLinesInflightRef.current.add(page);
+      try {
+        const target = await resolveFalqEnvironmentTarget(props.environmentId);
+        if (signal?.aborted) return;
+        if (target === null) {
+          setServerLinesFailed(true);
+          return;
+        }
+        const reply = await fetchFalqWorkspaceFileLines({
+          httpBaseUrl: target.httpBaseUrl,
+          token: target.token,
+          projectId,
+          path: relativePath,
+          startLine: page * PREVIEW_PAGE_ROWS + 1,
+          lineCount: PREVIEW_PAGE_ROWS,
+          cwd,
+        });
+        if (signal?.aborted) return;
+        if (!reply.ok) {
+          if (page === 0) setServerLinesFailed(true);
+          return;
+        }
+        setServerLinesState((prev) => {
+          const pages = new Map(prev?.pages ?? []);
+          pages.set(
+            page,
+            reply.lines.map((line) => [line]),
+          );
+          if (pages.size > 16) {
+            const oldest = [...pages.keys()].find((k) => k !== 0 && k !== page);
+            if (oldest !== undefined) pages.delete(oldest);
+          }
+          const knownEnd = reply.start_line - 1 + reply.lines.length;
+          const totalLines = Math.max(
+            prev?.totalLines ?? 0,
+            reply.total_lines,
+            reply.has_more ? knownEnd + PREVIEW_PAGE_ROWS : knownEnd,
+          );
+          return {
+            totalLines,
+            sizeBytes: reply.size_bytes > 0 ? reply.size_bytes : (prev?.sizeBytes ?? props.sizeBytes ?? 0),
+            pages,
+          };
+        });
+        if (page === 0) handleLoad();
+      } catch {
+        if (!signal?.aborted && page === 0) setServerLinesFailed(true);
+      } finally {
+        serverLinesInflightRef.current.delete(page);
+      }
+    },
+    [props.environmentId, props.sizeBytes],
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Stream initial line window from Blood `/workspace/file-lines` when available, falling back to local worker on 404.
+  useEffect(() => {
+    if (!canUseServerLines || !props.projectId || !props.relativePath) return;
+    const controller = new AbortController();
+    const cwd = typeof props.cwd === "string" && props.cwd !== "" ? props.cwd : undefined;
+    void fetchServerLinePage(0, props.projectId, props.relativePath, cwd, controller.signal);
+    return () => {
+      controller.abort();
+      serverLinesInflightRef.current.clear();
+    };
+  }, [canUseServerLines, props.projectId, props.relativePath, props.cwd, fetchServerLinePage]);
+
   const [initial] = useState(() => {
     const cached = props.src === undefined ? undefined : recentFirstScreens.get(props.src);
     return cached ? firstScreenState(cached.text, props.delimiter, cached.complete) : null;
@@ -127,6 +224,7 @@ export default function LargeTextViewer(props: {
   const wordWrap = props.wordWrap ?? defaultWordWrap;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the prefix fetch and indexing worker, cancelling requests and pending copies when the source changes or unmounts.
   useEffect(() => {
+    if (canUseServerLines) return;
     // oxlint-disable-next-line react/set-state-in-effect -- A replacement source must discard the previous worker's error and pages.
     setError(null);
     setMeta(null);
@@ -309,7 +407,7 @@ export default function LargeTextViewer(props: {
       clipboardSession.current = { writing: false };
       pending.current.clear();
     };
-  }, [props.src, props.text, props.truncated, props.delimiter, props.sizeBytes, allowLargeFile]);
+  }, [canUseServerLines, props.src, props.text, props.truncated, props.delimiter, props.sizeBytes, allowLargeFile]);
   const readContents = (waitForIndex: boolean) =>
     new Promise<string>((resolve, reject) => {
       if (!worker.current && !waitForIndex) {
@@ -369,6 +467,51 @@ export default function LargeTextViewer(props: {
     }
     session.writing = false;
   };
+  if (serverLinesState !== null && props.projectId && props.relativePath) {
+    const projectId = props.projectId;
+    const relativePath = props.relativePath;
+    const cwd = typeof props.cwd === "string" && props.cwd !== "" ? props.cwd : undefined;
+    return (
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-1 border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums"
+          role="status"
+        >
+          {gt`${plural(
+            { count: serverLinesState.totalLines },
+            {
+              one: part`${{ formatted: countFormat.format(serverLinesState.totalLines) }} line`,
+              other: part`${{ formatted: countFormat.format(serverLinesState.totalLines) }} lines`,
+            },
+          )}`}
+          {serverLinesState.sizeBytes > 0
+            ? ` · ${formatAttachmentSize(serverLinesState.sizeBytes, messages, locale)}`
+            : null}
+        </div>
+        {serverLinesState.totalLines > 0 ? (
+          <VirtualTablePreview
+            name={props.name}
+            count={serverLinesState.totalLines}
+            columns={1}
+            source
+            wrap={wordWrap}
+            revealLine={props.revealLine ?? null}
+            revealRequestId={props.revealRequestId ?? 0}
+            getRows={(page) => serverLinesState.pages.get(page)}
+            loadPage={(page) => {
+              if (!serverLinesState.pages.has(page)) {
+                void fetchServerLinePage(page, projectId, relativePath, cwd);
+              }
+            }}
+          />
+        ) : (
+          <div className="flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
+            <T>This file is empty.</T>
+          </div>
+        )}
+      </div>
+    );
+  }
   if (error)
     return (
       <FileSurfaceFailure

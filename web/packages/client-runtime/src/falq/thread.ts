@@ -80,6 +80,7 @@ import {
   steerFalqTurn,
 } from "./turns.ts";
 import {
+  type FalqDeferredTurnWork,
   type FalqEvent,
   type FalqPendingCard,
   type FalqQueue,
@@ -90,6 +91,26 @@ import {
   readJsonRecord,
   readJsonStrings,
 } from "./wire.ts";
+
+/** Prefix for Falq deferred-work cursors passed to `view=work`. */
+export const FALQ_DEFERRED_WORK_CURSOR_PREFIX = "falq-work:";
+
+export function encodeFalqDeferredWorkCursor(turnOrdinal: number, turnId: string): string {
+  return `${FALQ_DEFERRED_WORK_CURSOR_PREFIX}${turnOrdinal}:${turnId}`;
+}
+
+export function decodeFalqDeferredWorkCursor(
+  cursor: string,
+): { readonly turnOrdinal: number; readonly turnId: string } | null {
+  if (!cursor.startsWith(FALQ_DEFERRED_WORK_CURSOR_PREFIX)) return null;
+  const rest = cursor.slice(FALQ_DEFERRED_WORK_CURSOR_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return null;
+  const turnOrdinal = Number(rest.slice(0, sep));
+  const turnId = rest.slice(sep + 1);
+  if (!Number.isInteger(turnOrdinal) || turnOrdinal < 1 || turnId === "") return null;
+  return { turnOrdinal, turnId };
+}
 
 /** Room for every part of one turn, so later turns always sort after it. */
 const ORDINALS_PER_TURN = 100_000_000;
@@ -1368,13 +1389,52 @@ function turnPromptEntities(
   );
 }
 
+function deferredWorkAnchorEntity(
+  context: ThreadContext,
+  turn: FalqTurnState,
+): PartEntities | null {
+  const dw = turn.deferredWork;
+  if (dw == null) return null;
+  const itemCount = dw.tool_count + dw.thinking_count;
+  if (itemCount < 1) return null;
+  if (turn.parts.some((part) => part.kind === "tool" || part.kind === "thinking")) {
+    return null;
+  }
+  const startedAtMs = dw.started_at > 0 ? dw.started_at : turn.startedAtMs;
+  const endedAtMs =
+    dw.ended_at >= startedAtMs && dw.ended_at > 0
+      ? dw.ended_at
+      : (turn.completedAtMs ?? startedAtMs);
+  const base = itemBase(context, turn, `${turn.id}:deferred-work`, 1, startedAtMs);
+  const lastOrdinal = turn.ordinal * ORDINALS_PER_TURN + INTERRUPT_OFFSET - 1;
+  return {
+    item: {
+      ...base,
+      updatedAt: at(endedAtMs),
+      type: "reasoning",
+      status: "completed",
+      completedAt: at(endedAtMs),
+      text: "",
+      streaming: false,
+      deferredWork: {
+        cursor: encodeFalqDeferredWorkCursor(turn.ordinal, turn.id),
+        itemCount,
+        lastOrdinal,
+        deferredTurn: true,
+      },
+    },
+  };
+}
+
 function turnEntities(
   context: ThreadContext,
   turn: FalqTurnState,
   previous: FalqTurnState | undefined,
 ): ReadonlyArray<PartEntities> {
+  const deferredAnchor = deferredWorkAnchorEntity(context, turn);
   return [
     ...(turn.prompt === null ? [] : [turnPromptEntities(context, turn, turn.prompt, previous)]),
+    ...(deferredAnchor === null ? [] : [deferredAnchor]),
     ...turn.parts.map((part, index) => partEntities(context, turn, part, index)),
     ...endItems(context, turn).map((item) => ({ item })),
   ];
@@ -1636,6 +1696,53 @@ export class FalqThreadModel {
   setHistoryPagination(hasMore: boolean, cursor: string | null): void {
     this.#hasMoreHistory = hasMore;
     this.#historyCursor = hasMore ? cursor : null;
+  }
+
+  /**
+   * Attaches Blood's `deferred_turns` metadata onto matching turns so older collapsed turns render
+   * with exact tool/thinking counts and duration (`ended_at - started_at`) and expand verbatim.
+   */
+  setDeferredTurns(deferred: ReadonlyArray<FalqDeferredTurnWork> | undefined): void {
+    if (deferred === undefined || deferred.length === 0) return;
+    const byTurnId = new Map(deferred.map((entry) => [entry.turn_id, entry]));
+    let changed = false;
+    const next = this.#turns.map((turn) => {
+      const dw = byTurnId.get(turn.id);
+      if (dw === undefined) return turn;
+      const hasWorkParts = turn.parts.some(
+        (part) => part.kind === "tool" || part.kind === "thinking",
+      );
+      const startedAtMs = dw.started_at > 0 ? dw.started_at : turn.startedAtMs;
+      const completedAtMs =
+        dw.ended_at > 0 && dw.ended_at >= startedAtMs ? dw.ended_at : turn.completedAtMs;
+      const nextDeferred = hasWorkParts ? null : dw;
+      if (
+        turn.deferredWork === nextDeferred &&
+        turn.startedAtMs === startedAtMs &&
+        turn.completedAtMs === completedAtMs
+      ) {
+        return turn;
+      }
+      changed = true;
+      return {
+        ...turn,
+        startedAtMs,
+        completedAtMs,
+        deferredWork: nextDeferred,
+      };
+    });
+    if (changed) this.#turns = next;
+  }
+
+  /** Shifts all turn ordinals to start at `baseOrdinal` (used for history/work page projection). */
+  rebaseTurnOrdinals(baseOrdinal: number): void {
+    if (this.#turns.length === 0 || baseOrdinal < 1) return;
+    const delta = baseOrdinal - 1;
+    if (delta === 0) return;
+    this.#turns = this.#turns.map((turn, index) => ({
+      ...turn,
+      ordinal: baseOrdinal + index,
+    }));
   }
 
   /** Adds a listener, which first gets the whole thread. */

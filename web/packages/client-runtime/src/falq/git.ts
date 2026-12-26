@@ -14,6 +14,7 @@ import { falqRejection, type FalqRequestError } from "./errors.ts";
 import { type FalqPatchFile, falqFilePatch, readFalqPatch, revertFalqPatch } from "./patch.ts";
 import type {
   FalqGitBranchChanges,
+  FalqGitDiffFile,
   FalqGitFileChange,
   FalqGitPr,
   FalqGitStatus,
@@ -389,26 +390,72 @@ const CHANGE_TYPES = {
   modified: "change",
 } as const satisfies Record<FalqPatchFile["change"], string>;
 
+function mapWireChangeType(
+  raw: string,
+): "new" | "deleted" | "rename-changed" | "change" {
+  switch (raw) {
+    case "new":
+    case "added":
+    case "A":
+      return "new";
+    case "deleted":
+    case "D":
+      return "deleted";
+    case "renamed":
+    case "rename-changed":
+    case "rename-pure":
+    case "R":
+      return "rename-changed";
+    default:
+      return "change";
+  }
+}
+
 function diffSource(
   source: Pick<ReviewDiffPreviewSource, "id" | "kind" | "title" | "baseRef" | "headRef"> & {
     readonly commitSubject?: string;
   },
-  reply: { readonly patch: string; readonly truncated: boolean },
+  reply: {
+    readonly patch: string;
+    readonly truncated: boolean;
+    readonly patch_hash?: string;
+    readonly files?: ReadonlyArray<FalqGitDiffFile>;
+  },
   wanted: ReadonlySet<string> | null,
 ): ReviewDiffPreviewSource {
   const diff = wanted === null ? reply.patch : falqFilePatch(reply.patch, wanted);
+  const diffHash =
+    wanted === null && reply.patch_hash !== undefined && reply.patch_hash !== ""
+      ? reply.patch_hash
+      : hashText(diff);
+  const wireFiles =
+    reply.files !== undefined && reply.files.length > 0
+      ? wanted === null
+        ? reply.files
+        : reply.files.filter((file) => wanted.has(file.path))
+      : null;
+  const files =
+    wireFiles !== null
+      ? wireFiles.map((file) => ({
+          path: file.path,
+          previousPath: file.previous_path !== "" ? file.previous_path : null,
+          changeType: mapWireChangeType(file.change_type),
+          additions: file.additions,
+          deletions: file.deletions,
+        }))
+      : readFalqPatch(diff).map((file) => ({
+          path: file.path,
+          previousPath: file.previousPath,
+          changeType: CHANGE_TYPES[file.change],
+          additions: file.additions,
+          deletions: file.deletions,
+        }));
   return {
     ...source,
     diff,
-    diffHash: hashText(diff),
+    diffHash,
     truncated: reply.truncated,
-    files: readFalqPatch(diff).map((file) => ({
-      path: file.path,
-      previousPath: file.previousPath,
-      changeType: CHANGE_TYPES[file.change],
-      additions: file.additions,
-      deletions: file.deletions,
-    })),
+    files,
   };
 }
 
@@ -585,6 +632,20 @@ export const readFalqDiffContents = Effect.fnUntraced(function* <E>(
   readWorkingFile: (path: string) => Effect.Effect<string, E>,
 ) {
   const { cwd, sourceKind, changeType, oldPath, newPath } = input;
+  const fast = yield* client
+    .gitDiffFileContents({
+      cwd,
+      source_kind: sourceKind,
+      change_type: changeType,
+      old_path: oldPath,
+      new_path: newPath,
+      ...(input.baseRef != null && input.baseRef !== "" ? { base_ref: input.baseRef } : {}),
+      ...(input.headRef != null && input.headRef !== "" ? { head_ref: input.headRef } : {}),
+    })
+    .pipe(Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(null)));
+  if (fast !== null) {
+    return { oldContents: fast.old_contents, newContents: fast.new_contents };
+  }
   const atRef = Effect.fnUntraced(function* (ref: string, path: string) {
     const file = yield* client.gitFileAtRef(cwd, ref, path);
     if (file.ok) return file.content;

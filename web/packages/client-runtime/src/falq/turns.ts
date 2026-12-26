@@ -14,6 +14,7 @@ import type {
 import { falqUserMessageId, isOpenRun } from "./mapping.ts";
 import {
   decodeFalqEvent,
+  type FalqDeferredTurnWork,
   type FalqEvent,
   type FalqPendingCard,
   type FalqTurnItem,
@@ -160,6 +161,8 @@ export interface FalqTurnState {
   readonly turnEnded: boolean;
   /** True when the turn settled with a proposed plan (`has_proposed_plan` or `proposed_plan` item). */
   readonly hasProposedPlan: boolean;
+  /** Deferred work metadata when Blood omitted older turn tool/thinking items until unfolded. */
+  readonly deferredWork?: FalqDeferredTurnWork | null;
 }
 
 export const newFalqTurn = (
@@ -191,6 +194,7 @@ export const newFalqTurn = (
   reasoningEffort: meta?.reasoningEffort ?? null,
   turnEnded: !isOpenRun(status),
   hasProposedPlan: false,
+  deferredWork: null,
 });
 
 export const isRequestPart = (part: FalqTurnPart): part is FalqRequestPart =>

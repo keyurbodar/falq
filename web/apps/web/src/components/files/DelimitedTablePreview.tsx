@@ -30,7 +30,6 @@ export function DelimitedTablePreview(props: {
   const inflightPagesRef = useRef(new Set<number>());
 
   const canUseServerCsv =
-    props.truncated &&
     !serverFailed &&
     typeof props.projectId === "string" &&
     props.projectId !== "" &&

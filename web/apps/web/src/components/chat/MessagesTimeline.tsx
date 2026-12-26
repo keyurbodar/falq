@@ -1381,6 +1381,56 @@ const ConversationTimeline = memo(function ConversationTimeline({
       syncHistoryAutoLoadStable,
     ],
   );
+  // Idle 1-page lookahead after initial thread paint so the first upward flick is 0 ms.
+  const idlePrefetchedThreadKeyRef = useRef<string | null>(null);
+  const triggerIdleHistoryPrefetchStable = useStableCallback(() => {
+    if (
+      idlePrefetchedThreadKeyRef.current === listIdentityKey ||
+      !historyControls?.hasMoreHistory ||
+      historyControls.loading ||
+      historyControls.error !== null ||
+      historyAutoLoadSuppressed
+    ) {
+      return;
+    }
+    idlePrefetchedThreadKeyRef.current = listIdentityKey;
+    historyControls.onLoadEarlier();
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Schedules one idle 1-page lookahead per thread open after initial paint.
+  useEffect(() => {
+    if (
+      idlePrefetchedThreadKeyRef.current === listIdentityKey ||
+      !historyHasMore ||
+      historyLoading ||
+      historyError !== null ||
+      historyAutoLoadSuppressed
+    ) {
+      return;
+    }
+    const win = window as Window & {
+      readonly requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      readonly cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const id = win.requestIdleCallback(() => triggerIdleHistoryPrefetchStable(), {
+        timeout: 150,
+      });
+      return () => {
+        win.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(() => triggerIdleHistoryPrefetchStable(), 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    historyAutoLoadSuppressed,
+    historyError,
+    historyHasMore,
+    historyLoading,
+    listIdentityKey,
+    triggerIdleHistoryPrefetchStable,
+  ]);
   const citationPositioningIdentityRef = useRef<string | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- citation positioning suppresses onIsAtEndChange during scroll, and settling emits no further scroll event
   useLayoutEffect(() => {
@@ -2061,29 +2111,58 @@ const ConversationTimeline = memo(function ConversationTimeline({
   );
 });
 
+const HISTORY_LOADING_INDICATOR_DELAY_MS = 150;
+
 function TimelineHistoryControl(props: MessagesTimelineHistoryControls) {
   const gt = useGT();
   const messages = useMessages();
-  if (!props.hasMoreHistory && props.error === null) {
-    return null;
-  }
-  return (
-    <div className="messages-timeline-row-frame">
-      <div className="chat-content-lane flex flex-col gap-1.5 pb-2">
-        {props.hasMoreHistory ? (
-          <TimelineHistoryDivider
-            disabled={props.loading}
-            aria-label={gt`Load earlier turns`}
-            onClick={() => props.onLoadEarlier()}
-          >
-            {props.loading ? gt`Loading earlier turns…` : gt`Load earlier turns`}
-          </TimelineHistoryDivider>
-        ) : null}
-        {props.error !== null ? (
+  const [showLoading, setShowLoading] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Delay loading indicator 150ms so fast Blood history fetches stay invisible.
+  useEffect(() => {
+    if (!props.loading || props.error !== null) {
+      setShowLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowLoading(true);
+    }, HISTORY_LOADING_INDICATOR_DELAY_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [props.loading, props.error]);
+
+  if (props.error !== null) {
+    return (
+      <div className="messages-timeline-row-frame">
+        <div className="chat-content-lane flex items-center justify-center gap-2 pb-2">
           <p role="status" className="wrap-anywhere text-center text-muted-foreground text-xs">
             {threadErrorText(props.error, messages)}
           </p>
-        ) : null}
+          <button
+            type="button"
+            className="rounded px-2 py-0.5 text-xs font-medium text-foreground/80 underline-offset-2 transition-colors hover:bg-muted/60 hover:text-foreground"
+            onClick={() => props.onLoadEarlier()}
+          >
+            {gt`Retry`}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!showLoading) {
+    return null;
+  }
+
+  return (
+    <div className="messages-timeline-row-frame">
+      <div
+        role="status"
+        aria-label={gt`Loading earlier turns…`}
+        className="chat-content-lane flex items-center justify-center py-1.5"
+      >
+        <div className="h-0.5 w-24 animate-pulse rounded-full bg-muted-foreground/30" />
       </div>
     </div>
   );

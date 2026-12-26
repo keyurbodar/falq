@@ -1,4 +1,5 @@
 export {
+  cacheFalqInlineSyntax,
   defaultFalqRequestCoalescer,
   type FalqClient,
   type FalqClientOptions,
@@ -7,6 +8,7 @@ export {
   FalqRequestCoalescer,
   type FalqRequestCoalescerOptions,
   falqBlobHeaders,
+  getCachedFalqInlineSyntax,
   hashFalqToken,
   makeFalqClient,
 } from "./client.ts";
@@ -40,6 +42,7 @@ export {
   type FalqWorkspaceArchiveEntry,
   type FalqWorkspaceArchivePreview,
   type FalqWorkspaceCsvPreview,
+  type FalqWorkspaceFileLinesReply,
   type FalqWorkspaceSyntaxTokens,
 } from "./wire.ts";
 export {

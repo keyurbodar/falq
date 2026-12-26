@@ -60,10 +60,12 @@ const NON_MUTATING_POST_EXACT = new Set([
   "/api/v1/git/worktrees",
   "/api/v1/git/log",
   "/api/v1/git/diff",
+  "/api/v1/git/diff-file-contents",
   "/api/v1/git/file-at-ref",
   "/api/v1/git/branch-commits",
   "/api/v1/threads/search",
   "/api/v1/source-control/discover",
+  "/api/v1/pull-requests/view",
   "/api/v1/pull-requests/summary",
   "/api/v1/pull-requests/detail",
   "/api/v1/pull-requests/preview",
@@ -80,6 +82,8 @@ const NON_MUTATING_POST_EXACT = new Set([
 ]);
 
 const THREAD_SNAPSHOT_RE = /^\/api\/v1\/threads\/[^/]+\/snapshot$/;
+const THREAD_HISTORY_RE = /^\/api\/v1\/threads\/[^/]+\/history$/;
+const THREAD_TURN_WORK_RE = /^\/api\/v1\/threads\/[^/]+\/turns\/[^/]+\/work$/;
 const THREAD_FAMILY_RE = /^\/api\/v1\/threads\/[^/]+\/family$/;
 const PROJECT_METADATA_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/metadata$/;
 const PROJECT_METADATA_BATCH_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/metadata\/batch$/;
@@ -90,6 +94,8 @@ function readCoalescePolicy(method: string, pathname: string): CoalescePolicy {
     if (pathname === "/api/v1/health") return { coalesce: true, ttlMs: 10_000, negative404TtlMs: 0 };
     if (pathname === "/api/v1/bootstrap") return { coalesce: true, ttlMs: 0, negative404TtlMs: 0 };
     if (THREAD_SNAPSHOT_RE.test(pathname)) return { coalesce: true, ttlMs: 0, negative404TtlMs: 0 };
+    if (THREAD_HISTORY_RE.test(pathname)) return { coalesce: true, ttlMs: 0, negative404TtlMs: 0 };
+    if (THREAD_TURN_WORK_RE.test(pathname)) return { coalesce: true, ttlMs: 0, negative404TtlMs: 0 };
     if (THREAD_FAMILY_RE.test(pathname)) return { coalesce: true, ttlMs: 3_000, negative404TtlMs: 0 };
     if (PROJECT_METADATA_RE.test(pathname))
       return { coalesce: true, ttlMs: 5_000, negative404TtlMs: 0 };
@@ -474,6 +480,41 @@ interface InFolder {
 
 /** Items of a thread that are read before it first shows. */
 export const FALQ_SNAPSHOT_TAIL = 80;
+
+const INLINE_SYNTAX_CACHE_LIMIT = 64;
+const inlineSyntaxCache = new Map<string, Wire.FalqWorkspaceSyntaxTokens>();
+
+function inlineSyntaxKey(projectId: string, path: string, content: string): string {
+  return `${projectId}:${path}:${content.length}:${content.slice(0, 64)}`;
+}
+
+/** Caches inline Blood syntax tokens piggybacked on `workspace/file?syntax=1`. */
+export function cacheFalqInlineSyntax(
+  projectId: string,
+  path: string,
+  content: string,
+  syntax: Wire.FalqWorkspaceSyntaxTokens | null | undefined,
+): void {
+  if (syntax == null || !syntax.ok || !syntax.supported || syntax.lines.length === 0) return;
+  const key = inlineSyntaxKey(projectId, path, content);
+  inlineSyntaxCache.delete(key);
+  inlineSyntaxCache.set(key, syntax);
+  while (inlineSyntaxCache.size > INLINE_SYNTAX_CACHE_LIMIT) {
+    const oldest = inlineSyntaxCache.keys().next();
+    if (oldest.done) break;
+    inlineSyntaxCache.delete(oldest.value);
+  }
+}
+
+/** Reads previously piggybacked inline Blood syntax tokens, avoiding an extra `/workspace/syntax` RTT. */
+export function getCachedFalqInlineSyntax(
+  projectId: string,
+  path: string,
+  content: string,
+): Wire.FalqWorkspaceSyntaxTokens | null {
+  const key = inlineSyntaxKey(projectId, path, content);
+  return inlineSyntaxCache.get(key) ?? null;
+}
 
 const segment = encodeURIComponent;
 
@@ -925,6 +966,58 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           { method: "POST", json: input },
         ),
       ),
+    /** Reads a workspace file from the project route, optionally piggybacking inline Blood syntax tokens (`?syntax=1`). */
+    workspaceFile: (
+      projectId: string,
+      input: InFolder & {
+        readonly path: string;
+        readonly start_line?: number;
+        readonly line_count?: number;
+        readonly syntax?: boolean;
+      },
+    ) =>
+      optional(
+        "reading a project workspace file",
+        request(
+          Wire.parseFalqWorkspaceFile,
+          `/api/v1/projects/${segment(projectId)}/workspace/file`,
+          {
+            query: {
+              path: input.path,
+              ...(input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {}),
+              ...(input.start_line !== undefined ? { start_line: input.start_line } : {}),
+              ...(input.line_count !== undefined ? { line_count: input.line_count } : {}),
+              ...(input.syntax === true ? { syntax: "1" } : {}),
+            },
+          },
+        ),
+      ),
+    /** Streams a line window (and optional server grep) of a large workspace text file. */
+    workspaceFileLines: (
+      projectId: string,
+      input: InFolder & {
+        readonly path: string;
+        readonly start_line?: number;
+        readonly line_count?: number;
+        readonly grep?: string;
+      },
+    ) =>
+      optional(
+        "streaming file lines",
+        request(
+          Wire.parseFalqWorkspaceFileLinesReply,
+          `/api/v1/projects/${segment(projectId)}/workspace/file-lines`,
+          {
+            query: {
+              path: input.path,
+              ...(input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {}),
+              ...(input.start_line !== undefined ? { start_line: input.start_line } : {}),
+              ...(input.line_count !== undefined ? { line_count: input.line_count } : {}),
+              ...(input.grep !== undefined && input.grep !== "" ? { grep: input.grep } : {}),
+            },
+          },
+        ),
+      ),
     pathMetadataBatch: (
       projectId: string,
       input: InFolder & { readonly paths: ReadonlyArray<string> },
@@ -1010,6 +1103,33 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         request(Wire.parseFalqThreadSnapshot, thread(id, "/snapshot"), {
           query: { tail: input.tail ?? FALQ_SNAPSHOT_TAIL, before_seq: input.beforeSeq },
         }),
+      ),
+    /** Reads one paginated history slice of a thread (`GET /api/v1/threads/{id}/history`). */
+    threadHistory: (
+      id: string,
+      opts: {
+        readonly beforeSeq?: number;
+        readonly turns?: number;
+        readonly aroundItemId?: string;
+        readonly deferOlderWork?: boolean;
+      } = {},
+    ) =>
+      optional(
+        "reading thread history",
+        request(Wire.parseFalqThreadHistoryReply, thread(id, "/history"), {
+          query: {
+            ...(opts.beforeSeq !== undefined ? { before_seq: opts.beforeSeq } : {}),
+            ...(opts.turns !== undefined ? { turns: opts.turns } : {}),
+            ...(opts.aroundItemId !== undefined ? { around_item_id: opts.aroundItemId } : {}),
+            ...(opts.deferOlderWork === true ? { defer_older_work: "1" } : {}),
+          },
+        }),
+      ),
+    /** Fetches 100% verbatim tool/thinking work items for a single turn (`GET /api/v1/threads/{id}/turns/{turn_id}/work`). */
+    threadTurnWork: (id: string, turnId: string) =>
+      optional(
+        "reading turn work",
+        request(Wire.parseFalqThreadTurnWorkReply, thread(id, `/turns/${segment(turnId)}/work`)),
       ),
     /** Drops what came after the turn, and leaves the files as they are. */
     rewindThread: (id: string, keep_through_turn_id: string) =>
@@ -1324,10 +1444,18 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly path: string;
         readonly start_line?: number;
         readonly line_count?: number;
+        readonly syntax?: boolean;
       },
     ) =>
       request(Wire.parseFalqWorkspaceFile, "/api/v1/workspace/file", {
-        query: { project_id, ...input },
+        query: {
+          project_id,
+          path: input.path,
+          ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+          ...(input.start_line !== undefined ? { start_line: input.start_line } : {}),
+          ...(input.line_count !== undefined ? { line_count: input.line_count } : {}),
+          ...(input.syntax === true ? { syntax: "1" } : {}),
+        },
       }),
     writeFile: (
       project_id: string,
@@ -1407,6 +1535,22 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly ignore_whitespace?: boolean;
       } = {},
     ) => accepted(Wire.parseFalqGitDiff, git("diff"), { method: "POST", json: { dir, ...input } }),
+    gitDiffFileContents: (input: {
+      readonly cwd: string;
+      readonly source_kind: string;
+      readonly change_type: string;
+      readonly old_path: string;
+      readonly new_path: string;
+      readonly base_ref?: string;
+      readonly head_ref?: string;
+    }) =>
+      optional(
+        "reading 1-file diff contents",
+        accepted(Wire.parseFalqGitDiffFileContentsReply, git("diff-file-contents"), {
+          method: "POST",
+          json: input,
+        }),
+      ),
     gitFileAtRef: (dir: string, git_ref: string, path: string) =>
       request(Wire.parseFalqGitFile, git("file-at-ref"), {
         method: "POST",
@@ -1547,6 +1691,14 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         json: {},
       }),
     ),
+    pullRequestView: (payload: unknown) =>
+      optional(
+        "reading combined pull request view",
+        accepted(Wire.parseFalqPrViewReply, "/api/v1/pull-requests/view", {
+          method: "POST",
+          json: payload,
+        }),
+      ),
     prSummary: (payload: unknown) =>
       accepted(Wire.parseFalqPrSummaryReply, "/api/v1/pull-requests/summary", {
         method: "POST",

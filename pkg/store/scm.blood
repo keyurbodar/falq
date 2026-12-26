@@ -896,16 +896,19 @@ pub fn git_diff_range(dir: str, base_ref: str, head_ref: str = "HEAD") -> GitDif
     try {
         let base = resolve_commit(dir, "diff", base_ref)?
         let head = resolve_commit(dir, "diff", head_ref)?
-        let native: Option<Option<str>> = try native_merge_base(dir, base, head)
-        let fork = if (native ?? .None) is .Some(found) {
-            found
-        } else {
-            try { one_line(run_git(dir, "diff", ["merge-base", base.clone(), head.clone()])?) } catch { ScmError { .. } => base }
-        }
+        let fork = fork_point(dir, base, head)
         patch_with_stats(dir, "diff", ["diff"], [fork, head])?
     } catch {
         ScmError { message, .. } => GitDiffReply { ok: false, error: message }
     }
+}
+
+/// Where commit `head` forked from commit `base`, or `base` itself when they share no commit. Runs git only when `pkg/git`
+/// cannot tell.
+priv fn fork_point(dir: str, base: str, head: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let native: Option<Option<str>> = try native_merge_base(dir, base, head)
+    if (native ?? .None) is .Some(found) { return found }
+    try { one_line(run_git(dir, "diff", ["merge-base", base.clone(), head.clone()])?) } catch { ScmError { .. } => base.clone() }
 }
 
 /// Where two commits forked. `.None` when they share no commit within the ones `pkg/git` is willing to read, or when
@@ -954,6 +957,255 @@ priv fn read_file_at_ref(dir: str, git_ref: str, rel_path: str, max_bytes: u64) 
         return .None
     }
     .Some(std.text.from_utf8_lossy(data.view_of()))
+}
+
+// ---- both sides of one file ----
+
+/// A file before and after a change. A side is `.None` where the file does not exist, and both are when it is `binary`.
+@derive(std.Json, Eq, Show)
+pub struct GitFilePair {
+    pub old_contents: Option<str> = .None
+    pub new_contents: Option<str> = .None
+    pub binary: bool = false
+}
+
+/// Both sides of `file_path`, relative to the root of the repository, for the change the matching diff shows:
+/// - with `commit`, that commit against its first parent, as [[git_commit_diff]];
+/// - with `base_ref` or `head_ref`, `head_ref` against where it forked from `base_ref`, as [[git_diff_range]]. Either is
+///   `HEAD` when empty;
+/// - with none of them, the worktree against the index, or the index against `HEAD` when `staged`, as [[git_diff]].
+///
+/// A symlink reads as its target. Fails for a path that leaves the repository or enters `.git`, a revision that is unsafe or
+/// unknown, and a side over 2 MiB. Everything is read in process; git runs only for a revision or fork point `pkg/git` cannot
+/// find.
+pub fn git_diff_file_contents(
+    repo_path: str,
+    file_path: str,
+    base_ref: str = "",
+    head_ref: str = "",
+    commit: str = "",
+    staged: bool = false,
+) -> GitFilePair needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    if !is_safe_repo_path(file_path) {
+        fail ScmError { op: "show", message: "refusing unsafe path: '${file_path}'" }
+    }
+    let is_range = !base_ref.is_empty() || !head_ref.is_empty()
+    let to = if !commit.is_empty() {
+        resolve_commit(repo_path, "show", commit)?
+    } else if is_range {
+        resolve_commit(repo_path, "diff", if head_ref.is_empty() { "HEAD" } else { head_ref })?
+    } else {
+        ""
+    }
+    let from = if commit.is_empty() && is_range {
+        fork_point(repo_path, resolve_commit(repo_path, "diff", if base_ref.is_empty() { "HEAD" } else { base_ref })?, to)
+    } else {
+        ""
+    }
+    let (old, new) = try {
+        read_file_sides(repo_path, file_path, staged, from, to)?
+    } catch {
+        std.sys.IoError { kind, path } => fail ScmError { op: "show", message: "cannot read '${path}': ${kind.message()}" }
+        ScmError { op, message } => fail ScmError { op: op, message: message }
+        e => fail ScmError { op: "show", message: "cannot read '${file_path}': ${std.text.show(e)}" }
+    }
+    for side in [old.view_of(), new.view_of()] {
+        for data in side {
+            if std.bytes.find_byte(data.view_of(), 0u64, data.len(), 0u8) < data.len() { return GitFilePair { binary: true } }
+        }
+    }
+    GitFilePair { old_contents: side_text(old), new_contents: side_text(new) }
+}
+
+/// The two sides of a file, each empty or holding its content. `from` and `to` are the hashes of commits: without `from`,
+/// the parent of `to`, and without both, what is not committed.
+priv fn read_file_sides(dir: str, path: str, staged: bool, from: str, to: str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError, ScmError } {
+    let repo = git.open(dir)?
+    let objects = git.object.Store.open(repo)?
+    if !to.is_empty() {
+        let new = git.Oid.parse(to)?
+        let new_side = read_committed_side(mut objects, new, path)?
+        if !from.is_empty() { return (read_committed_side(mut objects, git.Oid.parse(from)?, path)?, new_side) }
+        let parents = objects.read_commit(new)?.parents
+        // git shows the oldest commit of a shallow clone as if it had no parent.
+        let old_side: Vec<Vec<u8>> = if parents.is_empty() || objects.is_shallow(new) { [] } else { read_committed_side(mut objects, parents[0u64], path)? }
+        return (old_side, new_side)
+    }
+    let ix = try {
+        git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+    } catch {
+        _ => fail ScmError { op: "show", message: "cannot read the index of the repository" }
+    }
+    let indexed: Vec<Vec<u8>> = []
+    if ix.find(path) is .Some(at) && ix.entry(at) is .Some(e) && !e.intent_to_add() && ix.entry_oid(at) is .Some(oid) && (e.mode & 0xF000u32) != 0xE000u32 {
+        indexed.push(read_bounded_blob(mut objects, oid, path)?)
+    }
+    if !staged { return (indexed, read_worktree_side(repo.root, path)?) }
+    let head = git.refs.resolve_head(repo)?
+    (if head is .Some(oid) { read_committed_side(mut objects, oid, path)? } else { [] }, indexed)
+}
+
+priv fn read_committed_side(mut objects: git.object.Store, commit: git.Oid, path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError, ScmError } {
+    let tree = objects.peel_to_tree(commit)?
+    let entry = try {
+        objects.read_tree_path(tree, path)?
+    } catch {
+        git.Error.PathNotFound => return []
+        _ => ?
+    }
+    if entry.is_file() || entry.is_symlink() { [read_bounded_blob(mut objects, entry.oid, path)?] } else { [] }
+}
+
+priv fn read_bounded_blob(mut objects: git.object.Store, oid: git.Oid, path: str) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError, ScmError } {
+    if objects.read_header(oid)?.size > GIT_MAX_REF_FILE_BYTES { fail too_large(path) }
+    objects.read_blob(oid)?
+}
+
+/// The file on disk. Like git, it finds nothing behind a symlinked directory, which could lead out of the repository.
+priv fn read_worktree_side(root: str, path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, ScmError } {
+    if root.is_empty() { fail ScmError { op: "show", message: "a bare repository has no worktree" } }
+    let full = root.clone()
+    let parts = path.split("/")
+    for i in 0u64..parts.len() {
+        full = std.path.join(full, parts[i])
+        let st = try {
+            std.sys.Fs.lstat(full)?
+        } catch {
+            e => {
+                if e.kind is .NotFound { return [] }
+                fail e
+            }
+        }
+        if i + 1u64 < parts.len() {
+            if !(st.kind is .Dir) { return [] }
+        } else if st.kind is .Symlink {
+            return [std.bytes.of_str(std.sys.Fs.read_link(full)?)]
+        } else if !(st.kind is .File) {
+            return []
+        } else if st.len > GIT_MAX_REF_FILE_BYTES {
+            fail too_large(path)
+        }
+    }
+    [std.sys.Fs.read_regular_bounded_nofollow(full, GIT_MAX_REF_FILE_BYTES)?.view_of().to_vec()]
+}
+
+priv fn too_large(path: str) -> ScmError {
+    ScmError { op: "show", message: "'${path}' is over ${GIT_MAX_REF_FILE_BYTES} bytes" }
+}
+
+priv fn side_text(side: Vec<Vec<u8>>) -> Option<str> {
+    if side.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(side[0u64].view_of())) }
+}
+
+/// A path from the root of a repository to a file in its worktree, without a detour and not into `.git`.
+priv fn is_safe_repo_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096u64 || path.contains("\0") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.lower() == ".git" { return false }
+    }
+    true
+}
+
+// ---- stats of a patch ----
+
+/// The stats of every file in `patch`, in its order: what git prints as `--numstat` for the same diff. All of it is in the
+/// patch, so `repo_path` is not read. Paths are unquoted, and `old_path` is set for a rename or copy.
+pub fn git_working_tree_file_stats(_repo_path: str, patch: str) -> Vec<GitFileStat> {
+    let out: Vec<GitFileStat> = []
+    let in_hunk = false
+    // Before each line of a merge conflict's hunk comes one column for each side.
+    let columns = 1u64
+    for line in patch.lines() {
+        // A line of a hunk starts with ' ', '+', '-' or '\', so this can only be a header.
+        if line.starts_with("diff --") {
+            in_hunk = false
+            columns = 1u64
+            out.push(GitFileStat { path: header_path(line) })
+            continue
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1u64
+        if line.starts_with("@@") {
+            in_hunk = true
+            let ats = 0u64
+            for c in std.bytes.of_str(line) {
+                if c != '@' { break }
+                ats += 1u64
+            }
+            columns = ats - 1u64
+        } else if in_hunk {
+            let text: [u8] = line
+            let end = std.num.min(columns, text.len())
+            if std.bytes.find_byte(text, 0u64, end, '+') < end {
+                out[last].additions += 1u64
+            } else if std.bytes.find_byte(text, 0u64, end, '-') < end {
+                out[last].deletions += 1u64
+            }
+        } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            out[last].binary = true
+        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
+            let name = patch_side_path(line[4u64..line.len()])
+            if !name.is_empty() { out[last].path = name }
+        } else if line.starts_with("rename from ") || line.starts_with("copy from ") {
+            out[last].old_path = unquote_patch_name(line[(line.find(" from ") ?? 0u64) + 6u64..line.len()].clone())
+        } else if line.starts_with("rename to ") || line.starts_with("copy to ") {
+            out[last].path = unquote_patch_name(line[(line.find(" to ") ?? 0u64) + 4u64..line.len()].clone())
+        }
+    }
+    out
+}
+
+/// The path in a `diff --git a/P b/P` or `diff --cc P` line, which only a file without `---` and `+++` lines needs. When
+/// the two names differ, the lines that follow give them.
+priv fn header_path(line: str) -> str {
+    for combined in ["diff --cc ", "diff --combined "] {
+        if line.starts_with(combined) { return unquote_patch_name(line[combined.len()..line.len()].clone()) }
+    }
+    let names = if line.starts_with("diff --git ") { line[11u64..line.len()] } else { return "" }
+    if names.len() < 3u64 { return "" }
+    // Both names are as long as each other, with a space in between.
+    patch_side_path(names[names.len() / 2u64 + 1u64..names.len()].clone())
+}
+
+/// The path of a `---` or `+++` line without its `a/` or `b/`; empty for `/dev/null`.
+priv fn patch_side_path(name: str) -> str {
+    let end = if name.ends_with("\t") { name.len() - 1u64 } else { name.len() }
+    let plain = unquote_patch_name(name[0u64..end].clone())
+    if plain == "/dev/null" || plain.len() < 2u64 { "" } else { plain[2u64..plain.len()].clone() }
+}
+
+/// Undoes [[patch_name]].
+priv fn unquote_patch_name(name: str) -> str {
+    if name.len() < 2u64 || !name.starts_with("\"") || !name.ends_with("\"") { return name.clone() }
+    let b: [u8] = name
+    let out = std.bytes.Bytes.new()
+    let i = 1u64
+    let end = b.len() - 1u64
+    while i < end {
+        if b[i] != '\\' || i + 1u64 >= end {
+            out.push_byte(b[i])
+            i += 1u64
+            continue
+        }
+        let c = b[i + 1u64]
+        if c >= '0' && c <= '3' && i + 3u64 < end {
+            out.push_byte((c - '0') * 64u8 + (b[i + 2u64] & 7u8) * 8u8 + (b[i + 3u64] & 7u8))
+            i += 4u64
+            continue
+        }
+        out.push_byte(match c {
+            'a' => 7u8
+            'b' => 8u8
+            't' => 9u8
+            'n' => 10u8
+            'v' => 11u8
+            'f' => 12u8
+            'r' => 13u8
+            _ => c
+        })
+        i += 2u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 // ---- remotes and branches ----

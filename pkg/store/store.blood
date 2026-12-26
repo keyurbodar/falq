@@ -78,6 +78,34 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     Store { db: move db }
 }
 
+/// Moves the write-ahead log into the database and empties its file when that is over `max_wal_bytes`; true when it did.
+/// SQLite reuses the log but never shrinks it, so one long read can leave it large for good. This never waits: while another
+/// connection reads or writes, only what it allows is moved and the file keeps its size until a later call.
+/// False inside a transaction and for a database in memory.
+pub fn Store.maybe_checkpoint_wal(mut s: Store, max_wal_bytes: i64 = 16_777_216i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.db.is_in_transaction() { return false }
+    let files = s.db.query("PRAGMA database_list")?
+    let path = if files.rows.is_empty() { "" } else { val_text(files.rows[0].vals[2]) }
+    if path.is_empty() { return false }
+    let wal: Option<std.sys.Stat> = try std.sys.Fs.stat("${path}-wal")
+    let size = if wal is .Some(st) { st.len.to_i64() } else { 0i64 }
+    if size <= std.num.max(max_wal_bytes, 0i64) { return false }
+
+    let timeout_ms = query_single_int(mut s.db, "PRAGMA busy_timeout")?
+    s.db.set_busy_timeout(std.time.millis(0i64))
+    defer { s.db.set_busy_timeout(std.time.millis(timeout_ms)) }
+    for mode in ["TRUNCATE", "PASSIVE"] {
+        try {
+            let _ = s.db.exec("PRAGMA wal_checkpoint(${mode})")?
+            return mode == "TRUNCATE"
+        } catch {
+            bsqlite.Error.Busy => continue
+            _ => ?
+        }
+    }
+    false
+}
+
 /// Adds the columns and indexes the web client needs to a database an older release made. Safe to repeat.
 priv fn converge_web_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     for column in ["pinned", "archived", "settled", "snoozed_until_ms", "unread", "last_visited_at_ms", "last_run_requested_at_ms", "last_run_completed_at_ms", "has_proposed_plan"] {

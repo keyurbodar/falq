@@ -8,6 +8,7 @@ pub fn converge_timeline_schema(mut db: bsqlite.Database) needs { std.sys.Fs } f
     let _ = db.exec("CREATE TABLE IF NOT EXISTS turn_items (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, call_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', attachment_ids_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turn_items_thread_seq ON turn_items(thread_id, seq)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turn_items_turn ON turn_items(turn_id, seq)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turn_items_thread_kind_seq ON turn_items(thread_id, kind, seq)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS pending_requests (call_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pending_requests_thread ON pending_requests(thread_id, created_at ASC)")?
 }
@@ -174,6 +175,309 @@ priv fn decode_turn_items(rs: bsqlite.RowSet) -> Vec<TurnItemRow> {
         out.push(decode_turn_item(r.vals.view_of()))
     }
     out
+}
+
+// ---- pages of whole turns ----
+
+/// The tool and thinking rows a [[TurnWindowPage]] leaves out of one turn. [[Store.list_turn_work_items]] gives them back.
+/// Everything here is about those rows alone, not the rest of the turn.
+@derive(std.Json, Eq, Show)
+pub struct DeferredTurnWork {
+    pub turn_id: str
+    pub first_seq: i64
+    pub last_seq: i64
+    /// How many `"tool_call"` rows there are. Their `"tool_result"` rows are left out too, but not counted.
+    pub tool_count: u64
+    pub thinking_count: u64
+    /// `created_at` of the earliest and the latest row.
+    pub started_at: i64
+    pub ended_at: i64
+}
+
+/// Consecutive whole turns of a thread. A turn is as old as its first item, and an item without a `turn_id` stands alone
+/// as a turn of its own.
+@derive(std.Json, Eq, Show)
+pub struct TurnWindowPage {
+    /// Oldest first.
+    pub items: Vec<TurnItemRow> = []
+    /// Oldest turn first.
+    pub deferred_turns: Vec<DeferredTurnWork> = []
+    /// Whether the thread has items before `oldest_seq`.
+    pub has_more: bool = false
+    /// The lowest `seq` of the page, deferred rows included: the `before_seq` of the page before this one.
+    pub oldest_seq: i64 = 0i64
+    /// The highest `seq` of the page, deferred rows included.
+    pub newest_seq: i64 = 0i64
+}
+
+priv const DEFAULT_WINDOW_TURNS: i64 = 20i64
+priv const MAX_WINDOW_TURNS: i64 = 200i64
+
+/// The kinds a page may defer.
+priv const WORK_KINDS_SQL: str = "('tool_call', 'tool_result', 'thinking')"
+
+/// How many rows one step of a walk over a thread reads. `bsqlite` visits every index entry of an open-ended range whatever
+/// the `LIMIT`, so a walk takes few large steps.
+priv const TURN_WALK_ROWS: i64 = 2048i64
+
+/// A turn by its first item in the thread; `turn_id` is empty for an item that stands alone.
+priv struct TurnHead {
+    pub turn_id: str
+    pub first_seq: i64
+}
+
+/// Turns next to each other, oldest first, and whether the walk found more of the thread past them.
+priv struct TurnRun {
+    pub heads: Vec<TurnHead> = []
+    pub has_more: bool = false
+}
+
+/// The newest `max_turns` whole turns of any thread, main, subagent or side chat, or those that began before `before_seq`
+/// when it is above 0. Pass the `oldest_seq` of a page to get the one before it: no turn is ever split, skipped or repeated.
+/// `max_turns` is kept within 1 and 200.
+///
+/// With `defer_older_work` the tool and thinking rows of each turn are only summed up in `deferred_turns`, except in the
+/// newest turn of the thread. Every other item is there word for word.
+pub fn Store.list_turn_items_by_turns(
+    mut s: Store,
+    thread_id: str,
+    max_turns: i64 = DEFAULT_WINDOW_TURNS,
+    before_seq: i64 = 0i64,
+    defer_older_work: bool = true,
+) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_turn_items_by_turns(mut s.db, thread_id, max_turns, before_seq, defer_older_work)?
+}
+
+/// The tool and thinking rows of a turn, oldest first and word for word: what a page deferred.
+pub fn Store.list_turn_work_items(mut s: Store, thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_turn_work_items(mut s.db, thread_id, turn_id)?
+}
+
+/// Where an item is in its thread, for [[Store.list_turn_items_around_seq]]; `.None` when the thread has no such item.
+pub fn Store.find_turn_item_seq(mut s: Store, thread_id: str, item_id: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_find_turn_item_seq(mut s.db, thread_id, item_id)?
+}
+
+/// The whole turn that holds `anchor_seq`, with up to `turns_before` and `turns_after` turns around it, each kept within 0
+/// and 200. When the thread has no item there, the turn that began last before it is the middle, or else the first turn.
+///
+/// With `defer_older_work` the turn in the middle keeps all its rows, so the item that was asked for is always there, and
+/// so does the newest turn of the thread. Later turns follow the page when `newest_seq` is below the thread's last `seq`.
+pub fn Store.list_turn_items_around_seq(
+    mut s: Store,
+    thread_id: str,
+    anchor_seq: i64,
+    turns_before: i64 = 10i64,
+    turns_after: i64 = 10i64,
+    defer_older_work: bool = true,
+) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_turn_items_around_seq(mut s.db, thread_id, anchor_seq, turns_before, turns_after, defer_older_work)?
+}
+
+priv fn db_list_turn_items_by_turns(
+    mut db: bsqlite.Database,
+    thread_id: str,
+    max_turns: i64,
+    before_seq: i64,
+    defer_older_work: bool,
+) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    // All reads must be of one moment.
+    if !db.is_in_transaction() {
+        return db.transaction { mut tx => db_list_turn_items_by_turns(mut tx, thread_id, max_turns, before_seq, defer_older_work)? }?
+    }
+    let is_latest = before_seq <= 0i64
+    let bound = if is_latest { std.i64.MAX } else { before_seq }
+    let run = db_turns_before(mut db, thread_id, bound, std.num.clamp(max_turns, 1i64, MAX_WINDOW_TURNS).to_u64())?
+    let whole: Vec<i64> = []
+    if is_latest && newest_turn(run.heads) is .Some(first) { whole.push(first) }
+    db_window_page(mut db, thread_id, run, whole.view_of(), defer_older_work)?
+}
+
+priv fn db_list_turn_items_around_seq(
+    mut db: bsqlite.Database,
+    thread_id: str,
+    anchor_seq: i64,
+    turns_before: i64,
+    turns_after: i64,
+    defer_older_work: bool,
+) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !db.is_in_transaction() {
+        return db.transaction { mut tx => db_list_turn_items_around_seq(mut tx, thread_id, anchor_seq, turns_before, turns_after, defer_older_work)? }?
+    }
+    let .Some(anchor) = db_turn_at(mut db, thread_id, anchor_seq)? else { return TurnWindowPage {} }
+    let middle = anchor.first_seq
+    let run = db_turns_before(mut db, thread_id, middle, std.num.clamp(turns_before, 0i64, MAX_WINDOW_TURNS).to_u64())?
+    let later = db_turns_after(mut db, thread_id, middle, std.num.clamp(turns_after, 0i64, MAX_WINDOW_TURNS).to_u64())?
+    run.heads.push(anchor)
+    run.heads.append_move(later.heads)
+    let whole: Vec<i64> = [middle]
+    if !later.has_more && newest_turn(run.heads) is .Some(first) { whole.push(first) }
+    db_window_page(mut db, thread_id, run, whole.view_of(), defer_older_work)?
+}
+
+/// The first `seq` of the last head that is a real turn.
+priv fn newest_turn(heads: [TurnHead]) -> Option<i64> {
+    let found: Option<i64> = .None
+    for h in heads {
+        if !h.turn_id.is_empty() { found = .Some(h.first_seq) }
+    }
+    found
+}
+
+/// The turn an item belongs to. The unary `+` keeps `bsqlite` on the index of the turn: it would rather read the whole thread.
+priv fn db_turn_head(mut db: bsqlite.Database, thread_id: str, turn_id: str, seq: i64) -> TurnHead needs { std.sys.Fs } fails { bsqlite.Error } {
+    if turn_id.is_empty() { return TurnHead { turn_id: "", first_seq: seq } }
+    let key: Vec<bsqlite.OwnedVal> = [sql_text(turn_id), sql_text(thread_id)]
+    let rs = db.query_params("SELECT seq FROM turn_items WHERE turn_id = ? AND +thread_id = ? ORDER BY seq ASC LIMIT 1", key.view_of())?
+    TurnHead { turn_id: turn_id.clone(), first_seq: if rs.rows.is_empty() { seq } else { val_int(rs.rows[0].vals[0]) } }
+}
+
+/// The turn that holds the item at `seq`, or the one nearest to it: see [[Store.list_turn_items_around_seq]].
+priv fn db_turn_at(mut db: bsqlite.Database, thread_id: str, seq: i64) -> Option<TurnHead> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key: Vec<bsqlite.OwnedVal> = [.Int(seq), sql_text(thread_id)]
+    let rs = db.query_params("SELECT turn_id FROM turn_items WHERE seq = ? AND +thread_id = ?", key.view_of())?
+    if !rs.rows.is_empty() { return .Some(db_turn_head(mut db, thread_id, val_text(rs.rows[0].vals[0]), seq)?) }
+    let earlier = db_turns_before(mut db, thread_id, seq, 1u64)?
+    let near = if earlier.heads.is_empty() { db_turns_after(mut db, thread_id, seq, 1u64)? } else { earlier }
+    if near.heads.is_empty() { .None } else { .Some(near.heads[0].clone()) }
+}
+
+/// The last `wanted` turns that began before `bound`.
+///
+/// Turns may overlap, as when a result arrives after the next prompt, so the walk goes on until it is past the first item of
+/// the last turn it keeps: whatever it has not met by then began earlier still.
+priv fn db_turns_before(mut db: bsqlite.Database, thread_id: str, bound: i64, wanted: u64) -> TurnRun needs { std.sys.Fs } fails { bsqlite.Error } {
+    let newest_first: Vec<TurnHead> = []
+    let met: Set<str> = Set.new()
+    let below = bound
+    let has_more = false
+    while !has_more {
+        let from: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(below), .Int(TURN_WALK_ROWS)]
+        let rs = db.query_params("SELECT seq, turn_id FROM turn_items WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?", from.view_of())?
+        for r in rs.rows {
+            let seq = val_int(r.vals[0])
+            let start = if wanted == 0u64 { bound } else if newest_first.len() < wanted { 0i64 } else { newest_first[wanted - 1u64].first_seq }
+            if seq < start {
+                has_more = true
+                break
+            }
+            below = seq
+            let turn_id = val_text(r.vals[1])
+            if !turn_id.is_empty() && !met.insert(turn_id.clone()) { continue }
+            newest_first.push(db_turn_head(mut db, thread_id, turn_id, seq)?)
+            newest_first.sort_by({ (a: TurnHead, b: TurnHead) -> Ordering => b.first_seq.cmp(a.first_seq) })
+        }
+        if rs.rows.len().to_i64() < TURN_WALK_ROWS { break }
+    }
+    newest_first.truncate(wanted)
+    newest_first.reverse()
+    TurnRun { heads: newest_first, has_more: has_more }
+}
+
+/// The first `wanted` turns that began after `bound`.
+priv fn db_turns_after(mut db: bsqlite.Database, thread_id: str, bound: i64, wanted: u64) -> TurnRun needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = TurnRun {}
+    let met: Set<str> = Set.new()
+    let above = bound
+    while true {
+        let from: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(above), .Int(TURN_WALK_ROWS)]
+        let rs = db.query_params("SELECT seq, turn_id FROM turn_items WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?", from.view_of())?
+        for r in rs.rows {
+            above = val_int(r.vals[0])
+            let turn_id = val_text(r.vals[1])
+            if !turn_id.is_empty() && !met.insert(turn_id.clone()) { continue }
+            let head = db_turn_head(mut db, thread_id, turn_id, above)?
+            // The rest of a turn that began before `bound`.
+            if head.first_seq < above { continue }
+            if out.heads.len() == wanted {
+                out.has_more = true
+                return out
+            }
+            out.heads.push(head)
+        }
+        if rs.rows.len().to_i64() < TURN_WALK_ROWS { break }
+    }
+    out
+}
+
+/// Reads the turns of `run`. The turns that begin at one of `whole` keep their work whatever `defer_work` says.
+priv fn db_window_page(mut db: bsqlite.Database, thread_id: str, run: TurnRun, whole: [i64], defer_work: bool) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = TurnWindowPage { has_more: run.has_more }
+    if run.heads.is_empty() { return page }
+    page.oldest_seq = run.heads[0].first_seq
+    for h in run.heads {
+        let filter = ""
+        if defer_work && !h.turn_id.is_empty() && !whole.any({ first => first == h.first_seq }) && db_deferred_work(mut db, thread_id, h.turn_id)? is .Some(work) {
+            page.newest_seq = std.num.max(page.newest_seq, work.last_seq)
+            page.deferred_turns.push(work)
+            filter = "AND +kind NOT IN ${WORK_KINDS_SQL}"
+        }
+        page.items.append_move(db_turn_rows(mut db, thread_id, h, filter)?)
+    }
+    page.items.sort_by({ (a: TurnItemRow, b: TurnItemRow) -> Ordering => a.seq.cmp(b.seq) })
+    if !page.items.is_empty() {
+        page.newest_seq = std.num.max(page.newest_seq, page.items[page.items.len() - 1u64].seq)
+    }
+    page
+}
+
+/// The rows of a turn that pass `filter`, oldest first.
+priv fn db_turn_rows(mut db: bsqlite.Database, thread_id: str, head: TurnHead, filter: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (column, key): (str, bsqlite.OwnedVal) = if head.turn_id.is_empty() { ("seq", .Int(head.first_seq)) } else { ("turn_id", sql_text(head.turn_id)) }
+    let params: Vec<bsqlite.OwnedVal> = [key, sql_text(thread_id)]
+    decode_turn_items(db.query_params(
+        "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE ${column} = ? AND +thread_id = ? ${filter} ORDER BY seq ASC",
+        params.view_of(),
+    )?)
+}
+
+priv fn db_list_turn_work_items(mut db: bsqlite.Database, thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if turn_id.is_empty() { return [] }
+    db_turn_rows(mut db, thread_id, TurnHead { turn_id: turn_id.clone(), first_seq: 0i64 }, "AND +kind IN ${WORK_KINDS_SQL}")?
+}
+
+/// `.None` when the turn neither called a tool nor thought.
+priv fn db_deferred_work(mut db: bsqlite.Database, thread_id: str, turn_id: str) -> Option<DeferredTurnWork> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key: Vec<bsqlite.OwnedVal> = [sql_text(turn_id), sql_text(thread_id)]
+    let rs = db.query_params(
+        "SELECT kind, COUNT(*), MIN(seq), MAX(seq), MIN(created_at), MAX(created_at) FROM turn_items WHERE turn_id = ? AND +thread_id = ? AND +kind IN ${WORK_KINDS_SQL} GROUP BY kind",
+        key.view_of(),
+    )?
+    let out: Option<DeferredTurnWork> = .None
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        let kind = val_text(vals[0])
+        let count = val_int(vals[1]).to_u64()
+        let part = DeferredTurnWork {
+            turn_id: turn_id.clone(),
+            first_seq: val_int(vals[2]),
+            last_seq: val_int(vals[3]),
+            tool_count: if kind == "tool_call" { count } else { 0u64 },
+            thinking_count: if kind == "thinking" { count } else { 0u64 },
+            started_at: val_int(vals[4]),
+            ended_at: val_int(vals[5]),
+        }
+        out = if out is .Some(sum) {
+            .Some(DeferredTurnWork {
+                turn_id: turn_id.clone(),
+                first_seq: std.num.min(sum.first_seq, part.first_seq),
+                last_seq: std.num.max(sum.last_seq, part.last_seq),
+                tool_count: sum.tool_count + part.tool_count,
+                thinking_count: sum.thinking_count + part.thinking_count,
+                started_at: std.num.min(sum.started_at, part.started_at),
+                ended_at: std.num.max(sum.ended_at, part.ended_at),
+            })
+        } else {
+            .Some(part)
+        }
+    }
+    out
+}
+
+priv fn db_find_turn_item_seq(mut db: bsqlite.Database, thread_id: str, item_id: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key: Vec<bsqlite.OwnedVal> = [sql_text(item_id), sql_text(thread_id)]
+    let rs = db.query_params("SELECT seq FROM turn_items WHERE id = ? AND +thread_id = ?", key.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(val_int(rs.rows[0].vals[0])) }
 }
 
 // ---- pending approval, question and secret cards ----

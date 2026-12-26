@@ -806,3 +806,125 @@ test "numstat records give counts, binary files and both names of a rename" {
     ]
     assert parse_numstat("").is_empty()
 }
+
+priv fn pair(move old: Option<str>, move new: Option<str>) -> GitFilePair { GitFilePair { old_contents: old, new_contents: new } }
+
+test "both sides of a file match the worktree, index, range and commit diffs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-pair")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        std.sys.Fs.make_dir_all("${repo}/sub dir")?
+        let first = commit_file(repo, "sub dir/caf\u{e9}.txt", "base\n")?
+        scm_test_git(repo, ["checkout", "--quiet", "-b", "feature"])?
+        let change = commit_file(repo, "a.txt", "one\nfeature\n")?
+        scm_test_git(repo, ["checkout", "--quiet", "main"])?
+        let _ = commit_file(repo, "a.txt", "one\nmain\n")?
+
+        // A range starts where the branch forked, not at the tip of `main`.
+        assert git_diff_file_contents(repo, "a.txt", "main", "feature")? == pair(.Some("one\n"), .Some("one\nfeature\n"))
+        assert git_diff_file_contents(repo, "a.txt", "", "feature")? == pair(.Some("one\n"), .Some("one\nfeature\n"))
+        assert git_diff_file_contents(repo, "a.txt", "feature")? == pair(.Some("one\n"), .Some("one\nmain\n"))
+        assert git_diff_file_contents(repo, "a.txt", "", "", change)? == pair(.Some("one\n"), .Some("one\nfeature\n"))
+        assert git_diff_file_contents("${repo}/sub dir", "sub dir/caf\u{e9}.txt", "", "", first)? == pair(.None, .Some("base\n"))
+        assert git_diff_file_contents(repo, "a.txt", "", "", "${first}~1")? == pair(.None, .Some("one\n"))
+        assert git_diff_file_contents(repo, "gone.txt", "main", "feature")? == GitFilePair {} && git_diff_file_contents(repo, "sub dir", "main")? == GitFilePair {}
+
+        // One edit is staged and another is not.
+        std.sys.write_text("${repo}/a.txt", "staged\n")?
+        scm_test_git(repo, ["add", "a.txt"])?
+        std.sys.write_text("${repo}/a.txt", "loose\n")?
+        assert git_diff_file_contents(repo, "a.txt")? == pair(.Some("staged\n"), .Some("loose\n"))
+        assert git_diff_file_contents(repo, "a.txt", "", "", "", true)? == pair(.Some("one\nmain\n"), .Some("staged\n"))
+        std.sys.write_text("${repo}/new.txt", "")?
+        assert git_diff_file_contents(repo, "new.txt")? == pair(.None, .Some("")) && git_diff_file_contents(repo, "new.txt", "", "", "", true)? == GitFilePair {}
+        std.sys.Fs.remove("${repo}/a.txt")?
+        assert git_diff_file_contents(repo, "a.txt")? == pair(.Some("staged\n"), .None)
+        std.sys.Fs.write("${repo}/new.txt", [1u8, 0u8])?
+        assert git_diff_file_contents(repo, "new.txt")? == GitFilePair { binary: true }
+
+        // Packed objects and refs read the same.
+        scm_test_git(repo, ["gc", "--quiet"])?
+        assert git_diff_file_contents(repo, "a.txt", "main", "feature")? == pair(.Some("one\n"), .Some("one\nfeature\n"))
+    }
+}
+
+priv fn pair_error(repo: str, path: str, base: str = "") -> str needs { std.sys.Fs, std.sys.Process } {
+    try { std.text.show(git_diff_file_contents(repo, path, base)?) } catch { ScmError { message, .. } => message }
+}
+
+test "a file pair never leaves the repository, and says why it cannot be read" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-escape")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        std.sys.write_text("${td.path()}/secret", "secret\n")?
+        for path in ["", "/etc/passwd", "../secret", "sub/../../secret", "./a.txt", "a.txt/", "a//b", ".git/config", "sub/.GIT/config", "a\0b"] {
+            assert pair_error(repo, path).starts_with("refusing unsafe path")
+        }
+        for (target, name) in [(td.path().clone(), "out"), ("../secret", "link")] {
+            let _ = std.sys.Process.run(std.sys.Command { program: "ln", args: ["-s", target.clone(), "${repo}/${name}"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000u64 })?
+        }
+        // Git finds nothing behind a linked directory, and a link holds only its target.
+        assert git_diff_file_contents(repo, "out/secret")? == GitFilePair {}
+        assert git_diff_file_contents(repo, "link")? == GitFilePair { new_contents: .Some("../secret") }
+
+        assert pair_error(repo, "a.txt", "--output=x").contains("unsafe revision") && !pair_error(repo, "a.txt", "missing").is_empty()
+        assert pair_error(td.path(), "a.txt").contains("cannot read")
+        std.sys.write_text("${repo}/a.txt", "x".repeat(GIT_MAX_REF_FILE_BYTES + 1u64))?
+        assert pair_error(repo, "a.txt").contains("is over 2097152 bytes")
+    }
+}
+
+test "the stats of a patch are what git counts, whatever its files are called and hold" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-stats")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        std.sys.Fs.make_dir_all("${repo}/b b")?
+        let long = "1\n2\n3\n4\n5\n6\n7\n8\n"
+        for (path, text) in [("tricky.sql", "-- a\n++ b\nkeep\n"), ("old name.txt", long.clone()), ("gone.txt", "x\ny\n"), ("b b/b b.txt", "s\n"), ("q\"\\\t\u{1}\u{e9}.txt", "q\n"), ("run.sh", "r\n")] {
+            let _ = commit_file(repo, path, text)?
+        }
+        std.sys.Fs.write("${repo}/bin", [1u8, 0u8])?
+        scm_test_git(repo, ["add", "bin"])?
+        let base = git_commit_all(repo, "bin", ["bin"])?
+
+        // Removing `-- a` and adding `++ c` gives lines that look like the names of a file.
+        std.sys.write_text("${repo}/tricky.sql", "++ b\n++ c\ndiff --git a/x b/x\nkeep")?
+        scm_test_git(repo, ["mv", "old name.txt", "new name.txt"])?
+        std.sys.write_text("${repo}/new name.txt", "${long}9\n")?
+        std.sys.Fs.remove("${repo}/gone.txt")?
+        std.sys.write_text("${repo}/b b/b b.txt", "s\nt\n")?
+        std.sys.write_text("${repo}/q\"\\\t\u{1}\u{e9}.txt", "")?
+        std.sys.Fs.write("${repo}/bin", [2u8, 0u8])?
+        std.sys.write_text("${repo}/empty file", "")?
+        scm_test_git(repo, ["add", "--all"])?
+        scm_test_git(repo, ["update-index", "--chmod=+x", "run.sh"])?
+        scm_test_git(repo, ["commit", "--quiet", "-m", "all"])?
+
+        let want = git_diff_range(repo, base)
+        let found = git_working_tree_file_stats(repo, want.patch)
+        assert want.ok && want.files.len() == 8u64 && want.files.any({ f => f.binary }) && want.files.any({ f => f.old_path == "old name.txt" })
+        assert found == want.files
+        assert git_working_tree_file_stats(repo, "").is_empty() && git_working_tree_file_stats(repo, "no patch\n+x\n").is_empty()
+    }
+}
+
+test "the stats of a worktree patch cover untracked files and conflicts" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-loose")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        std.sys.write_text("${repo}/a.txt", "two\nthree\n")?
+        std.sys.write_text("${repo}/new.txt", "n\n")?
+        assert git_working_tree_file_stats(repo, git_diff(repo)?) == [GitFileStat { path: "a.txt", additions: 2u64, deletions: 1u64 }, GitFileStat { path: "new.txt", additions: 1u64 }]
+
+        let conflict = "diff --cc a.txt\nindex 1,2..0\n--- a/a.txt\n+++ b/a.txt\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< HEAD\n +ours\n++=======\n+ theirs\n++>>>>>>> x\n- gone\n  both\ndiff --git a/z b/z\nindex 1..2\n--- a/z\n+++ b/z\n@@ -1 +1 @@\n-a\n+b\n"
+        assert git_working_tree_file_stats(repo, conflict) == [GitFileStat { path: "a.txt", additions: 5u64, deletions: 1u64 }, GitFileStat { path: "z", additions: 1u64, deletions: 1u64 }]
+    }
+}

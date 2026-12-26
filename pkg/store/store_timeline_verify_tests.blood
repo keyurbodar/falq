@@ -1,0 +1,275 @@
+/// Model check of a client that pages through a thread while turns are added and taken back.
+///
+/// A state is every row of the table and what the client holds. Each step puts the rows into a real [[Store]] and runs the real
+/// operation on them: a turn is appended, a late tool result lands in an old turn, the client asks for an older page or unfolds
+/// what pages deferred, or the thread is rewound, in every order the bounds allow. A fork with the same turn ids shares the
+/// table all the while.
+namespace store
+
+priv const PAGED_THREAD: str = "t"
+priv const PAGED_FORK: str = "fork"
+priv const MAX_PAGED_TURNS: u64 = 3u64
+priv const PAGED_STATES: u64 = 20000u64
+
+@derive(Copy, Eq, Show)
+priv enum PagingAct { AppendWork, AppendTalk, LateResult, PageOlder, Unfold, Rewind }
+
+/// A mistake that the model has to find.
+@derive(Copy, Eq, Show)
+priv enum PagingBug {
+    None
+    /// Pages by a count of items, as [[Store.list_turn_items_tail]] does.
+    ItemPages
+    /// Continues from the oldest item shown and not from `oldest_seq`.
+    CursorOfItems
+    /// Never unfolds the thoughts of a turn.
+    UnfoldTools
+}
+
+@derive(Eq, Show)
+priv struct PagingClient {
+    /// 0 before the first page.
+    pub cursor: i64 = 0i64
+    pub done: bool = false
+    /// First `seq` of every turn a page brought.
+    pub seen: Vec<i64> = []
+    /// Turns whose work the client has not asked for.
+    pub folded: Vec<str> = []
+    /// The newest turn there was when the client opened the thread.
+    pub opened_at: i64 = 0i64
+}
+
+@derive(Eq, Show)
+priv struct PagingState {
+    /// Of both threads, by `seq`.
+    pub rows: Vec<TurnItemRow> = []
+    /// The highest `seq` ever given: it is not given again after a rewind.
+    pub last_seq: i64 = 0i64
+    pub client: PagingClient = PagingClient {}
+    /// How many turns were appended.
+    pub made: u64 = 0u64
+    pub late: bool = false
+    pub rewound: bool = false
+    pub fault: str = ""
+}
+
+impl std.Hash for PagingState {
+    fn hash(s: PagingState) -> u64 {
+        let ids: Vec<str> = [r.id.clone() for r in s.rows]
+        std.hash.xxh64("${ids} ${s.last_seq} ${s.client} ${s.made} ${s.late} ${s.rewound} ${s.fault}", 0u64)
+    }
+}
+
+@derive(Copy)
+priv struct PagingModel {
+    /// See [[open_paged_store]].
+    pub store: u64
+    pub bug: PagingBug = .None
+    pub page_turns: i64 = 1i64
+}
+
+/// Opens a store for the steps of one test; [[close_paged_store]] closes it. A model state cannot own one, and opening one for
+/// each step takes longer than all else together.
+priv fn open_paged_store() -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    match std.hot.try_box_new<Store>(Store.open_memory()?) {
+        .Ok(h) => h
+        .Err(st) => {
+            Store.close(move st)
+            fail bsqlite.Error.Usage
+        }
+    }
+}
+
+priv fn close_paged_store(h: u64) needs { std.sys.Fs } {
+    if std.hot.try_box_take<Store>(h) is .Some(st) { Store.close(move st) }
+}
+
+priv fn append_paged_turn(mut st: Store, turn: str, kinds: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for thread in [PAGED_FORK, PAGED_THREAD] {
+        for kind in kinds {
+            let _ = st.append_turn_item(TurnItemRow { id: "${thread}:${turn}:${kind}", thread_id: thread.clone(), turn_id: turn.clone(), kind: kind.clone(), content: "${thread} ${turn} ${kind}", created_at: 1i64 })?
+        }
+    }
+}
+
+/// First `seq` of `turn` in `rows`, 0 when it is not there.
+priv fn first_of(rows: [TurnItemRow], turn: str) -> i64 {
+    for r in rows { if r.turn_id == turn { return r.seq } }
+    0i64
+}
+
+priv fn is_work(r: TurnItemRow) -> bool { r.kind == "thinking" || r.kind == "tool_call" || r.kind == "tool_result" }
+
+/// Fetches the next page and says what is wrong with it.
+priv fn page_older(mut st: Store, mut c: PagingClient, model: PagingModel, rows: [TurnItemRow]) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = if model.bug == .ItemPages {
+        let tail = st.list_turn_items_tail(PAGED_THREAD, 2i64, c.cursor)?
+        TurnWindowPage { items: tail.items, has_more: tail.has_more, oldest_seq: tail.oldest_seq }
+    } else {
+        st.list_turn_items_by_turns(PAGED_THREAD, model.page_turns, c.cursor)?
+    }
+    let is_latest = c.cursor == 0i64
+    if is_latest && !rows.is_empty() {
+        for r in rows { c.opened_at = std.num.max(c.opened_at, first_of(rows, r.turn_id)) }
+    }
+    let turns: Vec<str> = [d.turn_id.clone() for d in page.deferred_turns]
+    let deferred = turns.clone()
+    for r in page.items { if !turns.contains(r.turn_id) { turns.push(r.turn_id.clone()) } }
+    if turns.len().to_i64() > model.page_turns && model.bug == .None { return "page_too_long" }
+    for turn in turns {
+        let first = first_of(rows, turn)
+        if c.seen.contains(first) { return "turn_on_two_pages" }
+        c.seen.push(first)
+        let shown: Vec<TurnItemRow> = [r.clone() for r in page.items if r.turn_id == turn]
+        let whole: Vec<TurnItemRow> = [r.clone() for r in rows if r.turn_id == turn]
+        if deferred.contains(turn) {
+            if shown != [r.clone() for r in whole if !is_work(r)] { return "visible_item_lost" }
+            let work: Vec<TurnItemRow> = [r.clone() for r in whole if is_work(r)]
+            for d in page.deferred_turns {
+                if d.turn_id != turn { continue }
+                if work.is_empty() || d.first_seq != work[0].seq || d.last_seq != work[work.len() - 1u64].seq { return "wrong_span" }
+                if d.tool_count != work.count({ r => r.kind == "tool_call" }) || d.thinking_count != work.count({ r => r.kind == "thinking" }) { return "wrong_count" }
+            }
+            if is_latest && first == c.opened_at { return "newest_turn_folded" }
+        } else if shown != whole {
+            return "split_turn"
+        }
+    }
+    c.folded.append_move(deferred)
+    if page.has_more != rows.any({ r => r.seq < page.oldest_seq }) { return "wrong_has_more" }
+    c.done = !page.has_more
+    c.cursor = if model.bug == .CursorOfItems && !page.items.is_empty() { page.items[0].seq } else { page.oldest_seq }
+    ""
+}
+
+/// Asks for all that is folded and compares it with the rows there are; a turn that was rewound has none.
+priv fn unfold_all(mut st: Store, mut c: PagingClient, bug: PagingBug, rows: [TurnItemRow]) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    for turn in c.folded {
+        let got = st.list_turn_work_items(PAGED_THREAD, turn)?
+        if bug == .UnfoldTools { got = [r.clone() for r in got if r.kind != "thinking"] }
+        if got != [r.clone() for r in rows if r.turn_id == turn && is_work(r)] { return "unfold_differs" }
+    }
+    c.folded.clear()
+    ""
+}
+
+/// Makes the items of `st` those of `s`.
+priv fn restore_rows(mut st: Store, s: PagingState) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = st.db.exec("DELETE FROM turn_items")?
+    let marks: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    for r in s.rows {
+        marks.push("(?, ?, ?, ?, ?, ?, ?)")
+        params.append_move([.Int(r.seq), sql_text(r.id), sql_text(r.thread_id), sql_text(r.turn_id), sql_text(r.kind), sql_text(r.content), .Int(r.created_at)])
+    }
+    if !marks.is_empty() {
+        let _ = st.db.exec_params("INSERT INTO turn_items (seq, id, thread_id, turn_id, kind, content, created_at) VALUES ${std.text.join(marks, ", ")}", params.view_of())?
+    }
+    let _ = st.db.exec("UPDATE sqlite_sequence SET seq = ${s.last_seq} WHERE name = 'turn_items'")?
+}
+
+/// `s` after `act`; `.None` starts a thread of one turn.
+priv fn paging_step(model: PagingModel, s: PagingState, act: Option<PagingAct>) -> PagingState {
+    let ran = provide { std.sys.MemFs() } {
+        std.hot.try_with_box_mut<Store, Result<PagingState, bsqlite.Error>>(model.store, { mut st => try run_paging_act(mut st, model, s, act) })
+    }
+    match ran {
+        .Some(.Ok(next)) => next
+        .Some(.Err(e)) => PagingState { fault: "store: ${std.text.show(e)}" }
+        .None => PagingState { fault: "the store is closed" }
+    }
+}
+
+priv fn run_paging_act(mut st: Store, model: PagingModel, s: PagingState, act: Option<PagingAct>) -> PagingState needs { std.sys.Fs } fails { bsqlite.Error } {
+    restore_rows(mut st, s)?
+    let next = s.clone()
+    let rows: Vec<TurnItemRow> = [r.clone() for r in s.rows if r.thread_id == PAGED_THREAD]
+    match act {
+        .None => append_paged_turn(mut st, "t0", ["user", "tool_call", "assistant"])?
+        .Some(.AppendWork) => {
+            next.made += 1u64
+            append_paged_turn(mut st, "t${next.made}", ["thinking", "user", "tool_call", "assistant"])?
+        }
+        .Some(.AppendTalk) => {
+            next.made += 1u64
+            append_paged_turn(mut st, "t${next.made}", ["user", "assistant"])?
+        }
+        .Some(.LateResult) => {
+            next.late = true
+            append_paged_turn(mut st, "t0", ["tool_result"])?
+        }
+        .Some(.PageOlder) => next.fault = page_older(mut st, mut next.client, model, rows.view_of())?
+        .Some(.Unfold) => next.fault = unfold_all(mut st, mut next.client, model.bug, rows.view_of())?
+        .Some(.Rewind) => {
+            next.rewound = true
+            if !(st.rewind_thread_after_turn(PAGED_THREAD, "t1")? is .Ok) { next.fault = "rewind_refused" }
+        }
+    }
+    next.rows = decode_turn_items(st.db.query("SELECT ${TURN_ITEM_COLUMNS} FROM turn_items ORDER BY seq")?)
+    for r in next.rows { next.last_seq = std.num.max(next.last_seq, r.seq) }
+    // At the end of the thread, the client was given each turn there was when it opened it and that is still there.
+    if next.client.done && next.fault.is_empty() {
+        let now: Vec<TurnItemRow> = [r.clone() for r in next.rows if r.thread_id == PAGED_THREAD]
+        for r in now {
+            let first = first_of(now.view_of(), r.turn_id)
+            if first <= next.client.opened_at && !next.client.seen.contains(first) { next.fault = "turn_missed" }
+        }
+    }
+    next
+}
+
+impl verify.Named<PagingAct> for PagingModel {
+    fn action_name(_m: PagingModel, a: PagingAct) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PagingState, PagingAct> for PagingModel {
+    fn init(m: PagingModel, mut out: Vec<PagingState>) { out.push(paging_step(m, PagingState {}, .None)) }
+
+    fn actions(_m: PagingModel, s: PagingState, mut out: Vec<PagingAct>) {
+        if !s.fault.is_empty() { return }
+        if s.made < MAX_PAGED_TURNS { out.append_move([.AppendWork, .AppendTalk]) }
+        if !s.late && s.made > 0u64 { out.push(.LateResult) }
+        if !s.client.done { out.push(.PageOlder) }
+        if !s.client.folded.is_empty() { out.push(.Unfold) }
+        if !s.rewound && s.made > 1u64 { out.push(.Rewind) }
+    }
+
+    fn step(m: PagingModel, s: PagingState, a: PagingAct) -> Option<PagingState> { .Some(paging_step(m, s, .Some(a))) }
+
+    fn check(_m: PagingModel, s: PagingState, mut bad: Vec<verify.FailureId>) {
+        if !s.fault.is_empty() { bad.push(verify.FailureId.invariant("paging", .Custom(s.fault.clone()))) }
+    }
+}
+
+priv fn paging_states(move model: PagingModel) -> u64 needs { std.test.Asserts } {
+    let sp = verify.spec<PagingModel, PagingState, PagingAct>(move model)
+    let space = sp.explore(verify.ExploreOptions { name: "paging", max_states: .Some(PAGED_STATES) })
+    assert space.is_exhausted()
+    space.states_len()
+}
+
+test "pkg/verify proves pages of one turn never split, repeat, skip or alter a turn while the thread changes" {
+    let h = provide { std.sys.Host } { open_paged_store()? }
+    defer { provide { std.sys.MemFs() } { close_paged_store(h) } }
+    let n = paging_states(PagingModel { store: h, page_turns: 1i64 })
+    assert n > 100u64
+}
+
+test "pkg/verify proves the same for pages of two turns" {
+    let h = provide { std.sys.Host } { open_paged_store()? }
+    defer { provide { std.sys.MemFs() } { close_paged_store(h) } }
+    let n = paging_states(PagingModel { store: h, page_turns: 2i64 })
+    assert n > 100u64
+}
+
+test "the paging model finds each kind of mistake" {
+    let h = provide { std.sys.Host } { open_paged_store()? }
+    defer { provide { std.sys.MemFs() } { close_paged_store(h) } }
+    let checks: Vec<verify.BreakVerdict> = []
+    for (bug, fault) in [(PagingBug.ItemPages, "split_turn"), (PagingBug.CursorOfItems, "turn_on_two_pages"), (PagingBug.UnfoldTools, "unfold_differs")] {
+        let sp = verify.spec<PagingModel, PagingState, PagingAct>(PagingModel { store: h, bug: bug })
+        let found = sp.try_explore(verify.ExploreOptions { name: "paging", max_states: .Some(PAGED_STATES) })
+        checks.push(verify.breaks(std.text.show(bug), found.verdict, op: .Some("paging"), kind: .Some(.Custom(fault.clone()))))
+    }
+    verify.assert_all_break(checks)
+}

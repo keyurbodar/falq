@@ -427,15 +427,21 @@
             accept: "application/json",
             ...(token === null ? {} : { authorization: `Bearer ${token}` }),
           };
+          const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
+          if (abortController) {
+            window.addEventListener("pagehide", () => abortController.abort(), { once: true });
+          }
           const entries = new Map();
           const ask = (path) => {
-            const promise = fetch(path, { headers, credentials: "same-origin" }).then(
-              async (response) => ({
-                status: response.status,
-                ok: response.ok,
-                json: await response.json().catch(() => null),
-              }),
-            );
+            const promise = fetch(path, {
+              headers,
+              credentials: "same-origin",
+              ...(abortController ? { signal: abortController.signal } : {}),
+            }).then(async (response) => ({
+              status: response.status,
+              ok: response.ok,
+              json: await response.json().catch(() => null),
+            }));
             // Whoever takes the entry handles this; nobody may.
             promise.catch(() => {});
             entries.set(path, { promise, startedAtMs: Date.now() });
@@ -453,20 +459,26 @@
 
           const descriptor = read("falq:primary-descriptor");
           const known = isHere(descriptor?.httpBaseUrl) ? descriptor : null;
-          ask("/api/v1/bootstrap")
-            .then(({ ok, json }) => {
-              if (!ok || !json) return;
-              if (token !== null) sessionStorage.setItem("falq:cookie-minted", "1");
-              // The app trusts this without asking again, so a server that changed must clear it.
-              const { environment_id: id, hostname } = json;
-              if (
-                known &&
-                ((id && id !== known.environmentId) || (hostname && hostname !== known.label))
-              ) {
-                localStorage.removeItem("falq:primary-descriptor");
-              }
-            })
-            .catch(() => {});
+          const hasHotEpoch =
+            snapshot !== null &&
+            typeof snapshot.epoch === "string" &&
+            snapshot.epoch.trim() !== "";
+          if (!hasHotEpoch) {
+            ask("/api/v1/bootstrap")
+              .then(({ ok, json }) => {
+                if (!ok || !json) return;
+                if (token !== null) sessionStorage.setItem("falq:cookie-minted", "1");
+                // The app trusts this without asking again, so a server that changed must clear it.
+                const { environment_id: id, hostname } = json;
+                if (
+                  known &&
+                  ((id && id !== known.environmentId) || (hostname && hostname !== known.label))
+                ) {
+                  localStorage.removeItem("falq:primary-descriptor");
+                }
+              })
+              .catch(() => {});
+          }
           const [, environmentId, threadId] =
             /^\/([^/]+)\/([^/]+)\/?$/.exec(location.pathname) ?? [];
           if (

@@ -516,7 +516,15 @@ describe("a project's settings", () => {
             });
             const unpinned = yield* update(session, { pinned: false });
             expect(unpinned).toMatchObject({ pinnedAt: null, scripts: [script] });
-            expect(server.requests.filter(({ method }) => method === "PATCH")).toEqual([]);
+            const patchRequests = server.requests.filter(({ method }) => method === "PATCH");
+            expect(patchRequests.length).toBeGreaterThanOrEqual(1);
+            expect(patchRequests.at(-1)).toMatchObject({
+              method: "PATCH",
+              path: "/api/v1/projects/p1",
+              body: {
+                ui_meta_json: expect.stringContaining('"pinnedAt":null'),
+              },
+            });
           }),
         storage,
       );

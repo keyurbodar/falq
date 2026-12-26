@@ -224,9 +224,17 @@ export class FalqTerminals {
   readonly #processes = new Map<string, TerminalProcess>();
   readonly #observers = new Map<string, Set<(event: TerminalAttachStreamEvent) => void>>();
   readonly #metadataListeners = new Set<(event: TerminalMetadataStreamEvent) => void>();
+  #removePageHideListener: (() => void) | null = null;
 
   constructor(options: FalqTerminalsOptions) {
     this.#options = options;
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      const onPageHide = () => this.dispose();
+      window.addEventListener("pagehide", onPageHide);
+      this.#removePageHideListener = () => {
+        window.removeEventListener("pagehide", onPageHide);
+      };
+    }
   }
 
   has(key: FalqTerminalKey): boolean {
@@ -538,6 +546,8 @@ export class FalqTerminals {
 
   /** The terminals keep running in Falq; only this client lets go of them. */
   dispose(): void {
+    this.#removePageHideListener?.();
+    this.#removePageHideListener = null;
     for (const terminal of this.#open.values()) terminal.socket.close();
     this.#open.clear();
   }

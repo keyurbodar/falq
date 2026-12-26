@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import {
   applyFalqTurnEvent,
+  canonicalInteractiveToolName,
   type FalqPrompt,
   type FalqTurnState,
   newFalqTurn,
@@ -481,5 +482,39 @@ describe("a Falq thread's history", () => {
       { kind: "secret", callId: "s", key: "TOKEN" },
     ]);
     expect(restoreFalqCards(waiting, cards)).toBe(waiting);
+  });
+
+  it("normalizes MCP- and harness-prefixed interactive tools and suppresses duplicate dynamic_tool rows", () => {
+    expect(canonicalInteractiveToolName("ask_user")).toBe("ask_user");
+    expect(canonicalInteractiveToolName("ask_question")).toBe("ask_user");
+    expect(canonicalInteractiveToolName("falq-orchestrator:ask_user")).toBe("ask_user");
+    expect(canonicalInteractiveToolName("mcp__falq-orchestrator__ask_question")).toBe("ask_user");
+    expect(canonicalInteractiveToolName("ask_secret")).toBe("ask_secret");
+    expect(canonicalInteractiveToolName("request_secret")).toBe("ask_secret");
+    expect(canonicalInteractiveToolName("mcp__falq-orchestrator__request_secret")).toBe(
+      "ask_secret",
+    );
+    expect(canonicalInteractiveToolName("orchestrator.request_secret")).toBe("ask_secret");
+    expect(canonicalInteractiveToolName("orchestrator/ask_user")).toBe("ask_user");
+    expect(canonicalInteractiveToolName("bash")).toBeNull();
+
+    const { turns } = read({
+      items: items(
+        turnItem(TURN, "user", "one"),
+        call("s1", "mcp__falq-orchestrator__request_secret", '{"key":"API_KEY","prompt":"Need key"}'),
+        result("s1", "mcp__falq-orchestrator__request_secret", '{"ok":true}'),
+        call("q1", "falq-orchestrator:ask_user", '{"question":"Proceed?","options":["yes","no"]}'),
+        result("q1", "falq-orchestrator:ask_user", "yes"),
+        turnEnd(TURN, "done"),
+      ),
+    });
+
+    expect(turns[0]?.parts).toMatchObject([
+      { kind: "secret", callId: "s1", key: "API_KEY", prompt: "Need key", state: "resolved" },
+      { kind: "question", callId: "q1", question: "Proceed?", options: ["yes", "no"], state: "resolved" },
+      { kind: "text", text: "done" },
+    ]);
+    // Ensure neither interactive call emitted a raw tool part.
+    expect(turns[0]?.parts.filter((part) => part.kind === "tool")).toHaveLength(0);
   });
 });

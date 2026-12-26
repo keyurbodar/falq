@@ -213,10 +213,41 @@ export const FALQ_REASONING_OPTION = "thought_level";
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = { xhigh: "Extra high" };
 
+/** Strips a leading `<harness>/` namespace prefix from a model slug when present. */
+export function stripFalqModelHarnessPrefix(slug: string): string {
+  const trimmed = slug.trim();
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex <= 0 || slashIndex === trimmed.length - 1) return trimmed;
+  return trimmed.slice(slashIndex + 1);
+}
+
+/**
+ * Matches a stored model slug against catalog candidates across `<harness>/<raw>` and `<raw>` forms.
+ */
+export function matchFalqModelSlug(
+  model: string,
+  candidates: ReadonlyArray<string>,
+): string | undefined {
+  const trimmed = model.trim();
+  if (trimmed === "") return undefined;
+  const exact = candidates.find((candidate) => candidate === trimmed);
+  if (exact !== undefined) return exact;
+  const targetRaw = stripFalqModelHarnessPrefix(trimmed);
+  return candidates.find((candidate) => stripFalqModelHarnessPrefix(candidate) === targetRaw);
+}
+
 /** Null for a model with nothing to set, for which the app then shows no controls. */
 function modelCapabilities(model: FalqModel): ServerProviderModel["capabilities"] {
   const efforts = model.reasoning_efforts.map((effort) => effort.trim()).filter(Boolean);
   if (efforts.length === 0) return null;
+  const wirePreferred = [model.current_effort?.trim(), model.default_effort?.trim()].find(
+    (candidate): candidate is string => candidate !== undefined && efforts.includes(candidate),
+  );
+  const defaultEffort =
+    wirePreferred ??
+    (efforts.includes("medium")
+      ? "medium"
+      : efforts[Math.floor((efforts.length - 1) / 2)] ?? efforts[0]);
   return {
     optionDescriptors: [
       {
@@ -227,6 +258,7 @@ function modelCapabilities(model: FalqModel): ServerProviderModel["capabilities"
         options: efforts.map((id) => ({
           id,
           label: EFFORT_LABELS[id] ?? `${id.charAt(0).toUpperCase()}${id.slice(1)}`,
+          ...(id === defaultEffort ? { isDefault: true } : {}),
         })),
       },
     ],
@@ -363,6 +395,9 @@ export function falqProviders(input: {
         },
       ];
     });
+    const realModels = listed.filter((model) => model.slug !== FALQ_DEFAULT_MODEL);
+    const defaultModelCapabilities =
+      realModels.find((model) => model.capabilities !== null)?.capabilities ?? null;
     const snapshots = input.workspaceSnapshots?.[harness.id];
     return [
       {
@@ -388,9 +423,9 @@ export function falqProviders(input: {
             name: "Default",
             isCustom: false,
             isDefault: true,
-            capabilities: null,
+            capabilities: defaultModelCapabilities,
           },
-          ...listed.filter((model) => model.slug !== FALQ_DEFAULT_MODEL),
+          ...realModels,
         ],
         slashCommands: falqSlashCommands(
           harness.id,

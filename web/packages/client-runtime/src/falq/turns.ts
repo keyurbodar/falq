@@ -591,8 +591,31 @@ export const steerFalqTurn = (turn: FalqTurnState, prompt: FalqPrompt): FalqTurn
 // ---- history ----
 
 /** The tools whose calls ask the user something, which the app shows as cards. */
-const ASK_TOOL = "ask_user";
-const SECRET_TOOL = "ask_secret";
+const INTERACTIVE_ASK_TOOLS = new Set(["ask_user", "ask_question"]);
+const INTERACTIVE_SECRET_TOOLS = new Set(["ask_secret", "request_secret"]);
+
+/**
+ * Strips any MCP or harness namespace prefix (`mcp__<server>__<tool>`, `<server>:<tool>`,
+ * `<server>.<tool>`, `<server>/<tool>`) and returns the canonical interactive tool kind,
+ * or `null` when the tool is not an interactive request card tool.
+ */
+export function canonicalInteractiveToolName(name: string): "ask_user" | "ask_secret" | null {
+  let base = name.trim().toLowerCase();
+  if (base === "") return null;
+  const doubleUnderscore = base.lastIndexOf("__");
+  if (doubleUnderscore !== -1 && doubleUnderscore + 2 < base.length) {
+    base = base.slice(doubleUnderscore + 2);
+  }
+  for (const sep of [":", ".", "/"] as const) {
+    const idx = base.lastIndexOf(sep);
+    if (idx !== -1 && idx + 1 < base.length) {
+      base = base.slice(idx + 1);
+    }
+  }
+  if (INTERACTIVE_ASK_TOOLS.has(base)) return "ask_user";
+  if (INTERACTIVE_SECRET_TOOLS.has(base)) return "ask_secret";
+  return null;
+}
 
 export const FALQ_QUESTION_ID = "answer";
 
@@ -606,7 +629,7 @@ function parseQuestionAnswers(output: string): Readonly<Record<string, unknown>>
 function answeredCard(tool: ToolPart): FalqTurnPart {
   const args = readJsonRecord(tool.args);
   const { callId, atMs, endedAtMs } = tool;
-  if (tool.name === SECRET_TOOL) {
+  if (canonicalInteractiveToolName(tool.name) === "ask_secret") {
     const { key, prompt } = args;
     const state = readJsonRecord(tool.output).ok === true ? "resolved" : "declined";
     return {
@@ -783,7 +806,7 @@ function applyItem(
         state: readMeta(item).blocked === true ? "failed" : "completed",
         endedAtMs: atMs,
       };
-      const asked = done.name === ASK_TOOL || done.name === SECRET_TOOL;
+      const asked = canonicalInteractiveToolName(done.name) !== null;
       return withParts(replaceAt(turn.parts, index, asked ? answeredCard(done) : done));
     }
     case "compaction": {

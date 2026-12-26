@@ -8,15 +8,37 @@ import "./index.css";
 import { trackKeyboardLayout } from "@t3tools/shared/keyboardLayout";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
+import { toastManager } from "./components/ui/toast";
 import { isElectron } from "./env";
 import { isLocaleReady, whenLocaleReady } from "./i18n/runtime";
-import { chunkLoadState } from "./lib/chunkReloadGuard";
+import {
+  chunkLoadState,
+  markAppBooted,
+  registerChunkUpdateAvailableHandler,
+} from "./lib/chunkReloadGuard";
 import { scheduleFalqComputeWarmup } from "./lib/falqCompute";
 import { registerFalqComputeLoaders } from "./lib/falqComputeLoader";
+import { installGlobalDropGuard } from "./lib/globalDropGuard";
 import { whenInitialExtensionSyncSettled } from "./plugins/hostShell";
 
 const stopTrackingKeyboardLayout = trackKeyboardLayout();
-import.meta.hot?.dispose(stopTrackingKeyboardLayout);
+const stopGlobalDropGuard = installGlobalDropGuard();
+import.meta.hot?.dispose(() => {
+  stopTrackingKeyboardLayout();
+  stopGlobalDropGuard();
+});
+
+registerChunkUpdateAvailableHandler(() => {
+  toastManager.add({
+    type: "info",
+    title: "A newer version of Falq is available — reload when ready",
+    timeout: 0,
+    actionProps: {
+      children: "Reload",
+      onClick: () => window.location.reload(),
+    },
+  });
+});
 
 registerFalqComputeLoaders();
 scheduleFalqComputeWarmup(1500);
@@ -24,6 +46,8 @@ scheduleFalqComputeWarmup(1500);
 const router = startAppServices();
 
 const initialRouteLoad = router.load();
+// Run extension sync in parallel so first paint is never delayed waiting for plugins.
+void whenInitialExtensionSyncSettled(120);
 
 function renderApp(): void {
   // Route chunk failures resolve router.load() and surface later through the error boundary.
@@ -33,9 +57,10 @@ function renderApp(): void {
       <AppRoot router={router} />
     </React.StrictMode>,
   );
+  markAppBooted();
 }
 
-export const startup = Promise.all([initialRouteLoad, whenInitialExtensionSyncSettled(120)])
+export const startup = initialRouteLoad
   // Only wait for async translation catalogs when a non-default locale is loading.
   .then(() => (isLocaleReady() ? undefined : whenLocaleReady()))
   .then(renderApp)

@@ -317,7 +317,9 @@ function followThreads(context: {
           client,
           store,
           threadId,
-          new Set(store.model(threadId)?.turns.map(({ id }) => id)),
+          store.model(threadId)?.staleFromCache
+            ? new Set()
+            : new Set(store.model(threadId)?.turns.map(({ id }) => id)),
         ).pipe(
           Effect.catchTag("FalqUnsupportedError", () =>
             Effect.sync(() => {
@@ -406,7 +408,7 @@ function followThreads(context: {
   const follow = (threadId: string, model: FalqThreadModel): Followed => {
     const ready = Deferred.makeUnsafe<void, FalqRequestError>();
     // Null once the model has its history and takes events as they come.
-    let held: Array<FalqEvent> | null = model.loaded ? null : [];
+    let held: Array<FalqEvent> | null = model.loaded && !model.staleFromCache ? null : [];
     // What is still to be read before the turns the model has. Null once it has them all.
     let rest: FalqThreadTail["rest"] = null;
     let reading = false;
@@ -438,7 +440,7 @@ function followThreads(context: {
       if (reading) return;
       reading = true;
       // A thread that has all its turns keeps those before the ones it reads again.
-      const isWhole = model.loaded && rest === null && !model.hasMoreHistory;
+      const isWhole = model.loaded && !model.staleFromCache && rest === null && !model.hasMoreHistory;
       return run(
         load(
           threadId,

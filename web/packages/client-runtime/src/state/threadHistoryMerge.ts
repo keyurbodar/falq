@@ -297,8 +297,19 @@ export function mergeOlderHistoryIntoProjection(
       ...page,
       ...projection.visibleTurnItems.slice(start, end).filter((row) => !pageKeys.has(keyOf(row))),
     ];
+    const dropEmptySyntheticAnchor =
+      work.nextCursor === null &&
+      page.length > 0 &&
+      anchor.item.type === "reasoning" &&
+      anchor.item.text === "";
     const ordered = section
-      .map((row) => (row.sourceItemId === anchor.sourceItemId ? updated : row))
+      .flatMap((row) =>
+        row.sourceItemId === anchor.sourceItemId
+          ? dropEmptySyntheticAnchor
+            ? []
+            : [updated]
+          : [row],
+      )
       .sort((left, right) => left.item.ordinal - right.item.ordinal);
     visible = [
       ...projection.visibleTurnItems.slice(0, start),
@@ -307,8 +318,13 @@ export function mergeOlderHistoryIntoProjection(
     ];
     if (anchor.visibility === "local") {
       const index = turnItemIndex.get(updated.item.id);
-      if (index === undefined) turnItems.push(updated.item);
-      else turnItems[index] = updated.item;
+      if (dropEmptySyntheticAnchor) {
+        if (index !== undefined) turnItems.splice(index, 1);
+      } else if (index === undefined) {
+        turnItems.push(updated.item);
+      } else {
+        turnItems[index] = updated.item;
+      }
     }
   } else {
     visible = detached

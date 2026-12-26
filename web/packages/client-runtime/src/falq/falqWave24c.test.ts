@@ -12,6 +12,7 @@ import {
   THREAD_HISTORY_ERROR_RETRY_COOLDOWN_MS,
   transitionThreadHistoryAutoLoad,
 } from "../state/threadHistoryAutoLoad.ts";
+import { mergeOlderHistoryIntoProjection } from "../state/threadHistoryMerge.ts";
 import {
   cacheFalqInlineSyntax,
   getCachedFalqInlineSyntax,
@@ -115,7 +116,7 @@ describe("Wave 24C — history pagination, git fast-paths, PR view/checks, alway
       expect(anchor?.item.deferredWork?.itemCount).toBe(4);
       expect(anchor?.item.deferredWork?.deferredTurn).toBe(true);
       expect(anchor?.item.deferredWork?.cursor).toBe(
-        encodeFalqDeferredWorkCursor(1, "turn:t1:older"),
+        encodeFalqDeferredWorkCursor(1, 10, "turn:t1:older"),
       );
 
       // 2. Unfold deferred work via view="work"
@@ -176,6 +177,178 @@ describe("Wave 24C — history pagination, git fast-paths, PR view/checks, alway
       expect(legacyPage.hasMoreHistory).toBe(true);
       expect(legacyPage.nextCursor).toBe("5");
       expect(legacyPage.items.length).toBeGreaterThan(0);
+    });
+  });
+
+  it.live("unfolding deferred work places all items strictly between user (seq 10) and assistant (seq 51), drops empty placeholder, zero ID collision, exact chronological order", () => {
+    const server = new FalqTestServer();
+    const turnId = "turn:t1:work-fold";
+    server.on("GET /api/v1/threads/t1/turns/turn%3At1%3Awork-fold/work", () => ({
+      turn_id: turnId,
+      items: [
+        turnItem(turnId, "thinking", "First thought", {
+          seq: 11,
+          id: "w-11",
+          created_at: 100_100,
+        }),
+        turnItem(turnId, "tool_call", JSON.stringify({ command: "echo step-1" }), {
+          seq: 12,
+          id: "w-12",
+          call_id: "call-1",
+          name: "bash",
+          created_at: 100_200,
+        }),
+        turnItem(turnId, "tool_result", "step-1 ok", {
+          seq: 13,
+          id: "w-13",
+          call_id: "call-1",
+          name: "bash",
+          created_at: 100_300,
+        }),
+        turnItem(turnId, "thinking", "Second thought", {
+          seq: 30,
+          id: "w-30",
+          created_at: 101_000,
+        }),
+        turnItem(turnId, "tool_call", JSON.stringify({ command: "echo step-2" }), {
+          seq: 49,
+          id: "w-49",
+          call_id: "call-2",
+          name: "bash",
+          created_at: 102_000,
+        }),
+        turnItem(turnId, "tool_result", "step-2 ok", {
+          seq: 50,
+          id: "w-50",
+          call_id: "call-2",
+          name: "bash",
+          created_at: 102_500,
+        }),
+      ],
+      attachments: [],
+    }));
+
+    const prepared = makePrepared();
+    const client = makeFalqClient({ httpBaseUrl: "https://falq.test", fetch: server.fetch });
+    const store = new FalqStore(prepared.descriptor!);
+    store.setThread(threadRow("t1"));
+    store.openModel("t1");
+    store.updateModel("t1", (model) => {
+      model.load({
+        items: [
+          {
+            ...turnItem(turnId, "user", "Run two steps", {
+              id: "u-10",
+              created_at: 100_000,
+            }),
+            seq: 10,
+          },
+          {
+            ...turnItem(turnId, "assistant", "All done!", {
+              id: "a-51",
+              created_at: 103_000,
+              meta_json: JSON.stringify({ phase: "done" }),
+            }),
+            seq: 51,
+          },
+        ],
+        from: undefined,
+        cards: [],
+        pending: [],
+        queue: { items: [], held: false },
+        todos: [],
+        held: [],
+        since: [],
+      });
+      model.setDeferredTurns([
+        {
+          turn_id: turnId,
+          first_seq: 11,
+          last_seq: 50,
+          tool_count: 2,
+          thinking_count: 2,
+          started_at: 100_100,
+          ended_at: 102_500,
+        },
+      ]);
+    });
+
+    return Effect.gen(function* () {
+      const initial = store.model("t1")!.projection();
+      expect(initial.visibleTurnItems.map((row) => row.item.type)).toEqual([
+        "user_message",
+        "reasoning",
+        "assistant_message",
+      ]);
+      const anchor = initial.visibleTurnItems[1]!;
+      const assistant = initial.visibleTurnItems[2]!;
+      expect(anchor.item.deferredWork).toBeDefined();
+      expect(anchor.item.deferredWork!.lastOrdinal).toBeLessThan(assistant.item.ordinal);
+      expect(assistant.sourceItemId).toBe(`${turnId}:seq:51`);
+
+      const workPage = yield* readFalqThreadHistoryPage(
+        prepared,
+        {
+          threadId: "t1",
+          cursor: anchor.item.deferredWork!.cursor,
+          view: "work",
+        },
+        client,
+      );
+      const merged = mergeOlderHistoryIntoProjection(initial, workPage.items, {
+        anchorId: anchor.sourceItemId,
+        nextCursor: workPage.nextCursor,
+        deferredTurn: workPage.deferredTurn,
+      });
+
+      // All 4 unfolded work items sit strictly between user_message and assistant_message,
+      // the empty deferred-work placeholder is gone, zero ID collision, exact seq order.
+      expect(merged.visibleTurnItems.map((row) => row.item.type)).toEqual([
+        "user_message",
+        "reasoning",
+        "command_execution",
+        "reasoning",
+        "command_execution",
+        "assistant_message",
+      ]);
+      expect(
+        merged.visibleTurnItems.some((row) => row.sourceItemId === `${turnId}:deferred-work`),
+      ).toBe(false);
+      expect(merged.turnItems.some((item) => item.id === `${turnId}:deferred-work`)).toBe(false);
+      expect(merged.visibleTurnItems.map((row) => row.sourceItemId)).toEqual([
+        `${turnId}:user:work-fold`,
+        `${turnId}:seq:11`,
+        `${turnId}:seq:12`,
+        `${turnId}:seq:30`,
+        `${turnId}:seq:49`,
+        `${turnId}:seq:51`,
+      ]);
+      const ordinals = merged.visibleTurnItems.map((row) => row.item.ordinal);
+      for (let i = 1; i < ordinals.length; i += 1) {
+        expect(ordinals[i]!).toBeGreaterThan(ordinals[i - 1]!);
+      }
+      expect(merged.visibleTurnItems[1]!.item).toMatchObject({
+        type: "reasoning",
+        text: "First thought",
+      });
+      expect(merged.visibleTurnItems[2]!.item).toMatchObject({
+        type: "command_execution",
+        input: "echo step-1",
+        output: "step-1 ok",
+      });
+      expect(merged.visibleTurnItems[3]!.item).toMatchObject({
+        type: "reasoning",
+        text: "Second thought",
+      });
+      expect(merged.visibleTurnItems[4]!.item).toMatchObject({
+        type: "command_execution",
+        input: "echo step-2",
+        output: "step-2 ok",
+      });
+      expect(merged.visibleTurnItems[5]!.item).toMatchObject({
+        type: "assistant_message",
+        text: "All done!",
+      });
     });
   });
 

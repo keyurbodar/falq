@@ -78,6 +78,7 @@ import {
   readFalqHistory,
   restoreFalqCards,
   steerFalqTurn,
+  turnBaseSeq,
 } from "./turns.ts";
 import {
   type FalqDeferredTurnWork,
@@ -95,21 +96,33 @@ import {
 /** Prefix for Falq deferred-work cursors passed to `view=work`. */
 export const FALQ_DEFERRED_WORK_CURSOR_PREFIX = "falq-work:";
 
-export function encodeFalqDeferredWorkCursor(turnOrdinal: number, turnId: string): string {
-  return `${FALQ_DEFERRED_WORK_CURSOR_PREFIX}${turnOrdinal}:${turnId}`;
+export function encodeFalqDeferredWorkCursor(
+  turnOrdinal: number,
+  turnBaseSeqValue: number,
+  turnId: string,
+): string {
+  return `${FALQ_DEFERRED_WORK_CURSOR_PREFIX}${turnOrdinal}:${Math.max(0, turnBaseSeqValue)}:${turnId}`;
 }
 
 export function decodeFalqDeferredWorkCursor(
   cursor: string,
-): { readonly turnOrdinal: number; readonly turnId: string } | null {
+): { readonly turnOrdinal: number; readonly turnBaseSeq: number; readonly turnId: string } | null {
   if (!cursor.startsWith(FALQ_DEFERRED_WORK_CURSOR_PREFIX)) return null;
   const rest = cursor.slice(FALQ_DEFERRED_WORK_CURSOR_PREFIX.length);
   const sep = rest.indexOf(":");
   if (sep <= 0) return null;
   const turnOrdinal = Number(rest.slice(0, sep));
-  const turnId = rest.slice(sep + 1);
-  if (!Number.isInteger(turnOrdinal) || turnOrdinal < 1 || turnId === "") return null;
-  return { turnOrdinal, turnId };
+  const afterOrdinal = rest.slice(sep + 1);
+  if (!Number.isInteger(turnOrdinal) || turnOrdinal < 1 || afterOrdinal === "") return null;
+  const seqSep = afterOrdinal.indexOf(":");
+  if (seqSep > 0) {
+    const maybeSeq = afterOrdinal.slice(0, seqSep);
+    const maybeTurnId = afterOrdinal.slice(seqSep + 1);
+    if (/^\d+$/.test(maybeSeq) && maybeTurnId !== "") {
+      return { turnOrdinal, turnBaseSeq: Number(maybeSeq), turnId: maybeTurnId };
+    }
+  }
+  return { turnOrdinal, turnBaseSeq: 0, turnId: afterOrdinal };
 }
 
 /** Room for every part of one turn, so later turns always sort after it. */
@@ -397,7 +410,17 @@ interface ThreadContext {
 
 const providerTurnId = (turn: FalqTurnState) => ProviderTurnId.make(turn.id);
 const nodeId = (turn: FalqTurnState) => NodeId.make(turn.id);
-const partId = (turn: FalqTurnState, index: number) => `${turn.id}:${index}`;
+function partId(
+  turn: FalqTurnState,
+  part: FalqTurnPart,
+  index: number,
+  baseSeq: number = turnBaseSeq(turn),
+): string {
+  if (part.seq !== undefined && part.seq > 0 && baseSeq > 0) {
+    return `${turn.id}:seq:${part.seq}`;
+  }
+  return `${turn.id}:${index}`;
+}
 const optionalAt = (atMs: number | null) => (atMs === null ? null : at(atMs));
 const scopeId = (threadId: string) => CheckpointScopeId.make(`falq:${threadId}`);
 const checkpointId = (turn: FalqTurnState) => CheckpointId.make(turn.id);
@@ -644,7 +667,9 @@ function placeSubagent(
         ? turn.parts.length - 1
         : turn.parts.findLastIndex(({ atMs }) => atMs <= task.startedAtMs);
   let offset =
-    index === -1 ? leadingHandoffCount(turn) * ORDINALS_PER_PART : partOffset(turn, index);
+    index === -1
+      ? leadingHandoffCount(turn) * ORDINALS_PER_PART
+      : partOffset(turn, turn.parts[index]!, index);
   const used = new Set<number>();
   for (const place of taken) if (place.turnId === turn.id) used.add(place.offset);
   do offset += 1;
@@ -1051,8 +1076,9 @@ function partEntities(
   part: FalqTurnPart,
   index: number,
 ): PartEntities {
-  const offset = partOffset(turn, index);
-  const id = partId(turn, index);
+  const baseSeq = turnBaseSeq(turn);
+  const offset = partOffset(turn, part, index, baseSeq);
+  const id = partId(turn, part, index, baseSeq);
   const base = itemBase(context, turn, id, offset, part.atMs);
   switch (part.kind) {
     case "steer":
@@ -1369,9 +1395,42 @@ function leadingHandoffCount(turn: FalqTurnState): number {
   return count;
 }
 
+function seqOffset(seq: number, baseSeq: number): number {
+  const delta = Math.max(0, seq - baseSeq);
+  return delta === 0 ? 100 : Math.min(delta * ORDINALS_PER_PART, INTERRUPT_OFFSET - 1_100);
+}
+
 /** The prompt comes after the handoffs a turn begins with, and before all else. */
-const partOffset = (turn: FalqTurnState, index: number) =>
-  (index < leadingHandoffCount(turn) ? index : index + 1) * ORDINALS_PER_PART;
+function partOffset(
+  turn: FalqTurnState,
+  part: FalqTurnPart,
+  index: number,
+  baseSeq: number = turnBaseSeq(turn),
+): number {
+  if (part.seq !== undefined && part.seq > 0 && baseSeq > 0) {
+    return seqOffset(part.seq, baseSeq);
+  }
+  const fallback = (index < leadingHandoffCount(turn) ? index : index + 1) * ORDINALS_PER_PART;
+  if (baseSeq > 0) {
+    let lastSeqIndex = -1;
+    let lastSeq = 0;
+    for (let i = 0; i < index; i += 1) {
+      const candidateSeq = turn.parts[i]?.seq;
+      if (candidateSeq !== undefined && candidateSeq > 0) {
+        lastSeqIndex = i;
+        lastSeq = candidateSeq;
+      }
+    }
+    if (lastSeqIndex !== -1 && lastSeq > 0) {
+      const priorOffset = seqOffset(lastSeq, baseSeq);
+      return Math.min(
+        Math.max(fallback, priorOffset + (index - lastSeqIndex) * ORDINALS_PER_PART),
+        INTERRUPT_OFFSET - 100,
+      );
+    }
+  }
+  return fallback;
+}
 
 function turnPromptEntities(
   context: ThreadContext,
@@ -1405,8 +1464,16 @@ function deferredWorkAnchorEntity(
     dw.ended_at >= startedAtMs && dw.ended_at > 0
       ? dw.ended_at
       : (turn.completedAtMs ?? startedAtMs);
+  const baseSeq = turnBaseSeq(turn);
   const base = itemBase(context, turn, `${turn.id}:deferred-work`, 1, startedAtMs);
-  const lastOrdinal = turn.ordinal * ORDINALS_PER_TURN + INTERRUPT_OFFSET - 1;
+  const lastOrdinal =
+    baseSeq > 0 && dw.last_seq >= baseSeq
+      ? turn.ordinal * ORDINALS_PER_TURN +
+        Math.min(
+          (dw.last_seq - baseSeq) * ORDINALS_PER_PART + (ORDINALS_PER_PART - 1),
+          INTERRUPT_OFFSET - 200,
+        )
+      : turn.ordinal * ORDINALS_PER_TURN + INTERRUPT_OFFSET - 1;
   return {
     item: {
       ...base,
@@ -1417,7 +1484,7 @@ function deferredWorkAnchorEntity(
       text: "",
       streaming: false,
       deferredWork: {
-        cursor: encodeFalqDeferredWorkCursor(turn.ordinal, turn.id),
+        cursor: encodeFalqDeferredWorkCursor(turn.ordinal, baseSeq, turn.id),
         itemCount,
         lastOrdinal,
         deferredTurn: true,
@@ -1580,7 +1647,7 @@ export class FalqThreadModel {
       if (turn === undefined || part === undefined) return null;
       if ((part.kind !== "text" && part.kind !== "thinking") || !part.open) return null;
       const { kind, text } = part;
-      return { turnId: turn.id, id: partId(turn, turn.parts.length - 1), kind, text };
+      return { turnId: turn.id, id: partId(turn, part, turn.parts.length - 1), kind, text };
     },
     { equals: sameTail },
   );
@@ -1609,6 +1676,7 @@ export class FalqThreadModel {
   #worktreeSetup: FalqWorktreeSetupState | null = null;
   #hasMoreHistory = false;
   #historyCursor: string | null = null;
+  #staleFromCache = false;
   readonly #worktreeSetupListeners = new Set<(state: FalqWorktreeSetupState) => void>();
   #pendingDeltas: Array<
     Extract<
@@ -1634,6 +1702,14 @@ export class FalqThreadModel {
 
   get loaded(): boolean {
     return this.#loaded.get();
+  }
+
+  get staleFromCache(): boolean {
+    return this.#staleFromCache;
+  }
+
+  set staleFromCache(value: boolean) {
+    this.#staleFromCache = value;
   }
 
   get turns(): ReadonlyArray<FalqTurnState> {
@@ -1712,9 +1788,9 @@ export class FalqThreadModel {
       const hasWorkParts = turn.parts.some(
         (part) => part.kind === "tool" || part.kind === "thinking",
       );
-      const startedAtMs = dw.started_at > 0 ? dw.started_at : turn.startedAtMs;
-      const completedAtMs =
-        dw.ended_at > 0 && dw.ended_at >= startedAtMs ? dw.ended_at : turn.completedAtMs;
+      const hasValidTiming = dw.started_at > 0 && dw.ended_at >= dw.started_at;
+      const startedAtMs = hasValidTiming ? dw.started_at : turn.startedAtMs;
+      const completedAtMs = hasValidTiming ? dw.ended_at : turn.completedAtMs;
       const nextDeferred = hasWorkParts ? null : dw;
       if (
         turn.deferredWork === nextDeferred &&
@@ -1735,14 +1811,58 @@ export class FalqThreadModel {
   }
 
   /** Shifts all turn ordinals to start at `baseOrdinal` (used for history/work page projection). */
-  rebaseTurnOrdinals(baseOrdinal: number): void {
+  rebaseTurnOrdinals(baseOrdinal: number, forcedBaseSeq?: number): void {
     if (this.#turns.length === 0 || baseOrdinal < 1) return;
-    const delta = baseOrdinal - 1;
-    if (delta === 0) return;
+    const validBaseSeq =
+      forcedBaseSeq !== undefined && forcedBaseSeq > 0 ? forcedBaseSeq : undefined;
+    if (baseOrdinal === 1 && validBaseSeq === undefined) return;
     this.#turns = this.#turns.map((turn, index) => ({
       ...turn,
       ordinal: baseOrdinal + index,
+      ...(validBaseSeq === undefined ? {} : { forcedBaseSeq: validBaseSeq }),
     }));
+  }
+
+  /** Merges unfolded `/turns/{id}/work` items into an existing turn so switching chats preserves them. */
+  mergeTurnWork(turnId: string, items: ReadonlyArray<FalqTurnItem>): void {
+    if (!this.loaded || items.length === 0) return;
+    const existing = this.#turns.find((turn) => turn.id === turnId);
+    if (existing === undefined) return;
+    const { turns } = readFalqHistory({
+      items,
+      held: [],
+      running: new Set(),
+      prompts: this.#prompts,
+      attachments: this.#options.attachments,
+      steers: () => [],
+      nowMs: this.#options.now(),
+    });
+    const loaded = turns.find((turn) => turn.id === turnId);
+    if (loaded === undefined || loaded.parts.length === 0) return;
+    const existingSeqs = new Set(
+      existing.parts.flatMap((part) => (part.seq !== undefined && part.seq > 0 ? [part.seq] : [])),
+    );
+    const added = loaded.parts.filter(
+      (part) => part.seq === undefined || part.seq <= 0 || !existingSeqs.has(part.seq),
+    );
+    if (added.length === 0 && existing.deferredWork == null) return;
+    const baseSeq = turnBaseSeq(existing);
+    const mergedParts = [...existing.parts, ...added].toSorted((left, right) => {
+      const leftSeq = left.seq ?? 0;
+      const rightSeq = right.seq ?? 0;
+      if (leftSeq > 0 && rightSeq > 0 && leftSeq !== rightSeq) return leftSeq - rightSeq;
+      return left.atMs - right.atMs;
+    });
+    this.#turns = this.#turns.map((turn) =>
+      turn.id === turnId
+        ? {
+            ...turn,
+            parts: mergedParts,
+            deferredWork: null,
+            ...(baseSeq > 0 ? { forcedBaseSeq: baseSeq } : {}),
+          }
+        : turn,
+    );
   }
 
   /** Adds a listener, which first gets the whole thread. */
@@ -1812,6 +1932,7 @@ export class FalqThreadModel {
     this.#unclaimed = [];
     this.#unknownTurnPending = false;
     this.#steers = [];
+    this.#staleFromCache = false;
     this.#loaded.set(true);
     for (const event of rest) this.#receive(event);
     for (const { id } of history.pending) {
@@ -2367,7 +2488,7 @@ export class FalqThreadModel {
   /** The secret card shown as timeline row `itemId`, while it waits for the user. */
   pendingSecret(itemId: string): Extract<FalqRequestPart, { kind: "secret" }> | undefined {
     const turn = this.#active;
-    const part = turn?.parts.find((_, index) => partId(turn, index) === itemId);
+    const part = turn?.parts.find((candidate, index) => partId(turn, candidate, index) === itemId);
     return part?.kind === "secret" && part.state === "pending" ? part : undefined;
   }
 
@@ -2620,7 +2741,7 @@ export class FalqThreadModel {
     ) {
       return false;
     }
-    const id = partId(turn, index);
+    const id = partId(turn, part, index);
     const now = at(this.#options.now());
     const delta = {
       kind: "text-delta" as const,

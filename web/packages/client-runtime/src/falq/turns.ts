@@ -28,6 +28,7 @@ export interface FalqPrompt {
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly context?: OrchestrationMessageContext;
   readonly atMs: number;
+  readonly seq?: number;
   /** The thread that handed its findings back with this message, which the user did not write. */
   readonly mergedFrom?: FalqMergeSource;
 }
@@ -48,6 +49,7 @@ export type FalqTurnPart =
       readonly atMs: number;
       /** When it last grew or was ended. */
       readonly endedAtMs: number | null;
+      readonly seq?: number;
     }
   | {
       readonly kind: "tool";
@@ -59,6 +61,7 @@ export type FalqTurnPart =
       readonly state: "running" | "completed" | "failed" | "cancelled";
       readonly atMs: number;
       readonly endedAtMs: number | null;
+      readonly seq?: number;
     }
   | {
       readonly kind: "approval";
@@ -68,6 +71,7 @@ export type FalqTurnPart =
       readonly state: RequestState;
       readonly atMs: number;
       readonly endedAtMs: number | null;
+      readonly seq?: number;
     }
   | {
       readonly kind: "question";
@@ -79,6 +83,7 @@ export type FalqTurnPart =
       readonly state: RequestState;
       readonly atMs: number;
       readonly endedAtMs: number | null;
+      readonly seq?: number;
     }
   | {
       readonly kind: "secret";
@@ -88,8 +93,14 @@ export type FalqTurnPart =
       readonly state: RequestState;
       readonly atMs: number;
       readonly endedAtMs: number | null;
+      readonly seq?: number;
     }
-  | { readonly kind: "steer"; readonly prompt: FalqPrompt; readonly atMs: number }
+  | {
+      readonly kind: "steer";
+      readonly prompt: FalqPrompt;
+      readonly atMs: number;
+      readonly seq?: number;
+    }
   | {
       /** The history before this was replaced with a summary of it. */
       readonly kind: "compaction";
@@ -97,6 +108,7 @@ export type FalqTurnPart =
       readonly beforeTokens: number;
       readonly afterTokens: number;
       readonly atMs: number;
+      readonly seq?: number;
     }
   | {
       readonly kind: "proposed_plan";
@@ -105,6 +117,7 @@ export type FalqTurnPart =
       readonly open: boolean;
       readonly atMs: number;
       readonly endedAtMs: number | null;
+      readonly seq?: number;
     }
   | {
       /** The conversation handed off from one harness/model to another. */
@@ -117,6 +130,7 @@ export type FalqTurnPart =
       readonly status: "pending" | "completed" | "failed";
       readonly summary: string;
       readonly atMs: number;
+      readonly seq?: number;
     };
 
 export type FalqRequestPart = Extract<
@@ -163,6 +177,26 @@ export interface FalqTurnState {
   readonly hasProposedPlan: boolean;
   /** Deferred work metadata when Blood omitted older turn tool/thinking items until unfolded. */
   readonly deferredWork?: FalqDeferredTurnWork | null;
+  /** Optional base sequence forced from a deferred-work cursor so unfolded items match snapshot offsets. */
+  readonly forcedBaseSeq?: number | null;
+}
+
+/**
+ * Minimum positive sequence number belonging to `turn` across its prompt, deferred work range,
+ * and parts (or `0` when the turn has no stored sequence numbers yet).
+ */
+export function turnBaseSeq(turn: FalqTurnState): number {
+  if (turn.forcedBaseSeq !== undefined && turn.forcedBaseSeq !== null && turn.forcedBaseSeq > 0) {
+    return turn.forcedBaseSeq;
+  }
+  let min = 0;
+  const consider = (seq: number | undefined) => {
+    if (seq !== undefined && seq > 0 && (min === 0 || seq < min)) min = seq;
+  };
+  consider(turn.prompt?.seq);
+  consider(turn.deferredWork?.first_seq);
+  for (const part of turn.parts) consider(part.seq);
+  return min;
 }
 
 export const newFalqTurn = (
@@ -632,7 +666,8 @@ function parseQuestionAnswers(output: string): Readonly<Record<string, unknown>>
 /** The card `tool` was, now that its result says how the user answered it. */
 function answeredCard(tool: ToolPart): FalqTurnPart {
   const args = readJsonRecord(tool.args);
-  const { callId, atMs, endedAtMs } = tool;
+  const { callId, atMs, endedAtMs, seq } = tool;
+  const seqField = seq !== undefined && seq > 0 ? { seq } : {};
   if (canonicalInteractiveToolName(tool.name) === "ask_secret") {
     const { key, prompt } = args;
     const state = readJsonRecord(tool.output).ok === true ? "resolved" : "declined";
@@ -644,6 +679,7 @@ function answeredCard(tool: ToolPart): FalqTurnPart {
       state,
       atMs,
       endedAtMs,
+      ...seqField,
     };
   }
   return {
@@ -657,6 +693,7 @@ function answeredCard(tool: ToolPart): FalqTurnPart {
     state: "resolved",
     atMs,
     endedAtMs,
+    ...seqField,
   };
 }
 
@@ -733,12 +770,13 @@ function applyItem(
   context: HistoryContext,
 ): FalqTurnState {
   const atMs = item.created_at;
+  const seqField = item.seq > 0 ? { seq: item.seq } : {};
   const withParts = (parts: ReadonlyArray<FalqTurnPart>): FalqTurnState => ({ ...turn, parts });
   const add = (part: FalqTurnPart) => withParts([...turn.parts, part]);
   const said = (kind: "text" | "thinking") =>
     item.content === ""
       ? turn
-      : add({ kind, text: item.content, open: false, atMs, endedAtMs: atMs });
+      : add({ kind, text: item.content, open: false, atMs, endedAtMs: atMs, ...seqField });
   switch (item.kind) {
     case "user":
     case "steer": {
@@ -756,6 +794,7 @@ function applyItem(
         text: merged ? cleanMergeBackContent(item.content) : item.content,
         attachments,
         atMs,
+        ...seqField,
         ...(childThreadId === null
           ? {}
           : {
@@ -763,10 +802,16 @@ function applyItem(
             }),
       };
       if (begins) {
-        const prompt = context.prompts.get(turn.id) ?? {
-          ...stored,
-          messageId: falqUserMessageId(item.thread_id, turn.id),
-        };
+        const existingPrompt = context.prompts.get(turn.id);
+        const prompt =
+          existingPrompt !== undefined
+            ? item.seq > 0 && existingPrompt.seq === undefined
+              ? { ...existingPrompt, seq: item.seq }
+              : existingPrompt
+            : {
+                ...stored,
+                messageId: falqUserMessageId(item.thread_id, turn.id),
+              };
         return {
           ...turn,
           prompt,
@@ -780,7 +825,13 @@ function applyItem(
         };
       }
       const known = context.steers(turn.id).find((steer) => steer.text === item.content);
-      return add({ kind: "steer", prompt: known ?? { ...stored, messageId: item.id }, atMs });
+      const steerPrompt =
+        known !== undefined
+          ? item.seq > 0 && known.seq === undefined
+            ? { ...known, seq: item.seq }
+            : known
+          : { ...stored, messageId: item.id };
+      return add({ kind: "steer", prompt: steerPrompt, atMs, ...seqField });
     }
     case "thinking":
       return said("thinking");
@@ -796,6 +847,7 @@ function applyItem(
         state: "running",
         atMs,
         endedAtMs: null,
+        ...seqField,
       });
     }
     case "tool_result": {
@@ -821,6 +873,7 @@ function applyItem(
         beforeTokens: numberIn(meta, "before_tokens"),
         afterTokens: numberIn(meta, "after_tokens"),
         atMs,
+        ...seqField,
       });
     }
     case "handoff": {
@@ -837,6 +890,7 @@ function applyItem(
           rawStatus === "failed" ? "failed" : rawStatus === "pending" ? "pending" : "completed",
         summary: item.content,
         atMs,
+        ...seqField,
       });
     }
     case "proposed_plan": {
@@ -850,6 +904,7 @@ function applyItem(
           open: false,
           atMs,
           endedAtMs: atMs,
+          ...seqField,
         }),
         hasProposedPlan: true,
       };

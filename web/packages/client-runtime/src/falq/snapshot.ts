@@ -332,6 +332,7 @@ function projectHistoryItems(input: {
   readonly deferredTurns?: ReadonlyArray<FalqDeferredTurnWork> | undefined;
   readonly recentTurnFiles?: FalqThreadSnapshot["recent_turn_files"] | undefined;
   readonly baseOrdinal?: number | undefined;
+  readonly forcedBaseSeq?: number | undefined;
   readonly snapshotSequence: number;
   readonly nextCursor: string | null;
   readonly hasMoreHistory: boolean;
@@ -366,8 +367,8 @@ function projectHistoryItems(input: {
     if (input.deferredTurns !== undefined && input.deferredTurns.length > 0) {
       model.setDeferredTurns(input.deferredTurns);
     }
-    if (input.baseOrdinal !== undefined && input.baseOrdinal >= 1) {
-      model.rebaseTurnOrdinals(input.baseOrdinal);
+    if (input.baseOrdinal !== undefined || input.forcedBaseSeq !== undefined) {
+      model.rebaseTurnOrdinals(input.baseOrdinal ?? 1, input.forcedBaseSeq);
     }
   });
   const projection = store.model(threadId)!.projection();
@@ -459,11 +460,15 @@ export const readFalqThreadHistoryPage = Effect.fnUntraced(function* (
       }
       items = collected;
     }
+    if (known !== undefined && items.length > 0) {
+      known.updateModel(input.threadId, (model) => model.mergeTurnWork(turnId, items));
+    }
     return projectHistoryItems({
       store: scratch,
       threadId: input.threadId,
       items,
       baseOrdinal,
+      forcedBaseSeq: decoded?.turnBaseSeq,
       snapshotSequence,
       nextCursor: null,
       hasMoreHistory: false,

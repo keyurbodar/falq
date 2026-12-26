@@ -488,17 +488,21 @@ export class FalqStore {
             since: [],
           });
           if (decodedThread.context_tokens > 0) model.setContextUsage(decodedThread.context_tokens);
+          if (decodedThread.deferred_turns !== undefined && decodedThread.deferred_turns.length > 0) {
+            model.setDeferredTurns(decodedThread.deferred_turns);
+          }
           model.setHistoryPagination(
             decodedThread.has_more,
             decodedThread.has_more ? String(decodedThread.oldest_seq) : null,
           );
+          model.staleFromCache = true;
         }
         this.#lastActiveThread = { threadId, snapshot: decodedThread };
       }
     }
   }
 
-  /** Exports a bounded, serializable hot snapshot for `localStorage["falq:hot-snapshot:v1"]`. */
+  /** Exports a bounded, serializable hot snapshot for `localStorage["falq:hot-snapshot:v2"]`. */
   exportHotSnapshot(
     options: {
       readonly maxThreads?: number;

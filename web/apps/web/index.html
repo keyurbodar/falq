@@ -409,7 +409,7 @@
           const token = typeof savedKey === "string" && savedKey !== "" ? savedKey : null;
           const isHere = (url) =>
             typeof url === "string" && url.replace(/\/+$/, "") === location.origin;
-          const saved = read("falq:hot-snapshot:v1");
+          const saved = read("falq:hot-snapshot:v2");
           const age = Date.now() - saved?.savedAtMs;
           const snapshot =
             saved?.v === 1 && isHere(saved.httpBaseUrl) && age >= 0 && age <= 604_800_000
@@ -489,7 +489,7 @@
             (!known || decodeURIComponent(environmentId) === known.environmentId)
           ) {
             const id = encodeURIComponent(decodeURIComponent(threadId));
-            ask(`/api/v1/threads/${id}/snapshot?tail=80`);
+            ask(`/api/v1/threads/${id}/snapshot`);
           }
           if (safe) return;
           ask("/api/v1/extensions");

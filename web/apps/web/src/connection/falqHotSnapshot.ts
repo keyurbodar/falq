@@ -3,7 +3,7 @@
  * It holds real server rows only. `index.html` reads the same entry to start loading extensions, so
  * the key and the shape are shared with its inline script.
  */
-export const HOT_SNAPSHOT_STORAGE_KEY = "falq:hot-snapshot:v1";
+export const HOT_SNAPSHOT_STORAGE_KEY = "falq:hot-snapshot:v2";
 export const SERVER_INLINED_BOOT_ELEMENT_ID = "__FALQ_BOOT__";
 export const HOT_SNAPSHOT_MAX_BYTES = 98_304;
 export const HOT_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -166,11 +166,24 @@ function withNewestItems(
   }
   const items: readonly unknown[] = snapshot.items.slice(-count);
   const [oldest] = items;
+  const keptTurnIds = new Set<string>();
+  for (const item of items) {
+    if (isRecord(item) && typeof item.turn_id === "string" && item.turn_id !== "") {
+      keptTurnIds.add(item.turn_id);
+    }
+  }
+  const deferredTurns = Array.isArray(snapshot.deferred_turns)
+    ? snapshot.deferred_turns.filter(
+        (entry) =>
+          isRecord(entry) && typeof entry.turn_id === "string" && keptTurnIds.has(entry.turn_id),
+      )
+    : undefined;
   return {
     ...active,
     snapshot: {
       ...snapshot,
       items,
+      ...(deferredTurns === undefined ? {} : { deferred_turns: deferredTurns }),
       has_more: true,
       ...(isRecord(oldest) && typeof oldest.seq === "number" ? { oldest_seq: oldest.seq } : {}),
     },

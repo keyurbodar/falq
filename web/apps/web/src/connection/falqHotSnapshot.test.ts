@@ -104,6 +104,51 @@ describe("the hot snapshot", () => {
     });
   });
 
+  it("preserves deferred_turns for kept turns when trimming activeThread items", () => {
+    const items = Array.from({ length: 30 }, (_, seq) => ({
+      seq,
+      turn_id: seq < 20 ? "turn:old" : "turn:kept",
+      text: "x".repeat(100),
+    }));
+    const deferredKept = {
+      turn_id: "turn:kept",
+      first_seq: 21,
+      last_seq: 28,
+      tool_count: 4,
+      thinking_count: 1,
+      started_at: 1000,
+      ended_at: 5000,
+    };
+    const deferredOld = {
+      turn_id: "turn:old",
+      first_seq: 1,
+      last_seq: 10,
+      tool_count: 2,
+      thinking_count: 0,
+      started_at: 100,
+      ended_at: 500,
+    };
+    saveHotSnapshot(readOwner, {
+      activeThread: {
+        threadId: "a",
+        snapshot: {
+          items,
+          deferred_turns: [deferredOld, deferredKept],
+          has_more: false,
+          oldest_seq: 0,
+        },
+      },
+    });
+    flushHotSnapshot();
+    const saved = readHotSnapshot(owner);
+    expect(saved?.activeThread?.snapshot).toEqual({
+      items: items.slice(-25),
+      deferred_turns: [deferredOld, deferredKept],
+      has_more: true,
+      oldest_seq: 5,
+    });
+  });
+
   it("is written when the page is left, and gone once cleared", () => {
     saveHotSnapshot(readOwner, { sequence: 1 });
     page.dispatchEvent(new Event("pagehide"));
@@ -195,7 +240,7 @@ describe("the preload script in index.html", () => {
     const { paths, fetched, session } = runHeadScript("/env-1/thread%201");
     expect(paths).toEqual([
       "/api/v1/bootstrap",
-      "/api/v1/threads/thread%201/snapshot?tail=80",
+      "/api/v1/threads/thread%201/snapshot",
       "/api/v1/extensions",
     ]);
     expect(fetched.mock.calls[0]?.[1]).toMatchObject({

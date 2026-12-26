@@ -11,25 +11,26 @@ describe("Blood 0.0.23 server Mermaid primary renderer", () => {
     clearBloodMermaidCache();
   });
 
-  it("detects flowchart, graph, sequenceDiagram, and stateDiagram(-v2) as Blood-supported", () => {
+  it("detects flowchart, graph, sequenceDiagram, stateDiagram(-v2), and pie as Blood-supported", () => {
     expect(isBloodSupportedMermaid("flowchart TD\n  A --> B")).toBe(true);
     expect(isBloodSupportedMermaid("%% comment\n\ngraph LR\n  A --> B")).toBe(true);
     expect(isBloodSupportedMermaid("sequenceDiagram\n  Alice->>Bob: Hi")).toBe(true);
     expect(isBloodSupportedMermaid("stateDiagram\n  [*] --> Ready")).toBe(true);
     expect(isBloodSupportedMermaid("stateDiagram-v2\n  [*] --> Ready")).toBe(true);
+    expect(isBloodSupportedMermaid("pie title Pets\n  \"Dogs\" : 386")).toBe(true);
   });
 
   it("sends unsupported kinds and TeX math diagrams directly to lazy pele", () => {
-    expect(isBloodSupportedMermaid("pie title Pets\n  \"Dogs\" : 386")).toBe(false);
     expect(isBloodSupportedMermaid("gantt\n  title A Gantt")).toBe(false);
     expect(isBloodSupportedMermaid("erDiagram\n  A ||--o{ B : has")).toBe(false);
     expect(isBloodSupportedMermaid("classDiagram\n  Animal <|-- Duck")).toBe(false);
     expect(isBloodSupportedMermaid("flowchart TD\n  A[$$x^2$$] --> B")).toBe(false);
   });
 
-  it("caches Blood SVG responses in an in-memory LRU cache by diagram text", async () => {
+  it("caches Blood SVG responses in an in-memory LRU cache by theme and diagram text", async () => {
     const render = vi.fn(async () => "<svg><g/></svg>");
     const deps = {
+      theme: "dark" as const,
       getHttpBaseUrl: () => "http://127.0.0.1:4312",
       getBearerToken: async () => "tok-123",
       render,
@@ -44,6 +45,7 @@ describe("Blood 0.0.23 server Mermaid primary renderer", () => {
     expect(render).toHaveBeenCalledWith("flowchart TD\n  A --> B", {
       httpBaseUrl: "http://127.0.0.1:4312",
       token: "tok-123",
+      theme: "dark",
     });
   });
 

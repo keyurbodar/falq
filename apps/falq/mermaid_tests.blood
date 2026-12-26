@@ -51,16 +51,19 @@ test "a diagram is drawn once, until others take its place" {
     let drawn = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(2u64, 1_000_000u64))
     defer { std.sync.Shared.release_mutex<KeptReplies<str>>(move drawn) }
     let first = "flowchart TD\n  A --> B"
+    let first_key = "l\x00${first}"
     let .Ok(made) = draw_mermaid_cached(drawn, first) else {
         assert false
         return
     }
     // What is kept is what is answered, or a mark put there would not come back.
     std.sync.Shared.with_mutex<KeptReplies<str>, ()>(drawn) { mut c =>
-        assert c.find(first) == .Some(made.svg.clone())
-        c.keep(first, "kept", 4u64)
+        assert c.find(first_key) == .Some(made.svg.clone())
+        c.keep(first_key, "kept", 4u64)
     }
     assert draw_mermaid_cached(drawn, first) is .Ok(again) && again.svg == "kept"
+    // Dark theme renders distinctly and caches separately from light theme.
+    assert draw_mermaid_cached(drawn, first, true) is .Ok(dark_svg) && dark_svg.svg.contains("<svg") && dark_svg.svg != made.svg
     assert draw_mermaid_cached(drawn, "flowchart TD\n  A --> C") is .Ok(other) && other.svg.contains("<svg")
     assert draw_mermaid_cached(drawn, "stateDiagram-v2\n  [*] --> Idle").is_ok()
     assert draw_mermaid_cached(drawn, first) is .Ok(anew) && anew.svg == made.svg

@@ -893,8 +893,8 @@ priv struct DiagramRefusal {
 }
 
 /// Draws a Mermaid diagram as a standalone SVG, or says what is wrong with its source.
-priv fn draw_mermaid(diagram: str) -> Result<MermaidReply, DiagramRefusal> {
-    match (try agent.render_mermaid_svg(diagram)) {
+priv fn draw_mermaid(diagram: str, dark: bool = false) -> Result<MermaidReply, DiagramRefusal> {
+    match (try agent.render_mermaid_svg_themed(diagram, dark)) {
         .Ok(svg) => .Ok(MermaidReply { ok: true, svg: svg })
         .Err(e) => {
             let parsed: Result<mermaid.Diagram, mermaid.Error> = try mermaid.parse(diagram)
@@ -906,13 +906,14 @@ priv fn draw_mermaid(diagram: str) -> Result<MermaidReply, DiagramRefusal> {
 priv const DIAGRAMS_KEPT: u64 = 128u64
 priv const DIAGRAMS_KEPT_BYTES: u64 = 8_388_608u64
 
-/// [[draw_mermaid]], unless `drawn` has the diagram.
-priv fn draw_mermaid_cached(drawn: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>>, diagram: str) -> Result<MermaidReply, DiagramRefusal> {
-    let kept = std.sync.Shared.with_mutex<KeptReplies<str>, Option<str>>(drawn) { mut c => c.find(diagram) }
+/// [[draw_mermaid]], unless `drawn` has the diagram for the requested theme.
+priv fn draw_mermaid_cached(drawn: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>>, diagram: str, dark: bool = false) -> Result<MermaidReply, DiagramRefusal> {
+    let key = if dark { "d\x00${diagram}" } else { "l\x00${diagram}" }
+    let kept = std.sync.Shared.with_mutex<KeptReplies<str>, Option<str>>(drawn) { mut c => c.find(key) }
     if kept is .Some(svg) {
         return .Ok(MermaidReply { ok: true, svg: svg })
     }
-    let made = draw_mermaid(diagram)
-    if made is .Ok(reply) { std.sync.Shared.with_mutex<KeptReplies<str>, ()>(drawn) { mut c => c.keep(diagram, reply.svg.clone(), reply.svg.len()) } }
+    let made = draw_mermaid(diagram, dark)
+    if made is .Ok(reply) { std.sync.Shared.with_mutex<KeptReplies<str>, ()>(drawn) { mut c => c.keep(key, reply.svg.clone(), reply.svg.len()) } }
     made
 }

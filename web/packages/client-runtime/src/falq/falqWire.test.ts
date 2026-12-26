@@ -84,50 +84,63 @@ describe("pure-TS falq wire decoders (zero effect/Schema on hot paths)", () => {
     });
     expect(
       parseFalqWorkspaceArchivePreview({
-        ok: true,
+        path: "bundle.zip",
         format: "zip",
-        entries: [{ path: "a/b.txt", size: 12, compressed_size: 8, is_dir: false }],
+        entries: [{ name: "a/b.txt", size: 12, compressed_size: 8, is_dir: false }],
         total_entries: 1,
+        total_uncompressed_bytes: 12,
         truncated: false,
       }),
     ).toEqual({
       ok: true,
+      path: "bundle.zip",
       format: "zip",
-      entries: [{ path: "a/b.txt", size: 12, compressed_size: 8, is_dir: false, mtime_ms: 0 }],
+      entries: [
+        { name: "a/b.txt", path: "a/b.txt", size: 12, compressed_size: 8, is_dir: false, mtime_ms: 0 },
+      ],
       total_entries: 1,
+      total_uncompressed_bytes: 12,
       truncated: false,
       error: "",
     });
     expect(
       parseFalqWorkspaceCsvPreview({
-        ok: true,
+        path: "data.csv",
         delimiter: ",",
         headers: ["id", "name"],
         rows: [["1", "alpha"]],
-        total_rows: 1,
         offset: 0,
-        truncated: false,
+        returned: 1,
+        has_more: true,
+        total_bytes: 4096,
       }),
     ).toEqual({
       ok: true,
+      path: "data.csv",
       delimiter: ",",
       headers: ["id", "name"],
       rows: [["1", "alpha"]],
-      total_rows: 1,
       offset: 0,
-      truncated: false,
+      returned: 1,
+      has_more: true,
+      total_bytes: 4096,
+      total_rows: 1,
+      truncated: true,
       error: "",
     });
     expect(
       parseFalqWorkspaceSyntaxTokens({
-        ok: true,
-        lang: "ts",
-        lines: [[{ kind: "keyword", start: 0, end: 5 }]],
+        lang: "typescript",
+        supported: true,
+        kinds: ["keyword", "ident"],
+        lines: [[[0, 5, 0], [6, 9, 1]]],
       }),
     ).toEqual({
       ok: true,
-      lang: "ts",
-      lines: [[{ kind: "keyword", start: 0, end: 5 }]],
+      lang: "typescript",
+      supported: true,
+      kinds: ["keyword", "ident"],
+      lines: [[{ kind: "keyword", start: 0, end: 5 }, { kind: "ident", start: 6, end: 9 }]],
       error: "",
     });
     expect(

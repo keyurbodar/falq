@@ -4,6 +4,7 @@ namespace falq
 @derive(std.Json)
 pub struct MermaidRequest {
     pub diagram: str
+    pub theme: str = "light"
 }
 
 @derive(std.Json)
@@ -1215,7 +1216,8 @@ pub layer FalqOpsApiLive(
     }
 
     fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered } {
-        match draw_mermaid_cached(drawn, body.diagram) {
+        let dark = body.theme == "dark"
+        match draw_mermaid_cached(drawn, body.diagram, dark) {
             .Ok(reply) => reply
             .Err(e) => fail if e.is_unsupported { answered(422u16, "unsupported_diagram", e.message) } else { answered(400u16, "invalid_diagram", e.message) }
         }

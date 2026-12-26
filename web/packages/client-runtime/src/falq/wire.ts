@@ -102,8 +102,9 @@ function rec<T>(o: Record<string, unknown>, k: string, val: (v: unknown) => T): 
   const v = o[k];
   if (v === undefined) return {};
   if (!isObj(v)) fail();
-  const out: Record<string, T> = {};
+  const out: Record<string, T> = Object.create(null) as Record<string, T>;
   for (const key of Object.keys(v)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     out[key] = val(v[key]);
   }
   return out;
@@ -762,6 +763,7 @@ export interface FalqThreadSnapshot {
     readonly ok: boolean;
     readonly files: ReadonlyArray<FalqFileStat>;
   }>;
+  readonly rev: number;
 }
 
 export const parseFalqThreadSnapshot: FalqParser<FalqThreadSnapshot> = (raw) => {
@@ -799,6 +801,7 @@ export const parseFalqThreadSnapshot: FalqParser<FalqThreadSnapshot> = (raw) => 
         files: arr(f, "files", parseFalqFileStat),
       };
     }),
+    rev: num(o, "rev"),
   };
 };
 
@@ -1527,6 +1530,7 @@ export const parseFalqMermaidReply: FalqParser<FalqMermaidReply> = (raw) => {
 };
 
 export interface FalqWorkspaceArchiveEntry {
+  readonly name: string;
   readonly path: string;
   readonly size: number;
   readonly compressed_size: number;
@@ -1536,9 +1540,11 @@ export interface FalqWorkspaceArchiveEntry {
 
 export interface FalqWorkspaceArchivePreview {
   readonly ok: boolean;
+  readonly path: string;
   readonly format: string;
   readonly entries: ReadonlyArray<FalqWorkspaceArchiveEntry>;
   readonly total_entries: number;
+  readonly total_uncompressed_bytes: number;
   readonly truncated: boolean;
   readonly error: string;
 }
@@ -1547,11 +1553,14 @@ export const parseFalqWorkspaceArchivePreview: FalqParser<FalqWorkspaceArchivePr
   const o = obj(raw);
   return {
     ok: flag(o, "ok", true),
+    path: str(o, "path"),
     format: str(o, "format"),
     entries: arr(o, "entries", (item) => {
       const e = obj(item);
+      const name = str(e, "name") || str(e, "path");
       return {
-        path: str(e, "path"),
+        name,
+        path: name,
         size: num(e, "size"),
         compressed_size: num(e, "compressed_size"),
         is_dir: flag(e, "is_dir"),
@@ -1559,6 +1568,7 @@ export const parseFalqWorkspaceArchivePreview: FalqParser<FalqWorkspaceArchivePr
       };
     }),
     total_entries: num(o, "total_entries"),
+    total_uncompressed_bytes: num(o, "total_uncompressed_bytes"),
     truncated: flag(o, "truncated"),
     error: str(o, "error"),
   };
@@ -1566,28 +1576,40 @@ export const parseFalqWorkspaceArchivePreview: FalqParser<FalqWorkspaceArchivePr
 
 export interface FalqWorkspaceCsvPreview {
   readonly ok: boolean;
+  readonly path: string;
   readonly delimiter: string;
   readonly headers: ReadonlyArray<string>;
   readonly rows: ReadonlyArray<ReadonlyArray<string>>;
-  readonly total_rows: number;
   readonly offset: number;
+  readonly returned: number;
+  readonly has_more: boolean;
+  readonly total_bytes: number;
+  readonly total_rows: number;
   readonly truncated: boolean;
   readonly error: string;
 }
 
 export const parseFalqWorkspaceCsvPreview: FalqParser<FalqWorkspaceCsvPreview> = (raw) => {
   const o = obj(raw);
+  const rows = arr(o, "rows", (rowRaw) => {
+    if (!Array.isArray(rowRaw)) fail();
+    return rowRaw.map((cell) => (typeof cell === "string" ? cell : String(cell ?? "")));
+  });
+  const offset = num(o, "offset");
+  const returned = num(o, "returned", rows.length);
+  const hasMore = flag(o, "has_more", flag(o, "truncated"));
   return {
     ok: flag(o, "ok", true),
+    path: str(o, "path"),
     delimiter: str(o, "delimiter", ","),
     headers: strArr(o, "headers"),
-    rows: arr(o, "rows", (rowRaw) => {
-      if (!Array.isArray(rowRaw)) fail();
-      return rowRaw.map((cell) => (typeof cell === "string" ? cell : String(cell ?? "")));
-    }),
-    total_rows: num(o, "total_rows"),
-    offset: num(o, "offset"),
-    truncated: flag(o, "truncated"),
+    rows,
+    offset,
+    returned,
+    has_more: hasMore,
+    total_bytes: num(o, "total_bytes"),
+    total_rows: num(o, "total_rows", offset + returned),
+    truncated: flag(o, "truncated", hasMore),
     error: str(o, "error"),
   };
 };
@@ -1601,18 +1623,33 @@ export interface FalqSyntaxToken {
 export interface FalqWorkspaceSyntaxTokens {
   readonly ok: boolean;
   readonly lang: string;
+  readonly supported: boolean;
+  readonly kinds: ReadonlyArray<string>;
   readonly lines: ReadonlyArray<ReadonlyArray<FalqSyntaxToken>>;
   readonly error: string;
 }
 
 export const parseFalqWorkspaceSyntaxTokens: FalqParser<FalqWorkspaceSyntaxTokens> = (raw) => {
   const o = obj(raw);
+  const kinds = strArr(o, "kinds");
   return {
     ok: flag(o, "ok", true),
     lang: str(o, "lang"),
+    supported: flag(o, "supported", str(o, "lang").length > 0),
+    kinds,
     lines: arr(o, "lines", (lineRaw) => {
       if (!Array.isArray(lineRaw)) fail();
       return lineRaw.map((tokRaw) => {
+        if (Array.isArray(tokRaw)) {
+          const start = typeof tokRaw[0] === "number" ? tokRaw[0] : 0;
+          const end = typeof tokRaw[1] === "number" ? tokRaw[1] : start;
+          const kindIdx = typeof tokRaw[2] === "number" ? tokRaw[2] : -1;
+          return {
+            kind: kindIdx >= 0 && kindIdx < kinds.length ? (kinds[kindIdx] ?? "plain") : "plain",
+            start,
+            end,
+          };
+        }
         const t = obj(tokRaw);
         return {
           kind: str(t, "kind"),
@@ -1794,6 +1831,7 @@ export interface FalqGitStatus extends FalqGitRichFields {
     readonly head_oid: string;
     readonly changed_files: number;
   } | null;
+  readonly rev: number;
   readonly error: string;
 }
 
@@ -1812,6 +1850,7 @@ export const parseFalqGitStatus: FalqParser<FalqGitStatus> = (raw) => {
     ok: reqBool(o, "ok"),
     ...(summary !== undefined ? { summary } : {}),
     ...parseGitRichFields(o),
+    rev: num(o, "rev"),
     error: str(o, "error"),
   };
 };

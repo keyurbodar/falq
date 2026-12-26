@@ -345,7 +345,8 @@ export async function boundedZip(
     if (nativeFiles !== null) return nativeFiles;
     signal?.throwIfAborted();
   }
-  const { Uint8ArrayReader, ZipReader } = await import("@zip.js/zip.js/index-native.cjs");
+  const { configure, Uint8ArrayReader, ZipReader } = await import("@zip.js/zip.js/index-native.cjs");
+  configure({ chunkSize: 16 * 1024, useWebWorkers: false });
   const reader = new ZipReader(new Uint8ArrayReader(new Uint8Array(bytes)), {
     useWebWorkers: false,
     decodeText: (name, encoding, type) =>
@@ -360,13 +361,31 @@ export async function boundedZip(
     for (const entry of entries) {
       signal?.throwIfAborted();
       if (entry.filename.length > 1024) throw new ZipError({ code: "archive-path-too-long" });
+      const normalized = entry.filename
+        .replace(/\\/g, "/")
+        .split("/")
+        .reduce<string[]>((parts, part) => {
+          if (part === "..") parts.pop();
+          else if (part && part !== ".") parts.push(part);
+          return parts;
+        }, [])
+        .join("/");
+      if (!normalized) continue;
+      const key = entry.directory ? `${normalized}/` : normalized;
       const date = dosDateInUtc(Number(entry.rawLastModDate));
       if (entry.directory) {
-        files.set(entry.filename, { bytes: new Uint8Array(0), date, directory: true });
+        files.set(key, { bytes: new Uint8Array(0), date, directory: true });
         continue;
       }
+      const isXmlEntry = normalized.toLowerCase().endsWith(".xml");
+      if (
+        entry.uncompressedSize > entryLimit ||
+        (isXmlEntry && entry.uncompressedSize > budget.xmlLimit) ||
+        budget.total + entry.uncompressedSize > budget.totalLimit
+      ) {
+        throw new ZipError({ code: "archive-expanded-too-large" });
+      }
       const chunks: Uint8Array<ArrayBuffer>[] = [];
-      const isXmlEntry = entry.filename.toLowerCase().endsWith(".xml");
       let length = 0;
       await entry.getData(
         new WritableStream<Uint8Array>({
@@ -382,7 +401,7 @@ export async function boundedZip(
         },
       );
       signal?.throwIfAborted();
-      files.set(entry.filename, {
+      files.set(key, {
         bytes: concatChunks(chunks, length),
         date,
         directory: false,

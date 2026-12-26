@@ -24,6 +24,7 @@ export function DelimitedTablePreview(props: {
   readonly delimiter: "," | "\t";
   readonly projectId?: string | null | undefined;
   readonly relativePath?: string | undefined;
+  readonly cwd?: string | null | undefined;
 }) {
   const [serverCsv, setServerCsv] = useState<ServerCsvState | null>(null);
   const [serverFailed, setServerFailed] = useState(false);
@@ -38,7 +39,13 @@ export function DelimitedTablePreview(props: {
     props.relativePath !== "";
 
   const fetchServerPage = useCallback(
-    async (page: number, projectId: string, relativePath: string, signal?: AbortSignal) => {
+    async (
+      page: number,
+      projectId: string,
+      relativePath: string,
+      cwd: string | undefined,
+      signal?: AbortSignal,
+    ) => {
       if (inflightPagesRef.current.has(page)) return;
       const httpBaseUrl = readPrimaryEnvironmentTarget()?.target.httpBaseUrl ?? null;
       if (httpBaseUrl === null || httpBaseUrl === "") {
@@ -55,6 +62,7 @@ export function DelimitedTablePreview(props: {
             relativePath,
             page * PREVIEW_PAGE_ROWS,
             PREVIEW_PAGE_ROWS,
+            cwd,
           ),
         );
         if (signal?.aborted) return;
@@ -71,9 +79,11 @@ export function DelimitedTablePreview(props: {
             headers.length,
             ...reply.rows.map((r) => r.length),
           );
+          const knownEnd = reply.offset + reply.rows.length;
+          const nextEstimate = reply.has_more ? knownEnd + PREVIEW_PAGE_ROWS : knownEnd;
           return {
             headers,
-            totalRows: Math.max(prev?.totalRows ?? 0, reply.total_rows, reply.offset + reply.rows.length),
+            totalRows: Math.max(prev?.totalRows ?? 0, reply.total_rows, nextEstimate),
             columns: widest,
             pages,
           };
@@ -91,12 +101,13 @@ export function DelimitedTablePreview(props: {
   useEffect(() => {
     if (!canUseServerCsv || !props.projectId || !props.relativePath) return;
     const controller = new AbortController();
-    void fetchServerPage(0, props.projectId, props.relativePath, controller.signal);
+    const cwd = typeof props.cwd === "string" && props.cwd !== "" ? props.cwd : undefined;
+    void fetchServerPage(0, props.projectId, props.relativePath, cwd, controller.signal);
     return () => {
       controller.abort();
       inflightPagesRef.current.clear();
     };
-  }, [canUseServerCsv, props.projectId, props.relativePath, fetchServerPage]);
+  }, [canUseServerCsv, props.projectId, props.relativePath, props.cwd, fetchServerPage]);
 
   if (serverCsv !== null && props.projectId && props.relativePath) {
     const projectId = props.projectId;
@@ -110,7 +121,8 @@ export function DelimitedTablePreview(props: {
         getRows={(page) => serverCsv.pages.get(page)}
         loadPage={(page) => {
           if (!serverCsv.pages.has(page)) {
-            void fetchServerPage(page, projectId, relativePath);
+            const cwd = typeof props.cwd === "string" && props.cwd !== "" ? props.cwd : undefined;
+            void fetchServerPage(page, projectId, relativePath, cwd);
           }
         }}
       />

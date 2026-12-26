@@ -437,9 +437,17 @@ export class GhosttyTerminalCore {
     const replies = this.runtime.backend.takeReplies(this.handle);
     if (replies.length > 0) this.onReply?.(replies);
     if (this.onEvent) {
+      let lastClipboard: GhosttyTerminalEvent | null = null;
       for (const event of decodeOscEvents(this.runtime.backend.takeOscEvents(this.handle))) {
+        if (event.type === "clipboard") {
+          lastClipboard = event;
+          continue;
+        }
         this.onEvent(event);
         if (this.handle === 0) return;
+      }
+      if (lastClipboard !== null && this.handle !== 0) {
+        this.onEvent(lastClipboard);
       }
     }
   }

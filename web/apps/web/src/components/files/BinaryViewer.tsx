@@ -36,18 +36,19 @@ import { previewErrorText, previewFailureText } from "./previewFailureMessages";
 const SourcePreview = lazy(() => import("./ReadOnlySourcePreview"));
 type Archive = Extract<BinaryWorkerResult, { type: "archive" }>;
 
-/** Extracts `{ projectId, path }` from a Falq `/api/v1/workspace/raw` URL, if applicable. */
+/** Extracts `{ projectId, path, cwd? }` from a Falq `/api/v1/workspace/raw` URL, if applicable. */
 export function parseFalqWorkspaceRawSrc(
   src: string,
-): { readonly projectId: string; readonly path: string } | null {
+): { readonly projectId: string; readonly path: string; readonly cwd?: string } | null {
   try {
     const base = typeof window !== "undefined" ? window.location.origin : "http://localhost";
     const url = new URL(src, base);
     if (!url.pathname.endsWith("/api/v1/workspace/raw")) return null;
     const projectId = url.searchParams.get("project_id") ?? "";
     const path = url.searchParams.get("path") ?? "";
+    const cwd = url.searchParams.get("cwd") ?? "";
     if (projectId === "" || path === "") return null;
-    return { projectId, path };
+    return cwd !== "" ? { projectId, path, cwd } : { projectId, path };
   } catch {
     return null;
   }
@@ -249,14 +250,19 @@ export default function BinaryViewer(props: {
           const token = await readPrimaryBearerToken();
           const client = makeFalqClient({ httpBaseUrl, token });
           const reply = await Effect.runPromise(
-            client.workspaceArchivePreview(workspaceRef.projectId, workspaceRef.path, 2_000),
+            client.workspaceArchivePreview(
+              workspaceRef.projectId,
+              workspaceRef.path,
+              1_000,
+              workspaceRef.cwd,
+            ),
           );
           if (controller.signal.aborted) return;
-          if (reply.ok) {
+          if (reply.ok && (reply.entries.length > 0 || reply.total_entries === 0)) {
             setArchive({
               type: "archive",
               entries: reply.entries.map((e) => ({
-                path: e.path,
+                path: e.name || e.path,
                 directory: e.is_dir,
                 size: e.size,
                 modified: e.mtime_ms > 0 ? new Date(e.mtime_ms).toISOString() : null,

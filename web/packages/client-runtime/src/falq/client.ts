@@ -770,26 +770,38 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         ),
       ),
     /** Renders a Mermaid diagram (flowchart, sequence, state) into strict XSS-free SVG via Blood 0.0.23. */
-    renderMermaid: (diagram: string) =>
+    renderMermaid: (diagram: string, theme: "light" | "dark" = "light") =>
       optional(
         "rendering Mermaid diagrams",
         request(Wire.parseFalqMermaidReply, "/api/v1/mermaid/render", {
           method: "POST",
-          json: { diagram },
+          json: { diagram, theme },
         }),
       ),
     /** Previews entries of a `.zip`/`.tar`/`.tar.gz` archive server-side without downloading the raw blob. */
-    workspaceArchivePreview: (projectId: string, path: string, limit?: number) =>
+    workspaceArchivePreview: (projectId: string, path: string, limit?: number, cwd?: string) =>
       optional(
         "previewing an archive",
         request(
           Wire.parseFalqWorkspaceArchivePreview,
           `/api/v1/projects/${segment(projectId)}/workspace/preview/archive`,
-          { query: { path, ...(limit !== undefined ? { limit } : {}) } },
+          {
+            query: {
+              path,
+              ...(limit !== undefined ? { limit } : {}),
+              ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
+            },
+          },
         ),
       ),
     /** Previews paginated rows of a CSV/TSV file server-side without downloading the raw blob. */
-    workspaceCsvPreview: (projectId: string, path: string, offset?: number, limit?: number) =>
+    workspaceCsvPreview: (
+      projectId: string,
+      path: string,
+      offset?: number,
+      limit?: number,
+      cwd?: string,
+    ) =>
       optional(
         "previewing a CSV file",
         request(
@@ -800,16 +812,21 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
               path,
               ...(offset !== undefined ? { offset } : {}),
               ...(limit !== undefined ? { limit } : {}),
+              ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
             },
           },
         ),
       ),
     /** Returns the URL for a server-generated thumbnail of a workspace image. */
-    workspaceThumbnailUrl: (projectId: string, path: string, maxDim?: number) =>
+    workspaceThumbnailUrl: (projectId: string, path: string, maxDim?: number, cwd?: string) =>
       falqHttpUrl(
         options.httpBaseUrl,
         `/api/v1/projects/${segment(projectId)}/workspace/preview/thumbnail`,
-        { path, ...(maxDim !== undefined ? { max_dim: maxDim } : {}) },
+        {
+          path,
+          ...(maxDim !== undefined ? { max_dim: maxDim } : {}),
+          ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
+        },
       ),
     /** Requests server-side syntax tokens for a workspace file or code snippet. */
     workspaceSyntaxTokens: (
@@ -1245,7 +1262,6 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly base_ref?: string;
         readonly commit_sha?: string;
         readonly ignore_whitespace?: boolean;
-        readonly patch_hash?: string;
       } = {},
     ) => accepted(Wire.parseFalqGitDiff, git("diff"), { method: "POST", json: { dir, ...input } }),
     gitFileAtRef: (dir: string, git_ref: string, path: string) =>

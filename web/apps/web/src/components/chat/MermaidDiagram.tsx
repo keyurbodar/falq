@@ -10,14 +10,19 @@ import { readPrimaryBearerToken } from "../../environments/primary/accessKey";
 import { readPrimaryEnvironmentTarget } from "../../environments/primary/target";
 import { Button } from "../ui/button";
 
-const BLOOD_MERMAID_HEADER_RE = /^(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?)\b/i;
+const BLOOD_MERMAID_HEADER_RE = /^(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?|pie)\b/i;
 const BLOOD_MERMAID_CACHE_MAX = 128;
 const bloodMermaidCache = new Map<string, Promise<string | null>>();
 
+function readCurrentMermaidTheme(): "light" | "dark" {
+  if (typeof document === "undefined") return "light";
+  return document.documentElement.classList.contains("dark") ? "dark" : "light";
+}
+
 /**
- * Blood 0.0.23 natively renders flowchart/graph, sequenceDiagram, and stateDiagram(-v2) into
- * strict XSS-free SVG in <1 ms. Diagrams with TeX math (`$$`) or other kinds (pie, gantt, er,
- * class) go straight to lazy `pele`.
+ * Blood 0.0.23 natively renders flowchart/graph, sequenceDiagram, stateDiagram(-v2), and pie into
+ * strict XSS-free SVG in <1 ms (with light and dark styles). Diagrams with TeX math (`$$`) or
+ * unsupported kinds (gantt, er, class) go straight to lazy `pele`.
  */
 export function isBloodSupportedMermaid(source: string): boolean {
   if (source.includes("$$")) return false;
@@ -37,19 +42,26 @@ export function clearBloodMermaidCache(): void {
 export function loadBloodMermaid(
   trimmedSource: string,
   deps?: {
+    readonly theme?: "light" | "dark";
     readonly getHttpBaseUrl?: () => string | null;
     readonly getBearerToken?: () => Promise<string | null>;
     readonly render?: (
       diagram: string,
-      options: { readonly httpBaseUrl: string; readonly token: string | null },
+      options: {
+        readonly httpBaseUrl: string;
+        readonly token: string | null;
+        readonly theme: "light" | "dark";
+      },
     ) => Promise<string | null>;
   },
 ): Promise<string | null> {
   if (!isBloodSupportedMermaid(trimmedSource)) return Promise.resolve(null);
-  const existing = bloodMermaidCache.get(trimmedSource);
+  const theme = deps?.theme ?? readCurrentMermaidTheme();
+  const cacheKey = `${theme}\0${trimmedSource}`;
+  const existing = bloodMermaidCache.get(cacheKey);
   if (existing !== undefined) {
-    bloodMermaidCache.delete(trimmedSource);
-    bloodMermaidCache.set(trimmedSource, existing);
+    bloodMermaidCache.delete(cacheKey);
+    bloodMermaidCache.set(cacheKey, existing);
     return existing;
   }
   const httpBaseUrl =
@@ -65,10 +77,10 @@ export function loadBloodMermaid(
           ? await deps.getBearerToken()
           : await readPrimaryBearerToken();
       if (deps?.render !== undefined) {
-        return await deps.render(trimmedSource, { httpBaseUrl, token });
+        return await deps.render(trimmedSource, { httpBaseUrl, token, theme });
       }
       const client = makeFalqClient({ httpBaseUrl, token });
-      const reply = await Effect.runPromise(client.renderMermaid(trimmedSource));
+      const reply = await Effect.runPromise(client.renderMermaid(trimmedSource, theme));
       return reply.ok && reply.svg.trim().length > 0 ? reply.svg : null;
     } catch {
       // 422 / 404 / unsupported / network error -> seamlessly fall back to lazy pele.
@@ -76,7 +88,7 @@ export function loadBloodMermaid(
     }
   })();
 
-  bloodMermaidCache.set(trimmedSource, promise);
+  bloodMermaidCache.set(cacheKey, promise);
   while (bloodMermaidCache.size > BLOOD_MERMAID_CACHE_MAX) {
     const oldest = bloodMermaidCache.keys().next();
     if (oldest.done) break;

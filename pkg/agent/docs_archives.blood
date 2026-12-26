@@ -103,17 +103,23 @@ pub fn read_csv_preview(text: str, offset_row: u64 = 1u64, limit_rows: u64 = 0u6
     }
 }
 
-/// A Mermaid flowchart, sequence, state or pie diagram as a standalone SVG.
-pub fn render_mermaid_svg(diagram: str) -> str fails { ToolError } {
+/// A Mermaid flowchart, sequence, state or pie diagram as a standalone SVG, styled for light or dark mode.
+pub fn render_mermaid_svg_themed(diagram: str, dark: bool) -> str fails { ToolError } {
     let tool = "render_mermaid"
+    let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
     try {
-        mermaid.render_svg(diagram, mermaid.Style.light())?
+        mermaid.render_svg(diagram, style)?
     } catch {
         mermaid.Error.Empty => fail ToolError { tool: tool, message: "the diagram is empty" }
         mermaid.Error.UnsupportedDiagram { header, .. } => fail ToolError { tool: tool, message: "'${header}' diagrams are not supported; use a flowchart, sequenceDiagram, stateDiagram-v2 or pie" }
         mermaid.Error.Syntax { line, col, message } => fail ToolError { tool: tool, message: "syntax error at line ${line}, column ${col}: ${message}" }
         mermaid.Error.LimitExceeded { limit, line, .. } => fail ToolError { tool: tool, message: "the diagram is too large: line ${line} passes a limit of ${limit}" }
     }
+}
+
+/// A Mermaid flowchart, sequence, state or pie diagram as a standalone light-mode SVG.
+pub fn render_mermaid_svg(diagram: str) -> str fails { ToolError } {
+    render_mermaid_svg_themed(diagram, false)?
 }
 
 // ---- archives ----

@@ -145,16 +145,25 @@ const makeFalqSupervisor = Effect.fn("FalqConnection.makeSupervisor")(function* 
       });
 
       const target = currentEntry.target;
-      const profile = Option.getOrUndefined(currentEntry.profile);
-      const primaryTarget =
-        target._tag === "PrimaryConnectionTarget"
-          ? target
-          : new PrimaryConnectionTarget({
-              environmentId: target.environmentId,
-              label: target.label,
-              httpBaseUrl: profile?._tag === "BearerConnectionProfile" ? profile.httpBaseUrl : "",
-              wsBaseUrl: profile?._tag === "BearerConnectionProfile" ? profile.wsBaseUrl : "",
-            });
+      if (target._tag !== "PrimaryConnectionTarget") {
+        yield* setState({
+          desired: false,
+          network: yield* connectivity.status,
+          phase: "blocked",
+          stage: null,
+          attempt,
+          generation,
+          lastFailure: new ConnectionBlockedError({
+            reason: "unsupported",
+            detail: "Remote non-primary environments are not supported in Falq direct mode.",
+          }),
+          retryAt: null,
+          refusedRouteIds: NO_REFUSED_ROUTES,
+        });
+        desired = false;
+        continue;
+      }
+      const primaryTarget = target;
 
       const leaseScope = yield* Scope.fork(supervisorScope);
       const outcome: Exit.Exit<RpcSession, ConnectionAttemptError> = yield* Effect.gen(
@@ -185,14 +194,25 @@ const makeFalqSupervisor = Effect.fn("FalqConnection.makeSupervisor")(function* 
             retryAt: null,
             refusedRouteIds: NO_REFUSED_ROUTES,
           });
-          yield* rpc.ready;
+          yield* rpc.ready.pipe(
+            Effect.timeoutOrElse({
+              duration: Duration.seconds(30),
+              orElse: () =>
+                Effect.fail(
+                  new ConnectionTransientError({
+                    reason: "network",
+                    detail: "Timed out waiting for Falq session sync.",
+                  }),
+                ),
+            }),
+          );
           return rpc;
         },
       ).pipe(Effect.exit);
 
       if (Exit.isSuccess(outcome)) {
         const rpc = outcome.value;
-        attempt = 0;
+        const connectedAtMs = yield* Clock.currentTimeMillis;
         yield* SubscriptionRef.set(openingSession, Option.none());
         yield* SubscriptionRef.set(session, Option.some(rpc));
         yield* setState({
@@ -207,16 +227,56 @@ const makeFalqSupervisor = Effect.fn("FalqConnection.makeSupervisor")(function* 
           refusedRouteIds: NO_REFUSED_ROUTES,
         });
 
-        const stop = yield* Effect.raceFirst(
-          rpc.closed.pipe(
-            Effect.catch((error) => Effect.succeed({ _tag: "closed" as const, error })),
-          ),
-          Queue.take(signals).pipe(Effect.map((sig) => ({ _tag: "signal" as const, sig }))),
-        );
+        // Drain stale queued signals from connect/prepare so an already-live session isn't torn down.
+        yield* Queue.clear(signals);
+
+        let shouldDisconnect = false;
+        let stopReason: "closed" | "retry" | "disconnect" = "closed";
+        while (true) {
+          const stop = yield* Effect.raceFirst(
+            rpc.closed.pipe(
+              Effect.catch((error) => Effect.succeed({ _tag: "closed" as const, error })),
+            ),
+            Queue.take(signals).pipe(Effect.map((sig) => ({ _tag: "signal" as const, sig }))),
+          );
+          if (stop._tag === "signal") {
+            if (stop.sig === "connect") {
+              // Already connected — ignore redundant connect signals (e.g. setEnabled(id, true)).
+              continue;
+            }
+            if (stop.sig === "disconnect") {
+              shouldDisconnect = true;
+              stopReason = "disconnect";
+              break;
+            }
+            stopReason = "retry";
+            break;
+          }
+          stopReason = "closed";
+          break;
+        }
         yield* SubscriptionRef.set(session, Option.none());
         yield* Scope.close(leaseScope, Exit.void);
-        if (stop._tag === "signal" && stop.sig === "disconnect") {
+        if (shouldDisconnect) {
           desired = false;
+          attempt = 0;
+          continue;
+        }
+        const closedAtMs = yield* Clock.currentTimeMillis;
+        if (stopReason === "retry" || closedAtMs - connectedAtMs >= 10_000) {
+          attempt = 0;
+        }
+        if (stopReason === "closed") {
+          const closeDelayMs =
+            attempt <= 1
+              ? 250
+              : Math.min(RETRY_BASE_MS * 2 ** Math.min(attempt - 1, 5), RETRY_MAX_MS);
+          const next = yield* Effect.raceFirst(
+            Effect.sleep(Duration.millis(closeDelayMs)).pipe(Effect.as<"timeout">("timeout")),
+            Queue.take(signals),
+          );
+          if (next === "disconnect") desired = false;
+          else if (next === "retry") attempt = 0;
         }
         continue;
       }
@@ -276,9 +336,32 @@ const makeFalqSupervisor = Effect.fn("FalqConnection.makeSupervisor")(function* 
 
   yield* wakeups.changes.pipe(
     Stream.runForEach((reason) =>
-      reason === "credentials-changed"
-        ? Queue.offer(signals, "retry").pipe(Effect.asVoid)
-        : Effect.void,
+      Effect.gen(function* () {
+        if (reason === "credentials-changed") {
+          yield* Queue.offer(signals, "retry").pipe(Effect.asVoid);
+          return;
+        }
+        const cur = yield* SubscriptionRef.get(state);
+        if (
+          cur.phase === "backoff" &&
+          (reason === "network-changed" || reason.startsWith("application-active"))
+        ) {
+          yield* Queue.offer(signals, "retry").pipe(Effect.asVoid);
+        }
+      }),
+    ),
+    Effect.forkIn(supervisorScope),
+  );
+
+  yield* connectivity.changes.pipe(
+    Stream.runForEach((net) =>
+      Effect.gen(function* () {
+        if (net !== "online") return;
+        const cur = yield* SubscriptionRef.get(state);
+        if (cur.phase === "backoff") {
+          yield* Queue.offer(signals, "retry").pipe(Effect.asVoid);
+        }
+      }),
     ),
     Effect.forkIn(supervisorScope),
   );
@@ -366,32 +449,30 @@ export function falqLayerWithOptions(options: FalqConnectionLayerOptions) {
             : Effect.succeed(handle);
         });
 
-      const reconcilePlatform = Effect.fn("FalqRegistry.reconcilePlatform")(function* (
+      const reconcilePlatform = (
         registrations: ReadonlyArray<PlatformConnectionRegistration>,
-      ) {
-        const nextIds = new Set(registrations.map((r) => r.target.environmentId));
-        for (const [id, handle] of [...handles]) {
-          if (handle.entry.target._tag === "PrimaryConnectionTarget" && !nextIds.has(id)) {
-            handles.delete(id);
-            yield* Scope.close(handle.scope, Exit.void);
+      ): Effect.Effect<void> =>
+        Effect.gen(function* () {
+          const primaryRegs = registrations.filter(
+            (r) => r.target._tag === "PrimaryConnectionTarget",
+          );
+          const nextIds = new Set(primaryRegs.map((r) => r.target.environmentId));
+          for (const [id, handle] of [...handles]) {
+            if (handle.entry.target._tag === "PrimaryConnectionTarget" && !nextIds.has(id)) {
+              handles.delete(id);
+              yield* Scope.close(handle.scope, Exit.void);
+            }
           }
-        }
-        for (const registration of registrations) {
-          const entry = connectionRegistrationCatalogEntry(registration);
-          yield* ensureHandle(entry);
-        }
-        yield* syncEntries();
-      });
+          for (const registration of primaryRegs) {
+            const entry = connectionRegistrationCatalogEntry(registration);
+            yield* ensureHandle(entry);
+          }
+          yield* syncEntries();
+        });
 
-      const register = Effect.fn("FalqRegistry.register")(function* (
-        registration: ConnectionRegistration,
-      ) {
-        const id = registration.target.environmentId;
-        if (handles.get(id)?.entry.target._tag === "PrimaryConnectionTarget") return false;
-        const entry = connectionRegistrationCatalogEntry(registration);
-        yield* ensureHandle(entry);
-        return true;
-      });
+      // Never bind the primary access key to non-primary remote origins.
+      const register = (_registration: ConnectionRegistration): Effect.Effect<boolean> =>
+        Effect.succeed(false);
 
       const remove = Effect.fn("FalqRegistry.remove")(function* (environmentId: EnvironmentId) {
         const handle = yield* getHandle(environmentId);
@@ -543,15 +624,8 @@ export function falqLayerWithOptions(options: FalqConnectionLayerOptions) {
     Effect.gen(function* () {
       const registry = yield* EnvironmentRegistry;
       const platformSource = yield* PlatformConnectionSource.PlatformConnectionSource;
-      const platformApplied = yield* Deferred.make<void>();
-      const markPlatformApplied = Deferred.succeed(platformApplied, undefined);
       yield* platformSource.registrations.pipe(
-        Stream.runForEach((registrations) =>
-          registry
-            .reconcilePlatform(registrations)
-            .pipe(Effect.andThen(registrations.length > 0 ? markPlatformApplied : Effect.void)),
-        ),
-        Effect.ensuring(markPlatformApplied),
+        Stream.runForEach((registrations) => registry.reconcilePlatform(registrations)),
         Effect.forkScoped,
       );
     }).pipe(Effect.withSpan("clientRuntime.connection.falq.start")),

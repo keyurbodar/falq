@@ -60,23 +60,25 @@ export interface GhosttyTerminalFont {
   readonly size?: number;
 }
 
-// A canvas draws with its own document's fonts, and a thread pop-out is another document.
-const symbolsFontLoads = new WeakMap<Document, Promise<void>>();
+// Powerline / Nerd Font PUA + box-drawing ranges so browsers never download the 1.15 MB
+// SymbolsNerdFontMono-Regular.woff2 unless a Nerd Font glyph actually renders in a terminal.
+const NERD_FONT_UNICODE_RANGE = "U+E000-F8FF, U+F0000-FFFFD, U+23FB-23FE, U+2B58, U+2500-259F";
 
-function ensureTerminalSymbolsFont(doc: Document): Promise<void> {
-  const loading = symbolsFontLoads.get(doc);
-  if (loading !== undefined) return loading;
-  const load = (async () => {
-    try {
-      const DocumentFontFace = doc.defaultView?.FontFace ?? FontFace;
-      // An empty pop-out document has no URL of its own to resolve the font against.
-      const url = new URL(symbolsFontUrl, document.baseURI).href;
-      const face = new DocumentFontFace("Symbols Nerd Font Mono", `url(${url})`);
-      doc.fonts.add(await face.load());
-    } catch {}
-  })();
-  symbolsFontLoads.set(doc, load);
-  return load;
+// A canvas draws with its own document's fonts, and a thread pop-out is another document.
+const symbolsFontRegistered = new WeakSet<Document>();
+
+function ensureTerminalSymbolsFont(doc: Document): void {
+  if (symbolsFontRegistered.has(doc)) return;
+  symbolsFontRegistered.add(doc);
+  try {
+    const DocumentFontFace = doc.defaultView?.FontFace ?? FontFace;
+    // An empty pop-out document has no URL of its own to resolve the font against.
+    const url = new URL(symbolsFontUrl, document.baseURI).href;
+    const face = new DocumentFontFace("Symbols Nerd Font Mono", `url(${url})`, {
+      unicodeRange: NERD_FONT_UNICODE_RANGE,
+    });
+    doc.fonts.add(face);
+  } catch {}
 }
 
 function quoteTerminalFontFamilies(list: string): string {
@@ -902,10 +904,8 @@ export class GhosttyTerminalSurface {
     try {
       await updateAccessibleNames();
       const fontSize = terminalFontSize(options.font?.size);
-      try {
-        // Load bundled fonts before measuring; fallback metrics would size the wrong grid.
-        await ensureTerminalSymbolsFont(mount.ownerDocument);
-      } catch {}
+      // Register Nerd Font face lazily (unicode-range gated) without blocking terminal mount.
+      ensureTerminalSymbolsFont(mount.ownerDocument);
       const fontFamily = await loadTerminalFontFamily(
         host,
         mount.ownerDocument.fonts,

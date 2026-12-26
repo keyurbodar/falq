@@ -186,6 +186,8 @@ import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2T
 import { resolveTerminalSessionLabel } from "@t3tools/shared/terminalLabelsCopy";
 import { useAtomValue } from "@effect/atom-react";
 import {
+  lazy,
+  Suspense,
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type SetStateAction,
@@ -245,7 +247,6 @@ import {
   useRightPanelStore,
 } from "../rightPanelStore";
 import { isPreviewSupportedInRuntime } from "../previewStateStore";
-import { ThreadPreviewMiniPlayerHost } from "./preview/ThreadPreviewMiniPlayerHost";
 import { useThreadPreviewCanvasSource } from "./preview/threadPreviewMiniPlayerState";
 import {
   createChatCanvasStore,
@@ -375,7 +376,7 @@ import {
   type ComposerPromptHistory,
 } from "./chat/composerPromptHistory";
 import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
-import { ExpandedImageDialogHost, openExpandedImagePreview } from "./chat/ExpandedImageDialog";
+import { ExpandedImageDialogHost, openExpandedImagePreview } from "./chat/ExpandedImageDialogHost";
 import { pendingDraftWork } from "./chat/pendingDraftWork";
 import {
   BranchRestoreConfirmHost,
@@ -390,7 +391,6 @@ import type {
   TimelineTurnNavigation,
 } from "./chat/MessagesTimeline";
 import { ThreadTimeline } from "./chat/ThreadTimeline";
-import { NativeChildWorkDialog } from "./chat/NativeChildWorkDialog";
 import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
@@ -429,8 +429,8 @@ import {
 } from "./chat/ThreadErrorBanner";
 import { QueuedRunsControl, type QueuedRunsControlHandle } from "./chat/QueuedRunsControl";
 import { useProactivePanels } from "../hooks/useProactivePanels";
-import { threadPullRequestPanelTarget } from "./pullRequest/pullRequestDetail.logic";
-import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
+import { threadPullRequestPanelTarget } from "./pullRequest/pullRequestPanelTarget.logic";
+import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialogHost";
 import { useThreadLinkedPullRequest } from "./pullRequest/useThreadLinkedPullRequest";
 import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEntries";
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
@@ -483,8 +483,19 @@ import { observeResize } from "~/lib/observeResize";
 import { ThreadVisitWatermark } from "./chat/ThreadVisitWatermark";
 import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
 import { RightPanelTerminalReconciler } from "./PersistentThreadTerminals";
-import { ChatRightPanel } from "./chat/ChatRightPanel";
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
+
+const LazyChatRightPanel = lazy(() =>
+  import("./chat/ChatRightPanel").then((mod) => ({ default: mod.ChatRightPanel })),
+);
+const LazyThreadPreviewMiniPlayerHost = lazy(() =>
+  import("./preview/ThreadPreviewMiniPlayerHost").then((mod) => ({
+    default: mod.ThreadPreviewMiniPlayerHost,
+  })),
+);
+const LazyNativeChildWorkDialog = lazy(() =>
+  import("./chat/NativeChildWorkDialog").then((mod) => ({ default: mod.NativeChildWorkDialog })),
+);
 import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
 import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
@@ -4492,10 +4503,12 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 actions={
                                   selectedProviderEntry?.driverKind === "antigravity" ? (
-                                    <NativeChildWorkDialog
-                                      environmentId={environmentId}
-                                      threadId={threadId}
-                                    />
+                                    <Suspense fallback={null}>
+                                      <LazyNativeChildWorkDialog
+                                        environmentId={environmentId}
+                                        threadId={threadId}
+                                      />
+                                    </Suspense>
                                   ) : null
                                 }
                               />
@@ -4771,11 +4784,13 @@ export default function ChatView(props: ChatViewProps) {
               <PreviewSessionSync threadRef={activeThreadRef} />
             ) : null}
             {activeThreadRef && shownPreviewMiniPlayer && !embedded ? (
-              <ThreadPreviewMiniPlayerHost
-                key={`${activeThreadKey}:${previewMiniPlayerSourceKey(shownPreviewMiniPlayer.source)}`}
-                threadRef={activeThreadRef}
-                miniPlayer={shownPreviewMiniPlayer}
-              />
+              <Suspense fallback={null}>
+                <LazyThreadPreviewMiniPlayerHost
+                  key={`${activeThreadKey}:${previewMiniPlayerSourceKey(shownPreviewMiniPlayer.source)}`}
+                  threadRef={activeThreadRef}
+                  miniPlayer={shownPreviewMiniPlayer}
+                />
+              </Suspense>
             ) : null}
 
             {embedded ? null : (
@@ -4894,8 +4909,9 @@ export default function ChatView(props: ChatViewProps) {
       </div>
 
       {rightPanelPresent && activeThreadRef && !embedded ? (
-        <ChatRightPanel
-          ref={rightPanelTabsRef}
+        <Suspense fallback={null}>
+          <LazyChatRightPanel
+            ref={rightPanelTabsRef}
           threadRef={activeThreadRef}
           sheet={shouldUsePlanSidebarSheet}
           workspaceLayoutElement={workspaceLayoutElement}
@@ -4959,7 +4975,8 @@ export default function ChatView(props: ChatViewProps) {
           sideChatDisabledReason={sideChatDisabledReason}
         >
           {rightPanelContent}
-        </ChatRightPanel>
+        </LazyChatRightPanel>
+        </Suspense>
       ) : null}
 
       <RevertConfirmHost

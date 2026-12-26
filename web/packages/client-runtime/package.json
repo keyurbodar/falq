@@ -214,11 +214,11 @@
     "emojibase-data": "18.0.0",
     "entities": "8.1.0",
     "gt-i18n": "12.0.0",
-    "jszip": "3.10.1",
     "unbash": "^5.0.0"
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
     "vite-plus": "catalog:"
   }
 }

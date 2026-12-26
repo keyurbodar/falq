@@ -39,7 +39,6 @@
     "@tiptap/react": "^3.31.3",
     "@tiptap/starter-kit": "^3.31.3",
     "class-variance-authority": "^0.7.1",
-    "diff": "9.0.0",
     "dompurify": "^3.4.17",
     "effect": "catalog:",
     "entities": "8.1.0",

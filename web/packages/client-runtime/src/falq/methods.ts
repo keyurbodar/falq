@@ -34,7 +34,7 @@ import {
   ProjectMutationError,
   ProjectWriteFileError,
 } from "@t3tools/contracts/project";
-import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
+import { WS_METHODS, wsRpcMethodKind } from "@t3tools/contracts/rpc";
 import { TerminalNotRunningError } from "@t3tools/contracts/terminal";
 import { resolveAutoFeatureBranchName } from "@t3tools/shared/git";
 import * as DateTime from "effect/DateTime";
@@ -42,7 +42,6 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import * as RpcSchema from "effect/rpc/RpcSchema";
 
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
@@ -1854,12 +1853,12 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
   return new Proxy(handlers as Record<string, unknown>, {
     get: (target, method) => {
       if (typeof method !== "string" || method in target) return target[method as string];
-      const rpc = WsRpcGroup.requests.get(method);
-      if (rpc === undefined) return undefined;
+      const kind = wsRpcMethodKind(method);
+      if (kind === undefined) return undefined;
       // Falq never has news on a subject it does not know, and refuses a request for one.
-      return RpcSchema.isStreamSchema(rpc.successSchema) && method.includes("ubscribe")
+      return kind === "stream" && method.includes("ubscribe")
         ? () => Stream.never
-        : RpcSchema.isStreamSchema(rpc.successSchema)
+        : kind === "stream"
           ? () => Stream.fail(new FalqUnsupportedError({ method }))
           : () => Effect.fail(new FalqUnsupportedError({ method }));
     },

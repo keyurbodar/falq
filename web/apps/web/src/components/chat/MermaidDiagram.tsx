@@ -1,6 +1,5 @@
 import DOMPurify from "dompurify";
-import { makeFalqClient } from "@t3tools/client-runtime/falq";
-import * as Effect from "effect/Effect";
+import { renderFalqMermaid } from "~/state/falqClient";
 import type { DiagramType, MathResolver } from "pele/lazy";
 import { T, useGT, Var } from "gt-react";
 import { type ReactNode, use, useState } from "react";
@@ -79,8 +78,12 @@ export function loadBloodMermaid(
       if (deps?.render !== undefined) {
         return await deps.render(trimmedSource, { httpBaseUrl, token, theme });
       }
-      const client = makeFalqClient({ httpBaseUrl, token });
-      const reply = await Effect.runPromise(client.renderMermaid(trimmedSource, theme));
+      const reply = await renderFalqMermaid({
+        httpBaseUrl,
+        token,
+        source: trimmedSource,
+        theme,
+      });
       return reply.ok && reply.svg.trim().length > 0 ? reply.svg : null;
     } catch {
       // 422 / 404 / unsupported / network error -> seamlessly fall back to lazy pele.

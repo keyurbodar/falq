@@ -1,13 +1,22 @@
 import { useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { WorkLogBlock } from "./WorkLog";
-import { use } from "react";
+import { lazy, Suspense, use } from "react";
 import { V2LifecycleRow } from "./V2LifecycleRow";
-import { FeedbackRequestCard } from "./FeedbackRequestCard";
-import { HandoffRequestCard } from "./HandoffRequestCard";
-import { LinkRequestCard } from "./LinkRequestCard";
-import { SecretRequestCard } from "./SecretRequestCard";
 import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
+
+const LazyFeedbackRequestCard = lazy(() =>
+  import("./FeedbackRequestCard").then((mod) => ({ default: mod.FeedbackRequestCard })),
+);
+const LazyHandoffRequestCard = lazy(() =>
+  import("./HandoffRequestCard").then((mod) => ({ default: mod.HandoffRequestCard })),
+);
+const LazyLinkRequestCard = lazy(() =>
+  import("./LinkRequestCard").then((mod) => ({ default: mod.LinkRequestCard })),
+);
+const LazySecretRequestCard = lazy(() =>
+  import("./SecretRequestCard").then((mod) => ({ default: mod.SecretRequestCard })),
+);
 
 export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "event" }> }) {
   const ctx = use(TimelineRowCtx);
@@ -51,38 +60,46 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   }
   if (item.type === "secret_request") {
     return (
-      <SecretRequestCard
-        environmentId={ctx.activeThreadEnvironmentId}
-        item={item}
-        visibility={visibility}
-      />
+      <Suspense fallback={null}>
+        <LazySecretRequestCard
+          environmentId={ctx.activeThreadEnvironmentId}
+          item={item}
+          visibility={visibility}
+        />
+      </Suspense>
     );
   }
   if (item.type === "feedback_request") {
     return (
-      <FeedbackRequestCard
-        environmentId={ctx.activeThreadEnvironmentId}
-        item={item}
-        visibility={visibility}
-      />
+      <Suspense fallback={null}>
+        <LazyFeedbackRequestCard
+          environmentId={ctx.activeThreadEnvironmentId}
+          item={item}
+          visibility={visibility}
+        />
+      </Suspense>
     );
   }
   if (item.type === "handoff_request") {
     return (
-      <HandoffRequestCard
-        environmentId={ctx.activeThreadEnvironmentId}
-        item={item}
-        visibility={visibility}
-      />
+      <Suspense fallback={null}>
+        <LazyHandoffRequestCard
+          environmentId={ctx.activeThreadEnvironmentId}
+          item={item}
+          visibility={visibility}
+        />
+      </Suspense>
     );
   }
   if (item.type === "link_request") {
     return (
-      <LinkRequestCard
-        environmentId={ctx.activeThreadEnvironmentId}
-        item={item}
-        visibility={visibility}
-      />
+      <Suspense fallback={null}>
+        <LazyLinkRequestCard
+          environmentId={ctx.activeThreadEnvironmentId}
+          item={item}
+          visibility={visibility}
+        />
+      </Suspense>
     );
   }
   const lifecycleRow = (

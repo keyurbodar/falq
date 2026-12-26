@@ -373,6 +373,19 @@ function bindPrimaryFalqStoreMachines(): boolean {
   return bindFalqStoreMachines(primaryFalqEnvironmentId);
 }
 
+export function createFalqRemoteThread(input: {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+  readonly payload: ReturnType<typeof buildFalqRemoteMachineThreadPayload>;
+}): Promise<unknown> {
+  return Effect.runPromise(
+    makeFalqClient({
+      httpBaseUrl: input.httpBaseUrl,
+      token: input.token,
+    }).createThread(input.payload),
+  );
+}
+
 /** Observes `machine_status_changed` frames and binds to the Falq store on socket open. */
 export function observeFalqMachineEvents(socket: WebSocket): void {
   bindPrimaryFalqStoreMachines();

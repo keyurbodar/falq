@@ -17,10 +17,12 @@ import { type M, msg, T, useGT, useMessages } from "gt-react";
 import { FolderGit2Icon, FolderGitIcon, FolderIcon, PlusIcon, ScaleIcon } from "lucide-react";
 import {
   Fragment,
+  lazy,
   type Ref,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   memo,
+  Suspense,
   useImperativeHandle,
   useRef,
   useState,
@@ -68,7 +70,11 @@ import { openAddProjectToMachine } from "./AddProjectToMachineDialog";
 import { type AddProjectTarget, useAddProjectTargets } from "../hooks/useAddProjectTargets";
 import { BranchToolbarEnvModeSelector } from "./BranchToolbarEnvModeSelector";
 import { PreviousWorktreeItemContent } from "./PreviousWorktreeItemContent";
-import { WorktreeRepositoriesControl } from "./WorktreeRepositoriesControl";
+const LazyWorktreeRepositoriesControl = lazy(() =>
+  import("./WorktreeRepositoriesControl").then((mod) => ({
+    default: mod.WorktreeRepositoriesControl,
+  })),
+);
 import { useWorktreeBaseBranch } from "../worktreeRepositoryChoiceStore";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import {
@@ -974,11 +980,13 @@ export const BranchToolbar = memo(function BranchToolbar({
       ) : null}
 
       {offersRepositoryChoice ? (
-        <WorktreeRepositoriesControl
-          project={activeProject}
-          draftTarget={draftId ?? threadRef}
-          offersBaseBranch={!showBranchControls}
-        />
+        <Suspense fallback={null}>
+          <LazyWorktreeRepositoriesControl
+            project={activeProject}
+            draftTarget={draftId ?? threadRef}
+            offersBaseBranch={!showBranchControls}
+          />
+        </Suspense>
       ) : null}
       {!showGitControls ? null : !showBranchControls ? (
         startsNewWorktree ? (

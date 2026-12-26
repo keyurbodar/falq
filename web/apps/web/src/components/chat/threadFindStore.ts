@@ -15,7 +15,10 @@ import { useOwnerWindow } from "~/lib/ownerWindow";
 import type { ThemeAppearance } from "~/themePalette";
 import { rightPanelHostRef } from "../../rightPanelStore";
 import { threadPopoutWindow } from "../../threadPopoutStore";
+import { THREAD_DETAILS_CARD_GAP } from "./threadDetailsCardLayout";
 import type { ThreadFindPositionReader, ThreadFindStart } from "./threadFind";
+
+export const THREAD_FIND_BAR_RESERVED_HEIGHT = 36 + THREAD_DETAILS_CARD_GAP;
 
 export interface ThreadFindLocalSelection {
   readonly theme: ThemeAppearance;

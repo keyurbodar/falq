@@ -1,6 +1,6 @@
 import { markdownFlowLineLookup } from "./markdownChunks";
 import { markdownLinkDestinationScanner } from "@t3tools/shared/markdownLinks";
-import * as Effect from "effect/Effect";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { sourceControlClients } from "./source-control-clients";
 export {
@@ -287,22 +287,35 @@ export function makePullRequestMediaKindAtom(
   ) => Promise<Pick<Response, "ok" | "headers" | "body">>,
 ) {
   return Atom.family((url: string | null) =>
-    Atom.make(
-      Effect.promise(async (signal) => {
-        if (url === null) return null;
+    Atom.make<AsyncResult.AsyncResult<"image" | "video" | null>>((get) => {
+      if (url === null) return AsyncResult.success(null);
+      const controller = new AbortController();
+      get.addFinalizer(() => controller.abort());
+      void (async () => {
         try {
-          const response = await fetchMedia(url, { headers: { Range: "bytes=0-0" }, signal });
+          const response = await fetchMedia(url, {
+            headers: { Range: "bytes=0-0" },
+            signal: controller.signal,
+          });
           void response.body?.cancel().catch(() => undefined);
-          if (!response.ok) return null;
+          if (controller.signal.aborted) return;
+          if (!response.ok) {
+            get.setSelf(AsyncResult.success(null));
+            return;
+          }
           const type = response.headers.get("content-type")?.trim().toLowerCase();
-          if (type?.startsWith("image/")) return "image" as const;
-          if (type?.startsWith("video/")) return "video" as const;
-          return null;
+          const kind = type?.startsWith("image/")
+            ? ("image" as const)
+            : type?.startsWith("video/")
+              ? ("video" as const)
+              : null;
+          get.setSelf(AsyncResult.success(kind));
         } catch {
-          return null;
+          if (!controller.signal.aborted) get.setSelf(AsyncResult.success(null));
         }
-      }),
-    ),
+      })();
+      return AsyncResult.initial(true);
+    }),
   );
 }
 

@@ -51,8 +51,12 @@ import { type TerminalLaunchContext, useChatTerminalActions } from "./chat/useCh
 import { useComposerSend } from "./chat/useComposerSend";
 import { useComposerResume } from "./chat/useComposerResume";
 import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
-import { closeThreadFindIn, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
-import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
+import {
+  closeThreadFindIn,
+  openThreadFind,
+  THREAD_FIND_BAR_RESERVED_HEIGHT,
+  useThreadFindOpen,
+} from "./chat/threadFindStore";
 import { useUsageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
 import {
   isThreadEnvironmentLocked,
@@ -390,7 +394,9 @@ import type {
   TimelineTurnNavigation,
 } from "./chat/MessagesTimeline";
 import { ThreadTimeline } from "./chat/ThreadTimeline";
-import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
+const LazyProviderSubagentBar = lazy(() =>
+  import("./chat/ProviderSubagentBar").then((mod) => ({ default: mod.ProviderSubagentBar })),
+);
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
@@ -426,7 +432,11 @@ import {
   isThreadErrorBannerDismissedForSession,
   shouldShowThreadErrorBanner,
 } from "./chat/ThreadErrorBanner";
-import { QueuedRunsControl, type QueuedRunsControlHandle } from "./chat/QueuedRunsControl";
+import type { QueuedRunsControlHandle } from "./chat/QueuedRunsControl";
+
+const LazyQueuedRunsControl = lazy(() =>
+  import("./chat/QueuedRunsControl").then((mod) => ({ default: mod.QueuedRunsControl })),
+);
 import { useProactivePanels } from "../hooks/useProactivePanels";
 import { threadPullRequestPanelTarget } from "./pullRequest/pullRequestPanelTarget.logic";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialogHost";
@@ -480,8 +490,14 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { observeResize } from "~/lib/observeResize";
 import { ThreadVisitWatermark } from "./chat/ThreadVisitWatermark";
-import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
-import { RightPanelTerminalReconciler } from "./PersistentThreadTerminals";
+const LazyChatTerminalDrawers = lazy(() =>
+  import("./chat/ChatTerminalDrawers").then((mod) => ({ default: mod.ChatTerminalDrawers })),
+);
+const LazyRightPanelTerminalReconciler = lazy(() =>
+  import("./PersistentThreadTerminals").then((mod) => ({
+    default: mod.RightPanelTerminalReconciler,
+  })),
+);
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
 
 const LazyChatRightPanel = lazy(() =>
@@ -1044,6 +1060,15 @@ export default function ChatView(props: ChatViewProps) {
   const terminalUiState = useTerminalUiStateStore((state) =>
     selectThreadTerminalUiState(state.terminalUiStateByThreadKey, routeThreadRef),
   );
+  const hasAnyOpenTerminalDrawer = useTerminalUiStateStore((state) =>
+    Object.values(state.terminalUiStateByThreadKey).some((entry) => entry.terminalOpen),
+  );
+  const [terminalDrawersMounted, setTerminalDrawersMounted] = useState(
+    () => hasAnyOpenTerminalDrawer,
+  );
+  if (hasAnyOpenTerminalDrawer && !terminalDrawersMounted) {
+    setTerminalDrawersMounted(true);
+  }
 
   const fallbackDraftProjectRef = draftThread
     ? scopeProjectRef(draftThread.environmentId, draftThread.projectId)
@@ -3833,8 +3858,8 @@ export default function ChatView(props: ChatViewProps) {
     null;
   const queuedRunsControl =
     isServerThread && activeThread ? (
-      <>
-        <QueuedRunsControl
+      <Suspense fallback={null}>
+        <LazyQueuedRunsControl
           ref={queuedRunsControlRef}
           canOperateThread={canOperateThread}
           steerShortcut={steerShortcut}
@@ -3857,7 +3882,7 @@ export default function ChatView(props: ChatViewProps) {
           onOpenThread={onOpenRelatedThreadStable}
           onImageExpand={onExpandDraftImage}
         />
-      </>
+      </Suspense>
     ) : null;
   const resendAfterWorkLocally = () => {
     setWorkLocallyResendDraftId(null);
@@ -4485,32 +4510,34 @@ export default function ChatView(props: ChatViewProps) {
                         >
                           <div className="relative z-10">
                             {showProviderSubagentBar ? (
-                              <ProviderSubagentBar
-                                provider={selectedProviderEntry ?? null}
-                                showInstanceBadge={
-                                  selectedProviderEntry !== undefined &&
-                                  shouldShowInstanceBadge(
-                                    selectedProviderEntry,
-                                    providerInstanceEntries,
-                                  )
-                                }
-                                modelLabel={providerSubagentModelLabel}
-                                effortLabel={providerSubagentEffortLabel}
-                                status={providerSubagentStatus}
-                                onOpenParent={
-                                  originLink?.open === undefined ? null : openOriginStable
-                                }
-                                actions={
-                                  selectedProviderEntry?.driverKind === "antigravity" ? (
-                                    <Suspense fallback={null}>
-                                      <LazyNativeChildWorkDialog
-                                        environmentId={environmentId}
-                                        threadId={threadId}
-                                      />
-                                    </Suspense>
-                                  ) : null
-                                }
-                              />
+                              <Suspense fallback={null}>
+                                <LazyProviderSubagentBar
+                                  provider={selectedProviderEntry ?? null}
+                                  showInstanceBadge={
+                                    selectedProviderEntry !== undefined &&
+                                    shouldShowInstanceBadge(
+                                      selectedProviderEntry,
+                                      providerInstanceEntries,
+                                    )
+                                  }
+                                  modelLabel={providerSubagentModelLabel}
+                                  effortLabel={providerSubagentEffortLabel}
+                                  status={providerSubagentStatus}
+                                  onOpenParent={
+                                    originLink?.open === undefined ? null : openOriginStable
+                                  }
+                                  actions={
+                                    selectedProviderEntry?.driverKind === "antigravity" ? (
+                                      <Suspense fallback={null}>
+                                        <LazyNativeChildWorkDialog
+                                          environmentId={environmentId}
+                                          threadId={threadId}
+                                        />
+                                      </Suspense>
+                                    ) : null
+                                  }
+                                />
+                              </Suspense>
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
@@ -4886,24 +4913,30 @@ export default function ChatView(props: ChatViewProps) {
           </ThreadFindCanvas>
         </div>
 
-        {embedded ? null : (
-          <ChatTerminalDrawers
-            activeThreadKey={activeThreadKey}
-            activeTerminalOpen={Boolean(terminalUiState.terminalOpen)}
-            composerHeight={composerReservedHeight}
-            launchContext={activeTerminalLaunchContext ?? null}
-            onTerminalOpenChange={setTerminalOpenStable}
-            toggleShortcutLabel={toggleTerminalShortcutLabel ?? undefined}
-            splitShortcutLabel={splitTerminalShortcutLabel ?? undefined}
-            splitVerticalShortcutLabel={splitTerminalVerticalShortcutLabel ?? undefined}
-            newShortcutLabel={newTerminalShortcutLabel ?? undefined}
-            closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}
-            keybindings={keybindings}
-            onAddTerminalContext={addTerminalContextToDraftStable}
-          />
+        {embedded || !terminalDrawersMounted ? null : (
+          <Suspense fallback={null}>
+            <LazyChatTerminalDrawers
+              activeThreadKey={activeThreadKey}
+              activeTerminalOpen={Boolean(terminalUiState.terminalOpen)}
+              composerHeight={composerReservedHeight}
+              launchContext={activeTerminalLaunchContext ?? null}
+              onTerminalOpenChange={setTerminalOpenStable}
+              toggleShortcutLabel={toggleTerminalShortcutLabel ?? undefined}
+              splitShortcutLabel={splitTerminalShortcutLabel ?? undefined}
+              splitVerticalShortcutLabel={splitTerminalVerticalShortcutLabel ?? undefined}
+              newShortcutLabel={newTerminalShortcutLabel ?? undefined}
+              closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}
+              keybindings={keybindings}
+              onAddTerminalContext={addTerminalContextToDraftStable}
+            />
+          </Suspense>
         )}
-        {activeThreadRef && !embedded ? (
-          <RightPanelTerminalReconciler threadRef={activeThreadRef} />
+        {activeThreadRef &&
+        !embedded &&
+        renderedRightPanelSurfaces.some((surface) => surface.kind === "terminal") ? (
+          <Suspense fallback={null}>
+            <LazyRightPanelTerminalReconciler threadRef={activeThreadRef} />
+          </Suspense>
         ) : null}
       </div>
 

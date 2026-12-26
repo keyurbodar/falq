@@ -1,4 +1,3 @@
-import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
 import { workEntryIconName } from "@t3tools/client-runtime/work-log/entry-icon";
 import { WorkLogDetails, WorkLogRow } from "./WorkLog";
 import {
@@ -33,7 +32,7 @@ import {
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { claudeSkillInvocation, commandNotificationLabel } from "@t3tools/shared/toolActivity";
 import { msg, T, useGT, useMessages, Var, select, part } from "gt-react";
-import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { lazy, memo, Suspense, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   workEntryDisplayIndicatesToolFailure,
   workEntrySignalsSevereFailure,
@@ -47,7 +46,14 @@ import { findRevealRef } from "./markdownFindContext";
 import { workGroupImageGallery } from "./markdownImageGallery";
 import { McpSignInAction } from "./McpSignInAction";
 import { useMcpServerIcon } from "./McpServerIconsContext";
-import { McpSignInCard } from "./McpSignInCard";
+const LazyMcpSignInCard = lazy(() =>
+  import("./McpSignInCard").then((mod) => ({ default: mod.McpSignInCard })),
+);
+const LazyTimelinePendingApprovalRow = lazy(() =>
+  import("./TimelinePendingApprovalRow").then((mod) => ({
+    default: mod.TimelinePendingApprovalRow,
+  })),
+);
 import * as DateTime from "effect/DateTime";
 import {
   ChevronRightIcon,
@@ -72,7 +78,15 @@ import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import type { MessageResolver } from "~/i18n/messages";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
-import { FetchedToolOutput, TurnItemDetailStatus, V2ItemInspector } from "./V2ItemInspector";
+const LazyFetchedToolOutput = lazy(() =>
+  import("./V2ItemInspector").then((mod) => ({ default: mod.FetchedToolOutput })),
+);
+const LazyTurnItemDetailStatus = lazy(() =>
+  import("./V2ItemInspector").then((mod) => ({ default: mod.TurnItemDetailStatus })),
+);
+const LazyV2ItemInspector = lazy(() =>
+  import("./V2ItemInspector").then((mod) => ({ default: mod.V2ItemInspector })),
+);
 import { ThreadNameLink } from "./ThreadNameLink";
 import { SubagentNotificationLink } from "./V2LifecycleRow";
 import {
@@ -313,7 +327,9 @@ function ReasoningTraceEntry({
         />
       ) : null}
       {pending || error || unavailable ? (
-        <TurnItemDetailStatus pending={pending} error={error} unavailable={unavailable} />
+        <Suspense fallback={null}>
+          <LazyTurnItemDetailStatus pending={pending} error={error} unavailable={unavailable} />
+        </Suspense>
       ) : null}
     </>
   );
@@ -493,7 +509,13 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       : undefined;
   const pendingApproval =
     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
-  if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
+  if (pendingApproval) {
+    return (
+      <Suspense fallback={null}>
+        <LazyTimelinePendingApprovalRow approval={pendingApproval} />
+      </Suspense>
+    );
+  }
   const notice = workEntry.structuredPayload;
   // The sign-in that finishes a server an agent added for the user; other notices stay rows.
   if (
@@ -502,13 +524,15 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     notice.providerThreadId !== null
   ) {
     return (
-      <McpSignInCard
-        environmentId={ctx.activeThreadEnvironmentId}
-        threadId={notice.threadId}
-        providerThreadId={notice.providerThreadId}
-        server={notice.mcpSignIn.server}
-        noticeAt={DateTime.toEpochMillis(notice.updatedAt)}
-      />
+      <Suspense fallback={null}>
+        <LazyMcpSignInCard
+          environmentId={ctx.activeThreadEnvironmentId}
+          threadId={notice.threadId}
+          providerThreadId={notice.providerThreadId}
+          server={notice.mcpSignIn.server}
+          noticeAt={DateTime.toEpochMillis(notice.updatedAt)}
+        />
+      </Suspense>
     );
   }
   if (item?.type === "error" && item.status === "failed") {
@@ -958,28 +982,32 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         (workEntry.projectedItem && plainOutput === undefined)) ? (
         <WorkLogDetails kind={item?.type === "file_change" ? "compact-panel" : "panel"}>
           {workEntry.projectedItem && plainOutput === undefined ? (
-            <V2ItemInspector
-              projectedItem={workEntry.projectedItem}
-              environmentId={ctx.activeThreadEnvironmentId}
-              cwd={ctx.markdownCwd}
-              workspaceRoot={workspaceRoot}
-              onOpenToolDiff={ctx.onOpenToolDiff}
-              onImageExpand={expandImage}
-              source={ctx.turnItemSource}
-              rowLabel={previewText}
-            />
+            <Suspense fallback={null}>
+              <LazyV2ItemInspector
+                projectedItem={workEntry.projectedItem}
+                environmentId={ctx.activeThreadEnvironmentId}
+                cwd={ctx.markdownCwd}
+                workspaceRoot={workspaceRoot}
+                onOpenToolDiff={ctx.onOpenToolDiff}
+                onImageExpand={expandImage}
+                source={ctx.turnItemSource}
+                rowLabel={previewText}
+              />
+            </Suspense>
           ) : showsPlainToolOutput && workEntry.projectedItem ? (
-            <FetchedToolOutput
-              projectedItem={workEntry.projectedItem}
-              environmentId={ctx.activeThreadEnvironmentId}
-              fileRead={fileRead}
-              cwd={ctx.markdownCwd ?? workspaceRoot}
-              workspaceRoot={workspaceRoot}
-              fallbackBody={plainBody}
-              onImageExpand={expandImage}
-              source={ctx.turnItemSource}
-              showsViewedImage={Boolean(viewedImage)}
-            />
+            <Suspense fallback={null}>
+              <LazyFetchedToolOutput
+                projectedItem={workEntry.projectedItem}
+                environmentId={ctx.activeThreadEnvironmentId}
+                fileRead={fileRead}
+                cwd={ctx.markdownCwd ?? workspaceRoot}
+                workspaceRoot={workspaceRoot}
+                fallbackBody={plainBody}
+                onImageExpand={expandImage}
+                source={ctx.turnItemSource}
+                showsViewedImage={Boolean(viewedImage)}
+              />
+            </Suspense>
           ) : (
             plainBody
           )}

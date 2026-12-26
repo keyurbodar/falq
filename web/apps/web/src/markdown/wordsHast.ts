@@ -87,6 +87,11 @@ export interface WordsHastOptions {
   readonly localFileLinks?: boolean;
   /** Find is open: formulas carry the text the server searches, which costs a second parse. */
   readonly mathSearch?: boolean;
+  /**
+   * Whether to read from and store in the bounded in-memory HAST LRU cache.
+   * Defaults to `true`. Pass `false` for rapidly mutating mid-stream chunks.
+   */
+  readonly cache?: boolean;
   readonly extensions: MarkdownExtensions;
 }
 
@@ -1910,8 +1915,145 @@ function applyFootnoteMode(hast: Root, mode: NonNullable<MarkdownExtensions["foo
   hast.children = kept;
 }
 
-/** ChatMarkdown's sanitized hast for `text`, rendered by Words. */
+const WORDS_HAST_CACHE_MAX_ENTRIES = 256;
+const WORDS_HAST_CACHE_MAX_CHARS = 4 * 1024 * 1024;
+const WORDS_HAST_CACHE_MAX_ENTRY_CHARS = 1024 * 1024;
+
+interface WordsHastCacheEntry {
+  readonly root: Root;
+  readonly chars: number;
+}
+
+const wordsHastCache = new Map<string, WordsHastCacheEntry>();
+let wordsHastCacheChars = 0;
+let wordsHastCacheHits = 0;
+let wordsHastCacheMisses = 0;
+
+const autolinkFunctionIds = new WeakMap<
+  NonNullable<NonNullable<MarkdownExtensions["changeRequest"]>["autolinks"]>,
+  number
+>();
+let nextAutolinkFunctionId = 1;
+
+function autolinkFunctionId(
+  fn: NonNullable<MarkdownExtensions["changeRequest"]>["autolinks"],
+): number {
+  if (fn === null) return 0;
+  let id = autolinkFunctionIds.get(fn);
+  if (id === undefined) {
+    id = nextAutolinkFunctionId++;
+    autolinkFunctionIds.set(fn, id);
+  }
+  return id;
+}
+
+function wordsHastCacheKey(markdown: string, options: WordsHastOptions): string {
+  const { extensions } = options;
+  const flags =
+    (options.math ? 1 : 0) |
+    (options.breaks ? 2 : 0) |
+    (options.escapeHtml ? 4 : 0) |
+    (options.insights ? 8 : 0) |
+    (options.questions === true ? 16 : 0) |
+    (options.localFileLinks === true ? 32 : 0) |
+    (options.mathSearch === true ? 64 : 0) |
+    (extensions.userMessage === true ? 128 : 0) |
+    (extensions.leadingWhitespace === true ? 256 : 0) |
+    (extensions.inert === true ? 512 : 0) |
+    (extensions.githubEmoji === true ? 1024 : 0);
+
+  let extSig = "";
+  if (extensions.footnotes !== undefined) {
+    extSig += `\u0001fn:${extensions.footnotes}`;
+  }
+  if (extensions.preview !== undefined) {
+    extSig += `\u0001pv:${extensions.preview.maxLength}:${extensions.preview.html ?? ""}:${extensions.preview.fallback}`;
+  }
+  if (extensions.changeRequest !== undefined) {
+    const cr = extensions.changeRequest;
+    extSig += `\u0001cr:${cr.provider}:${cr.url}:${autolinkFunctionId(cr.autolinks)}`;
+  }
+  if (extensions.mediaPage !== undefined) {
+    extSig += `\u0001mp:${extensions.mediaPage.provider}:${extensions.mediaPage.url}`;
+  }
+  return `${flags}${extSig}\u0000${markdown}`;
+}
+
+export interface WordsHastCacheStats {
+  readonly size: number;
+  readonly chars: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly maxEntries: number;
+  readonly maxChars: number;
+}
+
+export function getWordsHastCacheStats(): WordsHastCacheStats {
+  return {
+    size: wordsHastCache.size,
+    chars: wordsHastCacheChars,
+    hits: wordsHastCacheHits,
+    misses: wordsHastCacheMisses,
+    maxEntries: WORDS_HAST_CACHE_MAX_ENTRIES,
+    maxChars: WORDS_HAST_CACHE_MAX_CHARS,
+  };
+}
+
+export function clearWordsHastCache(): void {
+  wordsHastCache.clear();
+  wordsHastCacheChars = 0;
+  wordsHastCacheHits = 0;
+  wordsHastCacheMisses = 0;
+}
+
+function setWordsHastCacheEntry(key: string, root: Root, chars: number): void {
+  if (chars > WORDS_HAST_CACHE_MAX_ENTRY_CHARS) return;
+  const existing = wordsHastCache.get(key);
+  if (existing !== undefined) {
+    wordsHastCache.delete(key);
+    wordsHastCacheChars -= existing.chars;
+  }
+  wordsHastCache.set(key, { root, chars });
+  wordsHastCacheChars += chars;
+  while (
+    wordsHastCache.size > WORDS_HAST_CACHE_MAX_ENTRIES ||
+    wordsHastCacheChars > WORDS_HAST_CACHE_MAX_CHARS
+  ) {
+    const oldestKey = wordsHastCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = wordsHastCache.get(oldestKey);
+    wordsHastCache.delete(oldestKey);
+    if (oldest !== undefined) wordsHastCacheChars -= oldest.chars;
+  }
+}
+
+/**
+ * ChatMarkdown's sanitized hast for `text`, rendered by Words.
+ * Returned HAST trees may be shared across calls via the bounded LRU cache and must be treated as
+ * read-only by callers.
+ */
 export function wordsHast(markdown: string, options: WordsHastOptions): Root {
+  const useCache = options.cache !== false;
+  const cacheKey = useCache ? wordsHastCacheKey(markdown, options) : null;
+  if (cacheKey !== null) {
+    const cached = wordsHastCache.get(cacheKey);
+    if (cached !== undefined) {
+      // Promote to most-recently-used in O(1).
+      wordsHastCache.delete(cacheKey);
+      wordsHastCache.set(cacheKey, cached);
+      wordsHastCacheHits += 1;
+      return cached.root;
+    }
+    wordsHastCacheMisses += 1;
+  }
+  const hast = computeWordsHast(markdown, options);
+  if (cacheKey !== null) {
+    setWordsHastCacheEntry(cacheKey, hast, markdown.length);
+  }
+  return hast;
+}
+
+function computeWordsHast(markdown: string, options: WordsHastOptions): Root {
   const { extensions } = options;
   const text = options.questions === true ? blankCodexQuestionFences(markdown) : markdown;
   const mathEnabled = options.math && !extensions.userMessage;

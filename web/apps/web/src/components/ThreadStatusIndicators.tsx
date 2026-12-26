@@ -60,7 +60,7 @@ import {
 } from "./chat/rightPanelSurfacePreload";
 import { revealThreadTerminal } from "../lib/revealThreadTerminal";
 import { threadPopoutWindow } from "../threadPopoutStore";
-import { preloadThreadTerminalDrawer } from "./PersistentThreadTerminals";
+import { preloadThreadTerminalDrawer } from "./terminal/preloadThreadTerminalDrawer";
 
 import { useEnvironmentQuery } from "../state/query";
 import {

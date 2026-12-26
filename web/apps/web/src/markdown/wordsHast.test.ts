@@ -2,7 +2,9 @@ import type { Element, Root } from "hast";
 import { toHtml } from "hast-util-to-html";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  clearWordsHastCache,
   escapeAsterisksOutsideMath,
+  getWordsHastCacheStats,
   markdownMathRanges,
   markdownReferenceDefinitions,
   wordsHast,
@@ -722,5 +724,90 @@ describe("chunked footnote references", () => {
       labels.get(m[1]),
     );
     expect(splitMarkdown(text).footnotes?.chunkRefs.flat()).toEqual(rendered);
+  });
+});
+
+describe("wordsHast bounded LRU cache", () => {
+  it("returns the same cached HAST root on repeated calls with identical inputs", () => {
+    clearWordsHastCache();
+    const first = wordsHast("Hello **cached** world", ASSISTANT);
+    const afterFirst = getWordsHastCacheStats();
+    expect(afterFirst.size).toBe(1);
+    expect(afterFirst.misses).toBe(1);
+    expect(afterFirst.hits).toBe(0);
+
+    const second = wordsHast("Hello **cached** world", { ...ASSISTANT, extensions: {} });
+    const afterSecond = getWordsHastCacheStats();
+    expect(second).toBe(first);
+    expect(afterSecond.size).toBe(1);
+    expect(afterSecond.misses).toBe(1);
+    expect(afterSecond.hits).toBe(1);
+  });
+
+  it("keys distinct options and extensions separately", () => {
+    clearWordsHastCache();
+    const plain = wordsHast("Line 1\nLine 2\n$x^2$", { ...ASSISTANT, breaks: false, math: false });
+    const withBreaks = wordsHast("Line 1\nLine 2\n$x^2$", {
+      ...ASSISTANT,
+      breaks: true,
+      math: false,
+    });
+    const withMath = wordsHast("Line 1\nLine 2\n$x^2$", {
+      ...ASSISTANT,
+      breaks: false,
+      math: true,
+    });
+    const withUserMessage = wordsHast("Line 1\nLine 2\n$x^2$", {
+      ...ASSISTANT,
+      breaks: false,
+      math: false,
+      extensions: { userMessage: true },
+    });
+    const withFootnotesOmit = wordsHast("Line 1\nLine 2\n$x^2$", {
+      ...ASSISTANT,
+      breaks: false,
+      math: false,
+      extensions: { footnotes: "omit" },
+    });
+
+    expect(plain).not.toBe(withBreaks);
+    expect(plain).not.toBe(withMath);
+    expect(plain).not.toBe(withUserMessage);
+    expect(plain).not.toBe(withFootnotesOmit);
+    expect(toHtml(plain)).not.toBe(toHtml(withBreaks));
+    expect(toHtml(plain)).not.toBe(toHtml(withMath));
+    expect(getWordsHastCacheStats().size).toBe(5);
+  });
+
+  it("evicts least-recently-used entries once maxEntries is exceeded", () => {
+    clearWordsHastCache();
+    const { maxEntries } = getWordsHastCacheStats();
+    const firstKey = "entry-0";
+    const secondKey = "entry-1";
+    const firstRoot = wordsHast(firstKey, ASSISTANT);
+    const secondRoot = wordsHast(secondKey, ASSISTANT);
+    for (let i = 2; i < maxEntries; i += 1) {
+      wordsHast(`entry-${i}`, ASSISTANT);
+    }
+    expect(getWordsHastCacheStats().size).toBe(maxEntries);
+
+    // Touch entry-0 so entry-1 becomes the least-recently-used entry.
+    expect(wordsHast(firstKey, ASSISTANT)).toBe(firstRoot);
+
+    // Insert one more entry; entry-1 should be evicted while entry-0 remains cached.
+    wordsHast("entry-overflow", ASSISTANT);
+    expect(getWordsHastCacheStats().size).toBe(maxEntries);
+    expect(wordsHast(firstKey, ASSISTANT)).toBe(firstRoot);
+    expect(wordsHast(secondKey, ASSISTANT)).not.toBe(secondRoot);
+  });
+
+  it("bypasses caching when cache is false (e.g. active streaming tail)", () => {
+    clearWordsHastCache();
+    const first = wordsHast("Streaming chunk 1", { ...ASSISTANT, cache: false });
+    const second = wordsHast("Streaming chunk 1", { ...ASSISTANT, cache: false });
+    expect(first).not.toBe(second);
+    expect(getWordsHastCacheStats().size).toBe(0);
+    expect(getWordsHastCacheStats().hits).toBe(0);
+    expect(getWordsHastCacheStats().misses).toBe(0);
   });
 });

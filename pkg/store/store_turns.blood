@@ -133,6 +133,9 @@ pub fn Store.commit_turn(mut s: Store, c: TurnCommit) -> str needs { std.sys.Fs 
                 ev_params.view_of(),
             )?
         }
+        if !c.events.is_empty() {
+            db_index_new_events(mut db)?
+        }
         if c.usage is .Some(u) {
             db_insert_usage(mut db, u)?
         }

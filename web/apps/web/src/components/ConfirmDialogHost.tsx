@@ -65,7 +65,8 @@ export function ConfirmDialogHost() {
   const queue = confirmDialogsFor(useOwnerWindow());
   const state = useSyncExternalStore(queue.subscribe, queue.read, queue.read);
 
-  const sealed = useHasExtensions();
+  const hasExtensions = useHasExtensions();
+  const sealed = hasExtensions && state.status !== "idle" && state.sealed;
 
   const copy = resolveConfirmDialogCopy(state.status === "idle" ? "" : state.message, m);
   const confirmVariant = state.status === "idle" ? "default" : state.variant;

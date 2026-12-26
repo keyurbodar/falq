@@ -2377,17 +2377,12 @@ code {
   color: var(--contrast-foreground) !important;
 }
 
-/* Paragraphs and code blocks arrive in chunks while a response streams. Fade
-   each new block in so the chunk does not pop. @starting-style only applies
-   when an element is first inserted, and ChatMarkdown leaves data-streaming off
-   a reply it already showed until new text arrives, so remounting it (thread
-   switch, virtualized scroll) never replays the fade. Opacity only, one shot,
-   no layout change. */
+/* Code/diagram blocks fade in smoothly when their async highlight/SVG arrives,
+   without fading streaming prose block morphs (<p> -> <pre>/<ul>/<table>). */
 @media (prefers-reduced-motion: no-preference) {
-  .chat-markdown[data-streaming] > *,
   .chat-markdown[data-streaming] .chat-markdown-shiki,
   .chat-markdown[data-streaming] .chat-markdown-mermaid {
-    transition: opacity 600ms ease-out;
+    transition: opacity 180ms ease-out;
 
     @starting-style {
       opacity: 0;

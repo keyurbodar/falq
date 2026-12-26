@@ -273,10 +273,6 @@ const TIMELINE_MAINTAIN_SCROLL_AT_END = {
 } as const satisfies MaintainScrollAtEndOptions;
 const EMPTY_RUN_IDS: ReadonlySet<RunId> = new Set();
 const EMPTY_TIMELINE_ENTRIES: ReadonlyArray<TimelineEntry> = [];
-const TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH = {
-  ...TIMELINE_MAINTAIN_SCROLL_AT_END,
-  animated: true,
-} as const satisfies MaintainScrollAtEndOptions;
 
 const CITED_HISTORY_LOADING: CitedHistory = { _tag: "loading" };
 
@@ -1286,12 +1282,32 @@ const ConversationTimeline = memo(function ConversationTimeline({
   };
   const dispatchHistoryAutoLoadStable = useStableCallback(dispatchHistoryAutoLoad);
 
+  const rememberPositionTimerRef = useRef<number | null>(null);
+  const scheduleRememberPosition = (followingEnd: boolean) => {
+    if (rememberPositionTimerRef.current !== null) return;
+    rememberPositionTimerRef.current = window.setTimeout(() => {
+      rememberPositionTimerRef.current = null;
+      rememberPosition(followingEnd);
+    }, 100);
+  };
+  useEffect(
+    () => () => {
+      if (rememberPositionTimerRef.current !== null) {
+        window.clearTimeout(rememberPositionTimerRef.current);
+        rememberPositionTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   const handleScroll = () => {
-    if (restoringThreadPosition || listRef.current?.getState?.().data !== rows) return;
-    const isAtEnd = rememberPosition(liveFollowEnabled && !anchoredEndSpace);
+    const state = listRef.current?.getState?.();
+    if (restoringThreadPosition || state?.data !== rows) return;
+    const isAtEnd = resolveTimelineIsAtEnd(state);
     if (isAtEnd !== undefined && !citationPositioning) {
       onIsAtEndChange(isAtEnd);
     }
+    scheduleRememberPosition(liveFollowEnabled && !anchoredEndSpace);
     scheduleMinimapRefresh();
     if (historyControls !== undefined || historyAutoLoadRef.current.phase !== "idle") {
       dispatchHistoryAutoLoad("scroll");
@@ -1415,13 +1431,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     !liveFollowEnabled ||
     fullscreenAppRowId !== null
       ? false
-      : isWorking &&
-          !syncing &&
-          !prefersReducedMotion &&
-          settlingListIdentity === null &&
-          !insetSettling
-        ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
-        : TIMELINE_MAINTAIN_SCROLL_AT_END;
+      : TIMELINE_MAINTAIN_SCROLL_AT_END;
   // Legend animates every end pin of an animated list and queues resize pins behind a running
   // smooth scroll, so narrowing the timeline or shrinking its height pushes the live end away.
   // The scroll observer fires before Legend's item ResizeObserver, so also pin after rewrapped
@@ -1444,7 +1454,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
   };
   const pinEndOnResize = useStableCallback((previousHeight?: number) => {
-    if (maintainScrollAtEnd !== TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH) return;
+    if (maintainScrollAtEnd === false || !maintainScrollAtEnd.animated) return;
     const list = listRef.current;
     if (!list) return;
     const state = list.getState();

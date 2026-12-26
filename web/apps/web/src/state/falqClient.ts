@@ -72,6 +72,22 @@ export function buildFalqWorkspaceThumbnailUrl(input: {
   );
 }
 
+export async function fetchFalqWorkspaceEntriesBatch(input: {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly paths: ReadonlyArray<string>;
+}) {
+  if (input.paths.length === 0) return null;
+  const target = await resolveFalqEnvironmentTarget(input.environmentId);
+  if (target === null) return null;
+  const client = makeFalqClient(target);
+  return Effect.runPromise(
+    client.workspaceEntriesBatch("", { cwd: input.cwd, paths: input.paths }).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    ),
+  );
+}
+
 export function renderFalqMermaid(input: {
   readonly httpBaseUrl: string;
   readonly token: string | null;

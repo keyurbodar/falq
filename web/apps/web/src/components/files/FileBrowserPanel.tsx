@@ -210,6 +210,12 @@ export default function FileBrowserPanel({
   const fileContextMenu = useFileContextMenu(environmentId);
   const downloadFile = useFileDownload(environmentId);
   const copyFile = useFileCopy(environmentId);
+  const expansionRoot = `${environmentId}:${cwd}`;
+  // Folders expanded when the panel last unmounted; each reopens once lazy loading lists it.
+  const [pendingExpandedPaths] = useState(() => new Set(readExpandedDirectories(expansionRoot)));
+  const [initialExpandedDirectories] = useState(() =>
+    [...pendingExpandedPaths].map((path) => path.replace(/\/$/, "")),
+  );
   const {
     entries: directoryEntries,
     load,
@@ -219,7 +225,7 @@ export default function FileBrowserPanel({
     error,
     isPending,
     loadingDirectories,
-  } = useDirectoryEntries(environmentId, cwd);
+  } = useDirectoryEntries(environmentId, cwd, initialExpandedDirectories);
   const [query, setQuery] = useState("");
   const rebuildingTreeRef = useRef(false);
   const [expandAll, setExpandAll] = useState(false);
@@ -518,9 +524,6 @@ export default function FileBrowserPanel({
     return subscribePreviewAction(onPanelAction, view);
   }, [answersPanelFind, view]);
   const expandedPathsRef = useRef(new Set<string>());
-  const expansionRoot = `${environmentId}:${cwd}`;
-  // Folders expanded when the panel last unmounted; each reopens once lazy loading lists it.
-  const [pendingExpandedPaths] = useState(() => new Set(readExpandedDirectories(expansionRoot)));
   // Folders just opened and not listed yet, with how many only-child folders may open below each.
   // Pierre merges such a chain into one row that takes its open state from the last folder.
   const openingPathsRef = useRef(new Map<string, number>());

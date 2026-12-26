@@ -8,6 +8,8 @@ type ConfirmDialogRequestOptions = ConfirmDialogOptions & {
   readonly details?: ReactNode;
   /** `details` as plain text, for the dialog that shows only text. */
   readonly detailsText?: string;
+  /** Renders in the extension-proof sealed dialog when extensions are active. */
+  readonly sealed?: boolean;
 };
 
 type Confirmation = {
@@ -17,6 +19,7 @@ type Confirmation = {
   readonly initialFocus: ConfirmDialogOptions["initialFocus"];
   readonly details: ReactNode;
   readonly detailsText: string | undefined;
+  readonly sealed: boolean;
 };
 
 type ConfirmDialogState =
@@ -67,6 +70,7 @@ function createConfirmDialogQueue() {
           initialFocus: options?.initialFocus,
           details: options?.details,
           detailsText: options?.detailsText,
+          sealed: options?.sealed === true,
           resolve,
         });
         if (state.status === "idle") showNext();

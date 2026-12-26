@@ -216,8 +216,8 @@ it("asks the app's own confirmations there too, one after the other", async () =
   let first: Promise<boolean> | undefined;
   let second: Promise<boolean> | undefined;
   await act(async () => {
-    first = requestConfirmDialog("Delete the thread?", { variant: "destructive" });
-    second = requestConfirmDialog("Delete the project?");
+    first = requestConfirmDialog("Delete the thread?", { variant: "destructive", sealed: true });
+    second = requestConfirmDialog("Delete the project?", { sealed: true });
   });
   await expect.poll(sealedText).toContain("Delete the thread?");
   await clickSealed("Confirm");

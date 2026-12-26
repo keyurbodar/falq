@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveT3McpSummaryAction } from "./t3McpToolPresentation.ts";
+import { resolveT3McpSummaryAction, resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 
 describe("resolveT3McpSummaryAction", () => {
   it("summarizes an action tool by the action each call ran", () => {
@@ -22,5 +22,15 @@ describe("resolveT3McpSummaryAction", () => {
       "schedule-update",
     );
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
+  });
+});
+
+describe("resolveT3McpToolId", () => {
+  it("resolves falq-orchestrator and bare html_render tool names", () => {
+    expect(resolveT3McpToolId("mcp__falq-orchestrator__html_render")).toBe("html_render");
+    expect(resolveT3McpToolId("mcp__falq_orchestrator__html_render")).toBe("html_render");
+    expect(resolveT3McpToolId("mcp__falq__html_render")).toBe("html_render");
+    expect(resolveT3McpToolId("falq-orchestrator:html_render")).toBe("html_render");
+    expect(resolveT3McpToolId("html_render")).toBe("html_render");
   });
 });

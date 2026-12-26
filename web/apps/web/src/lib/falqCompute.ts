@@ -202,10 +202,9 @@ function readText(
   return text;
 }
 
-async function loadFalqCompute(): Promise<FalqComputeExports | null> {
+async function loadFalqCompute(priority: "high" | "low" = "high"): Promise<FalqComputeExports | null> {
   try {
-    // Low priority: the app paints and works without this module.
-    const response = await fetch(wasmUrl, { priority: "low" });
+    const response = await fetch(wasmUrl, { priority });
     if (!response.ok) return null;
     const isWasm = response.headers.get("content-type")?.startsWith("application/wasm") ?? false;
     const { instance } = isWasm
@@ -226,12 +225,20 @@ async function loadFalqCompute(): Promise<FalqComputeExports | null> {
  * `blood*` function returns `null` and its caller falls back. A failed load is retried by the next
  * call.
  */
-export function initFalqCompute(): Promise<FalqComputeExports | null> {
-  loading ??= loadFalqCompute().then((ex) => {
+export function initFalqCompute(
+  priority: "high" | "low" = "high",
+): Promise<FalqComputeExports | null> {
+  loading ??= loadFalqCompute(priority).then((ex) => {
     if (!ex) loading = null;
     return ex;
   });
   return loading;
+}
+
+/** Eagerly preloads `falq-compute.wasm` at high priority (e.g. on terminal hover/focus). */
+export function preloadFalqCompute(): void {
+  if (compute !== null || loading !== null) return;
+  void initFalqCompute("high");
 }
 
 let warmupScheduled = false;
@@ -249,9 +256,9 @@ export function scheduleFalqComputeWarmup(delayMs = 4_000): void {
   window.setTimeout(() => {
     if (compute !== null || loading !== null) return;
     if (typeof requestIdleCallback === "function") {
-      requestIdleCallback(() => void initFalqCompute(), { timeout: 5_000 });
+      requestIdleCallback(() => void initFalqCompute("low"), { timeout: 5_000 });
     } else {
-      void initFalqCompute();
+      void initFalqCompute("low");
     }
   }, delayMs);
 }

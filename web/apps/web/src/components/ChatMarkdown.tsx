@@ -4,6 +4,7 @@ import { msg, T, useGT, useMessages } from "gt-react";
 import { Tokens } from "@falq/sdk";
 import { HostOutlet } from "../plugins/hostOutlets";
 import { SandboxedHtmlWidget } from "../plugins/sandboxedWidget";
+import { FencedHtmlRender, isFencedHtmlRenderLanguage } from "./chat/FencedHtmlRender";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { clientHostEnvironmentAtom } from "../state/clientHostEnvironment";
 import { buildFileLinkParentSuffixByPath, fileLinkLabel } from "@t3tools/shared/fileLinks";
@@ -2221,6 +2222,7 @@ function MarkdownFence({
     isStreaming,
     onRunShellCommand,
     previewMarkdownFences,
+    threadRef,
   } = use(ChatMarkdownRendererContext);
   const highlightedCode = (
     <RenderErrorBoundary
@@ -2246,6 +2248,15 @@ function MarkdownFence({
   // Its markup runs only once it is whole, in a frame of its own with no access to the app.
   if (language === "html-widget" && (!isStreaming || isClosed())) {
     return <SandboxedHtmlWidget html={code} title={fenceTitle ?? gt`Interactive widget`} />;
+  }
+  if (isFencedHtmlRenderLanguage(language) && (!isStreaming || isClosed())) {
+    return (
+      <FencedHtmlRender
+        html={code}
+        title={fenceTitle ?? gt`Interactive preview`}
+        threadRef={threadRef}
+      />
+    );
   }
   if (language === "mermaid") {
     return (

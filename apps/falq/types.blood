@@ -661,3 +661,55 @@ pub struct CompactReply {
 pub struct HarnessStatusesReply {
     pub harnesses: Vec<HarnessStatusReply>
 }
+
+@derive(std.Json)
+pub struct MarkdownHeadingWire {
+    pub level: u64
+    /// Unlike that of any other heading of the document.
+    pub slug: str
+    /// Without its markup.
+    pub text: str
+    /// From 1, as is `end_line`, the last line of the heading.
+    pub start_line: u64
+    pub end_line: u64
+    /// Where its source is in the file, as is `byte_end`, the offset after it.
+    pub byte_start: u64
+    pub byte_end: u64
+}
+
+@derive(std.Json)
+pub struct MarkdownOutlineReply {
+    pub path: str = ""
+    /// The first heading; empty when there is none.
+    pub title: str = ""
+    pub total_bytes: u64 = 0u64
+    pub total_lines: u64 = 0u64
+    pub headings: Vec<MarkdownHeadingWire> = []
+    /// Whether the document has more headings than are listed.
+    pub headings_truncated: bool = false
+}
+
+/// Consecutive whole blocks of a document.
+@derive(std.Json)
+pub struct MarkdownChunkWire {
+    pub text: str
+    pub start_line: u64
+    pub end_line: u64
+    pub byte_start: u64
+    pub byte_end: u64
+}
+
+@derive(std.Json)
+pub struct MarkdownChunksReply {
+    pub path: str = ""
+    pub title: str = ""
+    pub total_bytes: u64 = 0u64
+    pub total_lines: u64 = 0u64
+    pub headings: Vec<MarkdownHeadingWire> = []
+    pub headings_truncated: bool = false
+    /// The YAML at the start with its `---` lines, which is in no chunk.
+    pub frontmatter: str = ""
+    /// The link definitions of the whole document. A chunk needs them before its text to render on its own.
+    pub definitions: str = ""
+    pub chunks: Vec<MarkdownChunkWire> = []
+}

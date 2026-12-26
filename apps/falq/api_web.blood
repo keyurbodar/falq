@@ -519,6 +519,16 @@ pub shareable service FalqWebApi {
     @http.post(path: "/api/v1/projects/{id}/workspace/metadata/batch", body_plan: .Worker)
     fn workspace_metadata_batch(id: str, body: WorkspaceMetadataBatchRequest) -> WorkspaceMetadataBatchReply fails { http.Answered }
 
+    /// The headings of a Markdown file of up to 16 MiB.
+    @http.get(path: "/api/v1/projects/{id}/workspace/markdown-outline", body_plan: .Worker)
+    @http.query_params(path: "path", cwd: "cwd")
+    fn workspace_markdown_outline(id: str, path: str, cwd: Option<str>) -> MarkdownOutlineReply fails { http.Answered }
+
+    /// A Markdown file as [[MarkdownChunksReply]], cut between blocks into chunks of about `target_chars` characters.
+    @http.get(path: "/api/v1/projects/{id}/workspace/markdown-chunks", body_plan: .Worker)
+    @http.query_params(path: "path", target_chars: "target_chars", cwd: "cwd")
+    fn workspace_markdown_chunks(id: str, path: str, target_chars: Option<u64>, cwd: Option<str>) -> http.Response fails { http.Answered }
+
     /// What the turns of a thread changed, from before the first to the files as they are now.
     @http.get(path: "/api/v1/threads/{id}/diff", body_plan: .Worker)
     fn thread_diff(id: str) -> DiffReply fails { http.Answered }
@@ -613,6 +623,15 @@ pub shareable service FalqWebApi {
     @http.get(path: "/api/v1/guest/{token}", public: true, body_plan: .Worker)
     fn get_guest_thread(token: str) -> GuestThreadReply fails { http.Answered }
 
+    /// [[get_guest_thread]] as a page without scripts, for browsers and link previews.
+    @http.get(path: "/api/v1/guest/{token}/html", public: true, body_plan: .Worker)
+    fn get_guest_page(token: str) -> http.Response fails { http.Answered }
+
+    /// What was said in thread `id` as a file: `format` is `html`, the default, or `md`.
+    @http.get(path: "/api/v1/threads/{id}/export", body_plan: .Worker)
+    @http.query_params(format: "format")
+    fn export_thread_file(id: str, format: Option<str>) -> http.Response fails { http.Answered }
+
     /// Public token-verified comment submission on a shared thread.
     @http.post(path: "/api/v1/guest/{token}/messages", public: true, body_plan: .Worker)
     fn add_guest_message(token: str, body: GuestMessagePostRequest) -> GuestMessagePostReply fails { http.Answered }
@@ -645,6 +664,10 @@ priv const MAX_GREP_FILE_BYTES: u64 = 1_048_576u64
 priv const GREP_BUDGET_NS: u64 = 10_000_000_000u64
 priv const SNIPPET_BYTES: u64 = 400u64
 priv const MAX_TEXT_BYTES: u64 = 2_097_152u64
+/// The largest file the Markdown routes parse.
+priv const MAX_MARKDOWN_BYTES: u64 = 16_777_216u64
+/// The least `target_chars`, so that chunks do not outweigh what is in them.
+priv const MIN_CHUNK_CHARS: u64 = 256u64
 /// The largest side of a file diff.
 priv const MAX_DIFF_BYTES: u64 = 4_194_304u64
 /// How much of a file is looked at to tell its type.
@@ -1449,6 +1472,19 @@ priv fn describe_text_file(
         out.is_binary = true
     }
     out
+}
+
+/// The text of the file `at`, which may be larger than one for an editor.
+priv fn read_markdown_file(at: ProjectPath) -> str needs { std.sys.Fs } fails { http.Answered } {
+    let (_, data) = try { read_regular(at.real, 0u64, MAX_MARKDOWN_BYTES + 1u64)? } catch {
+        e => fail io_answer(e, at.rel())
+    }
+    if data.len() > MAX_MARKDOWN_BYTES {
+        fail answered(413u16, "too_large", "a Markdown file may hold ${MAX_MARKDOWN_BYTES} bytes")
+    }
+    let text = try { std.text.from_utf8_slice(data.view_of())? } catch { _ => fail answered(415u16, "not_text", "'${at.rel()}' is not UTF-8 text") }
+    if has_nul(data.view_of()) { fail answered(415u16, "not_text", "'${at.rel()}' is not UTF-8 text") }
+    text
 }
 
 priv fn file_revision(data: [u8]) -> str { store.sha256_hex(data) }
@@ -2318,6 +2354,22 @@ pub layer FalqWebApiLive(
         path_metadata(project_path(cell, id, path ?? "", cwd ?? "")?)?
     }
 
+    fn workspace_markdown_outline(id: str, path: str, cwd: Option<str>) -> MarkdownOutlineReply fails { http.Answered } {
+        let at = project_path(cell, id, path, cwd ?? "")?
+        outline_reply(at.rel(), read_markdown_file(at)?)
+    }
+
+    fn workspace_markdown_chunks(id: str, path: str, target_chars: Option<u64>, cwd: Option<str>) -> http.Response fails { http.Answered } {
+        let at = project_path(cell, id, path, cwd ?? "")?
+        let reply = md_split_chunks_native(read_markdown_file(at)?, std.num.max(limit_of(target_chars, DEFAULT_CHUNK_CHARS, MAX_MARKDOWN_BYTES), MIN_CHUNK_CHARS))
+        reply.path = at.rel()
+        let body = std.json.encode(reply)
+        if body.len() > MAX_RAW_REPLY_BYTES {
+            fail answered(413u16, "too_large", "the chunks of '${at.rel()}' are over ${MAX_RAW_REPLY_BYTES} bytes as JSON")
+        }
+        http.Response.ok(body).with_content_type("application/json; charset=utf-8")
+    }
+
     fn workspace_metadata_batch(id: str, body: WorkspaceMetadataBatchRequest) -> WorkspaceMetadataBatchReply fails { http.Answered } {
         if body.paths.len() > MAX_METADATA_PATHS {
             fail answered(400u16, "too_many_paths", "at most ${MAX_METADATA_PATHS} paths can be asked for at once")
@@ -2521,6 +2573,18 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         read_guest_thread(fx, token)?
+    }
+
+    fn get_guest_page(token: str) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        read_guest_page(fx, token)?
+    }
+
+    fn export_thread_file(id: str, format: Option<str>) -> http.Response fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        export_thread(fx, id, format ?? "html")?
     }
 
     fn add_guest_message(token: str, body: GuestMessagePostRequest) -> GuestMessagePostReply fails { http.Answered } {

@@ -929,6 +929,53 @@ pub struct AskRequest {
     /// Print a JSON object on a line of its own for every step and tool call as it happens, and one for the turn's end.
     /// Wins over `as_json`.
     pub stream_json: bool = false
+    /// Print the text as the model wrote it, even to a terminal.
+    pub raw: bool = false
+    /// The columns to wrap styled text at; 0 prints it as the model wrote it.
+    pub ansi_width: u64 = 0u64
+}
+
+/// The text of a turn as it comes, on its way to a terminal: styled Markdown, or as the model wrote it when `width` is 0.
+pub struct AskText {
+    pub width: u64
+    pub renderer: md.Renderer
+    pub out: md.Out
+    /// Whether the renderer took text since it last ended.
+    pub has_text: bool = false
+    /// Whether a blank line belongs before what comes next, which starts a document of its own.
+    pub parts: bool = false
+}
+
+pub fn AskText.new(width: u64) -> AskText {
+    AskText { width: width, renderer: md.Renderer.ansi(width, .Gfm), out: md.Out.new(4096u64) }
+}
+
+pub fn AskText.print_out(mut t: AskText) needs { std.sys.Stdio } {
+    if t.out.view_of().is_empty() { return }
+    if t.parts { let _ = cli_print("\n") }
+    t.parts = false
+    let _ = cli_write(t.out.view_of())
+    t.out.clear()
+}
+
+pub fn AskText.push(mut t: AskText, text: str) needs { std.sys.Stdio } {
+    if t.width == 0u64 {
+        let _ = cli_print(text)
+        return
+    }
+    t.renderer.feed(std.bytes.of_str(text).view_of(), mut t.out)
+    t.has_text = t.has_text || !text.is_empty()
+    t.print_out()
+}
+
+/// Prints what the renderer still held back, such as an unfinished paragraph.
+pub fn AskText.flush(mut t: AskText) needs { std.sys.Stdio } {
+    if !t.has_text { return }
+    t.renderer.finish_into(mut t.out)
+    t.print_out()
+    t.renderer.reset()
+    t.has_text = false
+    t.parts = true
 }
 
 @derive(std.Json)
@@ -1119,6 +1166,7 @@ priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskPr
     let seen: u64 = 0u64
     let streamed = false
     let as_text = !a.as_json && !a.stream_json
+    let text = AskText.new(if as_text { a.ansi_width } else { 0u64 })
     loop {
         let got = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(fx.hub) { mut st => st.catch_up(topic, seen, "") }
         seen = got.offset
@@ -1126,7 +1174,8 @@ priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskPr
             if f.event == "turn_settled" {
                 let end = std.json.decode<ThreadReply>(f.data) ?? ThreadReply { turn_id: "", phase: "" }
                 if end.turn_id != turn_id { continue }
-                if !streamed && as_text { let _ = cli_print(end.text) }
+                if !streamed && as_text { text.push(end.text) }
+                text.flush()
                 return end
             }
             if a.stream_json {
@@ -1136,8 +1185,10 @@ priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskPr
             match f.event {
                 "text_delta" => if as_text {
                     streamed = true
-                    let _ = cli_print(ev.text)
+                    text.push(ev.text)
                 }
+                // Nothing that was said before may wait for the end of the turn.
+                "tool_started" | "step_finished" | "stream_reset" => text.flush()
                 "question_requested" => {
                     let _ = answer_question_thread(fx, ASK_THREAD, QuestionAnswerRequest { call_id: ev.call_id, answer: "Nobody is here to answer; use your own judgement." })
                 }

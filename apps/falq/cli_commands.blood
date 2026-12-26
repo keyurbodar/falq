@@ -32,7 +32,22 @@ priv fn cli_positionals(args: [str]) -> Vec<str> {
 
 /// Writes `text` to stdout; `false` when stdout is gone.
 priv fn cli_print(text: str) -> bool needs { std.sys.Stdio } {
-    (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())).is_ok()
+    cli_write(std.bytes.of_str(text).view_of())
+}
+
+priv fn cli_write(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out(bytes)).is_ok()
+}
+
+/// Whether stdout is a terminal that takes styled text, and neither `--raw` nor `NO_COLOR` refuses it.
+priv fn cli_wants_ansi(raw_flag: bool) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    !raw_flag && std.sys.Stdio.is_tty(1i32) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+}
+
+/// The columns to wrap at: `COLUMNS` from 40 to 160, or 100 without it.
+priv fn cli_term_width() -> u64 needs { std.sys.Env } {
+    let columns = std.num.parse_u64((std.sys.Env.var("COLUMNS") ?? "").trim()) ?? return 100u64
+    std.num.max(std.num.min(columns, 160u64), 40u64)
 }
 
 priv fn cli_status(ok: bool) -> u8 {
@@ -190,7 +205,7 @@ pub fn run_cli_harnesses(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std
     cli_status(cli_print(s))
 }
 
-/// `falq skills [list] [--json]`, `falq skills read <name>` and `falq skills rm <name>`.
+/// `falq skills [list] [--json]`, `falq skills read <name> [--raw]` and `falq skills rm <name>`.
 pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let pos = cli_positionals(args)
     let verb = pos.get_cloned(0u64) ?? "list"
@@ -212,7 +227,7 @@ pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             cli_status(cli_print(s))
         }
         "read" => {
-            let .Some(name) = pos.get_cloned(1u64) else { return cli_usage("usage: falq skills read <name>") }
+            let .Some(name) = pos.get_cloned(1u64) else { return cli_usage("usage: falq skills read <name> [--raw]") }
             let doc = try {
                 agent.read_skill(cwd, name)?
             } catch {
@@ -226,8 +241,8 @@ pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 s.push("${doc.meta.description}\n")
             }
             s.push("path: ${doc.meta.path}\n\n")
-            s.push(doc.body)
-            if !doc.body.ends_with("\n") {
+            s.push(if cli_wants_ansi(cli_has_flag(args, "--raw")) { md.to_ansi(doc.body, cli_term_width()) } else { doc.body.clone() })
+            if !s.ends_with("\n") {
                 s.push("\n")
             }
             cli_status(cli_print(s))
@@ -245,7 +260,7 @@ pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             }
             cli_status(cli_print("${summary}\n"))
         }
-        _ => cli_usage("usage: falq skills [list] [--json] | falq skills read <name> | falq skills rm <name>")
+        _ => cli_usage("usage: falq skills [list] [--json] | falq skills read <name> [--raw] | falq skills rm <name>")
     }
 }
 
@@ -756,7 +771,7 @@ priv fn cli_flag_value(args: [str], name: str) -> Option<str> {
     .None
 }
 
-priv const ASK_USAGE: str = "usage: falq ask <prompt> [--model <m>] [--harness <h>] [--cwd <dir>] [--mode default|plan] [--json | --stream-json]"
+priv const ASK_USAGE: str = "usage: falq ask <prompt> [--model <m>] [--harness <h>] [--cwd <dir>] [--mode default|plan] [--raw | --json | --stream-json]"
 
 /// The request `args` ask for, or `.None` when they do not parse. Everything after `--` is the prompt.
 priv fn parse_ask(args: [str]) -> Option<AskRequest> {
@@ -779,6 +794,10 @@ priv fn parse_ask(args: [str]) -> Option<AskRequest> {
         }
         if a == "--stream-json" {
             out.stream_json = true
+            continue
+        }
+        if a == "--raw" {
+            out.raw = true
             continue
         }
         if !a.starts_with("--") {
@@ -821,6 +840,7 @@ priv fn ask_in_dir(a: AskRequest, dir: str) -> u8 needs { std.sys.Fs, std.sys.Pr
     let args: Vec<str> = ["PWD=${there}", program, "ask", "--model=${a.model}", "--harness=${a.harness}", "--mode=${a.interaction_mode}"]
     if a.as_json { args.push("--json") }
     if a.stream_json { args.push("--stream-json") }
+    if a.raw { args.push("--raw") }
     args.push("--")
     args.push(a.prompt.clone())
     let ran = try std.sys.Process.run_status(std.sys.Command { program: "/usr/bin/env", args: args, cwd: there, stdout: .Inherit, stderr: .Inherit, timeout_ns: 0u64 })
@@ -844,6 +864,7 @@ pub fn run_cli_ask(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     }
     let .Some(cfg) = cli_load_config() else { return 1u8 }
     ask.cwd = cli_cwd()
+    if cli_wants_ansi(ask.raw) { ask.ansi_width = cli_term_width() }
     if !can_ask(cfg, ask) {
         std.sys.Stdio.eprintln("falq: no provider endpoint is configured in ${cli_home()}/.falq/config.toml")
         return 1u8

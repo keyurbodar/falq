@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { lazy, Suspense, useState } from "react";
 
 import { FileSurfaceLoading } from "./fileSurfaceChrome";
@@ -5,6 +6,7 @@ import { FileSurfaceLoading } from "./fileSurfaceChrome";
 const BinaryViewer = lazy(() => import("./BinaryViewer"));
 
 export function BinaryFilePreview(props: {
+  readonly environmentId?: EnvironmentId | null;
   readonly src: string;
   readonly name: string;
   readonly kind: "archive";

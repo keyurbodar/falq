@@ -1,5 +1,76 @@
 import { makeFalqClient } from "@t3tools/client-runtime/falq";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
+
+import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
+import { readPrimaryEnvironmentTarget } from "~/environments/primary/target";
+import { readPreparedConnection } from "./session";
+
+export interface ResolvedFalqEnvironmentTarget {
+  readonly httpBaseUrl: string;
+  readonly token: string | null;
+}
+
+/**
+ * Resolves `{ httpBaseUrl, token }` for `environmentId` when provided, falling back to the
+ * primary environment target when `environmentId` is omitted or has no prepared connection.
+ */
+export async function resolveFalqEnvironmentTarget(
+  environmentId?: EnvironmentId | null,
+): Promise<ResolvedFalqEnvironmentTarget | null> {
+  if (environmentId !== undefined && environmentId !== null) {
+    const prepared = readPreparedConnection(environmentId);
+    if (prepared && prepared.httpBaseUrl !== "") {
+      const auth = prepared.httpAuthorization;
+      const token =
+        auth?._tag === "Bearer"
+          ? auth.token
+          : auth?._tag === "Dpop"
+            ? auth.accessToken
+            : await readPrimaryBearerToken();
+      return {
+        httpBaseUrl: prepared.httpBaseUrl,
+        token,
+      };
+    }
+  }
+  const primary = readPrimaryEnvironmentTarget()?.target.httpBaseUrl ?? null;
+  if (primary === null || primary === "") return null;
+  return {
+    httpBaseUrl: primary,
+    token: await readPrimaryBearerToken(),
+  };
+}
+
+/** Synchronously resolves the HTTP base URL for `environmentId`, falling back to primary. */
+export function resolveFalqHttpBaseUrl(environmentId?: EnvironmentId | null): string | null {
+  if (environmentId !== undefined && environmentId !== null) {
+    const prepared = readPreparedConnection(environmentId);
+    if (prepared && prepared.httpBaseUrl !== "") {
+      return prepared.httpBaseUrl;
+    }
+  }
+  const primary = readPrimaryEnvironmentTarget()?.target.httpBaseUrl ?? null;
+  return primary && primary !== "" ? primary : null;
+}
+
+/** Builds Blood's `/api/v1/projects/{id}/workspace/preview/thumbnail` URL for fast image previews. */
+export function buildFalqWorkspaceThumbnailUrl(input: {
+  readonly environmentId?: EnvironmentId | null;
+  readonly projectId: string;
+  readonly path: string;
+  readonly maxDim?: number;
+  readonly cwd?: string | undefined;
+}): string | null {
+  const httpBaseUrl = resolveFalqHttpBaseUrl(input.environmentId);
+  if (httpBaseUrl === null) return null;
+  return makeFalqClient({ httpBaseUrl, token: null }).workspaceThumbnailUrl(
+    input.projectId,
+    input.path,
+    input.maxDim,
+    input.cwd,
+  );
+}
 
 export function renderFalqMermaid(input: {
   readonly httpBaseUrl: string;

@@ -2,8 +2,8 @@ import { useNavigate, type AnyRouter } from "@tanstack/react-router";
 
 import { withoutAssistantCitationHash } from "../../lib/assistantCitationNavigation";
 
-export function isSidebarUtilityPage(pathname: string) {
-  return /^\/workflows\/?$/.test(pathname);
+export function isSidebarUtilityPage(_pathname: string) {
+  return false;
 }
 
 let mainAppHref: string | null = null;

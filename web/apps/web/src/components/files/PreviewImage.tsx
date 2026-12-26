@@ -6,6 +6,7 @@ const PreviewImageContent = lazy(() => import("./PreviewImageContent"));
 
 export function PreviewImage(props: {
   readonly src: string;
+  readonly thumbnailSrc?: string | undefined;
   readonly name: string;
   readonly mimeType?: string;
   readonly onError?: (message: string) => void;

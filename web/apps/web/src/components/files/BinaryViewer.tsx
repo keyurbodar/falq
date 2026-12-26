@@ -1,14 +1,16 @@
 import { FilePasswordPrompt } from "./FilePasswordPrompt";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { decodeFilePreviewText, filePreviewKind } from "@t3tools/shared/filePreview";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
-import { fetchFalqWorkspaceArchivePreview } from "~/state/falqClient";
+import {
+  fetchFalqWorkspaceArchivePreview,
+  resolveFalqEnvironmentTarget,
+} from "~/state/falqClient";
 import { ChevronLeftIcon, FileIcon, FolderIcon } from "lucide-react";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
-import { readPrimaryEnvironmentTarget } from "~/environments/primary/target";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { textDirection } from "~/textDirection";
 
@@ -106,6 +108,7 @@ function ArchiveFile(props: { readonly path: string; readonly bytes: Uint8Array<
 }
 
 export default function BinaryViewer(props: {
+  readonly environmentId?: EnvironmentId | null;
   readonly src: string;
   readonly name: string;
   readonly kind: "archive";
@@ -177,8 +180,9 @@ export default function BinaryViewer(props: {
     const startWorkerFallback = (pendingEntry?: BinaryWorkerRequest) => {
       if (controller.signal.aborted || workerRef.current !== null) return;
       if (pendingEntry !== undefined) pendingWorkerEntryRef.current = pendingEntry;
-      const worker = new Worker(new URL("./binaryPreview.worker.ts", import.meta.url), {
+      const worker = new Worker(new URL("./previewArchive.worker.ts", import.meta.url), {
         type: "module",
+        name: "binary",
       });
       workerRef.current = worker;
       if (!props.allowLargeFile || diskImage) timerRef.current = startTimeout();
@@ -242,33 +246,35 @@ export default function BinaryViewer(props: {
     startWorkerFallbackRef.current = startWorkerFallback;
 
     const workspaceRef = !diskImage ? parseFalqWorkspaceRawSrc(props.src) : null;
-    const httpBaseUrl = readPrimaryEnvironmentTarget()?.target.httpBaseUrl ?? null;
-    if (workspaceRef !== null && httpBaseUrl !== null && httpBaseUrl !== "") {
+    if (workspaceRef !== null) {
       void (async () => {
         try {
-          const token = await readPrimaryBearerToken();
-          const reply = await fetchFalqWorkspaceArchivePreview({
-            httpBaseUrl,
-            token,
-            projectId: workspaceRef.projectId,
-            path: workspaceRef.path,
-            maxEntries: 1_000,
-            cwd: workspaceRef.cwd,
-          });
+          const target = await resolveFalqEnvironmentTarget(props.environmentId);
           if (controller.signal.aborted) return;
-          if (reply.ok && (reply.entries.length > 0 || reply.total_entries === 0)) {
-            setArchive({
-              type: "archive",
-              entries: reply.entries.map((e) => ({
-                path: e.name || e.path,
-                directory: e.is_dir,
-                size: e.size,
-                modified: e.mtime_ms > 0 ? new Date(e.mtime_ms).toISOString() : null,
-              })),
+          if (target !== null) {
+            const reply = await fetchFalqWorkspaceArchivePreview({
+              httpBaseUrl: target.httpBaseUrl,
+              token: target.token,
+              projectId: workspaceRef.projectId,
+              path: workspaceRef.path,
+              maxEntries: 1_000,
+              cwd: workspaceRef.cwd,
             });
-            setBusy(false);
-            handleLoad();
-            return;
+            if (controller.signal.aborted) return;
+            if (reply.ok && (reply.entries.length > 0 || reply.total_entries === 0)) {
+              setArchive({
+                type: "archive",
+                entries: reply.entries.map((e) => ({
+                  path: e.name || e.path,
+                  directory: e.is_dir,
+                  size: e.size,
+                  modified: e.mtime_ms > 0 ? new Date(e.mtime_ms).toISOString() : null,
+                })),
+              });
+              setBusy(false);
+              handleLoad();
+              return;
+            }
           }
         } catch {
           // Blood server archive preview unavailable -> gracefully fall back to client worker.

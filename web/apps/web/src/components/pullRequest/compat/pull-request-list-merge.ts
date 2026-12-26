@@ -11,7 +11,7 @@ import {
 import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 
 import { sourceControlClients } from "./source-control-clients";
-import { toSortableTimestamp } from "./threadSort";
+import { toSortableTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 
 export interface EnvironmentPullRequestEntry extends PullRequestListEntry {
   readonly environmentId: EnvironmentId;

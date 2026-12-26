@@ -108,6 +108,7 @@ import {
   type ReviewCommentContext,
 } from "~/reviewCommentContext";
 import { assetEnvironment } from "~/state/assets";
+import { buildFalqWorkspaceThumbnailUrl } from "~/state/falqClient";
 import { useFileDownload } from "./useFileDownload";
 import { usePreviewAvailable } from "~/browser/previewRuntime";
 import { useEnvironmentHttpBaseUrl, usePrimaryEnvironmentId } from "~/state/environments";
@@ -243,6 +244,8 @@ type FilePostRender = <LAnnotation>(
 
 function WorkspaceImagePreview(props: {
   readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | undefined;
+  readonly relativePath?: string | undefined;
   readonly threadRef: ScopedThreadRef;
   readonly draft: boolean;
   readonly absolutePath: string;
@@ -278,6 +281,24 @@ function WorkspaceImagePreview(props: {
       ? ""
       : `${assetUrl._tag === "Success" && assetUrl.url.includes("?") ? "&" : "?"}${fileRevision !== undefined ? "file" : "workspace"}-revision=${encodeURIComponent(revision)}`;
   const imageUrl = assetUrl._tag === "Success" ? `${assetUrl.url}${revisionSuffix}` : null;
+  const rawThumbnailUrl =
+    props.projectId && props.relativePath && reference.relativePath !== undefined
+      ? buildFalqWorkspaceThumbnailUrl({
+          environmentId: props.environmentId,
+          projectId: props.projectId,
+          path: reference.relativePath,
+          maxDim: 1600,
+          cwd: props.workspaceRoot,
+        })
+      : null;
+  const thumbnailUrl =
+    rawThumbnailUrl !== null
+      ? `${rawThumbnailUrl}${
+          revision === null
+            ? ""
+            : `${rawThumbnailUrl.includes("?") ? "&" : "?"}${fileRevision !== undefined ? "file" : "workspace"}-revision=${encodeURIComponent(revision)}`
+        }`
+      : undefined;
   const actionsSource: MediaActionSource = {
     kind: "image",
     name: props.alt,
@@ -299,7 +320,13 @@ function WorkspaceImagePreview(props: {
   return assetUrl._tag === "Success" && imageUrl !== null ? (
     <MediaActions source={actionsSource}>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <PreviewImage key={imageUrl} src={imageUrl} name={props.alt} isLocalFile={isLocalFile} />
+        <PreviewImage
+          key={imageUrl}
+          src={imageUrl}
+          thumbnailSrc={thumbnailUrl}
+          name={props.alt}
+          isLocalFile={isLocalFile}
+        />
       </div>
     </MediaActions>
   ) : (
@@ -2281,6 +2308,8 @@ function FilePreviewPanelContent({
                   <WorkspaceImagePreview
                     key={absolutePath}
                     environmentId={environmentId}
+                    projectId={projectId}
+                    relativePath={relativePath}
                     threadRef={threadRef}
                     draft={draft}
                     absolutePath={absolutePath}
@@ -2409,6 +2438,7 @@ function FilePreviewPanelContent({
                   ) : tableDelimiter && renderTable ? (
                     <DelimitedTablePreview
                       key={`${threadRef.threadId}:${relativePath}`}
+                      environmentId={environmentId}
                       name={relativePath}
                       text={file.data.contents}
                       truncated={file.data.truncated}

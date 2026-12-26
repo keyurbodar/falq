@@ -3312,7 +3312,7 @@
   "1282bdb6f825543b": "Opening links is unavailable in this browser.",
   "c6605c20bec259fd": "Unable to open link",
   "0f1b6a056664b5d9": "Unable to open path",
-  "6a3e1703658aff72": "Unable to initialize libghostty-vt",
+  "6a3e1703658aff72": "Unable to initialize terminal",
   "8b9207fb5f694c45": [["message"], ". Close and reopen the terminal to retry."],
   "75564189a4660dd1": "Find in terminal",
   "7ddf4a6c388df5f9": "Single",

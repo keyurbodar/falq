@@ -249,8 +249,8 @@ function bundledDevStableNamesPlugin(): Plugin {
 
 // Every call site uses @pierre/highlights (PREFERRED_HIGHLIGHTER = "highlights") with only
 // `pierre-dark` and `pierre-light` (which `t3-light` derives from), so @pierre/diffs' Shiki
-// fallback, @pierre/theming's 65 @shikijs/themes, and @pierre/highlights' 65 unused theme loaders
-// are unreachable dead code.
+// fallback, @pierre/theming/themes (65 @shikijs/themes + 10 @pierre/theme TextMate JSONs +
+// shiki/core), and @pierre/highlights' 65 unused theme loaders are unreachable dead code.
 function dropUnusedShikiPlugin(): Plugin {
   const virtualId = "\0falq:shiki-disabled";
   const emptyThemingShikiId = "\0falq:pierre-theming-shiki-disabled";
@@ -261,13 +261,18 @@ function dropUnusedShikiPlugin(): Plugin {
     resolveId(source, importer) {
       if (
         (importer?.includes("@pierre/theming") || importer?.includes("@pierre+theming")) &&
-        (source === "./collections/shiki.js" || source.startsWith("@shikijs/themes/"))
+        (source === "./collections/shiki.js" ||
+          source === "./collections/pierre.js" ||
+          source === "shiki/core" ||
+          source.startsWith("@shikijs/themes/") ||
+          source.startsWith("@pierre/theme/"))
       ) {
-        return emptyThemingShikiId;
+        return source === "shiki/core" ? virtualId : emptyThemingShikiId;
       }
       if (
         (importer?.includes("@pierre/diffs") || importer?.includes("@pierre+diffs")) &&
-        (source === "./backends/shiki.js" ||
+        (source === "@pierre/theming/themes" ||
+          source === "./backends/shiki.js" ||
           /^\.\/shiki-[\w-]+\.js$/.test(source) ||
           source === "shiki/langs" ||
           source === "shiki/themes" ||
@@ -276,7 +281,7 @@ function dropUnusedShikiPlugin(): Plugin {
           source === "shiki/engine/oniguruma" ||
           source === "shiki/engine/javascript")
       ) {
-        return virtualId;
+        return source === "@pierre/theming/themes" ? emptyThemingShikiId : virtualId;
       }
       return null;
     },
@@ -289,15 +294,19 @@ function dropUnusedShikiPlugin(): Plugin {
 `;
       }
       if (id === emptyThemingShikiId) {
-        return `export const shikiThemes = {
+        return `const emptyCollection = {
   getTheme() { return undefined; },
   getThemes() { return []; },
   getThemeNames() { return []; },
   hasTheme() { return false; },
-  orderBy() { return shikiThemes; },
-  pick() { return shikiThemes; },
+  orderBy() { return emptyCollection; },
+  pick() { return emptyCollection; },
   registerInto() {},
 };
+export const shikiThemes = emptyCollection;
+export const pierreThemes = emptyCollection;
+export const themes = emptyCollection;
+export function createTheme(config) { return config; }
 export default {};
 `;
       }
@@ -305,6 +314,7 @@ export default {};
       return `export class ShikiHighlighter { static async create() { throw new Error("Shiki disabled; use @pierre/highlights."); } }
 export const bundledLanguages = {};
 export const bundledThemes = {};
+export function normalizeTheme(theme) { return theme; }
 export function createHighlighterCore() { throw new Error("Shiki disabled; use @pierre/highlights."); }
 export function createCssVariablesTheme() { return {}; }
 export function createOnigurumaEngine() { throw new Error("Shiki disabled; use @pierre/highlights."); }

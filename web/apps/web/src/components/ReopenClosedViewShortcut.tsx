@@ -249,48 +249,32 @@ export function ReopenClosedViewShortcut() {
       restore.kind === "panel-tab" && restore.surface.kind === "workflow-run"
         ? restore.surface
         : null;
-    const thread = workflowRun ? null : readThreadShell(ref);
-    if (!workflowRun) {
-      const owner = thread ?? drafts.getDraftThreadByRef(ref) ?? familyRow(ownerFamilies, ref);
-      const project = owner
-        ? readProject(scopeProjectRef(ref.environmentId, owner.projectId))
-        : null;
-      if (
-        !(await reopenClosedView(restore, { openPreview, workspaceAvailable: project !== null }))
-      ) {
-        useClosedViewStore.getState().defer(restore.id);
-        return;
-      }
+    if (workflowRun) {
       useClosedViewStore.getState().remove(restore.id);
+      return;
     }
-    // Workflows need a navigation to restore. Leave the entry for the next press
-    // if the user has already moved elsewhere.
+    const thread = readThreadShell(ref);
+    const owner = thread ?? drafts.getDraftThreadByRef(ref) ?? familyRow(ownerFamilies, ref);
+    const project = owner
+      ? readProject(scopeProjectRef(ref.environmentId, owner.projectId))
+      : null;
+    if (
+      !(await reopenClosedView(restore, { openPreview, workspaceAvailable: project !== null }))
+    ) {
+      useClosedViewStore.getState().defer(restore.id);
+      return;
+    }
+    useClosedViewStore.getState().remove(restore.id);
     if (router.history.location !== request.location) return;
 
-    let destination;
-    if (workflowRun) {
-      // The Workflows route opens the panel for the run it names.
-      destination = linkOptions({
-        to: "/workflows",
-        search: { env: workflowRun.environmentId, run: workflowRun.runId },
-      });
-    } else {
-      const draftId = thread === null ? drafts.getDraftIdByRef(ref) : null;
-      destination =
-        draftId !== null
-          ? linkOptions({ to: "/draft/$draftId", params: buildDraftThreadRouteParams(draftId) })
-          : linkOptions({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
-    }
+    const draftId = thread === null ? drafts.getDraftIdByRef(ref) : null;
+    const destination =
+      draftId !== null
+        ? linkOptions({ to: "/draft/$draftId", params: buildDraftThreadRouteParams(draftId) })
+        : linkOptions({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
 
     const { history } = router;
-    const consumeWorkflowRun = () => {
-      if (
-        workflowRun &&
-        readWorkflowEnvironmentIds().includes(EnvironmentId.make(workflowRun.environmentId))
-      ) {
-        useClosedViewStore.getState().remove(restore.id);
-      }
-    };
+    const consumeWorkflowRun = () => {};
     if (router.buildLocation(destination).publicHref === history.location.href) {
       const { reopenedViewId } = history.location.state;
       await navigate({ ...destination, state: reopenedViewId ? { reopenedViewId } : {} });

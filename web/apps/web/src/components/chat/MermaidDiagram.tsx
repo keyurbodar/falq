@@ -1,12 +1,11 @@
 import DOMPurify from "dompurify";
-import { renderFalqMermaid } from "~/state/falqClient";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { renderFalqMermaid, resolveFalqEnvironmentTarget, resolveFalqHttpBaseUrl } from "~/state/falqClient";
 import type { DiagramType, MathResolver } from "pele/lazy";
 import { T, useGT, Var } from "gt-react";
 import { type ReactNode, use, useState } from "react";
 
 import { serializeCodeBlockToMarkdown } from "@t3tools/shared/markdownClipboard";
-import { readPrimaryBearerToken } from "../../environments/primary/accessKey";
-import { readPrimaryEnvironmentTarget } from "../../environments/primary/target";
 import { Button } from "../ui/button";
 
 const BLOOD_MERMAID_HEADER_RE = /^(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?|pie)\b/i;
@@ -41,6 +40,7 @@ export function clearBloodMermaidCache(): void {
 export function loadBloodMermaid(
   trimmedSource: string,
   deps?: {
+    readonly environmentId?: EnvironmentId | null | undefined;
     readonly theme?: "light" | "dark";
     readonly getHttpBaseUrl?: () => string | null;
     readonly getBearerToken?: () => Promise<string | null>;
@@ -56,30 +56,32 @@ export function loadBloodMermaid(
 ): Promise<string | null> {
   if (!isBloodSupportedMermaid(trimmedSource)) return Promise.resolve(null);
   const theme = deps?.theme ?? readCurrentMermaidTheme();
-  const cacheKey = `${theme}\0${trimmedSource}`;
+  const httpBaseUrl =
+    deps?.getHttpBaseUrl !== undefined
+      ? deps.getHttpBaseUrl()
+      : resolveFalqHttpBaseUrl(deps?.environmentId);
+  if (httpBaseUrl === null || httpBaseUrl === "") return Promise.resolve(null);
+  const cacheKey = `${httpBaseUrl}\0${theme}\0${trimmedSource}`;
   const existing = bloodMermaidCache.get(cacheKey);
   if (existing !== undefined) {
     bloodMermaidCache.delete(cacheKey);
     bloodMermaidCache.set(cacheKey, existing);
     return existing;
   }
-  const httpBaseUrl =
-    deps?.getHttpBaseUrl !== undefined
-      ? deps.getHttpBaseUrl()
-      : (readPrimaryEnvironmentTarget()?.target.httpBaseUrl ?? null);
-  if (httpBaseUrl === null || httpBaseUrl === "") return Promise.resolve(null);
 
   const promise = (async (): Promise<string | null> => {
     try {
-      const token =
+      const resolved =
         deps?.getBearerToken !== undefined
-          ? await deps.getBearerToken()
-          : await readPrimaryBearerToken();
+          ? { httpBaseUrl, token: await deps.getBearerToken() }
+          : await resolveFalqEnvironmentTarget(deps?.environmentId);
+      const targetBaseUrl = resolved?.httpBaseUrl ?? httpBaseUrl;
+      const token = resolved?.token ?? null;
       if (deps?.render !== undefined) {
-        return await deps.render(trimmedSource, { httpBaseUrl, token, theme });
+        return await deps.render(trimmedSource, { httpBaseUrl: targetBaseUrl, token, theme });
       }
       const reply = await renderFalqMermaid({
-        httpBaseUrl,
+        httpBaseUrl: targetBaseUrl,
         token,
         source: trimmedSource,
         theme,
@@ -248,14 +250,16 @@ function diagramImageUrl(svg: SVGSVGElement): string {
 
 export function MermaidDiagram({
   source,
+  environmentId,
   onExpand,
 }: {
   source: string;
+  environmentId?: EnvironmentId | null | undefined;
   onExpand: (imageUrl: string) => void;
 }) {
   const trimmedSource = source.trim();
   const bloodSvg = isBloodSupportedMermaid(trimmedSource)
-    ? use(loadBloodMermaid(trimmedSource))
+    ? use(loadBloodMermaid(trimmedSource, { environmentId }))
     : null;
 
   if (bloodSvg !== null) {

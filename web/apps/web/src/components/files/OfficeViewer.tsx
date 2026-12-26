@@ -83,8 +83,9 @@ export default function OfficeViewer(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the Office fetch, preparation worker, and timeout for this source and release them on cleanup.
   useEffect(() => {
     const controller = new AbortController();
-    const worker = new Worker(new URL("./officePreview.worker.ts", import.meta.url), {
+    const worker = new Worker(new URL("./previewArchive.worker.ts", import.meta.url), {
       type: "module",
+      name: "office",
     });
     workerRef.current = worker;
     const fail = (message: string) => {

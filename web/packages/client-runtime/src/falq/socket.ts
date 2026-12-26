@@ -79,6 +79,7 @@ export class FalqWsTransport {
   #nextId = 1;
   #closeError: FalqSocketClosedError | null = null;
   readonly #callWaiters = new Set<() => void>();
+  #removePageHideListener: (() => void) | null = null;
 
   constructor(options: FalqWsTransportOptions) {
     this.cursors = options.cursors ?? new Map();
@@ -86,11 +87,19 @@ export class FalqWsTransport {
       options.url,
       falqSocketProtocols(options.token),
     );
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      const onPageHide = () => this.close();
+      window.addEventListener("pagehide", onPageHide);
+      this.#removePageHideListener = () => {
+        window.removeEventListener("pagehide", onPageHide);
+      };
+    }
     let reportClosed: (error: FalqSocketClosedError) => void;
     this.closed = new Promise((resolve) => (reportClosed = resolve));
     this.opened = new Promise((resolve, reject) => {
       this.#socket.onopen = () => resolve();
       this.#socket.onclose = ({ code, reason }) => {
+        this.#clearPageHideListener();
         const error = new FalqSocketClosedError({ code, reason });
         this.#closeError = error;
         for (const call of this.#calls.values()) call.reject(error);
@@ -152,7 +161,13 @@ export class FalqWsTransport {
   }
 
   close(): void {
+    this.#clearPageHideListener();
     this.#socket.close(1000, "client closed");
+  }
+
+  #clearPageHideListener(): void {
+    this.#removePageHideListener?.();
+    this.#removePageHideListener = null;
   }
 
   #receive(data: unknown): void {

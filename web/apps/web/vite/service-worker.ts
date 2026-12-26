@@ -68,22 +68,34 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Shell navigation (index.html): network-first (no-cache) with safe offline fallback.
+  // Shell navigation (index.html): instant stale-while-revalidate when cached (<2 ms),
+  // with a 4s abort timeout on cold cache so rapid reloads never hang behind a congested queue.
   if (request.mode === "navigate") {
     event.respondWith(
-      caches.open(CACHE_NAME).then((cache) =>
-        fetch(request, { cache: "no-cache" })
-          .then((response) => {
-            const ct = response.headers.get("content-type") || "";
-            if (response.ok && response.status === 200 && ct.includes("text/html")) {
-              void cache.put("/", response.clone());
-            }
-            return response;
-          })
-          .catch(() =>
-            cache.match(request).then((matched) => matched ?? cache.match("/")),
-          ),
-      ),
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = (await cache.match(request)) ?? (await cache.match("/"));
+        const revalidate = () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 4000);
+          return fetch(request, { cache: "no-cache", signal: controller.signal })
+            .then((response) => {
+              const ct = response.headers.get("content-type") || "";
+              if (response.ok && response.status === 200 && ct.includes("text/html")) {
+                void cache.put("/", response.clone());
+              }
+              return response;
+            })
+            .finally(() => clearTimeout(timer));
+        };
+        if (cached) {
+          event.waitUntil(revalidate().catch(() => undefined));
+          return cached;
+        }
+        return revalidate().catch(async () => {
+          const fallback = (await cache.match(request)) ?? (await cache.match("/"));
+          return fallback ?? Response.error();
+        });
+      }),
     );
   }
 });

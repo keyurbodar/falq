@@ -274,6 +274,14 @@ function startThreadOverlayRetention(router: AppRouter): void {
   });
 }
 
+function scheduleIdleTask(task: () => void): void {
+  if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(() => task(), { timeout: 1500 });
+    return;
+  }
+  setTimeout(task, 1);
+}
+
 /**
  * Starts every app-lifetime service once, before the first render, and returns the router.
  * They run for the life of the page, so their disposers are dropped here.
@@ -315,16 +323,12 @@ export function startAppServices(): AppRouter {
   appAtomRegistry.subscribe(primaryRelayTracingAllowedAtom, setServerRelayTelemetry, {
     immediate: true,
   });
-  startTelemetry();
-  startClientErrorReporting();
   startEnvironmentThemeRepaint();
   startThemeBackground();
   startBrowserChromeThemeSync(router);
   startDefaultThemeAdoption();
-  startModelPreferencesMigration();
   startAgentOpenedPreviews();
   startPreviewTitleRecording();
-  startBrowserProfileReporting();
   registerOpenFavoriteEditorCommand();
   startThreadOverlayRetention(router);
   // Drafts promote as their server threads arrive, wherever the user is.
@@ -349,7 +353,15 @@ export function startAppServices(): AppRouter {
   installIdleThreadPages();
   startMainAppLocationTracking(router);
   startWorkspaceFocus(router);
-  startThreadVisitedMigration(appAtomRegistry);
+
+  // Defer non-critical telemetry, profile reporting, and one-time migrations off the initial paint path.
+  scheduleIdleTask(() => {
+    startTelemetry();
+    startClientErrorReporting();
+    startModelPreferencesMigration();
+    startBrowserProfileReporting();
+    startThreadVisitedMigration(appAtomRegistry);
+  });
 
   return router;
 }

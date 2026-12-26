@@ -111,7 +111,7 @@ export interface FalqMethodContext extends FalqCommandContext {
   /** Has `listener` get app events until the session ends. */
   readonly onEvent: (listener: (event: FalqEvent) => void) => void;
   readonly saveSettings: (settings: FalqSettings) => void;
-  readonly saveProjectFields: (fields: FalqProjectFieldsById) => void;
+  readonly saveProjectFields: (fields: FalqProjectFieldsById, changedProjectId?: string) => void;
 }
 
 const ASSET_URL_TTL_MS = 60 * 60_000;
@@ -1388,7 +1388,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         store.setProject(project);
         if (mutation.scripts !== undefined) {
           store.changeProjectFields(id, { scripts: mutation.scripts });
-          context.saveProjectFields(store.projectFields);
+          context.saveProjectFields(store.projectFields, id);
         }
         checkouts.clear();
       } else if (isFolderProjectId(id)) {
@@ -1425,7 +1425,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         }
         if (keeps) {
           store.changeProjectFields(id, kept);
-          context.saveProjectFields(store.projectFields);
+          context.saveProjectFields(store.projectFields, id);
         }
       }
       const current = store.project(id) ?? before;

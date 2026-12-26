@@ -382,6 +382,42 @@ export default bytes;
   };
 }
 
+// Emits <link rel="modulepreload"> hints for core boot chunks (main, vendor-react, vendor-base-ui,
+// runtime, ChatView) so the browser downloads the critical graph in 1 round-trip instead of waiting
+// for bootstrap.ts -> import("./main") serially.
+function modulePreloadBootChunksPlugin(): Plugin {
+  const CORE_BOOT_CHUNK_RE =
+    /(?:^|\/)(?:main|vendor-react|vendor-base-ui|runtime|ChatView)(?:-[^/]+)?\.js$/;
+  return {
+    name: "falq:modulepreload-boot-chunks",
+    apply: "build",
+    transformIndexHtml: {
+      order: "post",
+      handler(html, ctx) {
+        if (!ctx.bundle || !ctx.path.endsWith("index.html")) return html;
+        const hrefs: string[] = [];
+        for (const item of Object.values(ctx.bundle)) {
+          if (item.type !== "chunk") continue;
+          if (!CORE_BOOT_CHUNK_RE.test(item.fileName)) continue;
+          const href = `/${item.fileName.replace(/^\/+/, "")}`;
+          if (!html.includes(`href="${href}"`) && !hrefs.includes(href)) {
+            hrefs.push(href);
+          }
+        }
+        if (hrefs.length === 0) return html;
+        return {
+          html,
+          tags: hrefs.map((href) => ({
+            tag: "link",
+            attrs: { rel: "modulepreload", crossorigin: "", href },
+            injectTo: "head" as const,
+          })),
+        };
+      },
+    },
+  };
+}
+
 // Stamps index.html's title with the name branding.ts resolves once the app
 // loads, so a tab opens on the right channel instead of flashing another's.
 function bootstrapTitlePlugin(): Plugin {
@@ -428,6 +464,7 @@ export default defineConfig(({ command, mode }) => {
       extractHighlightsWasmPlugin(),
       extractWordsWasmPlugin(),
       bootstrapTitlePlugin(),
+      modulePreloadBootChunksPlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
       dropUnreferencedAssetsPlugin(),

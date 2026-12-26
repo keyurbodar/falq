@@ -193,12 +193,14 @@ async function exchangeBootstrapCredential(credential: string): Promise<void> {
   storeAccessKey(credential);
 }
 
-const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([0, 502, 503, 504]);
+const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([0, 429, 502, 503, 504]);
 const BOOTSTRAP_RETRY_TIMEOUT_MS = 15_000;
-const BOOTSTRAP_RETRY_STEP_MS = 500;
+const BOOTSTRAP_RETRY_STEP_MS = 250;
+const BOOTSTRAP_RETRY_MAX_STEP_MS = 1_500;
 
 async function retryTransientBootstrap<T>(operation: () => Promise<T>): Promise<T> {
   const startedAt = Date.now();
+  let attempt = 0;
   while (true) {
     try {
       return await operation();
@@ -211,7 +213,13 @@ async function retryTransientBootstrap<T>(operation: () => Promise<T>): Promise<
         throw error;
       }
 
-      await waitForBootstrapRetry(BOOTSTRAP_RETRY_STEP_MS);
+      const baseDelay = Math.min(
+        BOOTSTRAP_RETRY_MAX_STEP_MS,
+        Math.round(BOOTSTRAP_RETRY_STEP_MS * Math.pow(1.4, attempt)),
+      );
+      const jitter = Math.floor(Math.random() * 120);
+      attempt += 1;
+      await waitForBootstrapRetry(baseDelay + jitter);
     }
   }
 }

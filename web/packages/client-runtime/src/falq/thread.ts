@@ -65,6 +65,7 @@ import type { FalqAnswerInput } from "./client.ts";
 import {
   answerFalqRequest,
   applyFalqTurnEvent,
+  canonicalInteractiveToolName,
   FALQ_QUESTION_ID,
   type FalqMergeSource,
   type FalqPrompt,
@@ -1023,9 +1024,6 @@ function toolItem(
   };
 }
 
-/** Tools whose call the user sees as a request card instead. */
-const REQUEST_TOOLS = new Set(["ask_user", "ask_secret"]);
-
 function partEntities(
   context: ThreadContext,
   turn: FalqTurnState,
@@ -1080,7 +1078,7 @@ function partEntities(
         },
       };
     case "tool":
-      return { item: REQUEST_TOOLS.has(part.name) ? null : toolItem(base, part) };
+      return { item: canonicalInteractiveToolName(part.name) !== null ? null : toolItem(base, part) };
     case "approval":
       return {
         request: requestOf(context, turn, part),

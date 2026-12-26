@@ -685,6 +685,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     pendingTurns: request(Wire.parseFalqPendingTurns, "/api/v1/turns/pending"),
     refreshModels: request(Wire.parseFalqModelsReply, "/api/v1/models/refresh", { method: "POST" }),
 
+    saveSettings: (settingsJson: string) =>
+      optional(
+        "saving server settings",
+        accepted(Wire.parseFalqOk, "/api/v1/settings", {
+          method: "PUT",
+          json: { settings_json: settingsJson },
+        }),
+      ),
+
     createProject: (row: Wire.FalqProject) =>
       accepted(Wire.parseFalqOk, "/api/v1/projects", { method: "POST", json: row }),
     updateProject: (
@@ -694,12 +703,30 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly root_path?: string;
         readonly default_model?: string;
         readonly default_harness?: string;
+        readonly ui_meta_json?: string;
       },
     ) =>
       accepted(Wire.parseFalqProjectUpdateReply, `/api/v1/projects/${segment(id)}`, {
         method: "PATCH",
         json: patch,
       }),
+    patchProject: (
+      id: string,
+      patch: {
+        readonly name?: string;
+        readonly root_path?: string;
+        readonly default_model?: string;
+        readonly default_harness?: string;
+        readonly ui_meta_json?: string;
+      },
+    ) =>
+      optional(
+        "updating project metadata",
+        accepted(Wire.parseFalqProjectUpdateReply, `/api/v1/projects/${segment(id)}`, {
+          method: "PATCH",
+          json: patch,
+        }),
+      ),
     /** Makes a new folder with an empty repository, where Falq keeps new projects by default. */
     createNewProject: (input: {
       readonly name: string;

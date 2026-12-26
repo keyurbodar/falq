@@ -105,6 +105,26 @@ export function readFalqSettings(
   }
 }
 
+/** Decodes server-persisted `settings_json`, returning `null` when empty or invalid. */
+export function decodeFalqSettingsJson(json: string | undefined): FalqSettings | null {
+  if (json === undefined) return null;
+  const trimmed = json.trim();
+  if (trimmed === "" || trimmed === "{}") return null;
+  try {
+    const stored = decodeStored(trimmed);
+    if (Option.isNone(stored)) return null;
+    const kept = pickKept(stored.value);
+    if (Object.keys(kept).length === 0) return null;
+    return Option.isSome(decodeSettings(kept)) ? kept : null;
+  } catch {
+    return null;
+  }
+}
+
+export function encodeFalqSettingsJson(settings: FalqSettings): string {
+  return JSON.stringify(pickKept(settings));
+}
+
 /** False when the browser keeps nothing, so that the settings last only as long as the page. */
 export function writeFalqSettings(
   storage: FalqSettingsStorage | null,
@@ -148,10 +168,31 @@ export type FalqProjectFields = typeof ProjectFields.Type;
 /** By project id. */
 export type FalqProjectFieldsById = Readonly<Record<string, FalqProjectFields>>;
 
+const SingleProjectFieldsJson = Schema.fromJsonString(ProjectFields);
+const decodeSingleProjectFields = Schema.decodeUnknownOption(SingleProjectFieldsJson);
+const encodeSingleProjectFields = Schema.encodeSync(SingleProjectFieldsJson);
 const ProjectFieldsJson = Schema.fromJsonString(Schema.Record(Schema.String, ProjectFields));
 const decodeProjectFields = Schema.decodeUnknownOption(ProjectFieldsJson);
 const encodeProjectFields = Schema.encodeSync(ProjectFieldsJson);
 const projectsKeyOf = (environmentId: EnvironmentId) => `falq.projects.${environmentId}`;
+
+/** Decodes server-persisted project `ui_meta_json`, returning `null` when empty or invalid. */
+export function decodeFalqProjectUiMetaJson(json: string | undefined): FalqProjectFields | null {
+  if (json === undefined) return null;
+  const trimmed = json.trim();
+  if (trimmed === "" || trimmed === "{}") return null;
+  try {
+    const decoded = decodeSingleProjectFields(trimmed);
+    if (Option.isNone(decoded) || Object.keys(decoded.value).length === 0) return null;
+    return decoded.value;
+  } catch {
+    return null;
+  }
+}
+
+export function encodeFalqProjectUiMetaJson(fields: FalqProjectFields): string {
+  return encodeSingleProjectFields(fields);
+}
 
 export function readFalqProjectFields(
   storage: FalqSettingsStorage | null,

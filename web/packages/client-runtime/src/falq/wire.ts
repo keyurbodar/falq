@@ -179,11 +179,13 @@ export interface FalqProject {
   /** The agent its new threads start with; empty for Falq's own. */
   readonly default_harness: string;
   readonly repository_identity?: FalqProjectIdentity | null;
+  readonly ui_meta_json?: string;
 }
 
 export const parseFalqProject: FalqParser<FalqProject> = (raw) => {
   const o = obj(raw);
   const repository_identity = optNull(o, "repository_identity", parseFalqProjectIdentity);
+  const ui_meta_json = str(o, "ui_meta_json");
   return {
     id: reqStr(o, "id"),
     name: str(o, "name"),
@@ -195,6 +197,7 @@ export const parseFalqProject: FalqParser<FalqProject> = (raw) => {
     default_model: str(o, "default_model"),
     default_harness: str(o, "default_harness"),
     ...(repository_identity !== undefined ? { repository_identity } : {}),
+    ...(ui_meta_json !== "" ? { ui_meta_json } : {}),
   };
 };
 
@@ -296,10 +299,16 @@ export interface FalqModel {
   readonly context_length: number;
   /** Reasoning efforts the model takes, lowest first; empty when it has no such setting. */
   readonly reasoning_efforts: ReadonlyArray<string>;
+  /** Server-advertised default reasoning effort when available. */
+  readonly default_effort?: string;
+  /** Server-advertised current reasoning effort when available. */
+  readonly current_effort?: string;
 }
 
 export const parseFalqModel: FalqParser<FalqModel> = (raw) => {
   const o = obj(raw);
+  const default_effort = str(o, "default_effort");
+  const current_effort = str(o, "current_effort");
   return {
     id: reqStr(o, "id"),
     provider: str(o, "provider"),
@@ -307,6 +316,8 @@ export const parseFalqModel: FalqParser<FalqModel> = (raw) => {
     owned_by: str(o, "owned_by"),
     context_length: num(o, "context_length"),
     reasoning_efforts: strArr(o, "reasoning_efforts"),
+    ...(default_effort !== "" ? { default_effort } : {}),
+    ...(current_effort !== "" ? { current_effort } : {}),
   };
 };
 
@@ -2584,10 +2595,13 @@ export interface FalqBootstrap {
   readonly projects_dir: string;
   /** Stable UUID reported by the server for this environment; empty on older servers. */
   readonly environment_id: string;
+  /** Server-persisted UI settings JSON; omitted or "{}" on older/fresh servers. */
+  readonly settings_json?: string;
 }
 
 export const parseFalqBootstrap: FalqParser<FalqBootstrap> = (raw) => {
   const o = obj(raw);
+  const settings_json = str(o, "settings_json");
   return {
     epoch: reqStr(o, "epoch"),
     server_time_ms: num(o, "server_time_ms"),
@@ -2624,6 +2638,7 @@ export const parseFalqBootstrap: FalqParser<FalqBootstrap> = (raw) => {
     scratch_workspace_root: str(o, "scratch_workspace_root"),
     projects_dir: str(o, "projects_dir"),
     environment_id: str(o, "environment_id"),
+    ...(settings_json !== "" ? { settings_json } : {}),
   };
 };
 
@@ -3257,6 +3272,10 @@ const eventParsers = {
     return { machine_id: reqStr(o, "machine_id"), status: str(o, "status") };
   },
   models_updated: parseFalqModelsReply,
+  settings_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return { settings_json: str(o, "settings_json", "{}") };
+  },
   extensions_reloaded: (raw: unknown) => {
     const o = obj(raw);
     return { epoch: num(o, "epoch"), reason: str(o, "reason"), ext_id: str(o, "ext_id") };

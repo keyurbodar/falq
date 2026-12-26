@@ -25,6 +25,10 @@ import { makeFalqMethods } from "./methods.ts";
 import { readFalqPatch } from "./patch.ts";
 import {
   browserStorage,
+  decodeFalqProjectUiMetaJson,
+  decodeFalqSettingsJson,
+  encodeFalqProjectUiMetaJson,
+  encodeFalqSettingsJson,
   type FalqSettingsStorage,
   readFalqProjectFields,
   readFalqSettings,
@@ -673,6 +677,32 @@ const connectFalq = Effect.fnUntraced(function* (
     Effect.andThen(client.bootstrap),
     Effect.map((bootstrap) => {
       store.applyBootstrap(bootstrap, bootstrap.pending_turns, bootstrap.pending_requests);
+      // Hydrate localStorage cache from SQLite or perform one-time migration push when server is empty.
+      if (decodeFalqSettingsJson(bootstrap.settings_json) !== null) {
+        writeFalqSettings(environment.storage, prepared.environmentId, store.settings);
+      } else if (Object.keys(store.settings).length > 0) {
+        run(client.saveSettings(encodeFalqSettingsJson(store.settings)).pipe(Effect.ignore));
+      }
+      let hydratedProjectUiMeta = false;
+      for (const project of bootstrap.projects) {
+        if (decodeFalqProjectUiMetaJson(project.ui_meta_json) !== null) {
+          hydratedProjectUiMeta = true;
+        } else {
+          const localFields = store.projectFields[project.id];
+          if (localFields !== undefined && Object.keys(localFields).length > 0) {
+            run(
+              client
+                .patchProject(project.id, {
+                  ui_meta_json: encodeFalqProjectUiMetaJson(localFields),
+                })
+                .pipe(Effect.ignore),
+            );
+          }
+        }
+      }
+      if (hydratedProjectUiMeta) {
+        writeFalqProjectFields(environment.storage, prepared.environmentId, store.projectFields);
+      }
       if (bootstrap.terminals.length > 0) terminals.listed(bootstrap.terminals);
       saveHotSnapshotNow();
     }),
@@ -855,9 +885,22 @@ const connectFalq = Effect.fnUntraced(function* (
     onEvent: (listener) => void eventStops.push(store.listenEvents(listener)),
     saveSettings: (settings) => {
       writeFalqSettings(environment.storage, prepared.environmentId, settings);
+      run(client.saveSettings(encodeFalqSettingsJson(settings)).pipe(Effect.ignore));
     },
-    saveProjectFields: (fields) => {
+    saveProjectFields: (fields, changedProjectId) => {
       writeFalqProjectFields(environment.storage, prepared.environmentId, fields);
+      if (changedProjectId !== undefined) {
+        const changed = fields[changedProjectId];
+        if (changed !== undefined) {
+          run(
+            client
+              .patchProject(changedProjectId, {
+                ui_meta_json: encodeFalqProjectUiMetaJson(changed),
+              })
+              .pipe(Effect.ignore),
+          );
+        }
+      }
     },
     assetUrl: (path) =>
       token === null ? Effect.succeed(path) : guardedAssetUrl(client, assetUrls, path),

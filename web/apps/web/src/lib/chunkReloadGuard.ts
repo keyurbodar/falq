@@ -38,6 +38,37 @@ export function isChunkLoadError(error: unknown): boolean {
 
 export const chunkLoadState = { reloadScheduled: false };
 
+let appBooted = false;
+let updateAvailableNotified = false;
+let updateAvailableHandler: (() => void) | null = null;
+
+/**
+ * Marks the app as mounted. Before boot completes, missing chunks still trigger a one-shot
+ * recovery reload; after boot completes, lazy chunk errors never silently reload the tab.
+ */
+export function markAppBooted(): void {
+  appBooted = true;
+}
+
+/** Registers a non-destructive handler invoked once when a post-boot chunk load fails. */
+export function registerChunkUpdateAvailableHandler(handler: (() => void) | null): void {
+  updateAvailableHandler = handler;
+}
+
+/** Resets module-level boot/notification state (for tests). */
+export function resetChunkReloadGuardForTest(): void {
+  appBooted = false;
+  updateAvailableNotified = false;
+  updateAvailableHandler = null;
+  chunkLoadState.reloadScheduled = false;
+}
+
+function notifyUpdateAvailableOnce(): void {
+  if (updateAvailableNotified) return;
+  updateAvailableNotified = true;
+  updateAvailableHandler?.();
+}
+
 let pendingOptionalLoads = 0;
 const optionalChunkErrors = new WeakSet<object>();
 const requiredChunkLoadErrors = new WeakSet<object>();
@@ -92,8 +123,17 @@ export function handleChunkLoadErrors() {
       // can tag `payload` before deciding whether the failed chunk was optional.
       setTimeout(() => {
         if (optionalChunkErrors.has(payload) && !requiredChunkLoadErrors.has(payload)) return;
+        if (appBooted) {
+          notifyUpdateAvailableOnce();
+          return;
+        }
         scheduleChunkReload();
       }, 0);
+      return;
+    }
+    if (appBooted) {
+      event.preventDefault();
+      notifyUpdateAvailableOnce();
       return;
     }
     if (scheduleChunkReload()) event.preventDefault();

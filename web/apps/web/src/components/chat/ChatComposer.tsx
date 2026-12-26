@@ -283,25 +283,13 @@ const LazyComposerCommandMenu = lazy(() =>
 );
 import { ComposerAttachButton, ComposerAttachInput } from "./ComposerAttachButton";
 
-const LazyComposerAttachmentFileList = lazy(() =>
-  import("./ComposerAttachmentStrip").then((mod) => ({ default: mod.ComposerAttachmentFileList })),
-);
-const LazyComposerAttachmentMediaRow = lazy(() =>
-  import("./ComposerAttachmentStrip").then((mod) => ({ default: mod.ComposerAttachmentMediaRow })),
-);
-const LazyComposerFilePreviewDialog = lazy(() =>
-  import("./ComposerAttachmentStrip").then((mod) => ({ default: mod.ComposerFilePreviewDialog })),
-);
-const LazyComposerQueuedAttachmentRow = lazy(() =>
-  import("./ComposerAttachmentStrip").then((mod) => ({
-    default: mod.ComposerQueuedAttachmentRow,
-  })),
-);
-const LazyComposerRestingImagePreviews = lazy(() =>
-  import("./ComposerAttachmentStrip").then((mod) => ({
-    default: mod.ComposerRestingImagePreviews,
-  })),
-);
+import {
+  ComposerAttachmentFileList,
+  ComposerAttachmentMediaRow,
+  ComposerFilePreviewDialog,
+  ComposerQueuedAttachmentRow,
+  ComposerRestingImagePreviews,
+} from "./ComposerAttachmentStrip";
 import {
   CollapsedComposerStopAction,
   ComposerPrimaryActions,
@@ -3514,7 +3502,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const collapsedComposerImagePreviews =
     standaloneComposerImages.length > 0 ? (
       <Suspense fallback={null}>
-        <LazyComposerRestingImagePreviews
+        <ComposerRestingImagePreviews
           images={standaloneComposerImages}
           allImages={composerImages}
           resolvedTheme={resolvedTheme}
@@ -5039,7 +5027,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       standaloneComposerImages.length > 0 ||
       preparingComposerImages.length > 0) ? (
       <Suspense fallback={null}>
-        <LazyComposerAttachmentMediaRow
+        <ComposerAttachmentMediaRow
           images={composerImages}
           expandedImages={standaloneComposerImages}
           preparingImages={preparingComposerImages}
@@ -5066,7 +5054,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerAttachmentFileList =
     !isComposerCollapsedMobile && composerOtherFiles.length > 0 ? (
       <Suspense fallback={null}>
-        <LazyComposerAttachmentFileList
+        <ComposerAttachmentFileList
           files={composerOtherFiles}
           resolvedTheme={resolvedTheme}
           supportsAttachmentUploads={supportsAttachmentUploads}
@@ -5413,7 +5401,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               <div className="contents" inert={speechInput.freezesEditor || undefined}>
                 {!isComposerCollapsedMobile && queuedTiles && queuedTiles.length > 0 && (
                   <Suspense fallback={null}>
-                    <LazyComposerQueuedAttachmentRow
+                    <ComposerQueuedAttachmentRow
                       attachments={queuedTiles}
                       environmentId={environmentId}
                       onOpen={onFileOpen}
@@ -5433,7 +5421,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               >
                 {previewFile && !speechInput.freezesEditor ? (
                   <Suspense fallback={null}>
-                    <LazyComposerFilePreviewDialog
+                    <ComposerFilePreviewDialog
                       file={previewFile}
                       onRemove={removeComposerFileFromDraft}
                       onPreviewFileIdChange={setPreviewFileId}

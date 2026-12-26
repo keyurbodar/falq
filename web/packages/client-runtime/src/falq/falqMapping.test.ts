@@ -17,6 +17,8 @@ import {
   falqThreadShell,
   falqUserMessageId,
   findFalqProject,
+  matchFalqModelSlug,
+  stripFalqModelHarnessPrefix,
   toFalqModes,
 } from "./mapping.ts";
 import { falqFilePatch, readFalqPatch, revertFalqPatch } from "./patch.ts";
@@ -418,5 +420,112 @@ describe("one file of a patch", () => {
     expect(revertFalqPatch(file, after)).toBe(before);
     const emptied = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +0,0 @@\n-x\n-y\n";
     expect(revertFalqPatch(emptied, "")).toBe("x\ny\n");
+  });
+});
+
+describe("universal model slug, default effort, and capability inheritance", () => {
+  it("normalizes <harness>/<raw> and <raw> slugs across all providers", () => {
+    const cases = [
+      ["claude/claude-sonnet-4-6", "claude-sonnet-4-6"],
+      ["codex/gpt-5.4", "gpt-5.4"],
+      ["antigravity/gemini-neon", "gemini-neon"],
+      ["opencode/o3", "o3"],
+      ["pi/claude-opus", "claude-opus"],
+    ] as const;
+
+    for (const [prefixed, raw] of cases) {
+      expect(stripFalqModelHarnessPrefix(prefixed)).toBe(raw);
+      expect(matchFalqModelSlug(prefixed, [raw])).toBe(raw);
+      expect(matchFalqModelSlug(raw, [prefixed])).toBe(prefixed);
+    }
+  });
+
+  it("marks isDefault on wire current/default effort, else medium, else middle/first, and inherits capabilities on default model", () => {
+    const multiProviderBootstrap = parseFalqBootstrap({
+      epoch: "e",
+      sequence: 1,
+      server_time_ms: 1_000,
+      harnesses: [
+        { id: "claude", driver: "acp", binary: "claude", installed: true, path: "/bin/claude" },
+        { id: "codex", driver: "acp", binary: "codex", installed: true, path: "/bin/codex" },
+        { id: "antigravity", driver: "acp", binary: "agy", installed: true, path: "/bin/agy" },
+        { id: "opencode", driver: "acp", binary: "opencode", installed: true, path: "/bin/opencode" },
+        { id: "pi", driver: "acp", binary: "pi", installed: true, path: "/bin/pi" },
+      ],
+      models: [
+        {
+          id: "claude/claude-sonnet-4-6",
+          provider: "claude",
+          display_name: "Claude Sonnet 4.6",
+          owned_by: "claude",
+          reasoning_efforts: ["low", "medium", "high"],
+        },
+        {
+          id: "codex/gpt-5.4",
+          provider: "codex",
+          display_name: "GPT-5.4",
+          owned_by: "codex",
+          reasoning_efforts: ["low", "high", "xhigh"],
+          default_effort: "high",
+        },
+        {
+          id: "antigravity/gemini-neon",
+          provider: "antigravity",
+          display_name: "Gemini Neon",
+          owned_by: "antigravity",
+          reasoning_efforts: ["low", "medium", "high"],
+          default_effort: "medium",
+          current_effort: "high",
+        },
+        {
+          id: "opencode/o3",
+          provider: "opencode",
+          display_name: "o3",
+          owned_by: "opencode",
+          reasoning_efforts: ["low", "xhigh"],
+        },
+        {
+          id: "pi/sonnet",
+          provider: "pi",
+          display_name: "Sonnet",
+          owned_by: "pi",
+          reasoning_efforts: ["minimal", "low", "high", "xhigh"],
+        },
+      ],
+      commands: [],
+    });
+
+    const multiConfig = falqServerConfig({
+      descriptor: falqDescriptor("http://127.0.0.1:8787/", {
+        status: "ok",
+        engine: "blood",
+        version: "2.0.0",
+      }),
+      bootstrap: multiProviderBootstrap,
+      cwd: "/repo",
+    });
+
+    const defaultOptionId = (providerId: string, modelSlug: string) => {
+      const provider = multiConfig.providers.find((p) => p.instanceId === providerId);
+      const model = provider?.models.find((m) => m.slug === modelSlug);
+      const descriptor = model?.capabilities?.optionDescriptors?.find(
+        (d) => d.id === FALQ_REASONING_OPTION && d.type === "select",
+      );
+      if (!descriptor || descriptor.type !== "select") return undefined;
+      return descriptor.options.find((o) => o.isDefault)?.id;
+    };
+
+    expect(defaultOptionId("claude", "claude/claude-sonnet-4-6")).toBe("medium");
+    expect(defaultOptionId("codex", "codex/gpt-5.4")).toBe("high");
+    expect(defaultOptionId("antigravity", "antigravity/gemini-neon")).toBe("high");
+    expect(defaultOptionId("opencode", "opencode/o3")).toBe("low");
+    expect(defaultOptionId("pi", "pi/sonnet")).toBe("low");
+
+    // "default" model inherits capabilities from the provider's first real capable model.
+    expect(defaultOptionId("claude", "default")).toBe("medium");
+    expect(defaultOptionId("codex", "default")).toBe("high");
+    expect(defaultOptionId("antigravity", "default")).toBe("high");
+    expect(defaultOptionId("opencode", "default")).toBe("low");
+    expect(defaultOptionId("pi", "default")).toBe("low");
   });
 });

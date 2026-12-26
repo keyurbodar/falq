@@ -57,7 +57,13 @@ import {
   findFalqProject,
   isOpenRun,
 } from "./mapping.ts";
-import type { FalqProjectFields, FalqProjectFieldsById, FalqSettings } from "./settings.ts";
+import {
+  decodeFalqProjectUiMetaJson,
+  decodeFalqSettingsJson,
+  type FalqProjectFields,
+  type FalqProjectFieldsById,
+  type FalqSettings,
+} from "./settings.ts";
 import type { FalqCursor, FalqCursors } from "./socket.ts";
 import {
   type FalqBtwEvent,
@@ -579,12 +585,25 @@ export class FalqStore {
         ...(bootstrap.version.trim() !== "" ? { serverVersion: bootstrap.version.trim() } : {}),
       };
     }
+    const serverSettings = decodeFalqSettingsJson(bootstrap.settings_json);
+    if (serverSettings !== null) {
+      this.#settings = serverSettings;
+    }
     this.#projects.replace(bootstrap.projects.map((project) => [project.id, project]));
     this.#projectIdentities.clear();
+    let nextProjectFields: Record<string, FalqProjectFields> | null = null;
     for (const project of bootstrap.projects) {
       if (project.repository_identity != null) {
         this.#projectIdentities.set(project.id, project.repository_identity);
       }
+      const serverUiMeta = decodeFalqProjectUiMetaJson(project.ui_meta_json);
+      if (serverUiMeta !== null) {
+        nextProjectFields ??= { ...this.#projectFields };
+        nextProjectFields[project.id] = serverUiMeta;
+      }
+    }
+    if (nextProjectFields !== null) {
+      this.#projectFields = nextProjectFields;
     }
     for (const [projectId, identity] of Object.entries(bootstrap.project_identities)) {
       this.#projectIdentities.set(projectId, identity);
@@ -947,6 +966,11 @@ export class FalqStore {
         return this.removeProject(event.data.project_id);
       case "models_updated":
         return this.setModels(event.data.models);
+      case "settings_updated": {
+        const next = decodeFalqSettingsJson(event.data.settings_json);
+        if (next !== null) this.setSettings(next);
+        return;
+      }
       case "harness_updated":
         if (event.data.commands !== undefined) {
           this.setHarnessCommands(event.data.harness_id, event.data.commands);
@@ -1643,6 +1667,10 @@ export class FalqStore {
 
   setProject(project: FalqProject): void {
     this.#projects.set(project.id, project);
+    const serverUiMeta = decodeFalqProjectUiMetaJson(project.ui_meta_json);
+    if (serverUiMeta !== null) {
+      this.#projectFields = { ...this.#projectFields, [project.id]: serverUiMeta };
+    }
     this.#emitProjects();
   }
 

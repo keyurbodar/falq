@@ -4005,14 +4005,20 @@ const eventParsers = {
   },
   card_resolved: (raw: unknown) => {
     const o = obj(raw);
-    const status = str(o, "status");
-    const linked_environment_id = str(o, "linked_environment_id");
-    const linked_label = str(o, "linked_label");
-    const linked_access = str(o, "linked_access");
-    const accepted_environment_id = str(o, "accepted_environment_id");
-    const accepted_label = str(o, "accepted_label");
-    const accepted_handoff_id = str(o, "accepted_handoff_id");
-    const failure = str(o, "failure");
+    const outcomeRaw = o["outcome"];
+    const outcome =
+      typeof outcomeRaw === "object" && outcomeRaw !== null && !Array.isArray(outcomeRaw)
+        ? (outcomeRaw as Record<string, unknown>)
+        : undefined;
+    const pick = (key: string) => str(o, key) || (outcome !== undefined ? str(outcome, key) : "");
+    const status = pick("status");
+    const linked_environment_id = pick("linked_environment_id");
+    const linked_label = pick("linked_label");
+    const linked_access = pick("linked_access");
+    const accepted_environment_id = pick("accepted_environment_id");
+    const accepted_label = pick("accepted_label");
+    const accepted_handoff_id = pick("accepted_handoff_id");
+    const failure = pick("failure");
     return {
       thread_id: str(o, "thread_id"),
       turn_id: str(o, "turn_id"),

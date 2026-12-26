@@ -27,6 +27,7 @@ priv fn all_api_endpoints() -> Vec<http.Endpoint> {
         http.Endpoint { method: .Post, path: "/api/v1/extensions/errors", summary: "Record a UI runtime crash for a known extension.", status: 200u16 },
         http.Endpoint { method: .Get, path: "/api/v1/extensions/errors", summary: "List recorded UI extension runtime errors.", status: 200u16 },
         http.Endpoint { method: .Delete, path: "/api/v1/extensions/{id}/errors", summary: "Clear recorded UI errors for one extension.", status: 200u16 },
+        http.Endpoint { method: .Get, path: "/api/v1/extensions/docs", summary: "How to write an extension: one topic, as Markdown.", status: 200u16 },
         http.Endpoint { method: .Get, path: "/api/v1/health", summary: "Whether the server is up, and its version.", status: 200u16 },
         http.Endpoint { method: .Get, path: "/api/v1/stats", summary: "Memory, load and uptime of the host.", status: 200u16 },
     ])

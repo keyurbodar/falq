@@ -327,17 +327,17 @@ priv fn undo_turn_files(fx: FalqRuntime, turn_id: str) -> UndoReply needs { std.
 }
 
 /// The live catalog when it was fetched less than five minutes ago.
-priv fn cached_models(fx: FalqRuntime) -> Option<Vec<agent.CatalogModel>> needs { std.sys.Clock } {
+priv fn cached_models(fx: FalqRuntime) -> Option<Vec<ModelInfo>> needs { std.sys.Clock } {
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<agent.CatalogModel>>>(fx.model_cache) { mut mc =>
-        if mc.fetched_at_ms > 0i64 && now_ms - mc.fetched_at_ms < 300_000i64 { .Some(mc.catalog.merged()) } else { .None }
+    std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<ModelInfo>>>(fx.model_cache) { mut mc =>
+        if mc.fetched_at_ms > 0i64 && now_ms - mc.fetched_at_ms < 300_000i64 { .Some(mc.models()) } else { .None }
     }
 }
 
 /// Asks every provider for its models again.
-priv fn discover_models(fx: FalqRuntime) -> Vec<agent.CatalogModel> needs { std.sys.Fs, std.sys.Clock, http.Client, http.SseHub, agent.LiveFanout } {
+priv fn discover_models(fx: FalqRuntime) -> Vec<ModelInfo> needs { std.sys.Fs, std.sys.Clock, http.Client, http.SseHub, agent.LiveFanout } {
     let _ = refresh_live_catalog(fx)
-    std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() }
+    std.sync.Shared.with_mutex<ModelCatalogCache, Vec<ModelInfo>>(fx.model_cache) { mut mc => mc.models() }
 }
 
 priv fn thread_detail(row: Option<store.ThreadRow>, events: Vec<store.EventRow>) -> ThreadDetailReply {

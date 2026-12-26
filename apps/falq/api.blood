@@ -207,7 +207,11 @@ pub shareable service FalqApi {
     fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply
 
     @http.post(path: "/api/v1/threads/search", body_plan: .Worker)
-    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply
+    fn search_threads(body: ThreadSearchRequest) -> ThreadSearchReply
+
+    /// The events of one thread that have every word of `query`.
+    @http.post(path: "/api/v1/threads/{id}/search", body_plan: .Worker)
+    fn search_thread_events(id: str, body: ThreadEventSearchRequest) -> ThreadEventSearchReply
 }
 
 /// Secondary operational routes (terminals, worktrees, subagents, blobs, webhooks, traces, logs,
@@ -899,16 +903,22 @@ pub layer FalqApiLive(
         ok_reply(done)
     }
 
-    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply {
+    fn search_threads(body: ThreadSearchRequest) -> ThreadSearchReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        if fx.readers is .Some(rp) && (try rp.search_threads(body.query, body.limit)) is .Ok(rows) {
-            return ThreadsReply { threads: rows }
+        let beside: Option<Vec<store.ThreadSearchHit>> = if fx.readers is .Some(rp) { (try rp.search_threads_rich(body.query, body.limit)).ok() } else { .None }
+        let hits = beside ?? std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadSearchHit>>(db_ref) { mut s => s.search_threads_rich(body.query, body.limit) ?? [] }
+        ThreadSearchReply {
+            threads: [h.thread.clone() for h in hits],
+            matches: [ThreadSearchMatchWire { thread: h.thread.clone(), matched_event_id: h.matched_event_id.clone(), snippet: h.snippet.clone(), rank: h.rank } for h in hits],
         }
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref, { mut s =>
-            s.search_threads(body.query, body.limit) ?? []
-        })
-        ThreadsReply { threads: rows }
+    }
+
+    fn search_thread_events(id: str, body: ThreadEventSearchRequest) -> ThreadEventSearchReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let beside: Option<Vec<store.ThreadEventMatch>> = if fx.readers is .Some(rp) { (try rp.search_thread_events(id, body.query, body.limit)).ok() } else { .None }
+        ThreadEventSearchReply { matches: beside ?? std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadEventMatch>>(db_ref) { mut s => s.search_thread_events(id, body.query, body.limit) ?? [] } }
     }
 }
 

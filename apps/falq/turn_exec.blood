@@ -5,6 +5,13 @@ namespace falq
 pub struct ModelCatalogCache {
     pub fetched_at_ms: i64 = 0i64
     pub catalog: agent.LiveModelCatalog = agent.LiveModelCatalog.new()
+    /// The effort each model starts with, by its id, where its harness told.
+    pub default_efforts: Map<str, str> = Map.new()
+}
+
+/// The whole catalog, as clients get it.
+pub fn ModelCatalogCache.models(mc: ModelCatalogCache) -> Vec<ModelInfo> {
+    [model_info(m, mc.default_efforts) for m in mc.catalog.merged()]
 }
 
 /// Everything a worker needs to run a turn. HTTP handlers and workers borrow one instance.
@@ -597,7 +604,11 @@ pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAns
     }
     let answer = if body.dismissed { DISMISSED_ANSWER } else if body.answers_json.is_empty() { body.answer.clone() } else { body.answers_json.clone() }
     let card = waiting_card(fx, thread_id, "question", body.call_id)
-    let ok = agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, body.call_id), answer, wall_ms())
+    let ok = if card is .Some(c) && is_mcp_card(c.call_id) {
+        answer_mcp_card(fx, c, agent.question_topic(c.call_id), answer)
+    } else {
+        agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, body.call_id), answer, wall_ms())
+    }
     if ok {
         drop_card(fx.db, turn_id, body.call_id)
         if card is .Some(c) { record_answered_card(fx, c, if body.dismissed { CardOutcome { decision: "dismissed" } } else { CardOutcome { decision: "answered", answer: answer } }) }
@@ -619,7 +630,10 @@ pub fn answer_secret_thread(
         return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
     }
     let card = waiting_card(fx, thread_id, "secret", body.call_id)
-    let ok = if body.value.is_empty() {
+    let ok = if card is .Some(c) && is_mcp_card(c.call_id) {
+        let sealed = body.value.is_empty() || seal_secret(fx.db, vault_key, body.key, body.value).ok
+        sealed && answer_mcp_card(fx, c, agent.secret_topic(c.call_id), if body.value.is_empty() { agent.SECRET_DENIED } else { agent.SECRET_SAVED })
+    } else if body.value.is_empty() {
         agent.decline_secret(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, body.call_id), wall_ms())
     } else {
         agent.deliver_secret_value(fx.turns, fx.db, vault_key, agent.parked_call(thread_id, turn_id, body.call_id), body.key, body.value, wall_ms())
@@ -1217,6 +1231,7 @@ priv layer TurnToolSpecs(active: ActivePlugins): agent.ExtraToolSpecs needs { To
         let offered = ToolLoadout.offered()
         let out: Vec<agent.ToolSpec> = []
         if agent.is_tool_allowed_by_list(HTML_RENDER_TOOL, offered.allowed_tools.view_of()) && !offered.disabled_tools.contains(HTML_RENDER_TOOL) { out.push(html_render_spec()) }
+        if agent.is_tool_allowed_by_list(EXT_DOCS_TOOL, offered.allowed_tools.view_of()) && !offered.disabled_tools.contains(EXT_DOCS_TOOL) { out.push(ext_docs_spec()) }
         out.append_move(agent.plugin_tool_specs(active.plugins.view_of()))
         out
     }
@@ -1540,7 +1555,8 @@ priv fn load_attachments(fx: FalqRuntime, ids: Vec<str>) -> Vec<agent.Attachment
 /// client when that changed it.
 priv fn learn_harness_models(fx: FalqRuntime, harness: str, thread_id: str) needs { std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
     if agent.AcpSessions.snapshot(thread_id, harness) is .Some(snap) {
-        let rich = catalog_models_from_acp_snapshot(harness, snap)
+        // The turn may have set the effort of this session, so it tells nothing of the default.
+        let rich = [ModelInfo { default_effort: "", ..m.clone() } for m in catalog_models_from_acp_snapshot(harness, snap)]
         if !rich.is_empty() {
             offer_harness_catalog_models(fx, harness, rich)
             return
@@ -1549,13 +1565,21 @@ priv fn learn_harness_models(fx: FalqRuntime, harness: str, thread_id: str) need
     offer_harness_models(fx, harness, agent.AcpSessions.discovered_models(thread_id, harness))
 }
 
-/// Adds rich `CatalogModel` rows of `harness` to the live catalog, and says so when it changed.
-priv fn offer_harness_catalog_models(fx: FalqRuntime, harness: str, models: Vec<agent.CatalogModel>) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+/// Adds the models of `harness` to the live catalog, and says so when it changed. One without a default effort keeps what is
+/// known of that.
+priv fn offer_harness_catalog_models(fx: FalqRuntime, harness: str, models: Vec<ModelInfo>) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if models.is_empty() {
         return
     }
-    let merged = std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<agent.CatalogModel>>>(fx.model_cache) { mut mc =>
-        if mc.catalog.upsert_harness_models(harness, models.clone()) { .Some(mc.catalog.merged()) } else { .None }
+    let merged = std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<ModelInfo>>>(fx.model_cache) { mut mc =>
+        let changed = mc.catalog.upsert_harness_models(harness, [catalog_model(m) for m in models])
+        for m in models {
+            if !m.default_effort.is_empty() && mc.default_efforts.get_cloned(m.id) != .Some(m.default_effort.clone()) {
+                mc.default_efforts.insert(m.id.clone(), m.default_effort.clone())
+                changed = true
+            }
+        }
+        if changed { .Some(mc.models()) } else { .None }
     }
     if merged is .Some(all) {
         agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "models_updated", std.json.encode(ModelsCatalogReply { models: all }))
@@ -1567,9 +1591,9 @@ priv fn offer_harness_models(fx: FalqRuntime, harness: str, ids: Vec<str>) needs
     if ids.is_empty() {
         return
     }
-    let models: Vec<agent.CatalogModel> = Vec.with_capacity(ids.len())
+    let models: Vec<ModelInfo> = Vec.with_capacity(ids.len())
     for id in ids {
-        models.push(agent.CatalogModel {
+        models.push(ModelInfo {
             id: if id.contains("/") { id.clone() } else { "${harness}/${id}" },
             provider: harness.clone(),
             display_name: id.clone(),

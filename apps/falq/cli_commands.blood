@@ -309,9 +309,12 @@ priv fn cli_daemon_alive() -> bool needs { std.sys.Clock, std.sys.Random, std.sy
     cli_daemon_request(.Get, "/api/v1/health") is .Some((200u16, _))
 }
 
+/// In the order that the manifest lists them.
+priv const EXTENSION_CAPS: [str; 7] = ["kv", "http", "commands", "hooks", "vault", "ui_slots", "ui_replace"]
+
 /// Scaffolds a canonical folder extension under `<home>/.falq/extensions/<id>/`.
-/// `template` is one of `"fullstack"`, `"ui"`, `"lua"`, or `"theme"`.
-pub fn scaffold_extension(home: str, id: str, template: str = "fullstack") -> Result<str, str> needs { std.sys.Fs } {
+/// `template` is one of `"fullstack"`, `"ui"`, `"lua"`, or `"theme"`. `caps` are switched on besides those its files need.
+pub fn scaffold_extension(home: str, id: str, template: str = "fullstack", caps: Vec<str> = []) -> Result<str, str> needs { std.sys.Fs } {
     if home.is_empty() {
         return .Err("HOME is not set")
     }
@@ -323,6 +326,9 @@ pub fn scaffold_extension(home: str, id: str, template: str = "fullstack") -> Re
         "ui" | "lua" | "theme" => template.clone()
         _ => return .Err("unknown template '${template}': expected --ui, --lua, --fullstack, or --theme")
     }
+    for c in caps {
+        if !EXTENSION_CAPS.any({ known => known == c }) { return .Err("unknown capability '${c}': expected ${std.text.join(EXTENSION_CAPS.to_vec(), ", ")}") }
+    }
     let dir = std.path.join(agent.extensions_dir(home), id)
     if std.sys.Fs.exists(dir) ?? false {
         return .Err("extension directory '${dir}' already exists")
@@ -330,20 +336,20 @@ pub fn scaffold_extension(home: str, id: str, template: str = "fullstack") -> Re
     let has_lua = kind == "lua" || kind == "fullstack"
     let has_ui = kind == "ui" || kind == "fullstack"
     let has_theme = kind == "theme" || kind == "fullstack"
+    let has_hooks = has_lua && caps.contains("hooks")
+    let on: Vec<str> = caps.clone()
+    if has_lua { on.append_move(["kv", "http"]) }
+    if has_ui { on.append_move(["kv", "ui_slots"]) }
+    let cap_lines = std.text.join(["${c} = ${on.contains(c)}" for c in EXTENSION_CAPS], "\n")
+    let backend = "kind = \"lua\"\nentrypoint = \"backend.lua\"\n${if has_hooks { "hooks = [\"before_tool\"]\n" } else { "" }}"
     let toml_text = """
 id = "${id}"
 name = "${id}"
 version = "0.1.0"
 api = "1.0"
-${if has_lua { "kind = \"lua\"\nentrypoint = \"backend.lua\"\n" } else { "" }}
+${if has_lua { backend } else { "" }}
 [caps]
-kv = ${if has_lua || has_ui { "true" } else { "false" }}
-http = ${if has_lua { "true" } else { "false" }}
-commands = false
-hooks = false
-vault = false
-ui_slots = ${if has_ui { "true" } else { "false" }}
-ui_replace = false
+${cap_lines}
 ${if has_ui { "\n[ui]\nentry = \"ui/index.tsx\"\nstyle = \"ui/style.css\"\n" } else { "" }}${if has_theme { "\n[theme]\nfile = \"theme.json\"\nappearance = \"both\"\n" } else { "" }}
 """
     try {
@@ -367,19 +373,25 @@ function on_http(req, ctx)
   }
 end
 """
-            std.sys.write_text(std.path.join(dir, "backend.lua"), lua_src)?
+            let hook_src = """
+
+-- Asked before each tool call. Return { decision = "block", reason = "..." } to stop one.
+function on_before_tool(call)
+  return { decision = "allow" }
+end
+"""
+            std.sys.write_text(std.path.join(dir, "backend.lua"), if has_hooks { "${lua_src}${hook_src}" } else { lua_src })?
         }
         if has_ui {
             std.sys.Fs.make_dir_all(std.path.join(dir, "ui"))?
             let tsx_src = """
 import { definePlugin, Slots } from "@falq/sdk";
 
-export default definePlugin({
-  setup(sdk) {
-    sdk.registerSlot(Slots.StatusBarRight, () => {
-      return <span className="${id}-badge">${id}</span>;
-    });
-  },
+export default definePlugin((sdk) => {
+  function Status() {
+    return <span className="${id}-badge">${id}</span>;
+  }
+  sdk.registerSlot(Slots.StatusBarRight, Status);
 });
 """
             let css_src = """
@@ -390,19 +402,27 @@ export default definePlugin({
 """
             std.sys.write_text(std.path.join(dir, "ui/index.tsx"), tsx_src)?
             std.sys.write_text(std.path.join(dir, "ui/style.css"), css_src)?
+            std.sys.write_text(std.path.join(dir, "tsconfig.json"), EXT_TSCONFIG)?
         }
         if has_theme {
             let theme_src = """
 {
   "name": "${id}",
-  "appearance": "both",
-  "tokens": {
-    "accent": "oklch(0.68 0.16 255)"
+  "light": {
+    "primary": "oklch(0.55 0.16 255)",
+    "primary-foreground": "#ffffff",
+    "ring": "oklch(0.55 0.16 255)"
+  },
+  "dark": {
+    "primary": "oklch(0.72 0.14 255)",
+    "primary-foreground": "#0a0a0a",
+    "ring": "oklch(0.72 0.14 255)"
   }
 }
 """
             std.sys.write_text(std.path.join(dir, "theme.json"), theme_src)?
         }
+        let _ = write_ext_types(home)?
         .Ok(dir)
     } catch {
         std.sys.IoError { path, kind: k } => .Err("failed to write ${path}: ${k}")
@@ -630,25 +650,17 @@ priv fn check_extension_cli(what: str) -> u8 needs { std.sys.Fs, std.sys.Process
                     std.sys.Stdio.eprintln("falq: conflict: ${c.message}")
                 }
             }
-            if !e.ui.entry.is_empty() {
-                let sdk_dts = std.path.join(agent.extensions_dir(cli_home()), "sdk.d.ts")
-                let env = agent.sanitized_child_env()
-                if (std.sys.Fs.exists(sdk_dts) ?? false) && agent.find_bun(env.view_of()) is .Some(bun) {
-                    let builder = agent.ExtBuilder { data_dir: default_ext_data_dir(cli_home()), bun: bun, base_env: env }
-                    match try builder.check_extension_ui(e.path, sdk_dts) {
-                        .Ok(diags) => if !diags.is_empty() {
-                            for d in diags {
-                                std.sys.Stdio.eprintln("falq: ${d.file}:${d.line}:${d.column} ${d.severity} ${d.code}: ${d.message}")
-                            }
-                            return 1u8
-                        }
-                        .Err(err) => {
-                            std.sys.Stdio.eprintln("falq: ui check failed: ${err.message}")
-                            return 1u8
-                        }
-                    }
+            let found = try { check_ext_parts(cli_home(), e, agent.sanitized_child_env())? } catch {
+                agent.ToolError { message, .. } => {
+                    std.sys.Stdio.eprintln("falq: check failed: ${message}")
+                    return 1u8
                 }
             }
+            for d in found.diagnostics {
+                std.sys.Stdio.eprintln("falq: ${d.file}:${d.line}:${d.column} ${d.severity} ${d.code}: ${d.message}")
+            }
+            if !found.diagnostics.is_empty() { return 1u8 }
+            if !e.ui.entry.is_empty() && !found.types_checked { std.sys.Stdio.eprintln("falq: types not checked: bun not found") }
             cli_status(cli_print("ok ${e.id} ${e.version} (${e.kind}) at ${e.path}\n"))
         }
         .Err(e) => {

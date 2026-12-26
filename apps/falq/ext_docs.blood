@@ -1,0 +1,458 @@
+/// What an extension's author has to know, as an agent reads it with `ext_docs` and the web app at
+/// `GET /api/v1/extensions/docs`. The names here are those of `web/packages/sdk`; change them together.
+namespace falq
+
+pub const EXT_DOCS_TOOL: str = "ext_docs"
+/// In reading order.
+pub const EXT_DOCS_TOPICS: [str; 7] = ["overview", "tokens", "slots", "sdk", "theme", "lua", "recipes"]
+
+priv fn ext_docs_spec() -> agent.ToolSpec {
+    agent.ToolSpec {
+        name: EXT_DOCS_TOOL,
+        description: "Read how to write a Falq extension or theme: overview (files, manifest, capabilities), tokens (replaceable surfaces), slots (places to add to), sdk, theme (colors and CSS), lua (backend.lua and hooks), recipes (complete examples). Read overview first, and recipes before writing code.",
+        params_json: r#"{"type":"object","properties":{"topic":{"type":"string","enum":["overview","tokens","slots","sdk","theme","lua","recipes"]}}}"#,
+    }
+}
+
+/// The page about `topic`, which is `overview` when empty; `.None` when there is none.
+pub fn ext_docs_page(topic: str) -> Option<str> {
+    match topic {
+        "" | "overview" => .Some(EXT_DOCS_OVERVIEW)
+        "tokens" => .Some(EXT_DOCS_TOKENS)
+        "slots" => .Some(EXT_DOCS_SLOTS)
+        "sdk" => .Some(EXT_DOCS_SDK)
+        "theme" => .Some(EXT_DOCS_THEME)
+        "lua" => .Some(EXT_DOCS_LUA)
+        "recipes" => .Some(EXT_DOCS_RECIPES)
+        _ => .None
+    }
+}
+
+/// Answers `ext_docs`, as Markdown.
+priv fn run_ext_docs(call: agent.ToolCall) -> str fails { agent.ToolError } {
+    let topic = agent.arg_str(tool_args(call)?, "topic")?
+    let .Some(page) = ext_docs_page(topic) else {
+        fail tool_error(call.name, "no topic '${topic}'; there are ${std.text.join(EXT_DOCS_TOPICS.to_vec(), ", ")}")
+    }
+    page
+}
+
+@derive(std.Json)
+priv struct ExtDocsReply {
+    pub ok: bool = true
+    pub topic: str
+    pub topics: Vec<str>
+    /// Markdown.
+    pub text: str
+}
+
+/// `GET /api/v1/extensions/docs?topic=`.
+priv fn handle_ext_docs(req: http.Request) -> http.Response {
+    let topic = query_value(req, "topic")
+    let .Some(page) = ext_docs_page(topic) else { return http.Response.error_json(404u16, "unknown_topic", "no topic '${topic}'") }
+    json_raw_response(200u16, std.json.encode(ExtDocsReply { topic: if topic.is_empty() { "overview" } else { topic }, topics: EXT_DOCS_TOPICS.to_vec(), text: page }))
+}
+
+priv const EXT_DOCS_OVERVIEW: str = r##"# Falq extensions
+
+An extension is a folder `~/.falq/extensions/<id>/`. It can change the web UI (React), answer on the server (Lua), bring a theme, or all three. No build setup, package.json or restart is needed.
+
+## The loop
+
+1. `ext_docs` with a topic: `tokens`, `slots`, `sdk`, `theme`, `lua` or `recipes`.
+2. `ext_new {id, template: "ui"|"lua"|"fullstack"|"theme", caps: [...]}` makes a folder that already works.
+3. Edit the files.
+4. `ext_check {id}` checks the manifest, the theme, token conflicts and the TypeScript types.
+5. `ext_apply {id}` builds it and swaps it into every open page, without a reload.
+6. `ext_verify {id}` opens it in a real browser; `ext_errors {id}` lists what broke at run time.
+
+A build that fails leaves the last good one running.
+
+## Files
+
+```
+extension.toml     the manifest
+ui/index.tsx       export default definePlugin((sdk) => { ... })
+ui/style.css       goes into @layer falq-plugin
+theme.json         { "name", "light": {...}, "dark": {...} }
+backend.lua        on_rpc, on_http and hooks
+tsconfig.json      for your editor; types are in ../.falq-types/
+```
+
+## extension.toml
+
+```toml
+id = "board"              # letters, digits, - and _; the folder's name
+name = "Board"
+version = "0.1.0"
+api = "1.0"
+kind = "lua"              # with a backend only
+entrypoint = "backend.lua"
+hooks = ["before_tool"]   # the hooks the backend has
+
+[caps]                    # everything not switched on is denied
+kv = true                 # sdk.kv, sdk.marks, ctx.kv
+ui_slots = true           # registerSlot, registerPage, registerApp, registerModal
+ui_replace = true         # wrap, replace, registerToolCard, registerBlockRenderer, registerFileViewer
+commands = true           # registerCommand, registerKeybinding, commands.exec; ctx.tools, docs, threads, publish
+http = true               # on_http
+hooks = true              # hooks
+vault = true              # ctx.secret
+
+[ui]
+entry = "ui/index.tsx"
+style = "ui/style.css"
+
+[theme]
+file = "theme.json"
+appearance = "both"       # or "light" or "dark"
+```
+
+A misspelled capability is an error. An extension of a workspace gets `vault` and `ui_replace` only once the user grants them.
+
+Prefer a slot to a wrapped token, and a wrapped token to a replaced one. `security.*` surfaces (approvals, secrets, trust) and `core:*` command ids belong to Falq and cannot be changed.
+"##
+
+priv const EXT_DOCS_TOKENS: str = r##"# Tokens: Falq's own surfaces
+
+`sdk.wrap(token, Component, { priority? })` puts yours around what is there. `sdk.replace(token, Component, { priority? })` puts yours in its place. Both need `ui_replace`. Every component gets the token's props and `BuiltIn`.
+
+| Token | Id | Stable |
+| --- | --- | --- |
+| Tokens.ShellApp | shell.app | yes |
+| Tokens.WorkspaceLayout | shell.workspaceLayout | yes |
+| Tokens.Sidebar | shell.sidebar | yes |
+| Tokens.SidebarRow | shell.sidebarRow | |
+| Tokens.Header | shell.header | |
+| Tokens.RightPanel | shell.rightPanel | yes |
+| Tokens.StatusBar | shell.statusBar | |
+| Tokens.CommandPalette | shell.commandPalette | |
+| Tokens.ChatTranscript | chat.transcript | yes |
+| Tokens.ChatMessage | chat.message | |
+| Tokens.ChatMessageFooter | chat.messageFooter | |
+| Tokens.ChatEmptyState | chat.emptyState | |
+| Tokens.ChatComposer | chat.composer | yes |
+| Tokens.ChatComposerFooter | chat.composerFooter | |
+| Tokens.ToolCard | renderer.toolCard | keyed by tool name |
+| Tokens.CodeBlock | renderer.codeBlock | keyed by fence language |
+| Tokens.FileViewer | renderer.fileViewer | yes; keyed by file extension |
+| Tokens.MessagePart | renderer.messagePart | keyed by part type |
+| Tokens.Icon | ui.icon | |
+
+A keyed token takes `{ key }`: an exact key, or `"*"` (the default) for every key without a renderer of its own. `registerToolCard(name, C)`, `registerBlockRenderer(language, C)` and `registerFileViewer(extension, C)` are shorthands for `replace`.
+
+## `<BuiltIn>`
+
+- In `wrap` it is the next layer in: another extension's, or Falq's own. In `replace` it is always Falq's own.
+- `<BuiltIn />` draws with the props your component got. Props you pass override those: `<BuiltIn title="x" />`.
+- Leave it out and Falq's surface is not on the page at all.
+- A higher `priority` is further out, and wins a `replace`.
+
+## Stable tokens (STABLE_TOKENS)
+
+The 7 surfaces marked "yes" hold state that must survive a swap: scroll positions, drafts, streams. Falq keeps them mounted at a fixed place in its own React tree and moves only their DOM to where you draw `<BuiltIn />`. So:
+
+- Moving, wrapping or hot-swapping loses no state.
+- React events and context do not cross. `onClick` on a `div` around `<BuiltIn />` hears nothing from inside it, and a context you provide is not seen there. Use a ref and `addEventListener` for events.
+- Style them with CSS from outside, as the DOM is really inside your element.
+- Draw `<BuiltIn />` once. A second one in the same layer gets a copy of its own, with its own state.
+
+```tsx
+sdk.wrap(Tokens.Sidebar, ({ BuiltIn, collapsed }) => (
+  <div className="my-sidebar" data-collapsed={collapsed}>
+    <BuiltIn />
+  </div>
+));
+```
+
+The props of each token are in `../.falq-types/sdk.d.ts`, as `TokenPropsMap`.
+"##
+
+priv const EXT_DOCS_SLOTS: str = r##"# Slots: places for additions
+
+`sdk.registerSlot(slot, contribution, { order? })` adds to a place without touching what is there. It needs `ui_slots`. A lower `order` comes first (default 100).
+
+| Slot | Id | Contribution |
+| --- | --- | --- |
+| Slots.SidebarHeader | sidebar.header | component `{ activeThreadId, openThread(id) }` |
+| Slots.SidebarSections | sidebar.sections | component, same props |
+| Slots.SidebarFooter | sidebar.footer | component, same props |
+| Slots.HeaderActions | header.actions | component `{ thread }`, null without a thread |
+| Slots.MessageActions | message.actions | component `{ message }` |
+| Slots.ComposerControls | composer.controls | component `{ threadId, draft, setDraft(text) }` |
+| Slots.ComposerFooter | composer.footer | component, same props |
+| Slots.ComposerBelow | composer.below | component, same props |
+| Slots.ComposerMentions | composer.mentions | data, see below |
+| Slots.ComposerCommands | composer.commands | data, see below |
+| Slots.RightPanelTabs | rightPanel.tabs | data `{ title, icon?, component }`; the component gets `{ threadId }` |
+| Slots.StatusBarLeft | statusBar.left | component `{ threadId }` |
+| Slots.StatusBarCenter | statusBar.center | component `{ threadId }` |
+| Slots.StatusBarRight | statusBar.right | component `{ threadId }` |
+| Slots.Overlays | overlays | component without props, above everything |
+
+```tsx
+// Suggestions behind a trigger.
+sdk.registerSlot(Slots.ComposerMentions, {
+  trigger: "#",
+  label: "Tickets",
+  search: async (query, { threadId, signal }) => [
+    { id: "42", label: "Fix login", description: "open", insertText: "#42" },
+  ],
+});
+
+// A /name command. Text it returns replaces the draft.
+sdk.registerSlot(Slots.ComposerCommands, {
+  name: "standup",
+  description: "Draft a standup note",
+  argumentHint: "<team>",
+  run: ({ threadId, args }) => `Write a standup note for ${args}.`,
+});
+```
+"##
+
+priv const EXT_DOCS_SDK: str = r##"# The SDK
+
+`ui/index.tsx` exports `definePlugin((sdk) => { ... })` by default. The function registers everything; it may return a function that runs when the extension is swapped or unloaded. Import only from `@falq/sdk`, `react`, `react-dom` and your own files. The whole of it is typed in `../.falq-types/sdk.d.ts`.
+
+## Pages and commands
+
+- `registerPage("/p/board/:id", Page, { title })`: a page beside the sidebar. It gets `{ path, params }`. Open it with `sdk.commands.exec("core:navigate", { to: "/p/board/1" })`.
+- `registerApp("/app/board", App, { chrome: "app" | "full", title })`: `full` takes the whole window.
+- `registerModal("pick", Modal)` returns `{ open(props), close(), dispose() }`.
+- `registerCommand({ id: "open", title, group?, run({ args, threadId }) })`: in the command palette, as `<extension id>:open`.
+- `registerKeybinding({ keys, command, args?, when? })`: `keys` are steps such as `Mod+k`, `g n`, `space k` (`Mod` is Cmd on a Mac).
+- `commands.exec(id, args)` runs any command.
+
+### `when`
+
+Flags joined with `&&`, `||`, `!` and brackets, such as `view:chat && !focus:composer`:
+
+- `view:<name>`: a view is on screen, such as `view:chat`.
+- `focus:<name>`: the focus is inside, such as `focus:composer`.
+- `terminal:active`: the focus is in a terminal.
+
+## Live state
+
+`sdk.use(topic, selector?)` is a React hook. It is `undefined` before the first value.
+
+- `threads`: `{ id, title, projectId, status, updatedAtMs, unread, pinned, archived, model?, branch? }[]`. `status` is idle, queued, running, waiting_approval, waiting_input, completed or error.
+- `projects`: `{ id, name, path }[]`
+- `activeThreadId`: `string | null`
+- `connection`: connecting, online or offline
+- `theme`: `{ id, appearance: "light" | "dark" }`
+- any other name: what your backend sends with `ctx.publish`
+
+Return primitives or stable references from a selector.
+
+## Data
+
+- `kv.get(key)`, `kv.set(key, value)`, `kv.delete(key)`, `kv.list(prefix?)`: JSON values kept on the server. Needs `kv`.
+- `marks.get(target)`, `marks.set(target, name, value)`, `marks.delete(target, name)`: values attached to a `{ kind: "thread" | "project" | "file", id }`. Needs `kv`.
+- `pageSlot(key, initial)`: plain data that outlives a hot-swap: `get()`, `set(v)`, `clear()`, `subscribe(fn)`, and `use()`, a React state pair.
+- `rpc(method, params, { signal }?)`: calls `on_rpc` in `backend.lua`.
+- `http(path, init)`: calls `on_http`. Needs `http`.
+
+## `sdk.ui`
+
+Falq's own components, which follow the theme: `Button`, `Badge`, `Tabs`, `Dialog`, `Popover`, `Tooltip`, `Markdown`, `Code`. Beside them on `sdk`: `Portal`, `useAnchoredPosition`, `TitleBarItem`, `TitleBarTitle`, `StatusBarItem`, `SandboxedHtmlWidget`.
+"##
+
+priv const EXT_DOCS_THEME: str = r##"# Themes
+
+`theme.json`, named by `[theme] file` in `extension.toml`:
+
+```json
+{
+  "name": "Dusk",
+  "light": { "background": "#fbfaf8", "foreground": "#1c1b1a", "primary": "oklch(0.55 0.16 255)" },
+  "dark": { "background": "#141311", "foreground": "#ece9e4", "primary": "oklch(0.72 0.14 255)" }
+}
+```
+
+- `light` and `dark` are objects, and at least one is needed. There is no `tokens` object.
+- A key is a CSS variable without its dashes; `cardForeground` and `card-foreground` are the same.
+- A value is a string: a CSS color (hex, `oklch()`, `okhsl()`, `rgb()`), a length (`0.5rem`, `12px`), or a font list for `font-*`. `var()`, `url()` and `calc()` are refused.
+- What you leave out keeps Falq's own value. The user picks the theme in the settings.
+
+## Variables
+
+- Page: `background` `foreground` `app-chrome-background` `surface-raised` `border` `input` `ring`
+- Text: `muted-foreground` `placeholder` `secondary-label` `icon-muted`
+- Surfaces, each with `-foreground`: `card` `popover` `primary` `secondary` `muted` `accent` `destructive`
+- States, each with `-foreground`: `error` `warning` `success` `info` `update`; also `error-surface` `warning-surface`
+- Sidebar: `sidebar` `sidebar-foreground` `sidebar-muted-foreground` `sidebar-border` `sidebar-control-surface` `sidebar-row-hover` `sidebar-row-active` `sidebar-row-selected`
+- Toolbar: `toolbar-background` `toolbar-foreground` `toolbar-border` `toolbar-control` `toolbar-control-foreground` `toolbar-control-hover`
+- Messages: `message-surface` `message-foreground` `message-action` `message-action-foreground` `message-action-hover`
+- Code: `code-background` `code-foreground` `diff-addition` `diff-deletion` `diff-addition-foreground` `diff-deletion-foreground`
+- Terminal: `terminal-background` `terminal-foreground` `terminal-cursor` `terminal-selection-background`
+- Shape and type: `radius` `font-sans` `font-mono`
+
+## CSS of an extension
+
+`ui/style.css` uses the same variables: `color: var(--muted-foreground)`. The layers, from weakest to strongest:
+
+```css
+@layer falq-base, falq-theme, falq-plugin, falq-user;
+```
+
+They come after the app's Tailwind layers. Your stylesheet is put in `falq-plugin`, so it wins over the app and the theme, and the user's own CSS wins over it. Do not write `@layer falq-plugin` yourself. `@import` of another site is refused. Prefix your class names with the extension's id.
+"##
+
+priv const EXT_DOCS_LUA: str = r##"# backend.lua
+
+The manifest needs `kind = "lua"` and `entrypoint = "backend.lua"`. Define the global functions you need. `ctx` in the endpoints is the same table as the global `falq`; a hook gets only its payload and uses `falq`.
+
+```lua
+-- sdk.rpc("add", { text = "x" })
+function on_rpc(method, params, ctx)
+  if method == "add" then
+    ctx.kv.set("last", params.text)
+    return { ok = true }
+  end
+  error("unknown method: " .. tostring(method))
+end
+
+-- /api/v1/extensions/<id>/http/<path>; needs `http`
+function on_http(req, ctx) -- method, path, query, headers, body
+  return { status = 200, headers = { ["X-Demo"] = "1" }, body = { path = req.path } }
+end
+```
+
+`on_http` returns text, or a table whose `body` goes out as JSON when it is a table. `status` is 200 to 599.
+
+## Hooks
+
+Each needs its name in `hooks = [...]` at the top of the manifest and the `hooks` capability. The payload has `event`, `thread_id` and `turn_id`; for tools also `call_id`, `tool`, `args_json`, `ok` and `output`.
+
+```lua
+function on_before_tool(p)
+  local args = falq.json.decode(p.args_json)
+  if p.tool == "bash" and args.command:find("rm -rf", 1, true) then
+    return { decision = "block", reason = "too dangerous" }
+  end
+  -- also: { decision = "confirm", reason = ... } or { updated_args = args }
+end
+
+function on_after_tool(p) return { updated_output = p.output } end
+function on_before_model(p) return { inject_context = "Answer briefly." } end
+function on_before_turn(p) end
+function on_after_turn(p) end
+```
+
+## `falq` and `ctx`
+
+| Call | Capability |
+| --- | --- |
+| `kv.get(key)`, `kv.set(key, text)`, `kv.del(key)`; `store` is the same | `kv` |
+| `secret(name)` or `vault.get(name)` | `vault` |
+| `json.encode(v)`, `json.decode(text)`, `json.array(t)` | none |
+| `settings`: the extension's table in the user's config.toml | none |
+| `tools.<name>(args)`: a tool of Falq, answers text | `commands` |
+| `docs.list(limit)`, `docs.get(id)`, `docs.save(id, title, kind, content)` | `commands` |
+| `threads.list(limit)`, `threads.get(id)`, `threads.send(thread_id, prompt)` | `commands` |
+| `publish(topic, event, payload)` | `commands` |
+
+`kv` holds text here: use `json.encode`. An empty table is a JSON object unless it goes through `json.array`.
+
+One call may take 500,000 steps, 8 MiB and 64 calls to the server. After 5 failures in a row the hooks are skipped until the file changes.
+"##
+
+priv const EXT_DOCS_RECIPES: str = r##"# Recipes
+
+Each is a whole `ui/index.tsx` with the `[caps]` it needs.
+
+## A badge in the sidebar
+
+`ui_slots = true`
+
+```tsx
+import { definePlugin, Slots } from "@falq/sdk";
+
+export default definePlugin((sdk) => {
+  const { Badge } = sdk.ui;
+  function Running() {
+    const count = sdk.use("threads", (threads) => threads?.filter((t) => t.status === "running").length ?? 0);
+    return count === 0 ? null : <Badge>{count} running</Badge>;
+  }
+  sdk.registerSlot(Slots.SidebarFooter, Running);
+});
+```
+
+## A page of its own
+
+`ui_slots = true`, `commands = true`, `kv = true`
+
+```tsx
+import { definePlugin, Slots } from "@falq/sdk";
+import { useEffect, useState } from "react";
+
+const PATH = "/p/scratch";
+
+export default definePlugin((sdk) => {
+  const { Button } = sdk.ui;
+  const openPage = () => sdk.commands.exec("core:navigate", { to: PATH });
+
+  function Page() {
+    const [text, setText] = useState("");
+    useEffect(() => {
+      void sdk.kv.get<string>("text").then((saved) => setText(saved ?? ""));
+    }, []);
+    return (
+      <main className="scratch-page">
+        <textarea aria-label="Scratchpad" value={text} onChange={(event) => setText(event.target.value)} />
+        <Button onClick={() => void sdk.kv.set("text", text)}>Save</Button>
+      </main>
+    );
+  }
+
+  sdk.registerPage(PATH, Page, { title: "Scratchpad" });
+  sdk.registerCommand({ id: "open", title: "Open scratchpad", run: openPage });
+  sdk.registerSlot(Slots.SidebarHeader, () => <Button variant="ghost" onClick={() => void openPage()}>Scratchpad</Button>);
+});
+```
+
+## A command with a shortcut
+
+`commands = true`
+
+```tsx
+import { definePlugin } from "@falq/sdk";
+
+export default definePlugin((sdk) => {
+  sdk.registerCommand({
+    id: "copy-thread-id",
+    title: "Copy thread id",
+    run: ({ threadId }) => (threadId === null ? undefined : navigator.clipboard.writeText(threadId)),
+  });
+  sdk.registerKeybinding({ keys: "g y", command: "copy-thread-id", when: "view:chat && !focus:composer && !terminal:active" });
+});
+```
+
+## A card for one tool
+
+`ui_replace = true`
+
+```tsx
+import { definePlugin } from "@falq/sdk";
+
+export default definePlugin((sdk) => {
+  sdk.registerToolCard("web_search", ({ BuiltIn }) => (
+    <div className="search-card">
+      <BuiltIn />
+    </div>
+  ));
+});
+```
+
+## A theme
+
+`ext_new {id: "dusk", template: "theme"}`, then `theme.json`. No capability is needed.
+
+```json
+{
+  "name": "Dusk",
+  "light": { "background": "#fbfaf8", "foreground": "#1c1b1a", "primary": "oklch(0.55 0.16 255)", "radius": "0.5rem" },
+  "dark": { "background": "#141311", "foreground": "#ece9e4", "primary": "oklch(0.72 0.14 255)", "radius": "0.5rem" }
+}
+```
+"##

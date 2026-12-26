@@ -28,27 +28,6 @@ priv fn compared_commits(dir: str, body: GitDirRequest) -> Vec<str> needs { std.
     }
 }
 
-/// `store` keeps its own reader of these to itself. Reads `--numstat -z`: `added TAB deleted TAB path NUL`. A rename leaves the path empty and has `old NUL new NUL` after it,
-/// and a binary file counts `-`.
-priv fn read_numstat(raw: str) -> Vec<store.GitFileStat> {
-    let fields = raw.split("\0")
-    let out: Vec<store.GitFileStat> = []
-    let i = 0u64
-    while i < fields.len() {
-        let parts = std.text.splitn(fields[i], "\t", 3u64)
-        i += 1u64
-        if parts.len() != 3u64 { continue }
-        let stat = store.GitFileStat { path: parts[2].clone(), additions: std.num.parse_u64(parts[0]) ?? 0u64, deletions: std.num.parse_u64(parts[1]) ?? 0u64, binary: parts[0] == "-" }
-        if stat.path.is_empty() && i + 1u64 < fields.len() {
-            stat.old_path = fields[i].clone()
-            stat.path = fields[i + 1u64].clone()
-            i += 2u64
-        }
-        out.push(stat)
-    }
-    out
-}
-
 /// [[store.git_diff_range]] and [[store.git_commit_diff]] without changes of white space.
 priv fn commit_diff_ignoring_space(dir: str, body: GitDirRequest) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } fails { store.ScmError } {
     let command: Vec<str> = if body.commit_sha.is_empty() { ["diff"] } else { ["show", "--format=", "--no-show-signature", "--diff-merges=first-parent"] }
@@ -56,8 +35,8 @@ priv fn commit_diff_ignoring_space(dir: str, body: GitDirRequest) -> GitDiffRepl
     rest.append_move(compared_commits(dir, body)?)
     let raw = store.run_hardened_git(dir, "diff", plain_diff_args(command, rest))?
     // An empty record ends the counts.
-    let end = raw.find("\0\0") ?? return GitDiffReply { ok: true, files: read_numstat(raw) }
-    GitDiffReply { ok: true, patch: raw[end + 2u64..raw.len()].clone(), files: read_numstat(raw[0u64..end].clone()) }
+    let end = raw.find("\0\0") ?? return GitDiffReply { ok: true, files: store.parse_numstat(raw) }
+    GitDiffReply { ok: true, patch: raw[end + 2u64..raw.len()].clone(), files: store.parse_numstat(raw[0u64..end].clone()) }
 }
 
 /// The uncommitted changes without those of white space. An untracked file is all new, so all of it is shown.

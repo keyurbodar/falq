@@ -39,6 +39,7 @@ priv const ROUTE_EXT_MARKS_DELETE: u32 = 9975u32
 priv const ROUTE_EXT_ERRORS_REPORT: u32 = 9976u32
 priv const ROUTE_EXT_ERRORS_LIST: u32 = 9977u32
 priv const ROUTE_EXT_ERRORS_CLEAR: u32 = 9978u32
+priv const ROUTE_EXT_DOCS: u32 = 9979u32
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
@@ -1184,6 +1185,7 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     b.add(.Post, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_REPORT, policy)?
     b.add(.Get, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_LIST, policy)?
     b.add(.Delete, "/api/v1/extensions/{id}/errors", ROUTE_EXT_ERRORS_CLEAR, policy)?
+    b.add(.Get, "/api/v1/extensions/docs", ROUTE_EXT_DOCS, policy)?
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
@@ -1333,6 +1335,7 @@ pub layer FalqExtApi(
                 defer FalqRuntime.close(move fx)
                 handle_ext_errors_list(fx, req)
             }
+            ROUTE_EXT_DOCS => handle_ext_docs(req)
             ROUTE_EXT_ERRORS_CLEAR => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)

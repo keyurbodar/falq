@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import type { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { rewindFileRestore } from "@t3tools/client-runtime/state/thread-repositories";
@@ -6,7 +7,10 @@ import { T, Var } from "gt-react";
 import * as Atom from "effect/reactivity/Atom";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import { PullRequestThreadDialog } from "../PullRequestThreadDialog";
+
+const LazyPullRequestThreadDialog = lazy(() =>
+  import("../PullRequestThreadDialog").then((mod) => ({ default: mod.PullRequestThreadDialog })),
+);
 import {
   AlertDialog,
   AlertDialogClose,
@@ -82,18 +86,20 @@ export function PullRequestThreadDialogHost(props: {
   // A checkout can finish after its dialog was replaced or its route left; ignore it then.
   const isCurrent = () => appAtomRegistry.get(pullRequestThreadDialogAtom)?.value === state;
   return (
-    <PullRequestThreadDialog
-      key={state.key}
-      open
-      environmentId={props.environmentId}
-      threadId={props.threadId}
-      cwd={props.cwd}
-      initialReference={state.initialReference}
-      onOpenChange={(open) => {
-        if (!open && isCurrent()) closeThreadOverlay(pullRequestThreadDialogAtom);
-      }}
-      onPrepared={(input) => (isCurrent() ? props.onPrepared(input) : undefined)}
-    />
+    <Suspense fallback={null}>
+      <LazyPullRequestThreadDialog
+        key={state.key}
+        open
+        environmentId={props.environmentId}
+        threadId={props.threadId}
+        cwd={props.cwd}
+        initialReference={state.initialReference}
+        onOpenChange={(open) => {
+          if (!open && isCurrent()) closeThreadOverlay(pullRequestThreadDialogAtom);
+        }}
+        onPrepared={(input) => (isCurrent() ? props.onPrepared(input) : undefined)}
+      />
+    </Suspense>
   );
 }
 

@@ -124,10 +124,20 @@ export type FuzzyBatchRanker = (
 const MIN_NATIVE_BATCH = 64;
 
 let nativeBatchRanker: FuzzyBatchRanker | null = null;
+let nativeBatchRankerLoader: (() => Promise<FuzzyBatchRanker | void>) | null = null;
+let loadingNativeBatchRanker = false;
 
 /** Sets the ranker for large batches; `null` ranks everything in JavaScript. */
 export function registerFuzzyBatchRanker(ranker: FuzzyBatchRanker | null): void {
   nativeBatchRanker = ranker;
+}
+
+/** Registers a lazy loader invoked in the background on the first large batch. */
+export function registerFuzzyBatchRankerLoader(
+  loader: (() => Promise<FuzzyBatchRanker | void>) | null,
+): void {
+  nativeBatchRankerLoader = loader;
+  loadingNativeBatchRanker = false;
 }
 
 /**
@@ -141,8 +151,19 @@ export function rankFuzzyBatch(
 ): FuzzyBatchMatch[] {
   if (topK <= 0) return [];
   if (candidates.length >= MIN_NATIVE_BATCH) {
-    const ranked = nativeBatchRanker?.(needle, candidates, topK);
-    if (ranked) return ranked;
+    if (nativeBatchRanker) {
+      const ranked = nativeBatchRanker(needle, candidates, topK);
+      if (ranked) return ranked;
+    } else if (nativeBatchRankerLoader && !loadingNativeBatchRanker) {
+      loadingNativeBatchRanker = true;
+      void nativeBatchRankerLoader()
+        .then((ranker) => {
+          if (ranker) nativeBatchRanker = ranker;
+        })
+        .catch(() => {
+          loadingNativeBatchRanker = false;
+        });
+    }
   }
   const ignoreCase = needle === needle.toLowerCase();
   const matches: FuzzyBatchMatch[] = [];

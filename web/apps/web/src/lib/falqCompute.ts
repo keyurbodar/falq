@@ -252,7 +252,10 @@ export function bloodUnifiedDiff(
   context = 3,
 ): string | null {
   const ex = compute;
-  if (!ex) return null;
+  if (!ex) {
+    void initFalqCompute();
+    return null;
+  }
   const [aPtr, aLen, bPtr, bLen, oldPtr, oldLen, newPtr, newLen] = writeInput(ex, [
     oldFileName,
     newFileName,
@@ -293,7 +296,10 @@ export function bloodFuzzyRankBatch(
   topK: number,
 ): FuzzyBatchMatch[] | null {
   const ex = compute;
-  if (!ex) return null;
+  if (!ex) {
+    void initFalqCompute();
+    return null;
+  }
   const limit = Math.min(topK, candidates.length);
   if (limit <= 0) return [];
   const items = candidates.join("\0");
@@ -338,7 +344,7 @@ const META_BYTES = VT_META_WORDS * 4;
 const NO_BYTES = new Uint8Array(0);
 let frame: BloodVtFrame | null = null;
 
-const vtBackend: BloodVtBackend = {
+export const vtBackend: BloodVtBackend = {
   ensureReady: async () => (await initFalqCompute()) !== null,
   create: (cols, rows) => vt().falq_vt_new(cols, rows),
   free: (handle) => {

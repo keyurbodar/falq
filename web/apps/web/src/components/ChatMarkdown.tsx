@@ -86,6 +86,7 @@ import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import React, {
+  lazy,
   Suspense,
   type ComponentProps,
   type ClipboardEvent as ReactClipboardEvent,
@@ -115,8 +116,11 @@ import {
   resolveMarkdownMediaPreview,
   type ExpandedImagePreview,
 } from "./chat/ExpandedImagePreview";
-import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { markdownImageGallery } from "./chat/markdownImageGallery";
+
+const LazyExpandedImageDialog = lazy(() =>
+  import("./chat/ExpandedImageDialog").then((mod) => ({ default: mod.ExpandedImageDialog })),
+);
 import { type MediaActionSource } from "./media/MediaActions";
 import { useFileCopy } from "./files/useFileCopy";
 import { useFileDownload } from "./files/useFileDownload";
@@ -2674,7 +2678,12 @@ function ChatMarkdown({
     >
       <ChatMarkdownRendererContext value={componentState}>{sources}</ChatMarkdownRendererContext>
       {localMediaPreview ? (
-        <ExpandedImageDialog preview={localMediaPreview} onClose={closeLocalMediaPreview} />
+        <Suspense fallback={null}>
+          <LazyExpandedImageDialog
+            preview={localMediaPreview}
+            onClose={closeLocalMediaPreview}
+          />
+        </Suspense>
       ) : null}
     </Root>
   );

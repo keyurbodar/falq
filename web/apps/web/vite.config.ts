@@ -247,14 +247,24 @@ function bundledDevStableNamesPlugin(): Plugin {
   };
 }
 
-// Every call site uses @pierre/highlights (PREFERRED_HIGHLIGHTER = "highlights"),
-// so @pierre/diffs' dynamic fallback to Shiki (~10.7 MB raw / 2.0 MB br / 424 files) is unreachable dead code.
+// Every call site uses @pierre/highlights (PREFERRED_HIGHLIGHTER = "highlights") with only
+// `pierre-dark` and `pierre-light` (which `t3-light` derives from), so @pierre/diffs' Shiki
+// fallback, @pierre/theming's 65 @shikijs/themes, and @pierre/highlights' 65 unused theme loaders
+// are unreachable dead code.
 function dropUnusedShikiPlugin(): Plugin {
   const virtualId = "\0falq:shiki-disabled";
+  const emptyThemingShikiId = "\0falq:pierre-theming-shiki-disabled";
+  const highlightsThemesLoaderRe = /[/\\]@pierre[/\\]highlights[/\\]dist[/\\]themes[/\\]loader\.js$/;
   return {
     name: "falq:drop-unused-shiki",
     enforce: "pre",
     resolveId(source, importer) {
+      if (
+        (importer?.includes("@pierre/theming") || importer?.includes("@pierre+theming")) &&
+        (source === "./collections/shiki.js" || source.startsWith("@shikijs/themes/"))
+      ) {
+        return emptyThemingShikiId;
+      }
       if (
         (importer?.includes("@pierre/diffs") || importer?.includes("@pierre+diffs")) &&
         (source === "./backends/shiki.js" ||
@@ -271,6 +281,26 @@ function dropUnusedShikiPlugin(): Plugin {
       return null;
     },
     load(id) {
+      if (highlightsThemesLoaderRe.test(id)) {
+        return `export const themes = {
+  "pierre-dark": () => import("@pierre/highlights/themes/pierre-dark"),
+  "pierre-light": () => import("@pierre/highlights/themes/pierre-light"),
+};
+`;
+      }
+      if (id === emptyThemingShikiId) {
+        return `export const shikiThemes = {
+  getTheme() { return undefined; },
+  getThemes() { return []; },
+  getThemeNames() { return []; },
+  hasTheme() { return false; },
+  orderBy() { return shikiThemes; },
+  pick() { return shikiThemes; },
+  registerInto() {},
+};
+export default {};
+`;
+      }
       if (id !== virtualId) return null;
       return `export class ShikiHighlighter { static async create() { throw new Error("Shiki disabled; use @pierre/highlights."); } }
 export const bundledLanguages = {};

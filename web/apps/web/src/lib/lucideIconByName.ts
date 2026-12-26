@@ -1,74 +1,306 @@
-import dynamicIconImports from "lucide-react/dynamicIconImports";
-import type { LucideIcon, LucideProps } from "lucide-react";
-import { createElement, useEffect, useState } from "react";
+import {
+  Activity,
+  Archive,
+  Atom,
+  Bell,
+  Blocks,
+  BookOpen,
+  Bookmark,
+  Bot,
+  Box,
+  Boxes,
+  Braces,
+  Brain,
+  Briefcase,
+  Bug,
+  Building2,
+  Calendar,
+  Camera,
+  ChartBar,
+  ChartLine,
+  ChartPie,
+  CircleAlert,
+  CircleCheck,
+  CircleDot,
+  ClipboardList,
+  Clock,
+  Cloud,
+  CloudCog,
+  Code,
+  Code2,
+  Coffee,
+  Cog,
+  Command,
+  Compass,
+  Container,
+  Cpu,
+  Crown,
+  Database,
+  Diamond,
+  Eye,
+  Feather,
+  File,
+  FileCode,
+  FileText,
+  Files,
+  Flag,
+  Flame,
+  FlaskConical,
+  Folder,
+  FolderCode,
+  FolderGit,
+  FolderGit2,
+  FolderKanban,
+  FolderOpen,
+  Gamepad2,
+  Gem,
+  Gift,
+  GitBranch,
+  GitCommitHorizontal,
+  GitMerge,
+  GitPullRequest,
+  Globe,
+  Globe2,
+  Hammer,
+  Handshake,
+  HardDrive,
+  Hash,
+  Headphones,
+  Heart,
+  Hourglass,
+  House,
+  Image,
+  Inbox,
+  Kanban,
+  Key,
+  KeyRound,
+  Laptop,
+  Layers,
+  Layers3,
+  LayoutDashboard,
+  LayoutGrid,
+  Leaf,
+  Library,
+  Lightbulb,
+  Link,
+  ListTodo,
+  ListTree,
+  Lock,
+  Mail,
+  Map,
+  Megaphone,
+  MessageSquare,
+  Microscope,
+  Monitor,
+  Moon,
+  Music,
+  Network,
+  NotebookPen,
+  Orbit,
+  Package,
+  Palette,
+  Paperclip,
+  PenTool,
+  Pin,
+  Plane,
+  Plug,
+  Presentation,
+  Puzzle,
+  Radar,
+  Radio,
+  Rocket,
+  ScrollText,
+  Search,
+  Server,
+  Settings,
+  Shield,
+  ShieldCheck,
+  Ship,
+  ShoppingBag,
+  SlidersHorizontal,
+  Smartphone,
+  Sparkles,
+  SquareTerminal,
+  Star,
+  Sun,
+  Tag,
+  Tags,
+  Target,
+  Telescope,
+  Terminal,
+  Timer,
+  Trophy,
+  Users,
+  Video,
+  WandSparkles,
+  Webhook,
+  Workflow,
+  Wrench,
+  Zap,
+  type LucideIcon,
+} from "lucide-react";
 
-type DynamicIconName = keyof typeof dynamicIconImports;
-
-const iconLoaders = dynamicIconImports as Record<string, () => Promise<{ default: LucideIcon }>>;
-const loadedIcons = new Map<string, LucideIcon>();
-const pendingIcons = new Map<string, Promise<LucideIcon | undefined>>();
-const wrapperComponents = new Map<string, LucideIcon>();
+const CURATED_LUCIDE_ICONS: Readonly<Record<string, LucideIcon>> = {
+  activity: Activity,
+  archive: Archive,
+  atom: Atom,
+  bell: Bell,
+  blocks: Blocks,
+  "book-open": BookOpen,
+  bookmark: Bookmark,
+  bot: Bot,
+  box: Box,
+  boxes: Boxes,
+  braces: Braces,
+  brain: Brain,
+  briefcase: Briefcase,
+  bug: Bug,
+  "building-2": Building2,
+  calendar: Calendar,
+  camera: Camera,
+  "chart-bar": ChartBar,
+  "chart-line": ChartLine,
+  "chart-pie": ChartPie,
+  "circle-alert": CircleAlert,
+  "circle-check": CircleCheck,
+  "circle-dot": CircleDot,
+  "clipboard-list": ClipboardList,
+  clock: Clock,
+  cloud: Cloud,
+  "cloud-cog": CloudCog,
+  code: Code,
+  "code-2": Code2,
+  coffee: Coffee,
+  cog: Cog,
+  command: Command,
+  compass: Compass,
+  container: Container,
+  cpu: Cpu,
+  crown: Crown,
+  database: Database,
+  diamond: Diamond,
+  eye: Eye,
+  feather: Feather,
+  file: File,
+  "file-code": FileCode,
+  "file-text": FileText,
+  files: Files,
+  flag: Flag,
+  flame: Flame,
+  "flask-conical": FlaskConical,
+  folder: Folder,
+  "folder-code": FolderCode,
+  "folder-git": FolderGit,
+  "folder-git-2": FolderGit2,
+  "folder-kanban": FolderKanban,
+  "folder-open": FolderOpen,
+  "gamepad-2": Gamepad2,
+  gem: Gem,
+  gift: Gift,
+  "git-branch": GitBranch,
+  "git-commit-horizontal": GitCommitHorizontal,
+  "git-merge": GitMerge,
+  "git-pull-request": GitPullRequest,
+  globe: Globe,
+  "globe-2": Globe2,
+  hammer: Hammer,
+  handshake: Handshake,
+  "hard-drive": HardDrive,
+  hash: Hash,
+  headphones: Headphones,
+  heart: Heart,
+  hourglass: Hourglass,
+  house: House,
+  image: Image,
+  inbox: Inbox,
+  kanban: Kanban,
+  key: Key,
+  "key-round": KeyRound,
+  laptop: Laptop,
+  layers: Layers,
+  "layers-3": Layers3,
+  "layout-dashboard": LayoutDashboard,
+  "layout-grid": LayoutGrid,
+  leaf: Leaf,
+  library: Library,
+  lightbulb: Lightbulb,
+  link: Link,
+  "list-todo": ListTodo,
+  "list-tree": ListTree,
+  lock: Lock,
+  mail: Mail,
+  map: Map,
+  megaphone: Megaphone,
+  "message-square": MessageSquare,
+  microscope: Microscope,
+  monitor: Monitor,
+  moon: Moon,
+  music: Music,
+  network: Network,
+  "notebook-pen": NotebookPen,
+  orbit: Orbit,
+  package: Package,
+  palette: Palette,
+  paperclip: Paperclip,
+  "pen-tool": PenTool,
+  pin: Pin,
+  plane: Plane,
+  plug: Plug,
+  presentation: Presentation,
+  puzzle: Puzzle,
+  radar: Radar,
+  radio: Radio,
+  rocket: Rocket,
+  "scroll-text": ScrollText,
+  search: Search,
+  server: Server,
+  settings: Settings,
+  shield: Shield,
+  "shield-check": ShieldCheck,
+  ship: Ship,
+  "shopping-bag": ShoppingBag,
+  "sliders-horizontal": SlidersHorizontal,
+  smartphone: Smartphone,
+  sparkles: Sparkles,
+  "square-terminal": SquareTerminal,
+  star: Star,
+  sun: Sun,
+  tag: Tag,
+  tags: Tags,
+  target: Target,
+  telescope: Telescope,
+  terminal: Terminal,
+  timer: Timer,
+  trophy: Trophy,
+  users: Users,
+  video: Video,
+  "wand-sparkles": WandSparkles,
+  webhook: Webhook,
+  workflow: Workflow,
+  wrench: Wrench,
+  zap: Zap,
+};
 
 function toKebabName(name: string): string {
   return (name.match(/[A-Z][a-z]*|[0-9]+[a-z]*|[a-z]+/g) ?? []).join("-").toLowerCase();
 }
 
-function resolveIconKey(name: string): DynamicIconName | undefined {
-  if (Object.hasOwn(iconLoaders, name)) return name as DynamicIconName;
+function resolveIconKey(name: string): string | undefined {
+  if (Object.hasOwn(CURATED_LUCIDE_ICONS, name)) return name;
   const lower = name.toLowerCase();
-  if (Object.hasOwn(iconLoaders, lower)) return lower as DynamicIconName;
+  if (Object.hasOwn(CURATED_LUCIDE_ICONS, lower)) return lower;
   const kebab = toKebabName(name);
-  if (Object.hasOwn(iconLoaders, kebab)) return kebab as DynamicIconName;
+  if (Object.hasOwn(CURATED_LUCIDE_ICONS, kebab)) return kebab;
   return undefined;
 }
 
-export const lucideIconNames: ReadonlyArray<string> = Object.keys(dynamicIconImports);
+export const lucideIconNames: ReadonlyArray<string> = Object.keys(CURATED_LUCIDE_ICONS);
 
 export function loadLucideIcon(name: string): Promise<LucideIcon | undefined> {
-  const key = resolveIconKey(name);
-  if (!key) return Promise.resolve(undefined);
-  const cached = loadedIcons.get(key);
-  if (cached) return Promise.resolve(cached);
-  let pending = pendingIcons.get(key);
-  if (!pending) {
-    const loader = iconLoaders[key]!;
-    pending = loader()
-      .then((module) => {
-        loadedIcons.set(key, module.default);
-        return module.default;
-      })
-      .catch(() => {
-        pendingIcons.delete(key);
-        return undefined;
-      });
-    pendingIcons.set(key, pending);
-  }
-  return pending;
+  return Promise.resolve(lucideIconByName(name));
 }
 
 export function lucideIconByName(name: string): LucideIcon | undefined {
   const key = resolveIconKey(name);
-  if (!key) return undefined;
-  const loaded = loadedIcons.get(key);
-  if (loaded) return loaded;
-  let wrapper = wrapperComponents.get(key);
-  if (!wrapper) {
-    const DynamicLucideIcon = function DynamicLucideIcon(props: LucideProps) {
-      const [Icon, setIcon] = useState<LucideIcon | null>(() => loadedIcons.get(key) ?? null);
-      useEffect(() => {
-        if (Icon !== null) return;
-        let active = true;
-        void loadLucideIcon(key).then((resolved) => {
-          if (active && resolved) setIcon(() => resolved);
-        });
-        return () => {
-          active = false;
-        };
-      }, [Icon]);
-      return Icon ? createElement(Icon, props) : null;
-    };
-    wrapper = DynamicLucideIcon as unknown as LucideIcon;
-    wrapperComponents.set(key, wrapper);
-  }
-  return wrapper;
+  return key ? CURATED_LUCIDE_ICONS[key] : undefined;
 }

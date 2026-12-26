@@ -39,7 +39,6 @@
       "@types/react-dom": "~19.3.0",
       "culori": "^4.0.2",
       "effect": "4.2.0",
-      "jszip": "3.10.1",
       "lightningcss": "1.33.0",
       "pele": "^1.8.0",
       "react": "19.3.0",

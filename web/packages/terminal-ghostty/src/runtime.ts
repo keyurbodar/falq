@@ -104,9 +104,18 @@ export interface BloodVtBackend {
 }
 
 let registeredBackend: BloodVtBackend | null = null;
+let registeredBackendLoader: (() => Promise<BloodVtBackend | void>) | null = null;
+let loadingBackend: Promise<void> | null = null;
 
-export function registerBloodVtBackend(backend: BloodVtBackend): void {
+export function registerBloodVtBackend(backend: BloodVtBackend | null): void {
   registeredBackend = backend;
+}
+
+export function registerBloodVtBackendLoader(
+  loader: (() => Promise<BloodVtBackend | void>) | null,
+): void {
+  registeredBackendLoader = loader;
+  loadingBackend = null;
 }
 
 export class GhosttyRuntime {
@@ -117,6 +126,17 @@ export class GhosttyRuntime {
   }
 
   static async load(): Promise<GhosttyRuntime> {
+    if (!registeredBackend && registeredBackendLoader) {
+      loadingBackend ??= registeredBackendLoader()
+        .then((backend) => {
+          if (backend) registeredBackend = backend;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          loadingBackend = null;
+        });
+      await loadingBackend;
+    }
     if (!registeredBackend || !(await registeredBackend.ensureReady())) {
       throw new Error("The terminal engine failed to load");
     }

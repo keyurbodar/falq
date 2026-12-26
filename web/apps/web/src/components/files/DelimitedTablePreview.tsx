@@ -1,8 +1,7 @@
-import { fetchFalqWorkspaceCsvPreview } from "~/state/falqClient";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { fetchFalqWorkspaceCsvPreview, resolveFalqEnvironmentTarget } from "~/state/falqClient";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
-import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
-import { readPrimaryEnvironmentTarget } from "~/environments/primary/target";
 import { FileSurfaceLoading } from "./fileSurfaceChrome";
 import { PREVIEW_PAGE_ROWS } from "./largeTextProtocol";
 import VirtualTablePreview from "./VirtualTablePreview";
@@ -17,6 +16,7 @@ interface ServerCsvState {
 }
 
 export function DelimitedTablePreview(props: {
+  readonly environmentId?: EnvironmentId | null;
   readonly name: string;
   readonly text: string;
   readonly truncated: boolean;
@@ -46,17 +46,17 @@ export function DelimitedTablePreview(props: {
       signal?: AbortSignal,
     ) => {
       if (inflightPagesRef.current.has(page)) return;
-      const httpBaseUrl = readPrimaryEnvironmentTarget()?.target.httpBaseUrl ?? null;
-      if (httpBaseUrl === null || httpBaseUrl === "") {
-        setServerFailed(true);
-        return;
-      }
       inflightPagesRef.current.add(page);
       try {
-        const token = await readPrimaryBearerToken();
+        const target = await resolveFalqEnvironmentTarget(props.environmentId);
+        if (signal?.aborted) return;
+        if (target === null) {
+          setServerFailed(true);
+          return;
+        }
         const reply = await fetchFalqWorkspaceCsvPreview({
-          httpBaseUrl,
-          token,
+          httpBaseUrl: target.httpBaseUrl,
+          token: target.token,
           projectId,
           path: relativePath,
           offset: page * PREVIEW_PAGE_ROWS,
@@ -92,7 +92,7 @@ export function DelimitedTablePreview(props: {
         inflightPagesRef.current.delete(page);
       }
     },
-    [],
+    [props.environmentId],
   );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch initial Blood server CSV preview page for large truncated workspace CSVs.

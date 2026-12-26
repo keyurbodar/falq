@@ -17,7 +17,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { mSource, msg, type M } from "gt-react";
 
-import { sourceControlInstallHintText } from "./contractLabels";
+import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-labels";
 
 export {
   isMonochromeSourceControlIcon,

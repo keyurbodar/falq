@@ -54,7 +54,7 @@ import { Button } from "~/components/ui/button";
 import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { readTextFromClipboard, writeTextToClipboard } from "~/hooks/useCopyToClipboard";
-import { cn } from "~/lib/utils";
+import { cn, isMacPlatform } from "~/lib/utils";
 import { type TerminalContextSelection } from "~/lib/terminalContext";
 import {
   GhosttyTerminalSurface,
@@ -64,7 +64,11 @@ import {
 import { webGhosttyHost } from "~/terminal/ghostty/host";
 import { formatThreadFindCount } from "./chat/threadFind";
 import { FindBar } from "./FindBar";
-import { type GhosttyColor, type GhosttyTheme } from "@t3tools/terminal-ghostty/core";
+import {
+  type GhosttyColor,
+  type GhosttyProgress,
+  type GhosttyTheme,
+} from "@t3tools/terminal-ghostty/core";
 import { useOpenInPreferredEditor } from "../editorPreferences";
 import { isTerminalUrl, resolveTerminalLinkTarget } from "@t3tools/terminal-ghostty/links";
 import {
@@ -173,6 +177,10 @@ function writeSystemMessage(
   terminal.write(`\r\n[terminal] ${message}\r\n`);
 }
 
+interface TerminalWriteBytesSurface {
+  readonly writeBytes: (bytes: Uint8Array) => void;
+}
+
 export function writeTerminalOutputUpdate(
   terminal: Pick<GhosttyTerminalSurface, "resetAndWrite" | "write">,
   update: TerminalOutputUpdate,
@@ -180,7 +188,17 @@ export function writeTerminalOutputUpdate(
   if (update.type === "reset") {
     terminal.resetAndWrite(update.data);
   } else if (update.type === "append") {
-    terminal.write(update.data);
+    const maybeBytes =
+      "dataBytes" in update && update.dataBytes instanceof Uint8Array ? update.dataBytes : null;
+    if (
+      maybeBytes !== null &&
+      "writeBytes" in terminal &&
+      typeof (terminal as Partial<TerminalWriteBytesSurface>).writeBytes === "function"
+    ) {
+      (terminal as TerminalWriteBytesSurface).writeBytes(maybeBytes);
+    } else {
+      terminal.write(update.data);
+    }
   }
 }
 
@@ -571,6 +589,7 @@ function TerminalSessionViewport({
   const canReadFilesystem = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
   // The hovered candidate's readings, longest first.
   const [hoveredLink, setHoveredLink] = useState<ReadonlyArray<string> | null>(null);
+  const [progress, setProgress] = useState<GhosttyProgress | null>(null);
   const gt = useGT();
   const [find, setFind] = useState<{
     readonly open: boolean;
@@ -806,6 +825,14 @@ function TerminalSessionViewport({
           void sendTerminalInput(data, readMessages()(msg("Terminal write failed")), "binary"),
         onReply: (data) =>
           void sendTerminalInput(data, readMessages()(msg("Terminal write failed")), "reply"),
+        onPromptMark: (event) => {
+          if (event.mark === "prompt") {
+            setProgress(null);
+          }
+        },
+        onProgress: (nextProgress) => {
+          setProgress(nextProgress);
+        },
         onResize: (cols, rows) => void resizeTerminal(cols, rows),
         onSelectionChange: () => {},
         beforeKey: (event) => handleBeforeKey(event),
@@ -1208,6 +1235,25 @@ function TerminalSessionViewport({
         }
 
         const activeTerminal = terminalRef.current;
+        if (activeTerminal && !activeTerminal.isAlternateScreen()) {
+          const isMac = isMacPlatform(navigator.platform);
+          const isPromptJump =
+            (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+            !event.altKey &&
+            (isMac
+              ? event.metaKey && !event.ctrlKey && !event.shiftKey
+              : event.ctrlKey && event.shiftKey && !event.metaKey);
+          if (isPromptJump) {
+            const moved = activeTerminal.scrollToPrompt(
+              event.key === "ArrowUp" ? "previous" : "next",
+            );
+            if (moved) {
+              event.preventDefault();
+              event.stopPropagation();
+              return false;
+            }
+          }
+        }
         const navigationData = activeTerminal
           ? terminalPromptNavigationData(activeTerminal, event)
           : null;
@@ -1356,7 +1402,7 @@ function TerminalSessionViewport({
         if (cancelled) return;
         const message =
           thrownErrorMessage(error, readMessages()) ??
-          readMessages()(msg("Unable to initialize libghostty-vt"));
+          readMessages()(msg("Unable to initialize terminal"));
         mount.textContent = readMessages()(
           msg`${{ message }}. Close and reopen the terminal to retry.`,
         );
@@ -1459,6 +1505,34 @@ function TerminalSessionViewport({
         tabIndex={-1}
         className="relative h-full w-full overflow-hidden bg-(--terminal-background)"
       />
+      {progress !== null ? (
+        <div
+          role="progressbar"
+          aria-label={gt`Terminal progress`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={progress.percent ?? undefined}
+          data-terminal-progress-state={progress.state}
+          className="pointer-events-none absolute inset-x-0 top-0 z-10 h-0.5 overflow-hidden bg-border/40"
+        >
+          <div
+            className={cn(
+              "h-full transition-[width] duration-150 ease-out",
+              progress.state === "error"
+                ? "bg-destructive"
+                : progress.state === "paused"
+                  ? "bg-amber-500"
+                  : "bg-primary",
+              progress.state === "indeterminate" && "w-full animate-pulse",
+            )}
+            style={
+              progress.state === "indeterminate"
+                ? undefined
+                : { width: `${Math.max(0, Math.min(100, progress.percent ?? 0))}%` }
+            }
+          />
+        </div>
+      ) : null}
       {find.open ? (
         <FindBar
           label={gt`Find in terminal`}

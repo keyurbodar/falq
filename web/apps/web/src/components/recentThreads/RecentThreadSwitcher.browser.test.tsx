@@ -138,14 +138,14 @@ function createTestRouter(onStash: () => void) {
     },
   });
 
-  const workflowsRoute = createRoute({
+  const otherRoute = createRoute({
     getParentRoute: () => rootRoute,
-    path: "/workflows",
-    component: () => <div>Workflows</div>,
+    path: "/new",
+    component: () => <div>New</div>,
   });
 
   return createRouter({
-    routeTree: rootRoute.addChildren([threadRoute, workflowsRoute]),
+    routeTree: rootRoute.addChildren([threadRoute, otherRoute]),
     history: createMemoryHistory({ initialEntries: [pathOf(threadA)] }),
     disableGlobalCatchBoundary: true,
   });
@@ -225,8 +225,8 @@ const recentThreads = () => page.getByRole("listbox", { name: "Recent threads" }
 it("taps back to the previous thread without drawing the list", async () => {
   const { router, app } = await renderAfterVisitingThreeThreads();
   await using _app = app;
-  // Opening Workflows leaves the threads; later thread visits must still be recorded.
-  await act(() => router.navigate({ to: "/workflows" }));
+  // Leaving threads for another route; later thread visits must still be recorded.
+  await act(() => router.navigate({ to: "/new" }));
   for (const thread of [threadA, threadB]) {
     await act(() =>
       router.navigate({

@@ -8,8 +8,7 @@
     "build": "vp build",
     "preview": "vp preview",
     "typecheck": "effect-tsgo tsc --noEmit",
-    "test": "vp test run --passWithNoTests",
-    "build:ghostty-wasm": "bash scripts/build-libghostty-wasm.sh"
+    "test": "vp test run --passWithNoTests"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

@@ -1,4 +1,39 @@
-import { markdownFlowLineLookup } from "./markdownChunks";
+type FlowLineKind =
+  | "code"
+  | "code-end"
+  | "indented-code"
+  | "paragraph"
+  | "inline-code"
+  | "comment";
+
+function markdownFlowLineLookup(source: string): (line: number) => FlowLineKind | undefined {
+  const lines = source.split(/\r?\n/);
+  const kinds = new Map<number, FlowLineKind>();
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.replace(/^[ ]{0,3}/, "");
+    if (fenceChar === null) {
+      const open = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (open) {
+        fenceChar = open[1]![0]!;
+        fenceLen = open[1]!.length;
+        kinds.set(i + 1, "code");
+      }
+    } else {
+      const close = new RegExp(`^${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (close.test(trimmed)) {
+        kinds.set(i + 1, "code-end");
+        fenceChar = null;
+        fenceLen = 0;
+      } else {
+        kinds.set(i + 1, "code");
+      }
+    }
+  }
+  return (line: number) => kinds.get(line);
+}
 import { markdownLinkDestinationScanner } from "@t3tools/shared/markdownLinks";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";

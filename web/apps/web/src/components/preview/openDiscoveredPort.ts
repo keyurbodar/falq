@@ -4,19 +4,31 @@ import {
   mapAtomCommandResult,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
-import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
+import {
+  resolveDiscoveredServerUrl,
+  resolveExternalServerUrl,
+} from "~/browser/browserTargetResolver";
 import type { BrowserSettingsReadError, OpenPreviewMutation } from "~/browser/openFileInPreview";
 import { recordVisitForThread } from "~/browserHistoryStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { openPreviewSession } from "./openPreviewSession";
-import { previewRuntimeFor } from "~/browser/previewRuntime";
+import { isPreviewAvailableFor, previewRuntimeFor } from "~/browser/previewRuntime";
 
 export async function openDiscoveredPort<E>(input: {
   readonly threadRef: ScopedThreadRef;
   readonly port: DiscoveredLocalServer;
   readonly openPreview: OpenPreviewMutation<E>;
 }): Promise<AtomCommandResult<void, E | BrowserSettingsReadError>> {
+  if (!isPreviewAvailableFor(input.threadRef.environmentId)) {
+    const externalUrl = resolveExternalServerUrl(input.threadRef.environmentId, input.port.url);
+    if (typeof window !== "undefined") {
+      window.open(externalUrl, "_blank", "noopener,noreferrer");
+    }
+    recordVisitForThread(input.threadRef, input.port.url);
+    return AsyncResult.success(undefined);
+  }
   const resolvedUrl =
     previewRuntimeFor(input.threadRef.environmentId) === "server"
       ? input.port.url

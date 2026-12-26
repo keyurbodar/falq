@@ -1,6 +1,6 @@
 import { mSource, msg, plural, part, type Msg } from "gt-react";
 import type { M } from "gt-react";
-import { formatConjunctionList } from "./listFormat";
+import { formatConjunctionList } from "@t3tools/client-runtime/list-format";
 import type {
   PullRequestComment,
   PullRequestDetail,

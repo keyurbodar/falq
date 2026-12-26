@@ -18,6 +18,7 @@ import {
   resolveExternalServerUrl,
   tunnelsEnvironmentLoopback,
 } from "../../browser/browserTargetResolver";
+import { usePreviewAvailable } from "../../browser/previewRuntime";
 import { readLocalApi } from "../../localApi";
 import { cn, isMacPlatform } from "../../lib/utils";
 import { useThreadDiscoveredPorts } from "../../portDiscoveryState";
@@ -70,7 +71,8 @@ function ThreadServersList(props: ThreadServersPanelProps) {
   const m = useMessages();
   const gt = useGT();
   const servers = useThreadDiscoveredPorts(props);
-  const canOpen = useEnvironmentScope(props.environmentId, AuthPreviewOperateScope);
+  const previewAvailable = usePreviewAvailable(props.environmentId);
+  const canOpen = !previewAvailable || useEnvironmentScope(props.environmentId, AuthPreviewOperateScope);
   const canStop = useAtomValue(
     previewEnvironment.stopLocalServer.permissionAtom(props.environmentId),
   );
@@ -245,9 +247,13 @@ function ThreadServersList(props: ThreadServersPanelProps) {
                   </span>
                 </TooltipTrigger>
                 <TooltipPopup side="left">
-                  <T>
-                    Open in the browser panel. <Var>{externalClickLabel}</Var> for your browser.
-                  </T>
+                  {previewAvailable ? (
+                    <T>
+                      Open in the browser panel. <Var>{externalClickLabel}</Var> for your browser.
+                    </T>
+                  ) : (
+                    <T>Open in a new browser tab.</T>
+                  )}
                 </TooltipPopup>
               </Tooltip>
               {actionCount > 0 ? (

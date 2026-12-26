@@ -67,20 +67,46 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
   const pendingSelectionRef = useRef<{ value: string; start: number; end: number } | null>(null);
   const pendingCitationRef = useRef<ComposerCitationCommentRequest | null>(null);
 
-  useEffect(() => {
-    if (EditorComponent) return;
-    let cancelled = false;
+  const mountedRef = useRef(true);
+  const loadRequestedRef = useRef(false);
+  const triggerLoad = () => {
+    if (loadRequestedRef.current || EditorComponent) return;
+    loadRequestedRef.current = true;
     void loadTiptapEditor()
       .then((Comp) => {
-        if (!cancelled) {
+        if (mountedRef.current) {
           setEditorComponent(() => Comp);
         }
       })
       .catch(() => {
-        // Stay on the functional textarea shell; next focus/mount will retry.
+        // Stay on the functional textarea shell; next interaction/mount will retry.
+        loadRequestedRef.current = false;
       });
+  };
+  const triggerLoadRef = useRef(triggerLoad);
+  triggerLoadRef.current = triggerLoad;
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (EditorComponent) return;
+    if (typeof window === "undefined") return;
+    if (typeof window.requestIdleCallback === "function") {
+      const idleId = window.requestIdleCallback(() => triggerLoadRef.current(), {
+        timeout: 2500,
+      });
+      return () => {
+        window.cancelIdleCallback(idleId);
+      };
+    }
+    const timerId = window.setTimeout(() => triggerLoadRef.current(), 2500);
+    return () => {
+      window.clearTimeout(timerId);
     };
   }, [EditorComponent]);
 
@@ -138,6 +164,7 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
         }
         pendingFocusRef.current = { kind: "focus" };
         textareaRef.current?.focus();
+        triggerLoadRef.current();
       },
       focusAt: (cursor) => {
         if (innerEditorRef.current) {
@@ -152,6 +179,7 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
           el.setSelectionRange(clamped, clamped);
           lastSelectionRef.current = { start: clamped, end: clamped };
         }
+        triggerLoadRef.current();
       },
       focusAtEnd: () => {
         if (innerEditorRef.current) {
@@ -166,6 +194,7 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
           el.setSelectionRange(end, end);
           lastSelectionRef.current = { start: end, end };
         }
+        triggerLoadRef.current();
       },
       pasteAtCodeBlockEnd: (text) => innerEditorRef.current?.pasteAtCodeBlockEnd(text) ?? false,
       readSelectionRange: () => {
@@ -195,6 +224,7 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
           el.setSelectionRange(range.start, range.end);
           lastSelectionRef.current = range;
         }
+        triggerLoadRef.current();
       },
       requestCitationComment: (request) => {
         if (innerEditorRef.current) {
@@ -202,6 +232,7 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
           return;
         }
         pendingCitationRef.current = request;
+        triggerLoadRef.current();
       },
       readSnapshot: () => {
         if (innerEditorRef.current) {
@@ -293,13 +324,20 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
           )}
           onFocus={() => {
             hadFocusRef.current = true;
-            void loadTiptapEditor().catch(() => {});
+            triggerLoad();
+          }}
+          onPointerDown={() => {
+            triggerLoad();
+          }}
+          onClick={() => {
+            triggerLoad();
           }}
           onBlur={() => {
             hadFocusRef.current = false;
             onPageScrollRelease?.();
           }}
           onChange={(event) => {
+            triggerLoad();
             const el = event.currentTarget;
             const nextValue = el.value;
             const nextCursor = el.selectionEnd ?? nextValue.length;
@@ -325,6 +363,7 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
             onVisibleSelectionChange?.();
           }}
           onKeyDown={(event) => {
+            triggerLoad();
             if (
               event.key === "Control" ||
               event.key === "Meta" ||
@@ -339,6 +378,7 @@ export function ComposerPromptEditor(props: ComposerPromptEditorProps) {
           }}
           onKeyUp={(event) => onPageScrollKeyUp?.(event.key)}
           onPaste={(event) => {
+            triggerLoad();
             onPaste(event, (plainTextOnly) =>
               readPastedComposerClipboard(event.clipboardData, plainTextOnly),
             );

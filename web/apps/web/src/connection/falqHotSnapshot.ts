@@ -28,6 +28,13 @@ export interface FalqHotSnapshotV1 {
   readonly threads: readonly unknown[];
   readonly threadBranches: Readonly<Record<string, string>>;
   readonly branchPrs: Readonly<Record<string, unknown>>;
+  readonly models: readonly unknown[];
+  readonly harnesses: readonly unknown[];
+  readonly pending_turns: readonly unknown[];
+  readonly pending_requests: readonly unknown[];
+  readonly thread_pull_requests: Readonly<Record<string, unknown>>;
+  readonly waiting_thread_ids: readonly string[];
+  readonly project_t3_json: Readonly<Record<string, unknown>>;
   readonly activeThread: { readonly threadId: string; readonly snapshot: unknown } | null;
   readonly extensions: FalqHotSnapshotExtensions | null;
 }
@@ -65,7 +72,30 @@ function isExtensions(value: unknown): value is FalqHotSnapshotExtensions {
   );
 }
 
-function isHotSnapshot(value: unknown): value is FalqHotSnapshotV1 {
+function isHotSnapshotBase(
+  value: unknown,
+): value is Omit<
+  FalqHotSnapshotV1,
+  | "models"
+  | "harnesses"
+  | "pending_turns"
+  | "pending_requests"
+  | "thread_pull_requests"
+  | "waiting_thread_ids"
+  | "project_t3_json"
+> &
+  Partial<
+    Pick<
+      FalqHotSnapshotV1,
+      | "models"
+      | "harnesses"
+      | "pending_turns"
+      | "pending_requests"
+      | "thread_pull_requests"
+      | "waiting_thread_ids"
+      | "project_t3_json"
+    >
+  > {
   return (
     isRecord(value) &&
     value.v === 1 &&
@@ -94,7 +124,7 @@ export function readHotSnapshot(
     if (!raw || raw.length > HOT_SNAPSHOT_MAX_BYTES) return null;
     const value: unknown = JSON.parse(raw);
     if (
-      !isHotSnapshot(value) ||
+      !isHotSnapshotBase(value) ||
       !sameBaseUrl(value.httpBaseUrl, owner.httpBaseUrl) ||
       value.environmentId !== owner.environmentId ||
       // A clock that was set back makes a snapshot of unknown age.
@@ -103,7 +133,18 @@ export function readHotSnapshot(
     ) {
       return null;
     }
-    return value;
+    return {
+      ...value,
+      models: Array.isArray(value.models) ? value.models : [],
+      harnesses: Array.isArray(value.harnesses) ? value.harnesses : [],
+      pending_turns: Array.isArray(value.pending_turns) ? value.pending_turns : [],
+      pending_requests: Array.isArray(value.pending_requests) ? value.pending_requests : [],
+      thread_pull_requests: isRecord(value.thread_pull_requests) ? value.thread_pull_requests : {},
+      waiting_thread_ids: Array.isArray(value.waiting_thread_ids)
+        ? value.waiting_thread_ids.filter((id): id is string => typeof id === "string")
+        : [],
+      project_t3_json: isRecord(value.project_t3_json) ? value.project_t3_json : {},
+    };
   } catch {
     return null;
   }
@@ -151,7 +192,15 @@ export function serializeHotSnapshot(snapshot: FalqHotSnapshotV1): string | null
       activeThread: current.activeThread && withNewestItems(current.activeThread, count),
     })),
     (current) => ({ ...current, activeThread: null }),
-    (current) => ({ ...current, branchPrs: {} }),
+    (current) => ({ ...current, branchPrs: {}, thread_pull_requests: {}, project_t3_json: {} }),
+    (current) => ({
+      ...current,
+      models: [],
+      harnesses: [],
+      pending_turns: [],
+      pending_requests: [],
+      waiting_thread_ids: [],
+    }),
     ...[20, 10, 0].map((count) => (current: FalqHotSnapshotV1) => ({
       ...current,
       threads: current.threads.slice(0, count),
@@ -188,6 +237,13 @@ export function flushHotSnapshot(): void {
     threads: [],
     threadBranches: {},
     branchPrs: {},
+    models: [],
+    harnesses: [],
+    pending_turns: [],
+    pending_requests: [],
+    thread_pull_requests: {},
+    waiting_thread_ids: [],
+    project_t3_json: {},
     activeThread: null,
     extensions: null,
     ...readHotSnapshot(owner),

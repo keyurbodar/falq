@@ -47,9 +47,11 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Content-addressed hashed assets: cache-first. Authenticated extension UI bundles stay out of
-  // the shared SW cache so logout cannot leave private extension assets behind.
-  if (url.pathname.startsWith("/assets/")) {
+  // Immutable content-hashed assets: cache-first.
+  const isImmutableAsset =
+    url.pathname.startsWith("/assets/") ||
+    /^\/extensions\/ui\/[^/]+\/[^/]+\/.+/.test(url.pathname);
+  if (isImmutableAsset) {
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
         cache.match(request).then((cached) => {
@@ -66,11 +68,11 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Shell navigation: network-first with fast cache fallback for offline/flaky reloads.
+  // Shell navigation (index.html): network-first (no-cache) with safe offline fallback.
   if (request.mode === "navigate") {
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
-        fetch(request)
+        fetch(request, { cache: "no-cache" })
           .then((response) => {
             const ct = response.headers.get("content-type") || "";
             if (response.ok && response.status === 200 && ct.includes("text/html")) {

@@ -40,7 +40,7 @@ import { Button } from "../ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { useHasExtensions } from "../../plugins/hostOutlets";
+import { useNeedsSealedPrompts } from "../../plugins/hostOutlets";
 import { SealedRequestNotice, sealedRequestKey } from "../../plugins/sealedPrompts";
 import { SecretSourceSelect } from "./SecretSourceInput";
 import { NO_SOURCES, useSecretRequestSources } from "./useSecretRequestSources";
@@ -53,7 +53,7 @@ export function SecretRequestCard(props: {
 }) {
   const { item } = props;
   const messages = useMessages();
-  const sealed = useHasExtensions();
+  const sealed = useNeedsSealedPrompts();
   const display = secretRequestDisplay(item, props.visibility, messages);
   if (display.kind === "answered" || display.kind === "pending-elsewhere") {
     const Icon =

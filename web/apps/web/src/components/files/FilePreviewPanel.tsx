@@ -1791,12 +1791,12 @@ function RenderedMarkdownSurface({
       ) : null}
       {activeServerHtml !== null ? (
         <div
-          className="min-h-0 flex-1 overflow-auto px-6 py-5"
+          className="scrollbar-gutter-both min-h-0 flex-1 overflow-auto px-6 py-5"
           data-testid="blood-markdown-render"
           onClick={handleServerHtmlClick}
         >
           <div
-            className="prose prose-sm dark:prose-invert mx-auto max-w-4xl break-words"
+            className="chat-markdown blood-markdown-surface mx-auto max-w-4xl text-sm leading-relaxed [overflow-wrap:anywhere] [word-break:break-word]"
             // Server-sanitized HTML returned by Blood `POST /api/v1/markdown/render`.
             dangerouslySetInnerHTML={{ __html: activeServerHtml }}
           />

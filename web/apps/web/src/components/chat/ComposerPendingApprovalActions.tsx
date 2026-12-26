@@ -12,7 +12,7 @@ import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { composerFloatingLayerProps } from "./composerEventScope";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { useHasExtensions } from "../../plugins/hostOutlets";
+import { useNeedsSealedPrompts } from "../../plugins/hostOutlets";
 import { SealedRequestNotice, sealedRequestKey } from "../../plugins/sealedPrompts";
 import { useEnvironmentScope } from "../../state/session";
 import { DEFAULT_APPROVAL_OPTIONS } from "./approvalPresentation";
@@ -41,7 +41,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
 }: ComposerPendingApprovalActionsProps) {
   const gt = useGT();
   const m = useMessages();
-  const sealed = useHasExtensions();
+  const sealed = useNeedsSealedPrompts();
   const canRememberApproval = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   // Provider options carry server-authored labels; only the built-in defaults are translated.
   const options: ReadonlyArray<ProviderApprovalOption> =

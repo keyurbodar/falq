@@ -110,6 +110,8 @@ export function readExtensionListing(body: unknown): ExtensionListing {
     if (hash === null || (isRecord(entry.theme) && !caps.some((cap) => cap.startsWith("ui_")))) {
       continue;
     }
+    const rawScope = text(entry.trust_scope) ?? text(entry.source);
+    const trustScope = rawScope === "workspace" ? "workspace" : "user";
     extensions.push({
       id,
       hash,
@@ -118,6 +120,7 @@ export function readExtensionListing(body: unknown): ExtensionListing {
       requires: texts(entry.requires),
       provides: texts(entry.provides),
       ...(priority === undefined ? {} : { priority }),
+      trustScope,
     });
   }
   return { extensions, theme: theme?.theme ?? null, ...user };

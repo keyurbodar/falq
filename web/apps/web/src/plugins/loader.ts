@@ -91,6 +91,7 @@ export interface UiExtensionDescriptor {
   readonly requires?: readonly string[];
   readonly provides?: readonly string[];
   readonly priority?: number | undefined;
+  readonly trustScope?: "user" | "workspace" | undefined;
 }
 
 export type ExtensionLoadState =
@@ -342,6 +343,7 @@ export class PluginLoader {
       topoOrder,
       priority: descriptor.priority,
       caps: new Set(descriptor.caps),
+      ...(descriptor.trustScope ? { trustScope: descriptor.trustScope } : {}),
     });
     try {
       const sdk = createSdk(registrations);

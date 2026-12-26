@@ -46,6 +46,27 @@ export function useHasExtensions(): boolean {
   );
 }
 
+/**
+ * Whether an active extension can replace core UI surfaces (`ui_replace`) or comes from an
+ * untrusted workspace directory, requiring sensitive prompts (secrets/approvals) to move into
+ * the sealed dialog. User-trusted theme/slot extensions keep T3 Code's native inline cards.
+ */
+export function useNeedsSealedPrompts(): boolean {
+  const registry = use(PluginRuntimeContext)?.registry;
+  return useSyncExternalStore(
+    registry?.subscribe ?? neverChanges,
+    () =>
+      registry !== undefined &&
+      registry
+        .inspect()
+        .extensions.some(
+          (ext) =>
+            ext.quarantine === null &&
+            (ext.caps.has("ui_replace") || ext.trustScope === "workspace"),
+        ),
+  );
+}
+
 type Render<Id extends TokenId> = (props: TokenPropsMap[Id] | null) => ReactNode;
 
 interface HostSurface<Id extends TokenId> {

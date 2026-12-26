@@ -47,6 +47,8 @@ export interface ExtensionMeta {
   readonly priority?: number | undefined;
   /** `[caps]`. What is not granted is denied. */
   readonly caps: ReadonlySet<ExtensionCapability>;
+  /** Where the extension was loaded from (`user` vs untrusted `workspace`). */
+  readonly trustScope?: "user" | "workspace" | undefined;
 }
 
 export interface TokenLayer {

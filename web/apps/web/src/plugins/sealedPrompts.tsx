@@ -48,7 +48,7 @@ import {
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useThreadPopout } from "~/threadPopoutStore";
 
-import { useHasExtensions } from "./hostOutlets";
+import { useNeedsSealedPrompts } from "./hostOutlets";
 import type { SealedAction } from "./sealedDialog";
 import { useSealedDecision } from "./sealedHosts";
 import { drawnText } from "./sealedText";
@@ -204,7 +204,7 @@ const openRequestsAtom = Atom.family((threadKeys: string) => {
 
 /** Mounted once in each window, beside its `SealedSecurityDialogHost`. */
 export function SealedThreadPrompts() {
-  return useHasExtensions() ? <OpenPrompts /> : null;
+  return useNeedsSealedPrompts() ? <OpenPrompts /> : null;
 }
 
 function OpenPrompts() {

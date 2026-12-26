@@ -2,7 +2,7 @@ import type { WorktreeLayoutCommandKind } from "@t3tools/contracts/workspaceFold
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useSyncExternalStore } from "react";
 
-import { useHasExtensions } from "../plugins/hostOutlets";
+import { useNeedsSealedPrompts } from "../plugins/hostOutlets";
 import { useSealedDecision } from "../plugins/sealedHosts";
 import { drawnText } from "../plugins/sealedText";
 import {
@@ -37,7 +37,7 @@ export function WorktreeLayoutApprovalDialogHost() {
     readWorktreeLayoutApprovalState,
   );
 
-  const sealed = useHasExtensions();
+  const sealed = useNeedsSealedPrompts();
 
   const decline = () => {
     if (request !== null) respondToWorktreeLayoutApproval(request.id, false);

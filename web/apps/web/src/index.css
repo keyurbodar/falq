@@ -2835,3 +2835,74 @@ code {
     height: calc(100dvh - var(--status-bar-height)) !important;
   }
 }
+
+/* Blood `POST /api/v1/markdown/render` (`pkg/md` + `pkg/syntax`) parity styling on top of `.chat-markdown`. */
+.chat-markdown.blood-markdown-surface table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.9rem 0;
+  border-collapse: collapse;
+  border-radius: 0.5rem;
+  border: 1px solid var(--contrast-border);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+.chat-markdown.blood-markdown-surface th,
+.chat-markdown.blood-markdown-surface td {
+  border-bottom: 1px solid var(--contrast-border);
+  border-inline-end: 1px solid color-mix(in srgb, var(--contrast-border) 65%, transparent);
+  padding: 0.45rem 0.7rem;
+  text-align: start;
+  vertical-align: top;
+}
+.chat-markdown.blood-markdown-surface th:last-child,
+.chat-markdown.blood-markdown-surface td:last-child {
+  border-inline-end: none;
+}
+.chat-markdown.blood-markdown-surface tr:last-child td {
+  border-bottom: none;
+}
+.chat-markdown.blood-markdown-surface thead th {
+  background: color-mix(in srgb, var(--muted) 65%, transparent);
+  font-weight: 600;
+  color: var(--foreground);
+}
+.chat-markdown.blood-markdown-surface hr {
+  margin: 1.25rem 0;
+  border: none;
+  border-top: 1px solid var(--contrast-border);
+}
+.chat-markdown.blood-markdown-surface pre {
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+.chat-markdown.blood-markdown-surface .tok-keyword { color: #a626a4; }
+.chat-markdown.blood-markdown-surface .tok-string { color: #50a14f; }
+.chat-markdown.blood-markdown-surface .tok-comment { color: #a0a1a7; font-style: italic; }
+.chat-markdown.blood-markdown-surface .tok-number,
+.chat-markdown.blood-markdown-surface .tok-parameter,
+.chat-markdown.blood-markdown-surface .tok-constant { color: #986801; }
+.chat-markdown.blood-markdown-surface .tok-type { color: #c18401; }
+.chat-markdown.blood-markdown-surface .tok-function,
+.chat-markdown.blood-markdown-surface .tok-info { color: #4078f2; }
+.chat-markdown.blood-markdown-surface .tok-property,
+.chat-markdown.blood-markdown-surface .tok-deletion { color: #e45649; }
+.chat-markdown.blood-markdown-surface .tok-operator { color: #0184bc; }
+.chat-markdown.blood-markdown-surface .tok-punctuation { color: var(--muted-foreground); }
+.chat-markdown.blood-markdown-surface .tok-addition { color: #50a14f; }
+
+.dark .chat-markdown.blood-markdown-surface .tok-keyword { color: #c678dd; }
+.dark .chat-markdown.blood-markdown-surface .tok-string,
+.dark .chat-markdown.blood-markdown-surface .tok-addition { color: #98c379; }
+.dark .chat-markdown.blood-markdown-surface .tok-comment { color: #7f848e; }
+.dark .chat-markdown.blood-markdown-surface .tok-number,
+.dark .chat-markdown.blood-markdown-surface .tok-parameter,
+.dark .chat-markdown.blood-markdown-surface .tok-constant { color: #d19a66; }
+.dark .chat-markdown.blood-markdown-surface .tok-type { color: #e5c07b; }
+.dark .chat-markdown.blood-markdown-surface .tok-function,
+.dark .chat-markdown.blood-markdown-surface .tok-info { color: #61afef; }
+.dark .chat-markdown.blood-markdown-surface .tok-property,
+.dark .chat-markdown.blood-markdown-surface .tok-deletion { color: #e06c75; }
+.dark .chat-markdown.blood-markdown-surface .tok-operator { color: #56b6c2; }

@@ -3,7 +3,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { confirmDialogsFor } from "../confirmDialog";
 import { useOwnerWindow } from "../lib/ownerWindow";
-import { useHasExtensions } from "../plugins/hostOutlets";
+import { useNeedsSealedPrompts } from "../plugins/hostOutlets";
 import { useSealedDecision } from "../plugins/sealedHosts";
 import {
   AlertDialog,
@@ -65,7 +65,7 @@ export function ConfirmDialogHost() {
   const queue = confirmDialogsFor(useOwnerWindow());
   const state = useSyncExternalStore(queue.subscribe, queue.read, queue.read);
 
-  const hasExtensions = useHasExtensions();
+  const hasExtensions = useNeedsSealedPrompts();
   const sealed = hasExtensions && state.status !== "idle" && state.sealed;
 
   const copy = resolveConfirmDialogCopy(state.status === "idle" ? "" : state.message, m);

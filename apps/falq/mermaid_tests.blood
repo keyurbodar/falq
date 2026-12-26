@@ -10,8 +10,8 @@ priv fn drawn_svg(diagram: str) -> str needs { std.test.Asserts } {
             assert reply.ok
             reply.svg
         }
-        .Err(why) => {
-            assert why == ""
+        .Err(e) => {
+            assert e.message == ""
             ""
         }
     }
@@ -42,7 +42,28 @@ test "flowcharts, sequence diagrams and state diagrams are drawn as safe SVG 1.1
 }
 
 test "a diagram that is not supported or malformed is refused with the reason" {
-    for (diagram, why) in [("gantt\n  title Plan", "not supported"), ("sequenceDiagram\n  A->>", "line 2"), ("stateDiagram-v2\n  A -->", "line 2")] {
-        assert draw_mermaid(diagram) is .Err(said) && said.contains(why)
+    for (diagram, why, is_unsupported) in [("gantt\n  title Plan", "not supported", true), ("erDiagram\n  A ||--o{ B : has", "not supported", true), ("sequenceDiagram\n  A->>", "line 2", false), ("stateDiagram-v2\n  A -->", "line 2", false), ("", "empty", false)] {
+        assert draw_mermaid(diagram) is .Err(said) && said.message.contains(why) && said.is_unsupported == is_unsupported
     }
+}
+
+test "a diagram is drawn once, until others take its place" {
+    let drawn = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(2u64, 1_000_000u64))
+    defer { std.sync.Shared.release_mutex<KeptReplies<str>>(move drawn) }
+    let first = "flowchart TD\n  A --> B"
+    let .Ok(made) = draw_mermaid_cached(drawn, first) else {
+        assert false
+        return
+    }
+    // What is kept is what is answered, or a mark put there would not come back.
+    std.sync.Shared.with_mutex<KeptReplies<str>, ()>(drawn) { mut c =>
+        assert c.find(first) == .Some(made.svg.clone())
+        c.keep(first, "kept", 4u64)
+    }
+    assert draw_mermaid_cached(drawn, first) is .Ok(again) && again.svg == "kept"
+    assert draw_mermaid_cached(drawn, "flowchart TD\n  A --> C") is .Ok(other) && other.svg.contains("<svg")
+    assert draw_mermaid_cached(drawn, "stateDiagram-v2\n  [*] --> Idle").is_ok()
+    assert draw_mermaid_cached(drawn, first) is .Ok(anew) && anew.svg == made.svg
+    // A refusal is not kept.
+    assert draw_mermaid_cached(drawn, "gantt").is_err() && draw_mermaid_cached(drawn, "gantt").is_err()
 }

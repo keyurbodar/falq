@@ -320,7 +320,8 @@ priv fn label_json(l: std.json.Value) -> str {
     o.end()
 }
 
-/// Adds the project a pull request is shown under, which is not kept with it: several may show the same.
+/// Adds the project a pull request is shown under, which is not kept with it: several may show the same. A summary also gets
+/// its [[wire_rev]] as `rev`.
 priv fn for_project(t: PrTarget, kind: str, json: str, observed_at: i64) -> str {
     let o = JsonObj {}
     if kind == "summary" || kind == "detail" || kind == "preview" { o.str("projectId", t.project_id) }
@@ -330,6 +331,8 @@ priv fn for_project(t: PrTarget, kind: str, json: str, observed_at: i64) -> str 
     }
     if kind != "activity" { o.int("observedAt", observed_at) }
     if json.len() <= 2u64 || !json.starts_with("{") { return json.clone() }
+    // Without `observedAt`, which moves with every read.
+    if kind == "summary" { o.int("rev", wire_rev("${t.project_id} ${json}").to_i64()) }
     if o.text.is_empty() { json.clone() } else { "{${o.text},${json[1u64..json.len()]}" }
 }
 

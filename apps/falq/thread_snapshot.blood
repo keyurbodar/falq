@@ -56,6 +56,8 @@ pub struct ThreadSnapshotReply {
     /// that came after, and may get again what is in here. Empty with `before_seq`.
     pub epoch: str = ""
     pub offset: u64 = 0u64
+    /// See [[wire_rev]]; of everything but `epoch` and `offset`, which move without a change in here. 0 for an unknown thread.
+    pub rev: u64 = 0u64
 }
 
 priv const SNAPSHOT_TAIL: i64 = 80i64
@@ -252,7 +254,10 @@ priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mute
     let (out, turns) = load_snapshot(fx, id, tail, before_seq)?
     // Items from before the server kept the diff of an edit.
     for i in mut out.items { keep_edit_diff(mut i) }
-    if before_seq > 0i64 { return out }
+    if before_seq > 0i64 {
+        out.rev = wire_rev(std.json.encode(out))
+        return out
+    }
     out.todos = if fx.readers is .Some(rp) && (try rp.list_todos(id)) is .Ok(rows) {
         rows
     } else {
@@ -262,6 +267,7 @@ priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mute
     let checkpoints = worktree_checkpoints(fx, turns.view_of())
     out.recent_turn_files = [summarize_turn(fx, cache, t, checkpoints.get_cloned(t)) for t in turns]
     out.thread = .Some(thread)
+    out.rev = wire_rev(std.json.encode(out))
     out.epoch = pos.epoch
     out.offset = pos.offset
     out

@@ -529,6 +529,27 @@ pub shareable service FalqWebApi {
     @http.query_params(path: "path", target_chars: "target_chars", cwd: "cwd")
     fn workspace_markdown_chunks(id: str, path: str, target_chars: Option<u64>, cwd: Option<str>) -> http.Response fails { http.Answered }
 
+    /// The first `limit` entries of a `.zip`, `.tar`, `.tar.gz`, `.tgz` or `.gz` file, 200 unless asked for up to 1000.
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/archive", body_plan: .Worker)
+    @http.query_params(path: "path", limit: "limit", cwd: "cwd")
+    fn preview_workspace_archive(id: str, path: str, limit: Option<u64>, cwd: Option<str>) -> ArchivePreviewReply fails { http.Answered }
+
+    /// `limit` rows of a `.csv` or `.tsv` file from row `offset`, 100 unless asked for up to 500.
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/csv", body_plan: .Worker)
+    @http.query_params(path: "path", offset: "offset", limit: "limit", cwd: "cwd")
+    fn preview_workspace_csv(id: str, path: str, offset: Option<u64>, limit: Option<u64>, cwd: Option<str>) -> CsvPreviewReply fails { http.Answered }
+
+    /// An image as a PNG whose sides are at most `max_dim` pixels, 320 unless asked for 32 to 1024. `X-Image-Width` and
+    /// `X-Image-Height` give its size, `X-Source-Width` and `X-Source-Height` that of the image itself.
+    @http.get(path: "/api/v1/projects/{id}/workspace/preview/thumbnail", body_plan: .Worker)
+    @http.query_params(path: "path", max_dim: "max_dim", cwd: "cwd")
+    @http.request(req)
+    fn preview_workspace_thumbnail(id: str, path: str, max_dim: Option<u64>, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// The tokens of up to 512 KiB of source text, which as JSON must fit the 1 MiB of any request.
+    @http.post(path: "/api/v1/projects/{id}/workspace/syntax", body_plan: .Worker)
+    fn tokenize_workspace_code(id: str, body: SyntaxRequest) -> SyntaxReply fails { http.Answered }
+
     /// What the turns of a thread changed, from before the first to the files as they are now.
     @http.get(path: "/api/v1/threads/{id}/diff", body_plan: .Worker)
     fn thread_diff(id: str) -> DiffReply fails { http.Answered }
@@ -954,14 +975,14 @@ priv fn patch_followup(mut s: store.Store, id: str, queue_id: str, body: QueuePa
 // ---- files of a project ----
 
 /// A path of a project with every symlink followed.
-priv struct ProjectPath {
+pub struct ProjectPath {
     /// The project's own directory.
     pub root: str
     pub real: str
 }
 
 /// What replies call the path: relative to the project, empty for the project itself.
-priv fn ProjectPath.rel(p: ProjectPath) -> str {
+pub fn ProjectPath.rel(p: ProjectPath) -> str {
     if p.real.len() == p.root.len() {
         return ""
     }
@@ -2002,6 +2023,7 @@ pub layer FalqWebApiLive(
     let dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>> = std.sync.Shared.new_mutex<Map<str, DirListing>>(Map.new())
     let lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>> = std.sync.Shared.new_mutex<Map<str, LineIndex>>(Map.new())
     let turn_files: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>> = std.sync.Shared.new_mutex<Map<str, TurnFilesSummary>>(Map.new())
+    let thumbs: std.sync.Shared<std.sync.Mutex<KeptReplies<Thumbnail>>> = std.sync.Shared.new_mutex<KeptReplies<Thumbnail>>(KeptReplies.new<Thumbnail>(THUMBS_KEPT, THUMBS_KEPT_BYTES))
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
@@ -2368,6 +2390,26 @@ pub layer FalqWebApiLive(
             fail answered(413u16, "too_large", "the chunks of '${at.rel()}' are over ${MAX_RAW_REPLY_BYTES} bytes as JSON")
         }
         http.Response.ok(body).with_content_type("application/json; charset=utf-8")
+    }
+
+    fn preview_workspace_archive(id: str, path: str, limit: Option<u64>, cwd: Option<str>) -> ArchivePreviewReply fails { http.Answered } {
+        preview_archive(project_path(cell, id, path, cwd ?? "")?, limit)?
+    }
+
+    fn preview_workspace_csv(id: str, path: str, offset: Option<u64>, limit: Option<u64>, cwd: Option<str>) -> CsvPreviewReply fails { http.Answered } {
+        preview_csv(project_path(cell, id, path, cwd ?? "")?, offset ?? 0u64, limit)?
+    }
+
+    fn preview_workspace_thumbnail(id: str, path: str, max_dim: Option<u64>, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {
+        preview_thumbnail(project_path(cell, id, path, cwd ?? "")?, thumbs, max_dim, req)?
+    }
+
+    fn tokenize_workspace_code(id: str, body: SyntaxRequest) -> SyntaxReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // Only that there is such a project: its files are not read, so they may be on another machine.
+        let _ = workspace_project(fx, id)?
+        tokenize_source(body)?
     }
 
     fn workspace_metadata_batch(id: str, body: WorkspaceMetadataBatchRequest) -> WorkspaceMetadataBatchReply fails { http.Answered } {

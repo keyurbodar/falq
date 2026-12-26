@@ -326,6 +326,8 @@ pub shareable service FalqOpsApi {
     @http.query_params(limit: "limit")
     fn list_logs(limit: Option<u64>) -> LogsReply
 
+    /// Draws a flowchart, sequence, state or pie diagram. A kind that is not drawn here gets 422 `unsupported_diagram`, and a
+    /// mistake in the source 400 `invalid_diagram`.
     @http.post(path: "/api/v1/mermaid/render", body_plan: .Worker)
     fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered }
 
@@ -903,6 +905,8 @@ pub layer FalqOpsApiLive(
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
 ): FalqOpsApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+    let drawn: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>> = std.sync.Shared.new_mutex<KeptReplies<str>>(KeptReplies.new<str>(DIAGRAMS_KEPT, DIAGRAMS_KEPT_BYTES))
+
     fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1211,9 +1215,9 @@ pub layer FalqOpsApiLive(
     }
 
     fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered } {
-        match draw_mermaid(body.diagram) {
+        match draw_mermaid_cached(drawn, body.diagram) {
             .Ok(reply) => reply
-            .Err(why) => fail http.Answered { answer: http.Response.error_json(400u16, "invalid_diagram", why) }
+            .Err(e) => fail if e.is_unsupported { answered(422u16, "unsupported_diagram", e.message) } else { answered(400u16, "invalid_diagram", e.message) }
         }
     }
 
@@ -1353,17 +1357,11 @@ pub layer FalqOpsApiLive(
     }
 
     fn git_diff(body: GitDirRequest) -> GitDiffReply {
-        let dir = git_dir(body.dir)
-        if !body.commit_sha.is_empty() || !body.base_ref.is_empty() {
-            let found = if body.commit_sha.is_empty() { store.git_diff_range(dir, body.base_ref) } else { store.git_commit_diff(dir, body.commit_sha) }
-            return GitDiffReply { ok: found.ok, patch: found.patch, error: found.error, files: found.files }
-        }
-        try {
-            GitDiffReply { ok: true, patch: store.git_diff(dir, body.staged)? }
-        } catch {
-            store.ScmError { message, .. } => GitDiffReply { ok: false, error: message }
-        }
+        let reply = read_git_diff(git_dir(body.dir), body)
+        if reply.ok { reply.patch_hash = patch_hash_of(reply.patch) }
+        reply
     }
+
 
     fn git_file_at_ref(body: GitFileAtRefRequest) -> GitFileAtRefReply {
         if store.git_file_at_ref(git_dir(body.dir), body.git_ref, body.path) is .Some(text) {

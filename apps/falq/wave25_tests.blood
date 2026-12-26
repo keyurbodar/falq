@@ -37,6 +37,30 @@ test "formulas become SVG, and prices, code and links stay what they were" {
     assert !bad.contains("<script")
 }
 
+test "a mark that the source forges with entities is text, and no formula is there twice" {
+    let long = "${"a+".repeat(4_000u64)}b"
+    let forged = "&#xE000;0&#xE001;"
+    let page = math_of("§${long}§ §y§ ${forged.repeat(2_000u64)}")
+    assert std.text.count(page, "data-tex=\"${long}\"") <= 1u64 && std.text.count(page, "data-tex=\"y\"") == 1u64
+    assert std.text.count(page, "\u{e000}0\u{e001}") == 2_000u64 && page.len() <= MATH_MAX_OUTPUT_BYTES + 100_000u64
+    // The same where a formula falls back to its source.
+    let code = math_of("§${long}§ `${"§y§"}` <a title=\"${forged.repeat(2_000u64)}\"> [x](/u \"${forged.repeat(2_000u64)}\")")
+    assert code.len() <= MATH_MAX_OUTPUT_BYTES + 100_000u64 && std.text.count(code, long) <= 3u64
+    // Marks that are no number, that name no formula, or that never end.
+    for odd in ["&#xE000;x&#xE001;", "&#xE000;9&#xE001;", "&#xE000;"] {
+        let mixed = math_of("§x§ ${odd} §z§")
+        assert std.text.count(mixed, "<svg") == 2u64 && std.text.count(mixed, "\u{e000}") == 1u64
+    }
+}
+
+test "formulas together stay under their limit, and those over it are shown as they were written" {
+    let one = "§${"x_{1}+".repeat(100u64)}y§ "
+    let page = math_of(one.repeat(300u64))
+    let drawn = std.text.count(page, "<svg")
+    assert drawn > 0u64 && drawn < 300u64 && page.len() <= MATH_MAX_OUTPUT_BYTES + 1_000u64
+    assert std.text.count(page, "$$x_{1}+") == 300u64 - drawn
+}
+
 test "a batch of Markdown is rendered in order, each on its own, with formulas, languages and no script" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let f = EdgeFixture.open()?
@@ -179,6 +203,13 @@ test "the work of a turn that runs is read anew, names its blobs, and is forgott
             assert ask(srv, "/api/v1/threads/t/turns/r/work").json<TurnWorkReply>()?.items.len() == 4u64
             assert srv.call(http.TestReq.delete("/api/v1/threads/t").bearer(EDGE_KEY)).status == 200u16
             assert ask(srv, "/api/v1/threads/t/turns/r/work").status == 404u16
+
+            // Also while its work is still kept: here the thread goes without anyone forgetting that.
+            save_thread(f.db, "u", "/repo")?
+            save_worked_turn(f, "u", "r2", 1u64, 1_000i64)?
+            for _ in 0u64..2u64 { assert ask(srv, "/api/v1/threads/u/turns/r2/work").status == 200u16 }
+            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try s.delete_thread("u") }?
+            assert ask(srv, "/api/v1/threads/u/turns/r2/work").status == 404u16
         }
     }
 }
@@ -260,13 +291,14 @@ test "the page of someone signed in brings the bootstrap along, is never kept, a
                 assert got.threads.len() == 1u64 && got.threads[0].thread.title == "</script><!-- \u{2028} <b>" && got.projects == boot.projects
                 for secret in [EDGE_KEY, EDGE_JWT, token.clone()] { assert !page.contains(secret) }
             }
-            let packed = srv.call(asset("/", "gzip, br").header("Cookie", cookie))
+            let packed = srv.call(asset("/", "gzip, br").header("Cookie", cookie).header("Sec-Fetch-Dest", "document"))
             assert header_of(packed, "Content-Encoding") == "gzip"
             let unpacked = std.compress.gzip.decompress(packed.body.view_of(), 1_048_576u64)?
             assert (std.text.from_utf8_slice(unpacked.view_of()) ?? "").contains(BOOT_SCRIPT_ID)
 
-            // Nobody, a bad cookie, a key in a header, and a script that fills a cache all get the file.
+            // Nobody, a bad cookie, a key in a header, a script that fills a cache, and whoever does not tell all get the file.
             for req in [
+                asset("/", "br").header("Cookie", cookie), asset("/", "br").header("Cookie", cookie).header("Sec-Fetch-Dest", ""),
                 asset("/", "br"), asset("/", "br").header("Cookie", "falq_session=forged"), asset("/", "br").bearer(EDGE_KEY),
                 asset("/", "br").header("Cookie", cookie).header("Sec-Fetch-Dest", "empty"),
             ] {
@@ -333,7 +365,7 @@ test "a PDF tells its pages and where a text is, and gives out one page at a tim
             let srv = http.TestServer.new()?
             let base = "/api/v1/projects/p/workspace/preview/pdf"
             let meta = ask(srv, "${base}/meta?path=a.pdf&query=NEEDLE").json<PdfMetaReply>()?
-            assert meta.path == "a.pdf" && meta.page_count == 3u64 && [p.page for p in meta.pages] == [1u64, 2u64, 3u64] && meta.pages[0].width == 200.0 && meta.pages[0].height == 300.0
+            assert meta.path == "a.pdf" && meta.size_bytes == pdf_of(["first words", "second words", "the needle"]).len() && meta.page_count == 3u64 && [p.page for p in meta.pages] == [1u64, 2u64, 3u64] && meta.pages[0].width == 200.0 && meta.pages[0].height == 300.0
             assert [(m.page, m.count) for m in meta.matches] == [(3u64, 1u64)] && meta.matches[0].excerpt.contains("needle") && !meta.search_incomplete
             assert ask(srv, "${base}/meta?path=a.pdf").json<PdfMetaReply>()?.matches.is_empty()
 
@@ -357,6 +389,33 @@ test "a PDF tells its pages and where a text is, and gives out one page at a tim
             }
         }
     }
+}
+
+/// What a search for `query` finds in the PDF `data`, and whether it left out pages.
+priv fn found_in(data: [u8], query: str) -> (Vec<u64>, bool) fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    let out = PdfMetaReply { path: "", page_count: pages.len(), pages: [] }
+    search_pdf(data, mut doc, pages.view_of(), query, mut out)
+    ([m.page for m in out.matches], out.search_incomplete)
+}
+
+test "a search through a PDF ends after so many pages and so much that they unpack to" {
+    let texts = ["word" for _ in 0u64..501u64]
+    texts[499] = "needle"
+    let (all, is_cut) = found_in(pdf_of(texts.view_of()[0u64..500u64]).view_of(), "needle")?
+    assert all == [500u64] && !is_cut
+    texts[500] = "needle"
+    let (some, is_long) = found_in(pdf_of(texts.view_of()).view_of(), "needle")?
+    assert some == [500u64] && is_long
+    // A page that takes more than the first try is read whole, and many that say nothing use up what all may take.
+    let (late, is_late) = found_in(pdf_of([") Tj ${" ".repeat(600_000u64)} (needle"]).view_of(), "needle")?
+    assert late == [1u64] && !is_late
+    let blank = ") Tj ${" ".repeat(1_500_000u64)} ("
+    let heavy = [blank.clone() for _ in 0u64..30u64]
+    heavy.push("needle")
+    let (none, is_heavy) = found_in(pdf_of(heavy.view_of()).view_of(), "needle")?
+    assert none.is_empty() && is_heavy
 }
 
 priv fn zip_with(files: [(str, str)]) -> Vec<u8> fails { zip.Error } {
@@ -439,6 +498,65 @@ test "documents of offices and books become plain HTML with headings and sheets,
             }
         }
     }
+}
+
+/// A workbook with a sheet for each of `parts`, which names one of `files`.
+priv fn workbook_of(parts: [str], files: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let sheets = ""
+    let links = ""
+    for n in 0u64..parts.len() {
+        sheets.push("<sheet name=\"s${n}\" r:id=\"r${n}\"/>")
+        links.push("<Relationship Id=\"r${n}\" Target=\"${parts[n]}\"/>")
+    }
+    let all: Vec<(str, str)> = [("xl/workbook.xml", "<workbook xmlns:r=\"r\"><sheets>${sheets}</sheets></workbook>"), ("xl/_rels/workbook.xml.rels", "<Relationships>${links}</Relationships>")]
+    for f in files { all.push(f.clone()) }
+    zip_with(all.view_of())?
+}
+
+priv fn ods_of(rows: str) -> Vec<u8> fails { zip.Error } {
+    zip_with([("content.xml", "<o:document-content xmlns:o=\"o\" xmlns:t=\"t\" xmlns:x=\"x\"><o:body><o:spreadsheet><t:table t:name=\"S\">${rows}</t:table></o:spreadsheet></o:body></o:document-content>")])?
+}
+
+test "large cells, repeated or shared, and long text never make more HTML than a document may have" {
+    let large = "&quot;".repeat(1_000_000u64)
+    let one = document_reply(ods_of("<t:table-row><t:table-cell><x:p>${large}<x:s/>${large}</x:p></t:table-cell></t:table-row>")?.view_of(), "a.ods", "ods")?
+    // One cell has 32 KiB, and each of its quotes becomes six bytes.
+    assert one.truncated && one.html.len() > 32_768u64 * 5u64 && one.html.len() < 32_768u64 * 6u64 + 200u64
+    let row = document_reply(ods_of("<t:table-row><t:table-cell t:number-columns-repeated=\"100\"><x:p>${large}</x:p></t:table-cell></t:table-row>")?.view_of(), "a.ods", "ods")?
+    assert row.truncated && std.text.count(row.html, "&quot;") == DOC_MAX_ROW_BYTES
+    let many = document_reply(ods_of("<t:table-row t:number-rows-repeated=\"500\"><t:table-cell t:number-columns-repeated=\"100\"><x:p>${large}</x:p></t:table-cell></t:table-row>".repeat(2u64))?.view_of(), "a.ods", "ods")?
+    assert many.truncated && many.html.len() > 3_000_000u64 && many.html.len() <= DOC_HTML_BYTES && many.html.ends_with("</table>")
+    // What fits stays whole, and is as often there as the file says.
+    let few = document_reply(ods_of("<t:table-row t:number-rows-repeated=\"3\"><t:table-cell t:number-columns-repeated=\"2\"><x:p>a&amp;b</x:p></t:table-cell></t:table-row>")?.view_of(), "a.ods", "ods")?
+    assert !few.truncated && std.text.count(few.html, "<tr><td>a&amp;b</td><td>a&amp;b</td></tr>") == 3u64
+
+    let cells = "<c t=\"s\"><v>0</v></c>".repeat(100u64)
+    let book = document_reply(workbook_of(["a.xml"], [("xl/sharedStrings.xml", "<sst><si><t>${large}</t></si></sst>"), ("xl/a.xml", "<worksheet>${"<row>${cells}</row>".repeat(400u64)}</worksheet>")])?.view_of(), "a.xlsx", "xlsx")?
+    assert book.truncated && book.html.len() > 3_000_000u64 && book.html.len() <= DOC_HTML_BYTES
+    let inline = document_reply(workbook_of(["a.xml"], [("xl/a.xml", "<worksheet><row><c t=\"inlineStr\"><is><t>${large}</t></is></c></row></worksheet>")])?.view_of(), "a.xlsx", "xlsx")?
+    assert inline.truncated && std.text.count(inline.html, "&quot;") == DOC_MAX_CELL_BYTES
+
+    let text = document_reply(zip_with([("word/document.xml", "<w:document xmlns:w=\"w\"><w:body><w:p><w:r><w:t>${large}</w:t></w:r></w:p></w:body></w:document>")])?.view_of(), "a.docx", "docx")?
+    assert text.truncated && text.html.len() > 4_000_000u64 && text.html.len() <= DOC_HTML_BYTES && text.html.ends_with("</p>")
+}
+
+/// A book with one chapter of 12 MB `times` times. Nothing of a comment is shown, so only what it takes to unpack counts.
+priv fn padded_book(times: u64) -> Vec<u8> fails { zip.Error } {
+    zip_with([
+        ("META-INF/container.xml", "<container><rootfile full-path=\"b.opf\"/></container>"),
+        ("b.opf", "<package><manifest><item id=\"c\" href=\"c.xhtml\"/></manifest><spine>${"<itemref idref=\"c\"/>".repeat(times)}</spine></package>"),
+        ("c.xhtml", "<html><body><!--${"x".repeat(12_000_000u64)}--><p>mark</p></body></html>"),
+    ])?
+}
+
+test "all chapters or sheets of a document together unpack to so much and no more" {
+    for (times, shown) in [(2u64, 2u64), (5u64, 2u64)] {
+        let r = document_reply(padded_book(times)?.view_of(), "a.epub", "epub")?
+        assert std.text.count(r.html, "<p>mark</p>") == shown && r.truncated == (times > shown)
+    }
+    let sheet = ("xl/a.xml", "<worksheet><!--${"x".repeat(12_000_000u64)}--><row><c><v>7</v></c></row></worksheet>")
+    let sheets = document_reply(workbook_of(["a.xml", "a.xml", "a.xml"], [sheet])?.view_of(), "a.xlsx", "xlsx")?
+    assert sheets.truncated && std.text.count(sheets.html, "<td>7</td>") == 2u64
 }
 
 /// Two groups of three rows with an `INT64` "id" and a `BYTE_ARRAY` "name"; between them and the start is nothing.

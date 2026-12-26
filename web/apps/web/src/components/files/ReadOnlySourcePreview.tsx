@@ -561,6 +561,9 @@ export default function ReadOnlySourcePreview(props: {
                 key={`${sym.name}:${sym.line}:${idx}`}
                 type="button"
                 onClick={() => jumpToSymbolLine(sym.line)}
+                style={
+                  sym.depth > 0 ? { paddingLeft: `${sym.depth * 12 + 6}px` } : undefined
+                }
                 className="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left hover:bg-muted"
               >
                 <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">

@@ -6,7 +6,7 @@ import type {
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { useMessages } from "gt-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import {
@@ -46,6 +46,8 @@ export function BloodDocumentPreview(props: {
   >({ status: "loading" });
   const [activeSheet, setActiveSheet] = useState(0);
   const [activePage, setActivePage] = useState(0);
+  const [tocOpen, setTocOpen] = useState(false);
+  const docBodyRef = useRef<HTMLDivElement | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch Blood server-side document preview, falling back to client OfficeViewer on 404/405.
   useEffect(() => {
@@ -164,6 +166,17 @@ export function BloodDocumentPreview(props: {
   const pageHtml =
     doc.pages.length > 0 ? (doc.pages[activePage]?.html ?? doc.pages[0]?.html ?? "") : doc.html;
 
+  const jumpToHeading = (headingId: string) => {
+    const container = docBodyRef.current;
+    if (!container || headingId === "") return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(headingId)
+        : headingId.replace(/["\\]/g, "\\$&");
+    const target = container.querySelector<HTMLElement>(`#${escaped}`);
+    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="blood-document-preview">
       <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5 text-xs">
@@ -174,6 +187,16 @@ export function BloodDocumentPreview(props: {
           <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
             {doc.format}
           </span>
+        ) : null}
+        {doc.toc.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => setTocOpen((open) => !open)}
+            data-testid="blood-document-toc-toggle"
+            className="rounded border border-border/60 px-2 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            {tocOpen ? "▾" : "▸"} Outline ({doc.toc.length})
+          </button>
         ) : null}
         {doc.pages.length > 1 ? (
           <div className="ml-auto flex items-center gap-1">
@@ -199,10 +222,29 @@ export function BloodDocumentPreview(props: {
           </div>
         ) : null}
       </div>
+      {doc.toc.length > 0 && tocOpen ? (
+        <nav
+          aria-label="Document outline"
+          data-testid="blood-document-toc"
+          className="max-h-48 shrink-0 space-y-0.5 overflow-auto border-b border-border/60 bg-muted/20 px-3 py-1.5 text-xs"
+        >
+          {doc.toc.map((heading, idx) => (
+            <button
+              key={`${heading.id}:${idx}`}
+              type="button"
+              onClick={() => jumpToHeading(heading.id)}
+              style={{ paddingLeft: `${Math.max(0, heading.level - 1) * 12 + 6}px` }}
+              className="block w-full truncate rounded py-0.5 pr-2 text-left text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              {heading.text}
+            </button>
+          ))}
+        </nav>
+      ) : null}
       {doc.truncated ? (
         <FileSurfaceNotice>Preview truncated for fast display.</FileSurfaceNotice>
       ) : null}
-      <div className="min-h-0 flex-1 overflow-auto px-6 py-5">
+      <div ref={docBodyRef} className="min-h-0 flex-1 overflow-auto px-6 py-5">
         <div
           className="prose prose-sm dark:prose-invert mx-auto max-w-4xl break-words"
           // Server-sanitized HTML returned by Blood `/workspace/preview/document`.
@@ -276,7 +318,8 @@ export function BloodParquetPreview(props: {
           {parquet.row_count.toLocaleString()} rows
         </span>
         <span className="text-muted-foreground">
-          {parquet.columns.length} columns · {parquet.row_group_count} row groups
+          {parquet.columns.length} columns · {parquet.row_group_count.toLocaleString()}{" "}
+          {parquet.row_group_count === 1 ? "row group" : "row groups"}
         </span>
         {parquet.size_bytes > 0 ? (
           <span className="text-muted-foreground">

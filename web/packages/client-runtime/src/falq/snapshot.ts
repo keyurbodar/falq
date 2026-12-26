@@ -424,7 +424,21 @@ export const readFalqThreadHistoryPage = Effect.fnUntraced(function* (
     if (workReply !== null) {
       noteFalqAttachments(scratch, workReply);
       if (known !== undefined) noteFalqAttachments(known, workReply);
-      items = workReply.items;
+      const collected: Array<FalqTurnItem> = [...workReply.items];
+      let page = workReply;
+      for (let pageIndex = 1; pageIndex < 50 && page.has_more && page.items.length > 0; pageIndex += 1) {
+        const lastSeq = page.items.at(-1)?.seq;
+        if (lastSeq === undefined) break;
+        const nextPage = yield* client
+          .threadTurnWork(input.threadId, turnId, { afterSeq: lastSeq })
+          .pipe(Effect.catchIf(isMissingHistoryRoute, () => Effect.succeed(null)));
+        if (nextPage === null || nextPage.items.length === 0) break;
+        noteFalqAttachments(scratch, nextPage);
+        if (known !== undefined) noteFalqAttachments(known, nextPage);
+        collected.push(...nextPage.items);
+        page = nextPage;
+      }
+      items = collected;
     } else {
       // Legacy fallback: bounded snapshot scan for this turn's items.
       const collected: Array<FalqTurnItem> = [];

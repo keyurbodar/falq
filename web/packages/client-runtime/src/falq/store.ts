@@ -908,11 +908,23 @@ export class FalqStore {
         this.#coalescer?.invalidate("/api/v1/pull-requests/checks");
         this.#coalescer?.invalidate("/api/v1/pull-requests/view");
         if (event.data.repository !== "" && event.data.number > 0 && event.data.checks !== undefined) {
+          const checksPayload = Array.isArray(event.data.checks)
+            ? {
+                ...(event.data.observedAt !== undefined
+                  ? { observedAt: event.data.observedAt }
+                  : {}),
+                state: event.data.state || event.data.status || "open",
+                checks: event.data.checks,
+                ...(event.data.workflowApprovalsRequired !== undefined
+                  ? { workflowApprovalsRequired: event.data.workflowApprovalsRequired }
+                  : {}),
+              }
+            : event.data.checks;
           this.setPrChecks(
             event.data.host,
             event.data.repository,
             event.data.number,
-            event.data.checks,
+            checksPayload,
           );
         }
         return;

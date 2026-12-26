@@ -5,9 +5,10 @@ namespace falq
 /// no formulas.
 priv const MATH_OPEN: str = "\u{e000}"
 priv const MATH_CLOSE: str = "\u{e001}"
-/// The most formulas and the most bytes of SVG in one text. What is over either stays as it was written.
+/// The most formulas in one text, and the most bytes that all of them become, drawn or not. What is over either stays as it
+/// was written.
 priv const MATH_MAX_FORMULAS: u64 = 512u64
-priv const MATH_MAX_SVG_BYTES: u64 = 2_097_152u64
+priv const MATH_MAX_OUTPUT_BYTES: u64 = 2_097_152u64
 /// The size that formulas are laid out at. They are shown in `em`, and so as large as the text around them.
 priv const MATH_FONT_SIZE: f32 = 16.0f32
 /// Room for what a glyph draws past its box, in the same unit.
@@ -96,6 +97,8 @@ priv fn formula_at(raw: [u8], at: u64, end: u64) -> Option<MathSpan> {
 priv fn find_formulas(src: str) -> Vec<MathSpan> {
     let raw: [u8] = src
     let out: Vec<MathSpan> = []
+    // The source of the formulas has to fit in what they may become: an escape has up to 6 bytes.
+    if src.len() > MATH_MAX_OUTPUT_BYTES / 6u64 { return out }
     // Most texts have none, and need no parsing.
     if std.bytes.count_byte(raw, '$') < 2u64 || src.contains(MATH_OPEN) || src.contains(MATH_CLOSE) { return out }
     let blocks = code_spans(src)
@@ -192,31 +195,42 @@ priv fn mark_formulas(src: str, formulas: [MathSpan]) -> str {
     out.into_str_lossy()
 }
 
+/// The formula that `part`, which comes after a [[MATH_OPEN]], names, and where the rest of it begins. `.None` for one
+/// before `next`: marks are in order and each is there once, so that is no mark but an entity such as `&#xE000;` in the source.
+priv fn marked_formula(part: str, next: u64, count: u64) -> Option<(u64, u64)> {
+    let close = part.find(MATH_CLOSE) ?? return .None
+    let n = std.num.parse_u64(part[0u64..close]) ?? return .None
+    if n >= next && n < count { .Some((n, close + MATH_CLOSE.len())) } else { .None }
+}
+
 /// `page`, which `md` made of [[mark_formulas]], with the formulas in it. In code and in tags stands what was written.
 priv fn place_formulas(page: str, src: str, formulas: [MathSpan]) -> str {
     let out = html.Buffer.with_capacity(page.len() + formulas.len() * 512u64)
-    let drawn = 0u64
+    // Every formula can fall back to its source, so the room for that is taken before any is drawn.
+    let left = MATH_MAX_OUTPUT_BYTES
+    for m in formulas { left = left.saturating_sub(html.escape_text(src[m.start..m.end].clone()).len()) }
+    let next = 0u64
     let is_code = false
     let is_tag = false
     let at = 0u64
     for part in page.split(MATH_OPEN) {
         let rest = part
-        if at > 0u64 {
-            let close = part.find(MATH_CLOSE) ?? return page.clone()
-            let n = std.num.parse_u64(part[0u64..close]) ?? return page.clone()
-            if n >= formulas.len() { return page.clone() }
+        if at > 0u64 && marked_formula(part, next, formulas.len()) is .Some((n, end)) {
+            next = n + 1u64
             let m = formulas[n]
             let width: u64 = if m.is_display { 2u64 } else { 1u64 }
-            let made: Option<str> = if is_code || is_tag || drawn > MATH_MAX_SVG_BYTES { .None } else { draw_formula(src[m.start + width..m.end - width], m.is_display) }
-            if made is .Some(svg) {
-                drawn += svg.len()
+            let made: Option<str> = if is_code || is_tag || left == 0u64 { .None } else { draw_formula(src[m.start + width..m.end - width], m.is_display) }
+            if made is .Some(svg) && svg.len() <= left {
+                left -= svg.len()
                 out.raw_trusted(svg)
-            } else if is_tag {
-                out.raw_trusted(html.escape_attr(src[m.start..m.end].clone()))
             } else {
+                // Once one is too large, no other is drawn only to be thrown away.
+                if made is .Some(_) { left = 0u64 }
                 out.text(src[m.start..m.end])
             }
-            rest = part[close + MATH_CLOSE.len()..part.len()]
+            rest = part[end..part.len()]
+        } else if at > 0u64 {
+            out.raw_trusted(MATH_OPEN)
         }
         out.raw_trusted(rest)
         // `md` escapes every `<` and `>` that is text, so these are of its own tags.

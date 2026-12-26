@@ -7,7 +7,10 @@ priv const LARGE_PREVIEW_READ: u64 = 268_435_456u64
 /// Pages and matches that one reply lists.
 priv const PDF_MAX_PAGES: u64 = 5000u64
 priv const PDF_MAX_MATCHES: u64 = 500u64
-/// What one page may unpack to for a search, and all of them together.
+/// The pages that a search looks at.
+priv const PDF_MAX_SEARCH_PAGES: u64 = 500u64
+/// What one page may unpack to for a search, at first and at most, and all of them together.
+priv const PDF_PAGE_FIRST_DECODE: u64 = 262_144u64
 priv const PDF_PAGE_DECODE: u64 = 16_777_216u64
 priv const PDF_SEARCH_DECODE: u64 = 134_217_728u64
 priv const PDF_PAGE_TEXT: u64 = 1_048_576u64
@@ -55,12 +58,14 @@ pub struct PdfMatch {
 @derive(std.Json, Eq, Show)
 pub struct PdfMetaReply {
     pub path: str
+    /// Of the whole file.
+    pub size_bytes: u64 = 0u64
     pub page_count: u64
     /// The first 5000.
     pub pages: Vec<PdfPageInfo>
     /// The pages that have `query`, in any case.
     pub matches: Vec<PdfMatch> = []
-    /// Whether the search left out pages: their text cannot be read, or there was too much of it.
+    /// Whether the search left out pages: their text cannot be read, there was too much of it, or they are after the first 500.
     pub search_incomplete: bool = false
 }
 
@@ -210,22 +215,37 @@ priv fn pdf_match(text: str, query: str, page: u64) -> Option<PdfMatch> {
     .Some(PdfMatch { page: page, count: parts.len() - 1u64, excerpt: text[from..to].trim() })
 }
 
+/// The text of `page`. It may unpack to little at first, and to more when that is not enough. How much it did is not told, so
+/// each try takes all it was allowed from `left`.
+priv fn pdf_page_text(data: [u8], mut doc: pdf.Doc, page: [pdf.PageInfo], mut left: u64, mut is_incomplete: bool) -> str {
+    let allowed = PDF_PAGE_FIRST_DECODE
+    while true {
+        let most = std.num.min(allowed, left)
+        left -= most
+        let text = std.bytes.Bytes.new()
+        let done: Result<(), pdf.Error> = try pdf.extract_all_text_with_limits(data, mut doc, page, mut text, most, PDF_PAGE_TEXT)
+        if done is .Err(.LimitExceeded { .. }) && allowed < PDF_PAGE_DECODE && left > 0u64 {
+            allowed *= 4u64
+            continue
+        }
+        if done is .Err(_) { is_incomplete = true }
+        return one_line(text.view_of()).lower()
+    }
+    ""
+}
+
 /// The pages that have `query`. Text that cannot be read, as in a scan or with a font of its own encoding, is never an error.
 priv fn search_pdf(data: [u8], mut doc: pdf.Doc, pages: [pdf.PageInfo], query: str, mut out: PdfMetaReply) {
     let wanted = one_line(query).lower()
     if wanted.is_empty() { return }
     let left = PDF_SEARCH_DECODE
     for i in 0u64..pages.len() {
-        if out.matches.len() >= PDF_MAX_MATCHES || left == 0u64 {
+        if i >= PDF_MAX_SEARCH_PAGES || out.matches.len() >= PDF_MAX_MATCHES || left == 0u64 {
             out.search_incomplete = true
             return
         }
-        let text = std.bytes.Bytes.new()
-        let done: Result<(), pdf.Error> = try pdf.extract_all_text_with_limits(data, mut doc, pages[i..i + 1u64], mut text, std.num.min(PDF_PAGE_DECODE, left), PDF_PAGE_TEXT)
-        if done is .Err(_) { out.search_incomplete = true }
-        // What it unpacked is not told, so what it says counts, and a little for looking.
-        left = left.saturating_sub(text.len() * 4u64 + 4096u64)
-        if pdf_match(one_line(text.view_of()).lower(), wanted, i + 1u64) is .Some(m) { out.matches.push(m) }
+        let text = pdf_page_text(data, mut doc, pages[i..i + 1u64], mut left, mut out.search_incomplete)
+        if pdf_match(text, wanted, i + 1u64) is .Some(m) { out.matches.push(m) }
     }
 }
 
@@ -238,7 +258,7 @@ priv fn pdf_meta(at: ProjectPath, kept: std.sync.Shared<KeptReplies<str>>, query
     let json = try {
         let doc = pdf.parse_doc(data.view_of())?
         let pages = pdf.collect_pages(data.view_of(), mut doc)?
-        let out = PdfMetaReply { path: path.clone(), page_count: pages.len(), pages: [] }
+        let out = PdfMetaReply { path: path.clone(), size_bytes: data.len(), page_count: pages.len(), pages: [] }
         for i in 0u64..std.num.min(pages.len(), PDF_MAX_PAGES) { out.pages.push(pdf_page_info(data.view_of(), mut doc, pages[i], i + 1u64)) }
         search_pdf(data.view_of(), mut doc, pages.view_of(), query, mut out)
         std.json.encode(out)

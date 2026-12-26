@@ -80,7 +80,13 @@ self.addEventListener("fetch", (event) => {
           return fetch(request, { cache: "no-cache", signal: controller.signal })
             .then((response) => {
               const ct = response.headers.get("content-type") || "";
-              if (response.ok && response.status === 200 && ct.includes("text/html")) {
+              const cc = (response.headers.get("cache-control") || "").toLowerCase();
+              if (
+                response.ok &&
+                response.status === 200 &&
+                ct.includes("text/html") &&
+                !cc.includes("no-store")
+              ) {
                 void cache.put("/", response.clone());
               }
               return response;

@@ -59,6 +59,7 @@ import type { FalqThreadModel } from "./thread.ts";
 import {
   FALQ_APP_CHANNEL,
   type FalqEvent,
+  type FalqTerminal,
   falqThreadChannel,
   type FalqTurnItem,
   parseFalqBootstrap,
@@ -186,6 +187,7 @@ interface Environment extends FalqEnvironment {
   readonly storage: FalqSettingsStorage | null;
   readonly delivered: Set<string>;
   readonly assetUrls: Map<string, string>;
+  bootTerminals?: ReadonlyArray<FalqTerminal> | undefined;
 }
 
 /** An `<img>` cannot send the access key, so a guarded file is read here and shown from memory. */
@@ -682,6 +684,10 @@ const connectFalq = Effect.fnUntraced(function* (
     wsBaseUrl: prepared.socketUrl,
     now: () => store.now(),
   });
+  if (environment.bootTerminals !== undefined && environment.bootTerminals.length > 0) {
+    terminals.listed(environment.bootTerminals);
+    environment.bootTerminals = undefined;
+  }
   const needsBootstrap = store.epoch === "";
   const bootstrapDone = yield* Deferred.make<void, ConnectionAttemptError>();
   const readBootstrap = Effect.sync(() => store.holdEvents()).pipe(
@@ -990,6 +996,9 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
             descriptor.environmentId,
             environment.store.settings,
           );
+        }
+        if (decodedBoot.terminals.length > 0) {
+          environment.bootTerminals = decodedBoot.terminals;
         }
         hydratedFromServerBoot = true;
       }

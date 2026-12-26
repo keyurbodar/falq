@@ -434,15 +434,31 @@ function diffSource(
         ? reply.files
         : reply.files.filter((file) => wanted.has(file.path))
       : null;
+  const patchFilesByPath =
+    wireFiles !== null && wireFiles.some((file) => file.change_type === "")
+      ? new Map(readFalqPatch(diff).map((file) => [file.path, file] as const))
+      : null;
   const files =
     wireFiles !== null
-      ? wireFiles.map((file) => ({
-          path: file.path,
-          previousPath: file.previous_path !== "" ? file.previous_path : null,
-          changeType: mapWireChangeType(file.change_type),
-          additions: file.additions,
-          deletions: file.deletions,
-        }))
+      ? wireFiles.map((file) => {
+          const previousPath = file.previous_path !== "" ? file.previous_path : null;
+          let changeType: "new" | "deleted" | "rename-changed" | "change";
+          if (file.change_type !== "") {
+            changeType = mapWireChangeType(file.change_type);
+          } else if (previousPath !== null && previousPath !== file.path) {
+            changeType = "rename-changed";
+          } else {
+            const patchFile = patchFilesByPath?.get(file.path);
+            changeType = patchFile !== undefined ? CHANGE_TYPES[patchFile.change] : "change";
+          }
+          return {
+            path: file.path,
+            previousPath,
+            changeType,
+            additions: file.additions,
+            deletions: file.deletions,
+          };
+        })
       : readFalqPatch(diff).map((file) => ({
           path: file.path,
           previousPath: file.previousPath,
@@ -632,19 +648,46 @@ export const readFalqDiffContents = Effect.fnUntraced(function* <E>(
   readWorkingFile: (path: string) => Effect.Effect<string, E>,
 ) {
   const { cwd, sourceKind, changeType, oldPath, newPath } = input;
+  const targetPath = changeType === "deleted" ? oldPath : newPath;
+  const refOpts = {
+    ...(sourceKind === "commit" && input.headRef != null && input.headRef !== ""
+      ? { commit: input.headRef }
+      : {}),
+    ...(sourceKind === "branch-range" && input.baseRef != null && input.baseRef !== ""
+      ? { base_ref: input.baseRef }
+      : {}),
+    ...(sourceKind === "branch-range" && input.headRef != null && input.headRef !== ""
+      ? { head_ref: input.headRef }
+      : {}),
+  };
   const fast = yield* client
     .gitDiffFileContents({
       cwd,
-      source_kind: sourceKind,
-      change_type: changeType,
-      old_path: oldPath,
-      new_path: newPath,
-      ...(input.baseRef != null && input.baseRef !== "" ? { base_ref: input.baseRef } : {}),
-      ...(input.headRef != null && input.headRef !== "" ? { head_ref: input.headRef } : {}),
+      path: targetPath,
+      ...refOpts,
     })
     .pipe(Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(null)));
   if (fast !== null) {
-    return { oldContents: fast.old_contents, newContents: fast.new_contents };
+    let oldContents = fast.old_contents;
+    if (
+      !fast.binary &&
+      oldContents === null &&
+      oldPath !== "" &&
+      oldPath !== targetPath &&
+      changeType !== "new"
+    ) {
+      const oldSide = yield* client
+        .gitDiffFileContents({
+          cwd,
+          path: oldPath,
+          ...refOpts,
+        })
+        .pipe(Effect.catch(() => Effect.succeed(null)));
+      if (oldSide !== null && oldSide.old_contents !== null) {
+        oldContents = oldSide.old_contents;
+      }
+    }
+    return { oldContents: oldContents ?? "", newContents: fast.new_contents ?? "" };
   }
   const atRef = Effect.fnUntraced(function* (ref: string, path: string) {
     const file = yield* client.gitFileAtRef(cwd, ref, path);

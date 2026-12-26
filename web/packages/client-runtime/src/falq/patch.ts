@@ -65,9 +65,14 @@ export function readFalqPatch(patch: string): ReadonlyArray<FalqPatchFile> {
       file.previousPath = unquoteGitPatchPath(line.slice("rename from ".length));
     } else if (line.startsWith("rename to ")) {
       file.path = unquoteGitPatchPath(line.slice("rename to ".length));
-    } else if (line.startsWith("+++ ")) file.path = stripSide(line.slice(4)) ?? file.path;
-    else if (line.startsWith("--- ") && file.change === "deleted") {
-      file.path = stripSide(line.slice(4)) ?? file.path;
+    } else if (line.startsWith("+++ ")) {
+      const next = stripSide(line.slice(4));
+      if (next === null) file.change = "deleted";
+      else file.path = next;
+    } else if (line.startsWith("--- ")) {
+      const prev = stripSide(line.slice(4));
+      if (prev === null) file.change = "added";
+      else if (file.change === "deleted") file.path = prev;
     }
   }
   return files;

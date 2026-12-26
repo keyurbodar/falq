@@ -262,10 +262,10 @@ priv fn snapshot_reader(fx: FalqRuntime) -> view std.sync.Shared<std.sync.Mutex<
 
 /// The JSON of a [[TurnWorkReply]]. That of a turn that ended never changes and is kept, until [[forget_turn_work]].
 priv fn turn_work_json(fx: FalqRuntime, thread_id: str, turn_id: str, after_seq: i64) -> str needs { std.sys.Fs } fails { http.Answered } {
+    let _ = existing_thread(fx, thread_id)?
     let key = "${after_seq}:${thread_id}\n${turn_id}"
     let known = std.sync.Shared.with<KeptReplies<str>, Option<str>>(fx.web.turn_work) { c => c.find(key) }
     if known is .Some(json) { return json }
-    let _ = existing_thread(fx, thread_id)?
     // Asked before the rows are read: nothing comes after the last item.
     let is_over = std.sync.Shared.with_mutex<store.Store, bool>(snapshot_reader(fx)) { mut s => (try is_turn_recorded(mut s, thread_id, turn_id)) == .Ok(true) }
     let json = std.json.encode(try { turn_work_of(fx, thread_id, turn_id, after_seq)? } catch { e => fail store_failed(e) })

@@ -336,7 +336,7 @@ export function pullRequestHandlers(context: {
     [WS_METHODS.pullRequestsFilesViewed]: (input) =>
       fetchPrView(input).pipe(
         Effect.flatMap((view) =>
-          view?.files_viewed !== undefined
+          view?.files_viewed != null
             ? Effect.succeed(mapFilesViewed(view.files_viewed, view.files_viewed_truncated ?? false))
             : client
                 .prFilesViewed(withCwd(input))

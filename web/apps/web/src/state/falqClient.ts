@@ -206,17 +206,19 @@ export function fetchFalqWorkspaceFileLines(input: {
   readonly startLine: number;
   readonly lineCount: number;
   readonly cwd?: string | undefined;
+  readonly query?: string | undefined;
   readonly grep?: string | undefined;
 }) {
+  const query = input.query ?? input.grep;
   return Effect.runPromise(
     makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token }).workspaceFileLines(
       input.projectId,
       {
         path: input.path,
         start_line: input.startLine,
-        line_count: input.lineCount,
+        limit: input.lineCount,
         ...(input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {}),
-        ...(input.grep !== undefined && input.grep !== "" ? { grep: input.grep } : {}),
+        ...(query !== undefined && query !== "" ? { query } : {}),
       },
     ),
   );
@@ -245,10 +247,11 @@ export function renderFalqMarkdown(input: {
   readonly token: string | null;
   readonly markdown: string;
   readonly highlight?: boolean | undefined;
+  readonly math?: boolean | undefined;
 }) {
   return Effect.runPromise(
     makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
-      .markdownRender(input.markdown, input.highlight ?? true)
+      .markdownRender(input.markdown, input.highlight ?? true, input.math ?? true)
       .pipe(Effect.catch(() => Effect.succeed(null))),
   );
 }
@@ -258,10 +261,11 @@ export function renderFalqMarkdownBatch(input: {
   readonly token: string | null;
   readonly items: ReadonlyArray<{ readonly id: string; readonly markdown: string }>;
   readonly highlight?: boolean | undefined;
+  readonly math?: boolean | undefined;
 }) {
   return Effect.runPromise(
     makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
-      .markdownRenderBatch(input.items, input.highlight ?? true)
+      .markdownRenderBatch(input.items, input.highlight ?? true, input.math ?? true)
       .pipe(Effect.catch(() => Effect.succeed(null))),
   );
 }
@@ -345,10 +349,11 @@ export function fetchFalqWorkspaceSymbols(input: {
   readonly httpBaseUrl: string;
   readonly token: string | null;
   readonly projectId: string;
-  readonly path?: string | undefined;
+  readonly path: string;
   readonly query?: string | undefined;
   readonly cwd?: string | undefined;
 }) {
+  if (input.path.trim() === "") return Promise.resolve(null);
   return Effect.runPromise(
     makeFalqClient({ httpBaseUrl: input.httpBaseUrl, token: input.token })
       .workspaceSymbols(input.projectId, input.path, input.query, input.cwd)

@@ -924,6 +924,7 @@ export const parseFalqThreadHistoryReply: FalqParser<FalqThreadHistoryReply> = (
 export interface FalqThreadTurnWorkReply {
   readonly turn_id: string;
   readonly items: ReadonlyArray<FalqTurnItem>;
+  readonly has_more: boolean;
   readonly attachments: ReadonlyArray<{
     readonly id: string;
     readonly mime_type: string;
@@ -937,6 +938,7 @@ export const parseFalqThreadTurnWorkReply: FalqParser<FalqThreadTurnWorkReply> =
   return {
     turn_id: str(o, "turn_id"),
     items: arr(o, "items", parseFalqTurnItem),
+    has_more: flag(o, "has_more"),
     attachments: arr(o, "attachments", (item) => {
       const a = obj(item);
       return {
@@ -1523,6 +1525,8 @@ export const parseFalqThreadSearchReply: FalqParser<FalqThreadSearchReply> = (ra
 export interface FalqThreadEventMatch {
   readonly event_id: string;
   readonly item_id?: string;
+  readonly turn_id?: string;
+  readonly kind?: string;
   readonly role: string;
   readonly snippet: string;
   readonly created_at: number;
@@ -1537,12 +1541,16 @@ export interface FalqThreadEventSearchReply {
 export const parseFalqThreadEventMatch: FalqParser<FalqThreadEventMatch> = (raw) => {
   const o = obj(raw);
   const item_id = str(o, "item_id");
+  const turn_id = str(o, "turn_id");
+  const kind = str(o, "kind");
   const occurrence_count =
     o.occurrence_count === undefined ? undefined : reqNum(o, "occurrence_count");
   const offsets = o.offsets === undefined ? undefined : numArr(o, "offsets");
   return {
     event_id: str(o, "event_id"),
     ...(item_id !== "" ? { item_id } : {}),
+    ...(turn_id !== "" ? { turn_id } : {}),
+    ...(kind !== "" ? { kind } : {}),
     role: str(o, "role"),
     snippet: str(o, "snippet"),
     created_at: num(o, "created_at"),
@@ -1750,12 +1758,15 @@ export interface FalqWorkspaceFileLinesReply {
   readonly lines: ReadonlyArray<string>;
   readonly size_bytes: number;
   readonly has_more: boolean;
+  readonly query_matches?: ReadonlyArray<number>;
   readonly matches?: ReadonlyArray<{ readonly line: number; readonly text: string }>;
   readonly error: string;
 }
 
 export const parseFalqWorkspaceFileLinesReply: FalqParser<FalqWorkspaceFileLinesReply> = (raw) => {
   const o = obj(raw);
+  const queryMatches =
+    o.query_matches === undefined ? undefined : numArr(o, "query_matches");
   const matches =
     o.matches === undefined
       ? undefined
@@ -1775,6 +1786,7 @@ export const parseFalqWorkspaceFileLinesReply: FalqParser<FalqWorkspaceFileLines
     lines: strArr(o, "lines"),
     size_bytes: num(o, "size_bytes"),
     has_more: flag(o, "has_more"),
+    ...(queryMatches !== undefined ? { query_matches: queryMatches } : {}),
     ...(matches !== undefined ? { matches } : {}),
     error: str(o, "error"),
   };
@@ -2120,12 +2132,19 @@ export interface FalqDocumentPreviewSheet {
   readonly truncated: boolean;
 }
 
+export interface FalqDocumentPreviewTocItem {
+  readonly id: string;
+  readonly level: number;
+  readonly text: string;
+}
+
 export interface FalqWorkspacePreviewDocument {
   readonly ok: boolean;
   readonly path: string;
   readonly format: string;
   readonly title: string;
   readonly html: string;
+  readonly toc: ReadonlyArray<FalqDocumentPreviewTocItem>;
   readonly pages: ReadonlyArray<FalqDocumentPreviewPage>;
   readonly sheets: ReadonlyArray<FalqDocumentPreviewSheet>;
   readonly total_bytes: number;
@@ -2143,6 +2162,14 @@ export const parseFalqWorkspacePreviewDocument: FalqParser<FalqWorkspacePreviewD
     format: str(o, "format"),
     title: str(o, "title"),
     html: str(o, "html"),
+    toc: arr(o, "toc", (item) => {
+      const t = obj(item);
+      return {
+        id: str(t, "id"),
+        level: num(t, "level", 1),
+        text: str(t, "text"),
+      };
+    }),
     pages: arr(o, "pages", (item) => {
       const p = obj(item);
       return { title: str(p, "title"), html: str(p, "html") };
@@ -2200,7 +2227,7 @@ export const parseFalqWorkspacePreviewPdfMeta: FalqParser<FalqWorkspacePreviewPd
       return {
         page: num(m, "page"),
         count: num(m, "count", 1),
-        snippet: str(m, "snippet"),
+        snippet: str(m, "excerpt") || str(m, "snippet"),
       };
     }),
     error: str(o, "error"),
@@ -2251,20 +2278,26 @@ const optStatNum = (o: Record<string, unknown>, k: string): number | null => {
 
 export const parseFalqWorkspacePreviewParquet: FalqParser<FalqWorkspacePreviewParquet> = (raw) => {
   const o = obj(raw);
-  const rowGroups = arr(o, "row_groups", (item, ) => {
-    const g = obj(item);
-    return {
-      index: num(g, "index"),
-      row_count: num(g, "row_count", num(g, "num_rows")),
-      total_byte_size: num(g, "total_byte_size", num(g, "uncompressed_bytes")),
-      compressed_bytes: num(g, "compressed_bytes"),
-    };
-  });
+  const rowGroups: ReadonlyArray<FalqParquetRowGroup> = Array.isArray(o.row_groups)
+    ? arr(o, "row_groups", (item) => {
+        const g = obj(item);
+        return {
+          index: num(g, "index"),
+          row_count: num(g, "row_count", num(g, "num_rows")),
+          total_byte_size: num(g, "total_byte_size", num(g, "uncompressed_bytes")),
+          compressed_bytes: num(g, "compressed_bytes"),
+        };
+      })
+    : [];
+  const rowGroupsNum =
+    typeof o.row_groups === "number" && !Number.isNaN(o.row_groups)
+      ? o.row_groups
+      : rowGroups.length;
   return {
     ok: flag(o, "ok", true),
     path: str(o, "path"),
     row_count: num(o, "row_count", num(o, "num_rows")),
-    row_group_count: num(o, "row_group_count", rowGroups.length),
+    row_group_count: num(o, "row_group_count", rowGroupsNum),
     size_bytes: num(o, "size_bytes", num(o, "total_bytes")),
     created_by: str(o, "created_by"),
     columns: arr(o, "columns", (item) => {
@@ -2314,11 +2347,15 @@ export const parseFalqWorkspacePreviewBinaryInfo: FalqParser<FalqWorkspacePrevie
   raw,
 ) => {
   const o = obj(raw);
-  const libraries = Array.isArray(o.libraries)
-    ? strArr(o, "libraries")
-    : Array.isArray(o.dynamic_libraries)
-      ? strArr(o, "dynamic_libraries")
-      : [];
+  const libraries = Array.isArray(o.imports_or_needed)
+    ? strArr(o, "imports_or_needed")
+    : Array.isArray(o.libraries)
+      ? strArr(o, "libraries")
+      : Array.isArray(o.dynamic_libraries)
+        ? strArr(o, "dynamic_libraries")
+        : Array.isArray(o.imports)
+          ? strArr(o, "imports")
+          : [];
   return {
     ok: flag(o, "ok", true),
     path: str(o, "path"),
@@ -2357,6 +2394,7 @@ export interface FalqWorkspaceSymbol {
   readonly line: number;
   readonly end_line: number;
   readonly column: number;
+  readonly depth: number;
   readonly container: string;
   readonly signature: string;
 }
@@ -2383,7 +2421,8 @@ export const parseFalqWorkspaceSymbolsReply: FalqParser<FalqWorkspaceSymbolsRepl
         path: str(s, "path"),
         line,
         end_line: num(s, "end_line", line),
-        column: num(s, "column"),
+        column: num(s, "col", num(s, "column")),
+        depth: num(s, "depth", 0),
         container: str(s, "container"),
         signature: str(s, "signature"),
       };
@@ -2832,7 +2871,7 @@ export interface FalqPrViewReply {
   readonly preview?: unknown;
   readonly checks?: unknown;
   readonly activity?: unknown;
-  readonly files_viewed?: ReadonlyArray<unknown>;
+  readonly files_viewed?: ReadonlyArray<unknown> | null;
   readonly files_viewed_truncated?: boolean;
 }
 
@@ -2847,7 +2886,11 @@ export const parseFalqPrViewReply: FalqParser<FalqPrViewReply> = (raw) => {
     ...(o.preview !== undefined ? { preview: o.preview } : {}),
     ...(o.checks !== undefined ? { checks: o.checks } : {}),
     ...(o.activity !== undefined ? { activity: o.activity } : {}),
-    ...(o.files_viewed !== undefined ? { files_viewed: unknownArr(o, "files_viewed") } : {}),
+    ...(o.files_viewed === null
+      ? { files_viewed: null }
+      : o.files_viewed !== undefined
+        ? { files_viewed: unknownArr(o, "files_viewed") }
+        : {}),
     ...(o.files_viewed_truncated !== undefined
       ? { files_viewed_truncated: reqBool(o, "files_viewed_truncated") }
       : {}),
@@ -3040,10 +3083,19 @@ export const parseFalqGitDiff: FalqParser<FalqGitDiff> = (raw) => {
 
 export interface FalqGitDiffFileContentsReply {
   readonly ok: boolean;
-  readonly old_contents: string;
-  readonly new_contents: string;
+  readonly path: string;
+  readonly old_contents: string | null;
+  readonly new_contents: string | null;
+  readonly binary: boolean;
   readonly error: string;
 }
+
+const optNullableStr = (o: Record<string, unknown>, k: string): string | null => {
+  const v = o[k];
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "string") fail();
+  return v;
+};
 
 export const parseFalqGitDiffFileContentsReply: FalqParser<FalqGitDiffFileContentsReply> = (
   raw,
@@ -3051,8 +3103,10 @@ export const parseFalqGitDiffFileContentsReply: FalqParser<FalqGitDiffFileConten
   const o = obj(raw);
   return {
     ok: reqBool(o, "ok"),
-    old_contents: str(o, "old_contents"),
-    new_contents: str(o, "new_contents"),
+    path: str(o, "path"),
+    old_contents: optNullableStr(o, "old_contents"),
+    new_contents: optNullableStr(o, "new_contents"),
+    binary: flag(o, "binary"),
     error: str(o, "error"),
   };
 };
@@ -3941,12 +3995,22 @@ const eventParsers = {
   },
   pr_checks_updated: (raw: unknown) => {
     const o = obj(raw);
+    const observedAt =
+      typeof o.observedAt === "number" && !Number.isNaN(o.observedAt) ? o.observedAt : undefined;
+    const workflowApprovalsRequired =
+      typeof o.workflowApprovalsRequired === "number" &&
+      !Number.isNaN(o.workflowApprovalsRequired)
+        ? o.workflowApprovalsRequired
+        : undefined;
     return {
       host: str(o, "host", "github.com"),
       repository: str(o, "repository"),
       number: num(o, "number"),
+      state: str(o, "state"),
       status: str(o, "status"),
       conclusion: str(o, "conclusion"),
+      ...(observedAt !== undefined ? { observedAt } : {}),
+      ...(workflowApprovalsRequired !== undefined ? { workflowApprovalsRequired } : {}),
       ...(o.checks !== undefined ? { checks: o.checks } : {}),
       thread_ids: strArr(o, "thread_ids"),
     };

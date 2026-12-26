@@ -555,10 +555,10 @@ priv fn WebStatic.is_page(w: WebStatic, path: WebPath) -> bool needs { std.sys.F
     !path.last.contains(".") && (path.trailing_slash || web_file(w.root, path.rel) is .None)
 }
 
-/// Whether a person goes to the page. What a script asks for, as a service worker does to fill its cache, is no such visit.
+/// Whether a person goes to the page, as the browser has to say. What a script asks for, as a service worker does to fill its
+/// cache, is no such visit, and neither is a request that does not tell: a cache might be behind it.
 priv fn is_visit(req: http.Request) -> bool {
-    let dest = (req.header("Sec-Fetch-Dest") ?? "").trim().lower()
-    req.method() is .Get && req.header("Range") is .None && (dest.is_empty() || dest == "document")
+    req.method() is .Get && req.header("Range") is .None && (req.header("Sec-Fetch-Dest") ?? "").trim().lower() == "document"
 }
 
 /// `page` with `boot` before the end of its head. `.None` for a page without one. The JSON is escaped so that nothing in it

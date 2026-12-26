@@ -230,7 +230,7 @@ describe("Wave 25B — 0-RTT __FALQ_BOOT__, markdown render-batch, workspace pre
       ],
     }));
     server.on("GET /api/v1/projects/p1/workspace/preview/pdf/meta", ({ url }) => {
-      const q = new URL(url).searchParams.get("q");
+      const q = new URL(url).searchParams.get("query");
       return {
         ok: true,
         path: "docs/spec.pdf",
@@ -238,7 +238,7 @@ describe("Wave 25B — 0-RTT __FALQ_BOOT__, markdown render-batch, workspace pre
         size_bytes: 12_000_000,
         title: "Spec",
         encrypted: false,
-        matches: q ? [{ page: 7, count: 2, snippet: `...${q}...` }] : [],
+        matches: q ? [{ page: 7, count: 2, excerpt: `...${q}...` }] : [],
       };
     });
     server.on("GET /api/v1/projects/p1/workspace/preview/parquet", () => ({

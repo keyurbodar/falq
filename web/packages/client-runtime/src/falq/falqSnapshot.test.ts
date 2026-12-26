@@ -41,7 +41,8 @@ function serveSnapshots(server: FalqTestServer, { lineage, fields = {} }: Snapsh
       ...item,
     }));
     const upTo = before > 0 ? all.filter(({ seq }) => seq < before) : all;
-    const items = upTo.slice(-Number(searchParams.get("tail")));
+    const tailParam = searchParams.get("tail");
+    const items = upTo.slice(-(tailParam !== null ? Number(tailParam) : 80));
     return {
       thread: server.threads.find(({ id }) => id === "t1") ?? null,
       lineage: lineage ?? null,
@@ -71,7 +72,10 @@ const finishedTurns = (count: number, from = 1) =>
 const snapshotRequests = (server: FalqTestServer) =>
   server
     .requested("GET /api/v1/threads/t1/snapshot")
-    .map(({ path }) => path.slice(path.indexOf("?")));
+    .map(({ path }) => {
+      const q = path.indexOf("?");
+      return q === -1 ? "" : path.slice(q);
+    });
 
 const expectNoReadsBesides = (server: FalqTestServer) => {
   const extra = server.requests
@@ -119,7 +123,7 @@ describe("opening a thread", () => {
       ]);
       expect(projection?.providerTurns[0]?.tokenUsage?.usedTokens).toBe(1_234);
       expect(projection?.plans).toMatchObject([{ steps: [{ text: "Write it" }] }]);
-      expect(snapshotRequests(server)).toEqual(["?tail=80"]);
+      expect(snapshotRequests(server)).toEqual([""]);
       expectNoReadsBesides(server);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
@@ -148,7 +152,7 @@ describe("opening a thread", () => {
       yield* eventually(() => expect(thread.runs()).toHaveLength(39));
       expect(thread.texts()?.[0]).toBe("user: ask m263");
       // Older history is NOT eagerly fetched — it loads on demand via loadEarlier.
-      expect(snapshotRequests(server)).toEqual(["?tail=80"]);
+      expect(snapshotRequests(server)).toEqual([""]);
       const env = falqEnvironments.get(prepared.environmentId);
       expect(env?.store.model("t1")?.hasMoreHistory).toBe(true);
       answerRest();
@@ -163,7 +167,7 @@ describe("opening a thread", () => {
         projection?.turnItems.length,
       );
       expect(snapshotRequests(server)).toEqual([
-        "?tail=80",
+        "",
         "?tail=500&before_seq=524",
         "?tail=500&before_seq=24",
       ]);
@@ -231,7 +235,7 @@ describe("opening a thread", () => {
       yield* eventually(() => expect(thread.runs()).toHaveLength(102));
       expect(thread.texts()?.at(0)).toBe("user: ask m1");
       expect(thread.projection()?.runs.at(-1)?.ordinal).toBe(102);
-      expect(snapshotRequests(server).slice(before)).toEqual(["?tail=80"]);
+      expect(snapshotRequests(server).slice(before)).toEqual([""]);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
 

@@ -567,22 +567,74 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     );
     if (serverReply !== null) {
       const needleLower = trimmed.toLowerCase();
-      const loadedTextById = new Map<string, { readonly text: string; readonly runId: RunId | null }>();
+      const loadedTextById = new Map<
+        string,
+        { readonly entryId: string; readonly text: string; readonly runId: RunId | null }
+      >();
+      const loadedByTurnKind = new Map<
+        string,
+        { readonly entryId: string; readonly text: string; readonly runId: RunId | null }
+      >();
+      const loadedByTurn = new Map<
+        string,
+        { readonly entryId: string; readonly text: string; readonly runId: RunId | null }
+      >();
+      const normalizeSearchKind = (raw: string | undefined): string => {
+        switch (raw) {
+          case "user":
+          case "user_message":
+            return "user_message";
+          case "assistant":
+          case "assistant_message":
+            return "assistant_message";
+          case "thinking":
+          case "reasoning":
+            return "reasoning";
+          case "plan":
+          case "proposed_plan":
+            return "proposed_plan";
+          case "tool_call":
+          case "tool_result":
+          case "dynamic_tool":
+            return "dynamic_tool";
+          case "command":
+          case "command_execution":
+            return "command_execution";
+          case "file_change":
+            return "file_change";
+          default:
+            return raw ?? "";
+        }
+      };
       if (model !== undefined && model.loaded) {
         for (const item of model.projection().turnItems) {
           const entry = searchableEntryOf(item);
           if (entry !== null) {
-            loadedTextById.set(entry.entryId, { text: entry.text, runId: entry.runId });
+            const rec = { entryId: entry.entryId, text: entry.text, runId: entry.runId };
+            loadedTextById.set(entry.entryId, rec);
+            if (entry.runId !== null) {
+              const turnKey = `${entry.runId}:${item.type}`;
+              if (!loadedByTurnKind.has(turnKey)) loadedByTurnKind.set(turnKey, rec);
+              if (!loadedByTurn.has(entry.runId)) loadedByTurn.set(entry.runId, rec);
+            }
           }
         }
       }
       const entries: Array<SearchMatchEntry> = [];
       let totalMatches = 0;
       for (const hit of serverReply.matches) {
-        const entryId =
+        const directId =
           hit.item_id !== undefined && hit.item_id !== "" ? hit.item_id : hit.event_id;
+        const normalizedKind = normalizeSearchKind(hit.kind || hit.role);
+        const loaded =
+          (directId !== "" ? loadedTextById.get(directId) : undefined) ??
+          (hit.event_id !== "" ? loadedTextById.get(hit.event_id) : undefined) ??
+          (hit.turn_id !== undefined && normalizedKind !== ""
+            ? loadedByTurnKind.get(`${hit.turn_id}:${normalizedKind}`)
+            : undefined) ??
+          (hit.turn_id !== undefined ? loadedByTurn.get(hit.turn_id) : undefined);
+        const entryId = loaded?.entryId ?? directId;
         if (entryId === "") continue;
-        const loaded = loadedTextById.get(entryId) ?? loadedTextById.get(hit.event_id);
         const serverCount =
           hit.occurrence_count !== undefined && hit.occurrence_count > 0
             ? hit.occurrence_count
@@ -597,7 +649,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
               : Math.max(1, countSubstringOccurrences(hit.snippet, needleLower));
         entries.push({
           entryId,
-          runId: loaded?.runId ?? null,
+          runId: loaded?.runId ?? (hit.turn_id !== undefined ? (hit.turn_id as RunId) : null),
           startIndex: totalMatches,
           count,
         });

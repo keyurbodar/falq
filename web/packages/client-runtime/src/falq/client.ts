@@ -856,23 +856,24 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           { query: { ...input, path } },
         ),
       ),
-    markdownRender: (markdown: string, highlight = true) =>
+    markdownRender: (markdown: string, highlight = true, math = true) =>
       optional(
         "rendering markdown",
         request(Wire.parseFalqMarkdownRenderReply, "/api/v1/markdown/render", {
           method: "POST",
-          json: { markdown, highlight },
+          json: { markdown, highlight, math },
         }),
       ),
     markdownRenderBatch: (
       items: ReadonlyArray<{ readonly id: string; readonly markdown: string }>,
       highlight = true,
+      math = true,
     ) =>
       optional(
         "batch rendering markdown",
         request(Wire.parseFalqMarkdownRenderBatchReply, "/api/v1/markdown/render-batch", {
           method: "POST",
-          json: { items, highlight },
+          json: { items, highlight, math },
         }),
       ),
     workspacePreviewDocument: (projectId: string, path: string, cwd?: string) =>
@@ -903,7 +904,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
             query: {
               path,
               ...(opts.cwd !== undefined && opts.cwd !== "" ? { cwd: opts.cwd } : {}),
-              ...(opts.query !== undefined && opts.query !== "" ? { q: opts.query } : {}),
+              ...(opts.query !== undefined && opts.query !== "" ? { query: opts.query } : {}),
             },
           },
         ),
@@ -950,21 +951,32 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           },
         ),
       ),
-    workspaceSymbols: (projectId: string, path?: string, query?: string, cwd?: string) =>
-      optional(
+    workspaceSymbols: (projectId: string, path: string, query?: string, cwd?: string) => {
+      const trimmedPath = path.trim();
+      if (trimmedPath === "") {
+        return Effect.succeed<Wire.FalqWorkspaceSymbolsReply>({
+          ok: false,
+          path: "",
+          symbols: [],
+          truncated: false,
+          error: "path is required",
+        });
+      }
+      return optional(
         "listing workspace symbols",
         request(
           Wire.parseFalqWorkspaceSymbolsReply,
           `/api/v1/projects/${segment(projectId)}/workspace/symbols`,
           {
             query: {
-              ...(path !== undefined && path !== "" ? { path } : {}),
-              ...(query !== undefined && query !== "" ? { q: query } : {}),
+              path: trimmedPath,
+              ...(query !== undefined && query !== "" ? { query } : {}),
               ...(cwd !== undefined && cwd !== "" ? { cwd } : {}),
             },
           },
         ),
-      ),
+      );
+    },
     searchDocuments: (input: {
       readonly query: string;
       readonly limit?: number;
@@ -1105,11 +1117,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       input: InFolder & {
         readonly path: string;
         readonly start_line?: number;
+        readonly limit?: number;
         readonly line_count?: number;
+        readonly query?: string;
         readonly grep?: string;
       },
-    ) =>
-      optional(
+    ) => {
+      const resolvedLimit = input.limit ?? input.line_count;
+      const resolvedQuery = input.query ?? input.grep;
+      return optional(
         "streaming file lines",
         request(
           Wire.parseFalqWorkspaceFileLinesReply,
@@ -1119,12 +1135,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
               path: input.path,
               ...(input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {}),
               ...(input.start_line !== undefined ? { start_line: input.start_line } : {}),
-              ...(input.line_count !== undefined ? { line_count: input.line_count } : {}),
-              ...(input.grep !== undefined && input.grep !== "" ? { grep: input.grep } : {}),
+              ...(resolvedLimit !== undefined ? { limit: resolvedLimit } : {}),
+              ...(resolvedQuery !== undefined && resolvedQuery !== ""
+                ? { query: resolvedQuery }
+                : {}),
             },
           },
         ),
-      ),
+      );
+    },
     pathMetadataBatch: (
       projectId: string,
       input: InFolder & { readonly paths: ReadonlyArray<string> },
@@ -1208,7 +1227,10 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       optional(
         "reading a thread at once",
         request(Wire.parseFalqThreadSnapshot, thread(id, "/snapshot"), {
-          query: { tail: input.tail ?? FALQ_SNAPSHOT_TAIL, before_seq: input.beforeSeq },
+          query: {
+            ...(input.tail !== undefined ? { tail: input.tail } : {}),
+            ...(input.beforeSeq !== undefined ? { before_seq: input.beforeSeq } : {}),
+          },
         }),
       ),
     /** Reads one paginated history slice of a thread (`GET /api/v1/threads/{id}/history`). */
@@ -1228,15 +1250,25 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
             ...(opts.beforeSeq !== undefined ? { before_seq: opts.beforeSeq } : {}),
             ...(opts.turns !== undefined ? { turns: opts.turns } : {}),
             ...(opts.aroundItemId !== undefined ? { around_item_id: opts.aroundItemId } : {}),
-            ...(opts.deferOlderWork === true ? { defer_older_work: "1" } : {}),
+            ...(opts.deferOlderWork !== undefined
+              ? { defer_older_work: opts.deferOlderWork ? "1" : "0" }
+              : {}),
           },
         }),
       ),
     /** Fetches 100% verbatim tool/thinking work items for a single turn (`GET /api/v1/threads/{id}/turns/{turn_id}/work`). */
-    threadTurnWork: (id: string, turnId: string) =>
+    threadTurnWork: (
+      id: string,
+      turnId: string,
+      opts: { readonly afterSeq?: number } = {},
+    ) =>
       optional(
         "reading turn work",
-        request(Wire.parseFalqThreadTurnWorkReply, thread(id, `/turns/${segment(turnId)}/work`)),
+        request(Wire.parseFalqThreadTurnWorkReply, thread(id, `/turns/${segment(turnId)}/work`), {
+          query: {
+            ...(opts.afterSeq !== undefined ? { after_seq: opts.afterSeq } : {}),
+          },
+        }),
       ),
     /** Drops what came after the turn, and leaves the files as they are. */
     rewindThread: (id: string, keep_through_turn_id: string) =>
@@ -1644,12 +1676,11 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     ) => accepted(Wire.parseFalqGitDiff, git("diff"), { method: "POST", json: { dir, ...input } }),
     gitDiffFileContents: (input: {
       readonly cwd: string;
-      readonly source_kind: string;
-      readonly change_type: string;
-      readonly old_path: string;
-      readonly new_path: string;
+      readonly path: string;
       readonly base_ref?: string;
       readonly head_ref?: string;
+      readonly commit?: string;
+      readonly staged?: boolean;
     }) =>
       optional(
         "reading 1-file diff contents",

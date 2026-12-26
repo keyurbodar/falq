@@ -116,6 +116,14 @@ export default function LargeTextViewer(props: {
     readonly totalLines: number;
     readonly sizeBytes: number;
     readonly pages: ReadonlyMap<number, ReadonlyArray<ReadonlyArray<string>>>;
+    readonly queryMatches: ReadonlyArray<number>;
+  } | null>(null);
+  const [serverQueryInput, setServerQueryInput] = useState("");
+  const [serverQueryActive, setServerQueryActive] = useState("");
+  const [serverMatchIndex, setServerMatchIndex] = useState(0);
+  const [serverReveal, setServerReveal] = useState<{
+    readonly line: number;
+    readonly requestId: number;
   } | null>(null);
   const [serverLinesFailed, setServerLinesFailed] = useState(false);
   const serverLinesInflightRef = useRef(new Set<number>());
@@ -134,9 +142,11 @@ export default function LargeTextViewer(props: {
       relativePath: string,
       cwd: string | undefined,
       signal?: AbortSignal,
+      query?: string,
     ) => {
-      if (serverLinesInflightRef.current.has(page)) return;
-      serverLinesInflightRef.current.add(page);
+      const hasQuery = query !== undefined && query !== "";
+      if (!hasQuery && serverLinesInflightRef.current.has(page)) return;
+      if (!hasQuery) serverLinesInflightRef.current.add(page);
       try {
         const target = await resolveFalqEnvironmentTarget(props.environmentId);
         if (signal?.aborted) return;
@@ -152,12 +162,19 @@ export default function LargeTextViewer(props: {
           startLine: page * PREVIEW_PAGE_ROWS + 1,
           lineCount: PREVIEW_PAGE_ROWS,
           cwd,
+          ...(hasQuery ? { query } : {}),
         });
         if (signal?.aborted) return;
         if (!reply.ok) {
-          if (page === 0) setServerLinesFailed(true);
+          if (page === 0 && !hasQuery) setServerLinesFailed(true);
           return;
         }
+        const nextQueryMatches =
+          reply.query_matches !== undefined
+            ? reply.query_matches
+            : reply.matches !== undefined
+              ? reply.matches.map((m) => m.line)
+              : undefined;
         setServerLinesState((prev) => {
           const pages = new Map(prev?.pages ?? []);
           pages.set(
@@ -178,13 +195,24 @@ export default function LargeTextViewer(props: {
             totalLines,
             sizeBytes: reply.size_bytes > 0 ? reply.size_bytes : (prev?.sizeBytes ?? props.sizeBytes ?? 0),
             pages,
+            queryMatches: hasQuery
+              ? (nextQueryMatches ?? [])
+              : (prev?.queryMatches ?? []),
           };
         });
+        if (hasQuery && nextQueryMatches && nextQueryMatches.length > 0) {
+          const firstMatchLine = nextQueryMatches[0]!;
+          setServerMatchIndex(0);
+          setServerReveal((prev) => ({
+            line: firstMatchLine,
+            requestId: (prev?.requestId ?? 0) + 1,
+          }));
+        }
         if (page === 0) handleLoad();
       } catch {
-        if (!signal?.aborted && page === 0) setServerLinesFailed(true);
+        if (!signal?.aborted && page === 0 && !hasQuery) setServerLinesFailed(true);
       } finally {
-        serverLinesInflightRef.current.delete(page);
+        if (!hasQuery) serverLinesInflightRef.current.delete(page);
       }
     },
     [props.environmentId, props.sizeBytes],
@@ -471,22 +499,87 @@ export default function LargeTextViewer(props: {
     const projectId = props.projectId;
     const relativePath = props.relativePath;
     const cwd = typeof props.cwd === "string" && props.cwd !== "" ? props.cwd : undefined;
+    const matches = serverLinesState.queryMatches;
+    const jumpToMatch = (nextIndex: number) => {
+      if (matches.length === 0) return;
+      const wrapped = ((nextIndex % matches.length) + matches.length) % matches.length;
+      const targetLine = matches[wrapped]!;
+      setServerMatchIndex(wrapped);
+      setServerReveal((prev) => ({ line: targetLine, requestId: (prev?.requestId ?? 0) + 1 }));
+      const targetPage = Math.floor(Math.max(0, targetLine - 1) / PREVIEW_PAGE_ROWS);
+      if (!serverLinesState.pages.has(targetPage)) {
+        void fetchServerLinePage(targetPage, projectId, relativePath, cwd);
+      }
+    };
+    const effectiveRevealLine = serverReveal?.line ?? props.revealLine ?? null;
+    const effectiveRevealRequestId =
+      (props.revealRequestId ?? 0) + (serverReveal?.requestId ?? 0);
     return (
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
-          className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-1 border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums"
+          className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums"
           role="status"
         >
-          {gt`${plural(
-            { count: serverLinesState.totalLines },
-            {
-              one: part`${{ formatted: countFormat.format(serverLinesState.totalLines) }} line`,
-              other: part`${{ formatted: countFormat.format(serverLinesState.totalLines) }} lines`,
-            },
-          )}`}
-          {serverLinesState.sizeBytes > 0
-            ? ` · ${formatAttachmentSize(serverLinesState.sizeBytes, messages, locale)}`
-            : null}
+          <span>
+            {gt`${plural(
+              { count: serverLinesState.totalLines },
+              {
+                one: part`${{ formatted: countFormat.format(serverLinesState.totalLines) }} line`,
+                other: part`${{ formatted: countFormat.format(serverLinesState.totalLines) }} lines`,
+              },
+            )}`}
+            {serverLinesState.sizeBytes > 0
+              ? ` · ${formatAttachmentSize(serverLinesState.sizeBytes, messages, locale)}`
+              : null}
+          </span>
+          <form
+            className="ml-auto flex items-center gap-1"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const q = serverQueryInput.trim();
+              setServerQueryActive(q);
+              if (q === "") {
+                setServerLinesState((prev) => (prev ? { ...prev, queryMatches: [] } : prev));
+                return;
+              }
+              void fetchServerLinePage(0, projectId, relativePath, cwd, undefined, q);
+            }}
+          >
+            <input
+              type="search"
+              value={serverQueryInput}
+              onChange={(event) => setServerQueryInput(event.target.value)}
+              placeholder="Find in file..."
+              aria-label="Find in file"
+              data-testid="large-text-server-search"
+              className="h-6 w-40 rounded border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+            {serverQueryActive !== "" ? (
+              matches.length > 0 ? (
+                <div className="flex items-center gap-1" data-testid="large-text-server-matches">
+                  <span>
+                    {serverMatchIndex + 1}/{matches.length} (L{matches[serverMatchIndex]})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => jumpToMatch(serverMatchIndex - 1)}
+                    className="rounded border border-border/60 px-1.5 py-0.5 hover:bg-muted"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => jumpToMatch(serverMatchIndex + 1)}
+                    className="rounded border border-border/60 px-1.5 py-0.5 hover:bg-muted"
+                  >
+                    Next
+                  </button>
+                </div>
+              ) : (
+                <span data-testid="large-text-server-matches">0 matches</span>
+              )
+            ) : null}
+          </form>
         </div>
         {serverLinesState.totalLines > 0 ? (
           <VirtualTablePreview
@@ -495,8 +588,8 @@ export default function LargeTextViewer(props: {
             columns={1}
             source
             wrap={wordWrap}
-            revealLine={props.revealLine ?? null}
-            revealRequestId={props.revealRequestId ?? 0}
+            revealLine={effectiveRevealLine}
+            revealRequestId={effectiveRevealRequestId}
             getRows={(page) => serverLinesState.pages.get(page)}
             loadPage={(page) => {
               if (!serverLinesState.pages.has(page)) {

@@ -1495,7 +1495,6 @@ function hasInteractiveMarkdownDirectives(markdown: string): boolean {
   if (/^\s*[-*+]\s+\[[ xX]\]/m.test(markdown)) return true;
   if (/```mermaid\b/i.test(markdown)) return true;
   if (/[^\n]*\[\^/.test(markdown)) return true;
-  if (/\$\$/.test(markdown)) return true;
   return false;
 }
 
@@ -1636,6 +1635,7 @@ function RenderedMarkdownSurface({
           token: target.token,
           markdown: contents,
           highlight: true,
+          math,
         });
         if (!cancelled && reply !== null && reply.ok && reply.html.trim() !== "") {
           setServerHtml({ key: fileKey, html: reply.html });
@@ -1647,7 +1647,7 @@ function RenderedMarkdownSurface({
     return () => {
       cancelled = true;
     };
-  }, [canUseBloodRender, fileKey, environmentId, contents]);
+  }, [canUseBloodRender, fileKey, environmentId, contents, math]);
 
   const activeHeadings =
     outlineHeadings?.key === fileKey ? outlineHeadings.headings : [];

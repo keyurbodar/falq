@@ -1510,8 +1510,9 @@ function RenderedMarkdownSurface({
     readonly chunks: readonly MarkdownChunk[];
     readonly definitions: string;
   } | null>(null);
+  const hasFootnoteDefinitions = /[^\n]*\[\^/.test(contents);
   const serverChunksKey =
-    projectId && contents.length >= LARGE_MARKDOWN_SERVER_CHUNKS_BYTES
+    projectId && !hasFootnoteDefinitions && contents.length >= LARGE_MARKDOWN_SERVER_CHUNKS_BYTES
       ? `${projectId}:${cwd}:${relativePath}:${contents.length}:${workspaceMutationId ?? ""}`
       : null;
 
@@ -1531,7 +1532,12 @@ function RenderedMarkdownSurface({
           cwd,
           targetChars: 4_096,
         });
-        if (!cancelled && reply.chunks.length > 0) {
+        if (
+          !cancelled &&
+          reply !== null &&
+          reply.frontmatter.length === 0 &&
+          reply.chunks.length > 0
+        ) {
           setServerChunks({
             key: serverChunksKey,
             chunks: reply.chunks.map((chunk) => ({

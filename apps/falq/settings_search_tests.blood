@@ -64,9 +64,21 @@ test "PATCH projects keeps ui_meta_json, leaves it alone when it is not given, a
             assert boot.projects[0].name == "Renamed" && boot.projects[0].ui_meta_json == meta
             for (bad, status) in [("[]", 400u16), ("{", 400u16), ("{\"x\":\"${std.text.repeat("a", PROJECT_UI_META_MAX_BYTES)}\"}", 413u16)] {
                 assert srv.call(http.TestReq.patch(path).json(ProjectPatchRequest { ui_meta_json: .Some(bad.clone()) }).bearer(EDGE_KEY)).status == status
+                // Nor when the project is stored whole, be it new or not.
+                for id in ["p", "q"] {
+                    let row = store.ProjectRow { ui_meta_json: bad.clone(), ..local_project(id, "Bad", "/repo", 1i64) }
+                    assert srv.call(http.TestReq.post("/api/v1/projects").json(row).bearer(EDGE_KEY)).status == status
+                }
             }
             let after = srv.call(http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)).json<BootstrapReply>()?
-            assert after.projects[0].ui_meta_json == meta
+            assert after.projects.len() == 1u64 && after.projects[0].name == "Renamed" && after.projects[0].ui_meta_json == meta
+            let td = std.r#test.TempDir.with_prefix("falq-meta")?
+            defer { let _ = try td.close() }
+            let blue = "{\"color\":\"blue\"}"
+            for (id, given) in [("q", blue), ("r", "")] {
+                let row = store.ProjectRow { ui_meta_json: given.clone(), ..local_project(id, "Good", td.path(), 1i64) }
+                assert srv.call(http.TestReq.post("/api/v1/projects").json(row).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            }
         }
     }
 }

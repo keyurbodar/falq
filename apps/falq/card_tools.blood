@@ -106,10 +106,45 @@ priv fn is_mcp_card(call_id: str) -> bool { call_id.starts_with(MCP_CARD_PREFIX)
 
 priv fn mcp_card_key(turn_id: str, call_id: str) -> str { "card:${card_key(turn_id, call_id)}" }
 
-/// Shows the cards of a call over MCP. The harness may ask for an approval of its own meanwhile, and a turn can be parked on
+/// How long an answer stays in memory, and how many do.
+priv const KEPT_ANSWER_NS: u64 = 60_000_000_000u64
+priv const MAX_KEPT_ANSWERS: u64 = 256u64
+
+/// An answer to a card, for every call that waited for it. The client may have given up on one of them and made it again,
+/// and the first to take the answer must not leave the other with none.
+pub struct KeptAnswer {
+    /// See [[mcp_card_key]].
+    pub key: str
+    pub answer: str
+    pub at_ns: u64
+}
+
+priv fn keep_answer(mut kept: Vec<KeptAnswer>, key: str, answer: str, now_ns: u64) {
+    let live = [k.clone() for k in kept if now_ns - k.at_ns < KEPT_ANSWER_NS]
+    let extra = if live.len() >= MAX_KEPT_ANSWERS { live.len() + 1u64 - MAX_KEPT_ANSWERS } else { 0u64 }
+    kept = [live[i].clone() for i in extra..live.len()]
+    kept.push(KeptAnswer { key: key.clone(), answer: answer.clone(), at_ns: now_ns })
+}
+
+/// The first answer to `key` since `since_ns`. An older one was to an earlier call, and a later call asks anew.
+priv fn kept_answer(mut kept: Vec<KeptAnswer>, key: str, since_ns: u64, now_ns: u64) -> Option<str> {
+    kept = [k.clone() for k in kept if now_ns - k.at_ns < KEPT_ANSWER_NS]
+    for k in kept { if k.key == key && k.at_ns > since_ns { return .Some(k.answer.clone()) } }
+    .None
+}
+
+/// The answer to card `call_id` for a call that began at `since_ns`: one that came meanwhile, even if another call took it
+/// already, or one that nobody has taken yet.
+priv fn card_answer(fx: FalqRuntime, turn_id: str, call_id: str, topic: str, since_ns: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let kept = std.sync.Shared.with_mutex<Vec<KeptAnswer>, Option<str>>(fx.card_answers) { mut k => kept_answer(mut k, mcp_card_key(turn_id, call_id), since_ns, now_ns) }
+    if kept is .Some(_) { kept } else { turn_note(fx, turn_id, topic) }
+}
+
+/// Shows the cards of a call over MCP that began at `since_ns`. The harness may ask for an approval of its own meanwhile, and a turn can be parked on
 /// one card only, so these do not park it. As with an approval, the client gives up before a person may have answered: the
 /// card then stays, and the same call made again, which has the same id, takes the answer.
-priv layer McpCardControl(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob): agent.TurnControl needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv layer McpCardControl(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob, since_ns: u64): agent.TurnControl needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn is_cancelled() -> bool {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -124,7 +159,7 @@ priv layer McpCardControl(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, jo
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let members = "\"question\":${std.json.encode(question)},\"options\":${std.json.encode(options)}"
-        let answer = await_mcp_card(fx, job, call_id, McpCard { kind: "question", topic: agent.question_topic(call_id), event: "question_requested", members: members })
+        let answer = await_mcp_card(fx, job, since_ns, call_id, McpCard { kind: "question", topic: agent.question_topic(call_id), event: "question_requested", members: members })
         if answer == .Some(DISMISSED_ANSWER) { .None } else { answer }
     }
 
@@ -132,7 +167,7 @@ priv layer McpCardControl(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, jo
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let members = "\"key\":${std.json.encode(key)},\"prompt\":${std.json.encode(prompt)}"
-        await_mcp_card(fx, job, call_id, McpCard { kind: "secret", topic: agent.secret_topic(call_id), event: "secret_requested", members: members }) == .Some(agent.SECRET_SAVED)
+        await_mcp_card(fx, job, since_ns, call_id, McpCard { kind: "secret", topic: agent.secret_topic(call_id), event: "secret_requested", members: members }) == .Some(agent.SECRET_SAVED)
     }
 }
 
@@ -146,21 +181,22 @@ priv struct McpCard {
 
 /// The answer to `card`, which is shown unless it is already. `.None` when there is none after [[MAX_MCP_WAIT_MS]] or once
 /// the turn is over.
-priv fn await_mcp_card(fx: FalqRuntime, job: agent.TurnJob, call_id: str, card: McpCard) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn await_mcp_card(fx: FalqRuntime, job: agent.TurnJob, since_ns: u64, call_id: str, card: McpCard) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let ids = "\"call_id\":${std.json.encode(call_id)}"
-    let is_new = turn_note(fx, job.turn_id, card.topic) is .None && waiting_card(fx, job.thread_id, card.kind, call_id) is .None
+    // In this order: an answer is there before its card is gone.
+    let is_new = waiting_card(fx, job.thread_id, card.kind, call_id) is .None && card_answer(fx, job.turn_id, call_id, card.topic, since_ns) is .None
     if is_new {
         keep_card(fx.db, PendingCard { thread_id: job.thread_id.clone(), turn_id: job.turn_id.clone(), call_id: call_id.clone(), kind: card.kind.clone(), payload_json: "{${ids},${card.members}}", created_at: wall_ms() })
         publish_thread_event(fx, job.thread_id, card.event, "{\"thread_id\":${std.json.encode(job.thread_id)},\"turn_id\":${std.json.encode(job.turn_id)},${ids},${card.members}}")
     }
     let begun = begin_wait(fx, CallWait { owner: job.thread_id.clone(), key: mcp_card_key(job.turn_id, call_id), over_mcp: true })
-    let .Ok(id) = begun else { return turn_note(fx, job.turn_id, card.topic) }
+    let .Ok(id) = begun else { return card_answer(fx, job.turn_id, call_id, card.topic, since_ns) }
     defer end_wait(fx, id)
     let started = std.sys.Clock.now()
     let answer: Option<str> = .None
     while is_caller_live(fx, job) && !fx.turns.is_cancelled(job.thread_id) {
         let flag = arm_wait(fx, id)
-        answer = turn_note(fx, job.turn_id, card.topic)
+        answer = card_answer(fx, job.turn_id, call_id, card.topic, since_ns)
         let spent = std.sys.Clock.now() - started
         if answer is .Some(_) || spent >= MAX_MCP_WAIT_MS * 1_000_000u64 {
             std.sync.Shared.release<std.sync.WaitFlag>(move flag)
@@ -174,11 +210,18 @@ priv fn await_mcp_card(fx: FalqRuntime, job: agent.TurnJob, call_id: str, card: 
 /// Leaves `answer` for the call that waits on `card`, or for the next one like it. False when somebody was faster.
 priv fn answer_mcp_card(fx: FalqRuntime, card: PendingCard, topic: str, answer: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
+    let key = mcp_card_key(card.turn_id, card.call_id)
     let posted = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         let waits = pending_cards(mut s, card.thread_id).any({ c => c.turn_id == card.turn_id && c.call_id == card.call_id })
-        waits && (try s.send_workflow_mail(card.turn_id, topic, answer, now_ms)).is_ok() && (try s.resolve_pending_request(card_key(card.turn_id, card.call_id))).is_ok()
+        let done = waits && (try s.send_workflow_mail(card.turn_id, topic, answer, now_ms)).is_ok() && (try s.resolve_pending_request(card_key(card.turn_id, card.call_id))).is_ok()
+        // Before anyone can take the answer out of the mail.
+        if done {
+            let now_ns = std.sys.Clock.now()
+            std.sync.Shared.with_mutex<Vec<KeptAnswer>, ()>(fx.card_answers) { mut kept => keep_answer(mut kept, key, answer, now_ns) }
+        }
+        done
     }
-    if posted { notify_waits(fx, mcp_card_key(card.turn_id, card.call_id)) }
+    if posted { notify_waits(fx, key) }
     posted
 }
 
@@ -186,7 +229,8 @@ priv fn answer_mcp_card(fx: FalqRuntime, card: PendingCard, topic: str, answer: 
 priv fn run_mcp_card_tool(fx: FalqRuntime, cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     if !is_card_tool(call.name) { return .None }
     let id = "${MCP_CARD_PREFIX}${agent.hash_watch_content("${call.name}\0${call.args_json}")}"
-    let ran: Result<Option<str>, agent.ToolError> = provide { McpCardControl(cell, job) } { try run_card_tool(fx, job, agent.ToolCall { id: id.clone(), ..call.clone() }) }
+    let since_ns = std.sys.Clock.now()
+    let ran: Result<Option<str>, agent.ToolError> = provide { McpCardControl(cell, job, since_ns) } { try run_card_tool(fx, job, agent.ToolCall { id: id.clone(), ..call.clone() }) }
     let is_waiting = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => pending_cards(mut s, job.thread_id).any({ c => c.call_id.starts_with(id) }) }
     // Done with, so that the same question asked later in the turn is a new one.
     if !is_waiting { forget_answers(fx, job.turn_id, id) }

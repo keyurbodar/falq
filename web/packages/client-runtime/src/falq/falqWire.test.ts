@@ -1,13 +1,17 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
+import { FalqStore } from "./store.ts";
 import {
   decodeFalqEvent,
   parseFalqBootstrap,
   parseFalqGitDiff,
+  parseFalqHarnessCatalog,
   parseFalqMermaidReply,
   parseFalqWorkspaceArchivePreview,
   parseFalqWorkspaceCsvPreview,
+  parseFalqWorkspaceEntriesBatch,
   parseFalqWorkspaceSyntaxTokens,
   readJsonRecord,
   readJsonStrings,
@@ -152,6 +156,140 @@ describe("pure-TS falq wire decoders (zero effect/Schema on hot paths)", () => {
       patch_hash: "abc123",
       error: "",
     });
+  });
+
+  it("decodes exact Blood workspace entries batch wire JSON (`items`) and falls back to `directories`", () => {
+    const batch = parseFalqWorkspaceEntriesBatch({
+      ok: true,
+      items: [
+        {
+          path: "src",
+          ok: true,
+          entries: [
+            { name: "main.ts", path: "src/main.ts", kind: "file", ignored: false },
+            { name: "lib", path: "src/lib", kind: "dir" },
+          ],
+          truncated: false,
+          error: "",
+        },
+        {
+          path: "missing",
+          ok: false,
+          entries: [],
+          truncated: false,
+          error: "not found",
+        },
+      ],
+    });
+    expect(batch.ok).toBe(true);
+    expect(batch.items).toHaveLength(2);
+    expect(batch.items[0]).toEqual({
+      path: "src",
+      ok: true,
+      entries: [
+        { name: "main.ts", path: "src/main.ts", kind: "file", ignored: false },
+        { name: "lib", path: "src/lib", kind: "dir" },
+      ],
+      truncated: false,
+      error: "",
+    });
+    expect(batch.items[1]).toEqual({
+      path: "missing",
+      ok: false,
+      entries: [],
+      truncated: false,
+      error: "not found",
+    });
+    // `directories` exposes only successful items so callers don't cache errored paths.
+    expect(batch.directories).toHaveLength(1);
+    expect(batch.directories[0]!.path).toBe("src");
+
+    // Legacy `directories` fallback still works.
+    const legacy = parseFalqWorkspaceEntriesBatch({
+      directories: [
+        {
+          path: "pkg",
+          entries: [{ name: "a.ts", path: "pkg/a.ts", kind: "file" }],
+          truncated: false,
+        },
+      ],
+    });
+    expect(legacy.ok).toBe(true);
+    expect(legacy.directories).toHaveLength(1);
+    expect(legacy.items).toHaveLength(1);
+    expect(legacy.items[0]!.ok).toBe(true);
+  });
+
+  it("decodes exact Blood HarnessCatalogReply top-level `skills` and normalizes `agy` -> `antigravity` in FalqStore", () => {
+    const catalog = parseFalqHarnessCatalog({
+      cwd: "/repo/app",
+      skills: [
+        {
+          name: "review-pr",
+          description: "Review pull requests",
+          path: "/repo/app/.skills/review-pr/SKILL.md",
+          scope: "project",
+          source: "workspace",
+          kind: "skill",
+          input_hint: "<pr-number>",
+        },
+      ],
+      harness_commands: {
+        agy: [{ name: "plan", description: "Plan work", input_hint: "<goal>" }],
+        claude: [{ name: "compact", description: "Compact thread" }],
+      },
+    });
+    expect(catalog.cwd).toBe("/repo/app");
+    expect(catalog.skills).toEqual([
+      {
+        name: "review-pr",
+        description: "Review pull requests",
+        path: "/repo/app/.skills/review-pr/SKILL.md",
+        scope: "project",
+        source: "workspace",
+        kind: "skill",
+        input_hint: "<pr-number>",
+      },
+    ]);
+    expect(catalog.harness_commands?.agy).toHaveLength(1);
+
+    const store = new FalqStore(
+      {
+        environmentId: EnvironmentId.make("env-test"),
+        label: "Test",
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.1.0",
+        capabilities: { repositoryIdentity: true },
+      },
+      () => 1_700_000_000_000,
+    );
+    store.applyBootstrap(
+      parseFalqBootstrap({
+        epoch: "e1",
+        sequence: 1,
+        harnesses: [
+          { id: "antigravity", driver: "antigravity", installed: true, path: "/bin/agy" },
+          { id: "claude", driver: "claude", installed: true, path: "/bin/claude" },
+        ],
+      }),
+    );
+    store.setWorkspaceCatalog("/repo/app", catalog);
+
+    const config = store.config();
+    const agyProvider = config.providers.find((p) => p.instanceId === "antigravity");
+    expect(agyProvider).toBeDefined();
+    const agySnapshot = agyProvider?.workspaceSnapshots?.find((s) => s.cwd === "/repo/app");
+    expect(agySnapshot).toBeDefined();
+    expect(agySnapshot?.skills).toEqual([
+      {
+        name: "review-pr",
+        path: "/repo/app/.skills/review-pr/SKILL.md",
+        enabled: true,
+        description: "Review pull requests",
+        scope: "project",
+      },
+    ]);
+    expect(agySnapshot?.slashCommands?.some((c) => c.name === "plan")).toBe(true);
   });
 
   it("decodes 10,000 text_delta frames well within budget", () => {

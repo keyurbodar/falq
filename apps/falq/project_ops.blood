@@ -496,13 +496,18 @@ priv fn claim_free_dir(fx: FalqRuntime, name: str) -> str needs { std.sys.Fs } f
 }
 
 /// Has the threads that worked in `from` work in `to`, using suffixes computed before the move.
+/// Their checkpoints name the real paths of worktrees, which may lie below `from`.
 priv fn move_threads(mut s: store.Store, entries: Vec<(str, str)>, from: str, to: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (from_norm, from_real, to_real) = (std.path.normalize(from), resolved_dir_path(from), resolved_dir_path(to))
     for (id, suffix) in entries {
         if (s.get_thread(id)?) is .None { continue }
         s.move_thread(id, "${to}${suffix}")?
         if s.get_thread_lineage(id)? is .Some(l) { s.set_thread_lineage(store.ThreadLineage { worktree_path: "", ..l.clone() })? }
-        let moved: Vec<bsqlite.OwnedVal> = [db_text(to), db_text(id), db_text(from)]
-        let _ = s.db.exec_params("UPDATE vcs_checkpoints SET cwd = ? WHERE thread_id = ? AND cwd = ?", moved.view_of())?
+        for r in s.list_vcs_checkpoints(id)? {
+            let .Some(below) = dir_suffix(r.cwd, from_norm, from_real) else { continue }
+            let moved: Vec<bsqlite.OwnedVal> = [db_text("${to_real}${below}"), db_text(r.turn_id)]
+            let _ = s.db.exec_params("UPDATE vcs_checkpoints SET cwd = ? WHERE turn_id = ?", moved.view_of())?
+        }
     }
 }
 

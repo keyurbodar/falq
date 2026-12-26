@@ -196,7 +196,8 @@ test "app routes give the page without a token, while the API keeps its own answ
                 let res = srv.call(http.TestReq.get(path).header("If-Modified-Since", "Fri, 01 Jan 2100 00:00:00 GMT"))
                 assert res.status == 200u16 && res.body_text()? == PAGE
                 assert header_of(res, "Cache-Control") == "no-cache" && header_of(res, "Content-Type").starts_with("text/html")
-                assert header_of(res, "Content-Security-Policy") == "frame-ancestors 'none'"
+                let policy = header_of(res, "Content-Security-Policy")
+                assert policy.starts_with("frame-ancestors 'none';") && policy.ends_with("; frame-src 'self' blob: http://localhost:* http://127.0.0.1:*")
                 assert header_of(res, "X-Frame-Options") == "DENY" && header_of(res, "X-Content-Type-Options") == "nosniff"
                 assert !res.has_header("Last-Modified")
                 let tag = header_of(res, "ETag")
@@ -205,7 +206,7 @@ test "app routes give the page without a token, while the API keeps its own answ
                 let head = srv.call(http.TestReq.head(path))
                 assert head.status == 200u16 && head.body.is_empty() && header_of(head, "Content-Length") == "${PAGE.len()}" && header_of(head, "ETag") == tag
                 for r in [same, head] {
-                    assert header_of(r, "Cache-Control") == "no-cache" && header_of(r, "Content-Security-Policy") == "frame-ancestors 'none'" && header_of(r, "X-Frame-Options") == "DENY"
+                    assert header_of(r, "Cache-Control") == "no-cache" && header_of(r, "Content-Security-Policy") == policy && header_of(r, "X-Frame-Options") == "DENY"
                 }
             }
             let old = header_of(srv.get("/"), "ETag")
@@ -284,14 +285,28 @@ test "no path, however encoded, and no symlink reaches outside the web app" {
     }
 }
 
-test "the page and its files spend no limit, so that quick reloads never get a 429, and the API does" {
+test "the page and its files spend no limit once they are in memory, and everything else does" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-web-rate")?
         defer { let _ = try td.close() }
-        let web = WebStatic.open(write_build(td.path())?)?
+        let dist = write_build(td.path())?
+        let big = std.bytes.Bytes.new()
+        for _ in 0u64..262_145u64 { big.push_str("12345678") }
+        assert big.len() > MAX_CACHED_FILE_BYTES
+        std.sys.Fs.write("${dist}/assets/big.js", big.view_of().to_vec())?
+        for name in ["sw.js", "manifest.webmanifest"] { std.sys.write_text("${dist}/${name}", "x")? }
+        let web = WebStatic.open(dist)?
         defer { web.close() }
+        let warm = ["/", "/${APP_JS}", "/favicon.ico", "/sw.js", "/manifest.webmanifest"]
+        provide {
+            http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions), WebAppExchange(web, f.limiter, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            for path in warm { assert srv.get(path).status == 200u16 }
+        }
         let strict = ClientLimiter.new(1u64, 2u64, "", [DEV_ORIGIN])?
         defer { ClientLimiter.close(move strict) }
         provide {
@@ -299,15 +314,21 @@ test "the page and its files spend no limit, so that quick reloads never get a 4
             FalqExchange(EDGE_KEY, EDGE_JWT, strict, f.hub, f.m, f.sessions), WebAppExchange(web, strict, f.m),
         } {
             let srv = http.TestServer.new()?
-            for _ in 0u64..50u64 {
-                for (path, status) in [("/", 200u16), ("/${APP_JS}", 200u16), ("/favicon.ico", 200u16), ("/env/thread-1", 200u16), ("/sw.js", 404u16), ("/manifest.webmanifest", 404u16)] {
-                    assert srv.get(path).status == status && srv.call(http.TestReq.head(path)).status == status
+            for _ in 0u64..20u64 {
+                for path in warm {
+                    assert srv.get(path).status == 200u16
+                    if path != "/" { assert srv.call(http.TestReq.head(path)).status == 200u16 }
                 }
-                // With a key, as a page that is signed in asks for them. No such route is here, and none is limited.
-                assert srv.call(http.TestReq.get("/extensions/ui/a/b/index.js").bearer(EDGE_KEY)).status != 429u16
             }
-            assert srv.get("/api/v1/none").status == 401u16 && srv.get("/mcp/none").status == 200u16
-            for path in ["/api/v1/none", "/api/v1/threads", "/mcp/none", "/%ff"] { assert srv.get(path).status == 429u16 }
+            // Two requests that read a file or go to the API use up the limit, and memory still answers.
+            assert srv.get("/api/v1/none").status == 401u16 && srv.get("/assets/big.js").status == 200u16
+            for path in ["/api/v1/none", "/api/v1/threads", "/mcp/none", "/%ff", "/assets/big.js", "/assets/plain.js", "/assets/none.js", "/favicon.none", "/icon.ico", "/env/thread-1", "/index.html"] {
+                assert srv.get(path).status == 429u16
+            }
+            for path in warm {
+                assert srv.call(http.TestReq.get(path).header("Range", "bytes=0-0")).status == 429u16
+                assert srv.get(path).status == 200u16
+            }
             assert srv.call(http.TestReq.options("/api/v1/threads").header("Origin", DEV_ORIGIN)).status == 429u16
             assert srv.call(http.TestReq.get("/api/v1/threads").bearer(EDGE_KEY)).status == 200u16
         }

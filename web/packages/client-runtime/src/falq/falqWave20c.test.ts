@@ -429,9 +429,16 @@ describe("Wave 20C client-runtime regressions", () => {
       definitions: "",
       chunks: [{ text: "# Hi", start_line: 1, end_line: 1, byte_start: 0, byte_end: 4 }],
     }));
-    server.on("POST /api/v1/documents/search", () => ({
-      documents: [{ id: "d1", title: "Spec", path: "spec.md", snippet: "match", score: 0.9, updated_at: 100 }],
-    }));
+    server.on("GET /api/v1/documents/search", ({ url }) => {
+      const parsed = new URL(url, "http://localhost");
+      expect(parsed.searchParams.get("q")).toBe("match");
+      expect(parsed.searchParams.get("limit")).toBe("5");
+      return {
+        documents: [
+          { id: "d1", title: "Spec", path: "spec.md", snippet: "match", score: 0.9, updated_at: 100 },
+        ],
+      };
+    });
     return Effect.gen(function* () {
       yield* connect;
       const envClient = getFalqClientForEnvironment(target.environmentId);

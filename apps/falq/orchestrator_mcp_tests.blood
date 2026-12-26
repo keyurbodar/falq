@@ -263,3 +263,25 @@ test "the Claude CLI config carries the exact bearer header" {
     assert server.get("url")?.as_str() == .Some("http://127.0.0.1:9000/mcp/orchestrator")
     assert server.get("headers")?.encode() == "{\"Authorization\":\"Bearer tok-2\"}"
 }
+
+test "a call without a live orchestrator token is turned away by its head, before any of its body is read" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let claims = OrchestratorClaims { caller_thread_id: "p", exp: wall_ms() / 1000i64 + 60i64 }
+        let secret = orchestrator_secret(EDGE_JWT)
+        let live = mint_orchestrator_token(secret, claims)?
+        let expired = mint_orchestrator_token(secret, OrchestratorClaims { exp: 1i64, ..claims.clone() })?
+        let foreign = mint_orchestrator_token(ORCH_SECRET, claims)?
+        // Also on a server that asks for no access key.
+        for access_key in [EDGE_KEY, ""] {
+            provide { http.SseHub.None, WsAcceptor.None, EmptyBaseApp, http.Exchange.FromApp, FalqExchange(access_key, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions) } {
+                for auth in ["", "Bearer ", "Bearer nonsense", "Bearer ${EDGE_KEY}", "Bearer ${expired}", "Bearer ${foreign}", live.clone()] {
+                    let verdict = http.Exchange.check_head(http.RequestMeta {}, orch_request("POST", auth, "")?)
+                    assert verdict is .Reply(res) && res.status == 401u16 && res.headers.contains("WWW-Authenticate: Bearer")
+                }
+                assert !(http.Exchange.check_head(http.RequestMeta {}, orch_request("POST", "Bearer ${live}", "")?) is .Reply(_))
+            }
+        }
+    }
+}

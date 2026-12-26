@@ -712,6 +712,12 @@ priv fn handle_ext_reset(
     http.Response.json(200u16, OkReply { ok: true })
 }
 
+/// Whether [[handle_ext_ui_asset]] has `/extensions/ui/{key}` in memory, and it is no larger than what the page may load
+/// without a limit.
+priv fn holds_ext_asset(ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>, key: str) -> bool {
+    std.sync.Shared.with_mutex<ExtHostState, bool>(ext_host) { mut st => st.assets.get_view(key) is .Some(data) && data.len() <= MAX_CACHED_FILE_BYTES }
+}
+
 /// `GET /extensions/ui/{id}/{hash}/{file}`: auth-gated, traversal/symlink-proof immutable asset serving.
 priv fn handle_ext_ui_asset(
     fx: FalqRuntime,

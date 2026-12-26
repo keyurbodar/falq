@@ -891,15 +891,14 @@ const connectFalq = Effect.fnUntraced(function* (
       writeFalqProjectFields(environment.storage, prepared.environmentId, fields);
       if (changedProjectId !== undefined) {
         const changed = fields[changedProjectId];
-        if (changed !== undefined) {
-          run(
-            client
-              .patchProject(changedProjectId, {
-                ui_meta_json: encodeFalqProjectUiMetaJson(changed),
-              })
-              .pipe(Effect.ignore),
-          );
-        }
+        run(
+          client
+            .patchProject(changedProjectId, {
+              ui_meta_json:
+                changed !== undefined ? encodeFalqProjectUiMetaJson(changed) : "{}",
+            })
+            .pipe(Effect.ignore),
+        );
       }
     },
     assetUrl: (path) =>

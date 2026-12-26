@@ -586,3 +586,40 @@ test "a turn sends as much of the thread as fits the window its model says it ha
         assert [fit_to_window(words, w).len() for w in [2_000u64, 11_000u64, 22_000u64, 128_000u64]] == [2u64, 6u64, 12u64, 20u64]
     }
 }
+
+/// Runs commands as they are, and has `sql` change the store before each.
+priv layer MeddlingProcess(db: std.sync.Shared<std.sync.Mutex<store.Store>>, sql: str): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<store.Store, ()>(db) { mut s => let _ = (try s.db.exec(sql)).is_ok() }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+test "a turn that a rewind took while its last checkpoint was made leaves the refs of the turns that stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Whose row goes meanwhile, and which refs of the thread are left.
+        for (sql, left) in [
+            ("DELETE FROM vcs_checkpoints WHERE turn_id = 'three'", "1 2 3 4"),
+            ("UPDATE vcs_checkpoints SET turn_id = 'next' WHERE turn_id = 'three'", "1 2 3 4 5 6"),
+            ("DELETE FROM vcs_checkpoints; DELETE FROM threads", ""),
+        ] {
+            let td = std.r#test.TempDir.with_prefix("falq-rewound")?
+            defer { let _ = try td.close() }
+            let repo = std.path.resolve(td.path())?
+            small_repo(repo)?
+            let fx = test_runtime("")?
+            defer { FalqRuntime.close(move fx) }
+            add_thread(fx, "t", repo)
+            for op in ["one", "two"] { assert queue_live(fx, "t", op, "call put ${repo}/a.txt ${op}") && drain_live(fx) == 1u64 }
+            begin_turn_checkpoint(fx, agent.TurnJob { turn_id: "three", thread_id: "t", op_id: "three", prompt: "" }, repo)?
+            assert vcs_rows(fx, "t").len() == 3u64
+            provide { MeddlingProcess(fx.db, sql) } { end_turn_checkpoint(fx, "three") }
+            let refs = git_in(repo, ["for-each-ref", "--format=%(refname:lstrip=-1)", "refs/falq"])?.lines()
+            assert std.text.join([r.trim() for r in refs if !r.trim().is_empty()], " ") == left
+            if left == "1 2 3 4" {
+                assert undo_turn_worktree(fx, "two") is .Some(r) && r.ok && std.sys.Fs.read_text("${repo}/a.txt")? == "one"
+            }
+        }
+    }
+}

@@ -25,6 +25,16 @@ pub struct OrchestratorClaims {
     pub exp: i64
 }
 
+/// What orchestrator tokens are signed with: derived, so that it is long enough for HS256 whatever the user's own secret is.
+pub fn orchestrator_secret(jwt_secret: str) -> str {
+    store.base64_encode(store.derive_master_key_32("falq:orchestrator:${jwt_secret}").view_of())
+}
+
+/// The answer to a call without a live orchestrator token.
+priv fn orchestrator_refusal() -> http.Response {
+    http.Response.error_json(401u16, "unauthorized", "invalid, expired or missing orchestrator token").with_added_header("WWW-Authenticate", "Bearer")
+}
+
 /// Signs `claims` with HS256. Fails when `secret` is shorter than the 32 bytes HS256 needs.
 pub fn mint_orchestrator_token(secret: str, claims: OrchestratorClaims) -> str fails { jwt.Error } {
     let key = jwt.SigningKey.hs256(secret)?
@@ -79,7 +89,7 @@ pub layer NoopOrchestratorDispatch: OrchestratorDispatch {
 /// is no JSON-RPC at all gets one under 400.
 pub fn handle_orchestrator_mcp_http(req: http.Request, secret: str, now_s: i64) -> http.Response needs { OrchestratorDispatch } {
     let .Some(claims) = verify_orchestrator_token(secret, req.bearer() ?? "", now_s) else {
-        return http.Response.error_json(401u16, "unauthorized", "invalid, expired or missing orchestrator token").with_added_header("WWW-Authenticate", "Bearer")
+        return orchestrator_refusal()
     }
     if req.method() != .Post {
         return http.Response.wrong_method_json("POST")

@@ -825,8 +825,11 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       optional(
         "searching documents",
         request(Wire.parseFalqDocumentSearchReply, "/api/v1/documents/search", {
-          method: "POST",
-          json: input,
+          query: {
+            q: input.query,
+            limit: input.limit,
+            project_id: input.project_id,
+          },
         }),
       ),
     /** Renders a Mermaid diagram (flowchart, sequence, state) into strict XSS-free SVG via Blood 0.0.23. */
@@ -1288,7 +1291,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
                   }),
                 ),
                 { concurrency: 6 },
-              ).pipe(Effect.map((directories) => ({ directories }))),
+              ).pipe(
+                Effect.map(
+                  (directories): Wire.FalqWorkspaceEntriesBatch => ({
+                    ok: true,
+                    items: directories.map((dir) => ({ ...dir, ok: true, error: "" })),
+                    directories,
+                  }),
+                ),
+              ),
         ),
       ),
     workspaceSearch: (

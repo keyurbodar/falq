@@ -18,13 +18,25 @@ import { HtmlRenderDialog } from "./HtmlRenderDialog";
 
 const FENCED_HTML_RENDER_LANGUAGES = new Set(["html-preview", "html-render", "widget"]);
 const DEFAULT_FENCED_HEIGHT = 280;
+export const FENCED_HTML_RENDER_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'";
+const FENCED_HTML_RENDER_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${FENCED_HTML_RENDER_CSP}">`;
 
 export function isFencedHtmlRenderLanguage(language: string): boolean {
   return FENCED_HTML_RENDER_LANGUAGES.has(language.trim().toLowerCase());
 }
 
+function injectFencedHtmlRenderCsp(bootstrapped: string): string {
+  const headOpen = /<head(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>/i.exec(bootstrapped);
+  if (headOpen) {
+    const at = headOpen.index + headOpen[0].length;
+    return bootstrapped.slice(0, at) + FENCED_HTML_RENDER_CSP_META + bootstrapped.slice(at);
+  }
+  return `${FENCED_HTML_RENDER_CSP_META}${bootstrapped}`;
+}
+
 export function buildFencedHtmlRenderBlobUrl(html: string): string {
-  const bootstrapped = injectHtmlRenderBootstrap(html);
+  const bootstrapped = injectFencedHtmlRenderCsp(injectHtmlRenderBootstrap(html));
   const blob = new Blob([bootstrapped], { type: "text/html;charset=utf-8" });
   return URL.createObjectURL(blob);
 }
@@ -45,9 +57,15 @@ export function FencedHtmlRender(props: {
   const [contentHeight, setContentHeight] = useState<number>();
   const [expanded, setExpanded] = useState(false);
 
-  const src = useMemo(() => buildFencedHtmlRenderBlobUrl(props.html), [props.html]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- revokes the Blob URL created for the fenced HTML document on update or unmount
-  useEffect(() => () => URL.revokeObjectURL(src), [src]);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- creates and revokes the Blob URL inside effect lifecycle so discarded renders never leak Blob URLs
+  useEffect(() => {
+    const url = buildFencedHtmlRenderBlobUrl(props.html);
+    setBlobUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [props.html]);
 
   const reference = useMemo<HtmlRenderReference>(
     () => ({
@@ -61,15 +79,18 @@ export function FencedHtmlRender(props: {
 
   return (
     <div ref={observeBox} className="group/html-render relative my-2" style={{ height }}>
-      <HtmlRenderDocument
-        src={src}
-        title={props.title}
-        threadRef={props.threadRef}
-        className="block size-full"
-        containScroll
-        awaitingHeight={contentHeight === undefined}
-        onContentHeight={(displayHeight) => setContentHeight(displayHeight)}
-      />
+      {blobUrl !== null ? (
+        <HtmlRenderDocument
+          key={blobUrl}
+          src={blobUrl}
+          title={props.title}
+          threadRef={props.threadRef}
+          className="block size-full"
+          containScroll
+          awaitingHeight={contentHeight === undefined}
+          onContentHeight={(displayHeight) => setContentHeight(displayHeight)}
+        />
+      ) : null}
       <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
         <SharedTooltipTrigger
           render={
@@ -77,6 +98,7 @@ export function FencedHtmlRender(props: {
               aria-label={gt`Open full screen`}
               size="icon-xs"
               variant="glass"
+              disabled={blobUrl === null}
               onClick={() => setExpanded(true)}
             />
           }
@@ -90,9 +112,9 @@ export function FencedHtmlRender(props: {
           <Maximize2Icon className="size-3.5" />
         </SharedTooltipTrigger>
       </div>
-      {expanded ? (
+      {expanded && blobUrl !== null ? (
         <HtmlRenderDialog
-          src={src}
+          src={blobUrl}
           htmlRender={reference}
           threadRef={props.threadRef}
           onClose={() => setExpanded(false)}

@@ -153,13 +153,19 @@ priv fn end_turn_checkpoint(fx: FalqRuntime, turn_id: str) needs { std.sys.Fs, s
     }
     let taken: Result<store.VcsCheckpoint, store.ScmError> = try store.capture_vcs_checkpoint(row.cwd, row.scope_id, baseline_ordinal(row.ordinal) + 1u64)
     let .Ok(cp) = taken else { return }
-    let kept = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-        // The thread may have been deleted meanwhile.
-        if (s.get_vcs_checkpoint_by_turn(turn_id) ?? .None) is .None { return false }
-        (try s.insert_vcs_checkpoint(store.VcsCheckpointRow { post_ref: cp.ref_name.clone(), ..row.clone() })).is_ok()
+    // The last ref that may stay, when the row went meanwhile.
+    let keep_through = std.sync.Shared.with_mutex<store.Store, Option<u64>>(fx.db) { mut s =>
+        if (s.get_vcs_checkpoint_by_turn(turn_id) ?? return .None) is .Some(_) {
+            let _ = (try s.insert_vcs_checkpoint(store.VcsCheckpointRow { post_ref: cp.ref_name.clone(), ..row.clone() })).is_ok()
+            return .None
+        }
+        if (s.get_thread(row.thread_id) ?? return .None) is .None { return .Some(0u64) }
+        // A rewind took this turn, and the ones before it can still be undone. A turn since then may have its number, and so its refs.
+        let rows = s.list_vcs_checkpoints(row.thread_id) ?? return .None
+        if rows.any({ r => r.ordinal >= row.ordinal }) { .None } else { .Some(baseline_ordinal(row.ordinal) - 1u64) }
     }
-    if !kept {
-        let _ = store.delete_vcs_checkpoints_after(row.cwd, row.scope_id, 0u64)
+    if keep_through is .Some(n) {
+        let _ = store.delete_vcs_checkpoints_after(row.cwd, row.scope_id, n)
     }
 }
 

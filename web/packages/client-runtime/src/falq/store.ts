@@ -1904,10 +1904,27 @@ export class FalqStore {
     if (targetCwd === "") return;
     const checkedAt = new Date(this.#now()).toISOString();
     const globalCommands = catalog.commands ?? this.#catalog.commands;
+    const topLevelSkills =
+      catalog.skills !== undefined
+        ? falqSkillsFromCommands(
+            catalog.skills.map((skill) => ({
+              id: skill.name.startsWith("skill:") ? skill.name : `skill:${skill.name}`,
+              description: skill.description,
+              owner: skill.source,
+              ...(skill.path !== "" ? { path: skill.path } : {}),
+              ...(skill.scope !== "" ? { scope: skill.scope } : {}),
+            })),
+          )
+        : falqSkillsFromCommands(globalCommands);
     const mergedHarnessCommands: Record<string, ReadonlyArray<FalqHarnessCommand>> = {
       ...this.#catalog.harness_commands,
-      ...catalog.harness_commands,
     };
+    if (catalog.harness_commands !== undefined) {
+      for (const [rawId, commands] of Object.entries(catalog.harness_commands)) {
+        const id = rawId === "agy" ? "antigravity" : rawId;
+        mergedHarnessCommands[id] = commands;
+      }
+    }
     for (const entry of catalog.harnesses) {
       const id = entry.harness_id === "agy" ? "antigravity" : entry.harness_id;
       if (entry.commands.length > 0) mergedHarnessCommands[id] = entry.commands;
@@ -1921,23 +1938,22 @@ export class FalqStore {
         checkedAt,
         slashCommands: falqSlashCommands(id, globalCommands, mergedHarnessCommands),
         skills:
-          entry.skills.length > 0
-            ? falqSkillsFromCommands(entry.skills)
-            : falqSkillsFromCommands(globalCommands),
+          entry.skills.length > 0 ? falqSkillsFromCommands(entry.skills) : topLevelSkills,
       });
     }
     if (catalog.harnesses.length === 0) {
       for (const harness of this.#catalog.harnesses) {
-        let byCwd = this.#workspaceSnapshots.get(harness.id);
+        const id = harness.id === "agy" ? "antigravity" : harness.id;
+        let byCwd = this.#workspaceSnapshots.get(id);
         if (byCwd === undefined) {
           byCwd = new Map();
-          this.#workspaceSnapshots.set(harness.id, byCwd);
+          this.#workspaceSnapshots.set(id, byCwd);
         }
         byCwd.set(targetCwd, {
           cwd: targetCwd,
           checkedAt,
-          slashCommands: falqSlashCommands(harness.id, globalCommands, mergedHarnessCommands),
-          skills: falqSkillsFromCommands(globalCommands),
+          slashCommands: falqSlashCommands(id, globalCommands, mergedHarnessCommands),
+          skills: topLevelSkills,
         });
       }
     }

@@ -26,6 +26,9 @@ priv const CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
 priv const CACHE_BRIEF: str = "public, max-age=300"
 /// For what must show a new build at the next load.
 priv const CACHE_CHECKED: str = "no-cache"
+/// The page may not be framed. What it frames itself, such as a rendered artifact, may not leave for another site and take
+/// along what it was shown; previews of local servers may be framed.
+priv const PAGE_POLICY: str = "frame-ancestors 'none'; frame-src 'self' blob: http://localhost:* http://127.0.0.1:*"
 /// The script that keeps the app on a device. Browsers must notice a new one.
 priv const WEB_WORKER: str = "sw.js"
 /// The chunk of the app, which the entry of the page loads as soon as it runs.
@@ -388,15 +391,35 @@ priv fn WebStatic.asset_reply(w: WebStatic, req: http.Request, rel: str, now_ns:
     .None
 }
 
+/// The file of the page in encoding `enc`, where `page` is the plain one; `.None` when there is none of this build.
+priv fn WebStatic.index_file(w: WebStatic, enc: WebEncoding, page: (str, std.sys.Stat)) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    if enc == .Identity { return .Some(page.clone()) }
+    let (real, st) = web_file(w.root, "${WEB_INDEX}${enc.suffix()}")?
+    // One left behind by an older build has the older page in it.
+    if st.modified.ns < page.1.modified.ns { .None } else { .Some((real, st)) }
+}
+
+/// The page that memory holds in encoding `enc`, if it was read from the file that `stamp` names.
+priv fn WebStatic.held_page(w: WebStatic, enc: WebEncoding, stamp: str) -> Option<WebPage> {
+    let known = std.sync.Shared.with_mutex<WebIndex, Option<WebPage>>(w.index) { mut held => held.pages.get_cloned(enc.token()) }
+    if known is .Some(p) && p.stamp == stamp { .Some(p) } else { .None }
+}
+
+/// Whether [[WebStatic.index_reply]] would answer `req` without reading the page from disk.
+priv fn WebStatic.holds_index(w: WebStatic, req: http.Request) -> bool needs { std.sys.Fs } {
+    let .Some(plain) = web_file(w.root, WEB_INDEX) else { return false }
+    for enc in web_encodings(req) {
+        if w.index_file(enc, plain) is .Some((_, st)) { return w.held_page(enc, file_stamp(st)) is .Some(_) }
+    }
+    false
+}
+
 /// The page in encoding `enc`, from memory while its file stays the same; `.None` when there is none of this build.
 priv fn WebStatic.index_page(w: WebStatic, enc: WebEncoding, page: (str, std.sys.Stat)) -> Option<WebPage> needs { std.sys.Fs } {
-    let (real, st) = if enc == .Identity { page.clone() } else { web_file(w.root, "${WEB_INDEX}${enc.suffix()}")? }
-    // One left behind by an older build has the older page in it.
-    if st.modified.ns < page.1.modified.ns { return .None }
+    let (real, st) = w.index_file(enc, page)?
     let stamp = file_stamp(st)
     let token = enc.token()
-    let known = std.sync.Shared.with_mutex<WebIndex, Option<WebPage>>(w.index) { mut held => held.pages.get_cloned(token) }
-    if known is .Some(p) && p.stamp == stamp { return .Some(p) }
+    if w.held_page(enc, stamp) is .Some(p) { return .Some(p) }
     let body = (std.sys.Fs.read_regular_bounded_nofollow(real, MAX_INDEX_BYTES) ?? return .None).into_vec()
     let suffix = if enc == .Identity { "" } else { "-${token}" }
     let made = WebPage { stamp: stamp, etag: "\"${store.sha256_hex(body.view_of())}${suffix}\"", body: body }
@@ -454,7 +477,7 @@ priv fn WebStatic.index_reply(w: WebStatic, req: http.Request, for_thread: bool 
         .with_header("ETag", etag)
         .with_header("Vary", "Accept-Encoding")
         .with_header("Cache-Control", CACHE_CHECKED)
-        .with_header("Content-Security-Policy", "frame-ancestors 'none'")
+        .with_header("Content-Security-Policy", PAGE_POLICY)
         .with_header("X-Frame-Options", "DENY")
         .with_header("X-Content-Type-Options", "nosniff")
 }
@@ -472,12 +495,28 @@ priv fn WebStatic.owns(w: WebStatic, req: http.Request) -> bool {
     if WebPath.parse(req.path()) is .Some(p) { !p.is_reserved() } else { true }
 }
 
-/// Whether `req` is for the page itself or a file of the build. A page asks for dozens of them at once, and each is answered
-/// from memory, so that they spend no limit and reloading quickly never ends in a 429.
-priv fn is_shell_request(path: WebPath) -> bool { path.first != "mcp" && !path.is_reserved() }
+/// Whether every load of the page asks for this file.
+priv fn is_shell_file(path: WebPath) -> bool {
+    !path.trailing_slash && !path.hidden && (path.rel.starts_with("assets/") || path.rel == WEB_WORKER || path.rel.starts_with("favicon") || path.rel.starts_with("manifest"))
+}
 
-/// Answers `GET` and `HEAD` outside the API from the web app, without a bearer token, and without a limit on how often
-/// unless the path is none of the app's; see [[is_shell_request]]. Passes everything on when `web` is disabled.
+/// The answer to `req` when it is for the page or a file each load of it asks for, and memory holds that. A page asks for
+/// dozens of them at once, so these spend no limit and reloading quickly never ends in a 429. Whatever reads a file does.
+priv fn WebStatic.free_reply(w: WebStatic, req: http.Request, path: WebPath, now_ns: u64) -> Option<http.Response> needs { std.sys.Fs } {
+    if req.header("Range") is .Some(_) { return .None }
+    if std.bytes.eq(req.path(), "/") {
+        return if req.method() == .Get && w.holds_index(req) { .Some(w.index_reply(req, false)) } else { .None }
+    }
+    if !is_shell_file(path) { return .None }
+    for enc in web_encodings(req) {
+        let known = w.cached_reply(req, path.rel, enc, now_ns)?
+        if known is .Some(res) { return .Some(res) }
+    }
+    .None
+}
+
+/// Answers `GET` and `HEAD` outside the API from the web app, without a bearer token, and without a limit on how often for
+/// what [[WebStatic.free_reply]] has. Passes everything on when `web` is disabled.
 pub layer WebAppExchange(web: WebStatic, limiter: ClientLimiter, m: FalqMetrics): http.Exchange needs { http.Exchange, std.sys.Fs, std.sys.Clock } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         // `handle` answers these: a reply from here would close the connection.
@@ -487,13 +526,14 @@ pub layer WebAppExchange(web: WebStatic, limiter: ClientLimiter, m: FalqMetrics)
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if !web.owns(req) { return http.Exchange.handle(meta, mut req, body) }
         let parsed = WebPath.parse(req.path())
-        if parsed is .Some(p) && is_shell_request(p) {
+        let now_ns = std.sys.Clock.now()
+        if parsed is .Some(p) && web.free_reply(req, p, now_ns) is .Some(res) {
             m.requests.inc()
-        } else if admit_anonymous(req, limiter, m) is .Some(refusal) {
-            return .Reply(refusal)
+            return .Reply(res)
         }
+        if admit_anonymous(req, limiter, m) is .Some(refusal) { return .Reply(refusal) }
         let path = parsed ?? return .Reply(http.Response.status(400u16))
-        .Reply(web.reply(req, path, std.sys.Clock.now()))
+        .Reply(web.reply(req, path, now_ns))
     }
 
     ..

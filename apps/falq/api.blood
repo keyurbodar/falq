@@ -635,6 +635,7 @@ pub layer FalqApiLive(
     }
 
     fn upsert_project(body: store.ProjectRow) -> OkReply fails { http.Answered } {
+        if !body.ui_meta_json.is_empty() { check_json_object("ui_meta_json", body.ui_meta_json, PROJECT_UI_META_MAX_BYTES)? }
         let row = store.ProjectRow { cwd: checked_root(body.cwd, is_local(body))?, ..body.clone() }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)

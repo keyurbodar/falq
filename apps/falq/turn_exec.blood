@@ -71,6 +71,8 @@ pub linear struct FalqRuntime {
     pub cohorts: std.sync.Shared<std.sync.Mutex<Map<str, CohortEntry>>>
     /// The calls that wait for another thread, or for a person to allow a call over MCP.
     pub waits: std.sync.Shared<std.sync.Mutex<CallWaits>>
+    /// What people answered lately to cards of calls over MCP; see [[KeptAnswer]].
+    pub card_answers: std.sync.Shared<std.sync.Mutex<Vec<KeptAnswer>>>
     /// The turns whose end [[force_stop_thread]] announced before their workers got there.
     pub told_ends: std.sync.Shared<std.sync.Mutex<Set<str>>>
     /// The pull requests being read, and the local servers found last.
@@ -187,14 +189,14 @@ pub fn FalqRuntime.open(
         approvals: std.sync.Shared.new_mutex<ApprovalBook>(ApprovalBook.new()),
         cohorts: std.sync.Shared.new_mutex<Map<str, CohortEntry>>(Map.new()),
         waits: std.sync.Shared.new_mutex<CallWaits>(CallWaits.new()),
+        card_answers: std.sync.Shared.new_mutex<Vec<KeptAnswer>>([]),
         told_ends: std.sync.Shared.new_mutex<Set<str>>(Set.new()),
         scm: std.sync.Shared.new_mutex<ScmState>(ScmState {}),
         git_status: store.GitStatusCache.new(),
         sessions: move sessions,
         snapshot_db: move snapshot_db,
         memos: std.sync.Shared.new_mutex<HotMemos>(HotMemos {}),
-        // Derived, so that it is long enough for HS256 whatever the user's own secret is.
-        orchestrator_secret: store.base64_encode(store.derive_master_key_32("falq:orchestrator:${jwt_secret}").view_of()),
+        orchestrator_secret: orchestrator_secret(jwt_secret),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
         ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir))),
         environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
@@ -244,6 +246,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         approvals: fx.approvals.share(),
         cohorts: fx.cohorts.share(),
         waits: fx.waits.share(),
+        card_answers: fx.card_answers.share(),
         told_ends: fx.told_ends.share(),
         scm: fx.scm.share(),
         git_status: fx.git_status.share(),
@@ -295,13 +298,14 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, told_ends, scm, git_status, sessions, snapshot_db, memos, listen_port, ext_host, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, listen_port, ext_host, .. } = move fx
     store.GitStatusCache.close(move git_status)
     SessionVerifier.close(move sessions)
     if move snapshot_db is .Some(s) { std.sync.Shared.release_mutex_with<store.Store>(move s) { move s => s.close() } }
     std.sync.Shared.release_mutex<HotMemos>(move memos)
     std.sync.Shared.release_mutex<Map<str, CohortEntry>>(move cohorts)
     std.sync.Shared.release_mutex_with<CallWaits>(move waits) { move w => CallWaits.close(move w) }
+    std.sync.Shared.release_mutex<Vec<KeptAnswer>>(move card_answers)
     std.sync.Shared.release_mutex<Set<str>>(move told_ends)
     std.sync.Shared.release_mutex<ScmState>(move scm)
     std.sync.Shared.release_atomic<u64>(move listen_port)

@@ -56,6 +56,17 @@ function isEditableOrSearchTarget(event: Event) {
 const READ_ONLY_SOURCE_UNSAFE_CSS = FILE_LINK_REVEAL_UNSAFE_CSS + "\n" + readOnlySourceCss;
 
 const BLOOD_SYNTAX_MAX_BYTES = 524_288;
+const BLOOD_SYNTAX_MAX_LINES = 1_500;
+
+function hasAtMostLines(text: string, maxLines: number): boolean {
+  let lines = 1;
+  let index = -1;
+  while ((index = text.indexOf("\n", index + 1)) !== -1) {
+    lines += 1;
+    if (lines > maxLines) return false;
+  }
+  return true;
+}
 
 const BLOOD_SYNTAX_EXTENSIONS = new Set([
   "blood",
@@ -142,32 +153,62 @@ const BLOOD_TOKEN_COLOR_LIGHT: Readonly<Record<string, string>> = {
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
-function sliceUtf8Line(line: string, startByte: number, endByte: number, isAscii: boolean): string {
-  if (isAscii) return line.slice(startByte, endByte);
-  const bytes = utf8Encoder.encode(line);
-  return utf8Decoder.decode(bytes.subarray(startByte, endByte));
+function sliceUtf8Line(
+  line: string,
+  lineBytes: Uint8Array | null,
+  startByte: number,
+  endByte: number,
+): string {
+  if (lineBytes === null) return line.slice(startByte, endByte);
+  return utf8Decoder.decode(lineBytes.subarray(startByte, endByte));
 }
 
 function BloodSyntaxCodeView(props: {
+  readonly name: string;
   readonly text: string;
   readonly tokens: FalqWorkspaceSyntaxTokens;
   readonly wordWrap: boolean;
   readonly resolvedTheme: "light" | "dark";
+  readonly containerRef?: (node: HTMLDivElement | null) => void;
+  readonly onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
+  readonly onPostRender?: FileOptions<unknown, undefined>["onPostRender"];
 }) {
   const palette = props.resolvedTheme === "dark" ? BLOOD_TOKEN_COLOR_DARK : BLOOD_TOKEN_COLOR_LIGHT;
   const rawLines = props.text.split("\n");
+  const containerElRef = useRef<HTMLDivElement | null>(null);
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const { name, text, tokens, wordWrap, onPostRender } = props;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies onPostRender (e.g. NotebookPreview height measurement) after the Blood syntax table commits
+  useEffect(() => {
+    const node = tableRef.current ?? containerElRef.current;
+    if (!onPostRender || !node) return;
+    const pseudoInstance = {
+      file: { name, contents: text },
+    } as unknown as FileInstance<unknown, undefined>;
+    onPostRender(node, pseudoInstance, "mount");
+    return () => {
+      onPostRender(node, pseudoInstance, "unmount");
+    };
+  }, [onPostRender, name, text, tokens, wordWrap]);
+
   return (
     <div
+      ref={(node) => {
+        containerElRef.current = node;
+        props.containerRef?.(node);
+      }}
       data-blood-syntax={props.tokens.lang}
       tabIndex={-1}
+      onKeyDown={props.onKeyDown}
       className="file-preview-virtualizer scrollbar-gutter-both min-h-0 flex-1 overflow-auto font-mono text-[12px] leading-[1.6] outline-none"
     >
-      <table className="w-full border-collapse">
+      <table ref={tableRef} className="w-full border-collapse">
         <tbody>
           {rawLines.map((rawLine, lineIdx) => {
             const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
             const lineTokens = props.tokens.lines[lineIdx];
-            const isAscii = !/[^\x00-\x7f]/.test(line);
+            const lineBytes = /[^\x00-\x7f]/.test(line) ? utf8Encoder.encode(line) : null;
             return (
               <tr key={lineIdx} data-line={lineIdx + 1}>
                 <td className="w-[1%] select-none px-3 text-right align-top text-muted-foreground/60 tabular-nums">
@@ -182,7 +223,7 @@ function BloodSyntaxCodeView(props: {
                 >
                   {lineTokens && lineTokens.length > 0
                     ? lineTokens.map((tok, tokIdx) => {
-                        const chunk = sliceUtf8Line(line, tok.start, tok.end, isAscii);
+                        const chunk = sliceUtf8Line(line, lineBytes, tok.start, tok.end);
                         const cls = palette[tok.kind];
                         return cls ? (
                           <span key={tokIdx} className={cls}>
@@ -228,7 +269,8 @@ export default function ReadOnlySourcePreview(props: {
   const bloodSyntaxKey =
     props.projectId &&
     isBloodSyntaxSupportedPath(props.name) &&
-    text.length <= BLOOD_SYNTAX_MAX_BYTES
+    text.length <= BLOOD_SYNTAX_MAX_BYTES &&
+    hasAtMostLines(text, BLOOD_SYNTAX_MAX_LINES)
       ? `${props.projectId}:${props.name}:${text.length}:${text.slice(0, 64)}`
       : null;
 
@@ -247,7 +289,14 @@ export default function ReadOnlySourcePreview(props: {
           path: props.name,
           code: text,
         });
-        if (!cancelled && reply.ok && reply.supported && reply.lines.length > 0) {
+        if (
+          !cancelled &&
+          reply !== null &&
+          reply.ok &&
+          reply.supported &&
+          reply.lines.length > 0 &&
+          reply.lines.length <= BLOOD_SYNTAX_MAX_LINES
+        ) {
           setBloodTokens({ key: bloodSyntaxKey, data: reply });
         }
       } catch {
@@ -263,6 +312,7 @@ export default function ReadOnlySourcePreview(props: {
     bloodSyntaxKey !== null && bloodTokens?.key === bloodSyntaxKey ? bloodTokens.data : null;
   const wrapper = useRef<HTMLDivElement>(null);
   const [scrollContainer, setScrollContainer] = useState<HTMLElement | null>(null);
+  const [bloodScrollContainer, setBloodScrollContainer] = useState<HTMLDivElement | null>(null);
   const [selection] = useState(() => new SourceSelection());
   // CodeView only re-renders a reused item when its version changes; bump it as streaming or
   // refreshed files update text without remounting and losing scroll position.
@@ -375,14 +425,70 @@ export default function ReadOnlySourcePreview(props: {
       placement ?? resolveMountedLineSelectionPlacement(shadowRoot, bounds, range);
     return resolvedPlacement ? { range, placement: resolvedPlacement } : null;
   };
+  const selectAllBloodSource = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!isScopedSelectAllEvent(event) || isEditableTarget(event.nativeEvent)) return;
+    event.preventDefault();
+    const table = event.currentTarget.querySelector("table");
+    if (!table || table.childNodes.length === 0) return;
+    event.currentTarget.ownerDocument.getSelection()?.selectAllChildren(table);
+  };
+  const resolveBloodQuoteSelection = (): ResolvedFileSelection | null => {
+    if (!bloodScrollContainer) return null;
+    const browserSelection = bloodScrollContainer.ownerDocument.defaultView?.getSelection();
+    if (!browserSelection || browserSelection.isCollapsed || browserSelection.rangeCount === 0) {
+      return null;
+    }
+    const domRange = browserSelection.getRangeAt(0);
+    if (
+      !bloodScrollContainer.contains(domRange.startContainer) ||
+      !bloodScrollContainer.contains(domRange.endContainer)
+    ) {
+      return null;
+    }
+    const lineOf = (node: Node): number | null => {
+      const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+      const row = el?.closest<HTMLElement>("tr[data-line]");
+      if (!row) return null;
+      const n = Number(row.dataset.line);
+      return Number.isFinite(n) && n >= 1 ? n : null;
+    };
+    const start = lineOf(domRange.startContainer);
+    const end = lineOf(domRange.endContainer);
+    if (start === null || end === null) return null;
+    const bounds = bloodScrollContainer.getBoundingClientRect();
+    const placement = resolveVisibleSelectionPlacement(
+      bounds,
+      Array.from(domRange.getClientRects()),
+    );
+    return placement
+      ? { range: { startLine: Math.min(start, end), endLine: Math.max(start, end) }, placement }
+      : null;
+  };
   if (activeBloodTokens !== null) {
     return (
-      <BloodSyntaxCodeView
-        text={text}
-        tokens={activeBloodTokens}
-        wordWrap={wordWrap}
-        resolvedTheme={resolvedTheme}
-      />
+      <div className="contents">
+        <BloodSyntaxCodeView
+          name={props.name}
+          text={text}
+          tokens={activeBloodTokens}
+          wordWrap={wordWrap}
+          resolvedTheme={resolvedTheme}
+          containerRef={setBloodScrollContainer}
+          onKeyDown={selectAllBloodSource}
+          onPostRender={onPostRender}
+        />
+        {onQuoteSelection ? (
+          <FileSelectionToolbar
+            container={bloodScrollContainer}
+            resetKey={`${props.name}:${resolvedTheme}:${sourceRevision.version}`}
+            resolveSelection={resolveBloodQuoteSelection}
+            onQuote={(range) => {
+              onQuoteSelection({ ...range, contents: text });
+              bloodScrollContainer?.ownerDocument.defaultView?.getSelection()?.removeAllRanges();
+            }}
+          />
+        ) : null}
+      </div>
     );
   }
   return (

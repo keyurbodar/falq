@@ -164,7 +164,7 @@ export default function BinaryViewer(props: {
       })
         .then((reply) => {
           if (activeEntryIdRef.current !== request.id) return;
-          if (reply.ok && (reply.text !== null || reply.base64 !== null)) {
+          if (reply !== null && reply.ok && (reply.text !== null || reply.base64 !== null)) {
             const raw =
               reply.text !== null
                 ? new TextEncoder().encode(reply.text)
@@ -302,7 +302,7 @@ export default function BinaryViewer(props: {
               cwd: workspaceRef.cwd,
             });
             if (controller.signal.aborted) return;
-            if (reply.ok && (reply.entries.length > 0 || reply.total_entries === 0)) {
+            if (reply !== null && reply.ok && (reply.entries.length > 0 || reply.total_entries === 0)) {
               falqArchiveRef.current = {
                 httpBaseUrl: target.httpBaseUrl,
                 token: target.token,

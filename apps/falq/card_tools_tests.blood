@@ -151,3 +151,47 @@ test "an answer that comes after the call gave up is there for the same call mad
         for id in busy { end_wait(fx, id) }
     }
 }
+
+test "an answer reaches every call that waited for it, and no call made after it was taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        let ask = "{\"question\":\"Tea?\"}"
+        provide { OrchestratorDispatchLive(cell) } {
+            let (both, first, second) = scope {
+                let one = fork { OrchestratorDispatch.call_tool(claims, "ask_user", ask) }
+                let two = fork { OrchestratorDispatch.call_tool(claims, "ask_user", ask) }
+                let both = wait_until({ => std.sync.Shared.with_mutex<CallWaits, u64>(fx.waits) { mut w => w.slots.len() } == 2u64 })
+                let card = wait_card(fx, "question")
+                let ok = answer_question_thread(fx, "p", QuestionAnswerRequest { call_id: card.call_id.clone(), answer: "green" }).ok
+                (both && ok, std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two))
+            }
+            assert both && first.text == "green" && second.text == "green" && !first.is_error && !second.is_error
+        }
+
+        // However late the other one looks.
+        let card = PendingCard { thread_id: "p", turn_id: "turn:p", call_id: "${MCP_CARD_PREFIX}x", kind: "question", payload_json: "{}", created_at: 1i64 }
+        let topic = agent.question_topic(card.call_id)
+        let before = std.sys.Clock.now()
+        keep_card(fx.db, card)
+        assert answer_mcp_card(fx, card, topic, "black") && !answer_mcp_card(fx, card, topic, "white")
+        forget_answers(fx, "turn:p", card.call_id)
+        for _ in 0u64..2u64 { assert card_answer(fx, "turn:p", card.call_id, topic, before) == .Some("black") }
+        assert card_answer(fx, "turn:p", card.call_id, topic, std.sys.Clock.now()) is .None
+    }
+}
+
+test "kept answers go after a minute, and the oldest once there are too many" {
+    let kept: Vec<KeptAnswer> = []
+    keep_answer(mut kept, "k", "one", 10u64)
+    keep_answer(mut kept, "k", "two", 20u64)
+    assert kept_answer(mut kept, "k", 5u64, 30u64) == .Some("one") && kept_answer(mut kept, "k", 10u64, 30u64) == .Some("two")
+    assert kept_answer(mut kept, "k", 20u64, 30u64) is .None && kept_answer(mut kept, "other", 0u64, 30u64) is .None
+    assert kept_answer(mut kept, "k", 0u64, 10u64 + KEPT_ANSWER_NS) == .Some("two") && kept.len() == 1u64
+    assert kept_answer(mut kept, "k", 0u64, 20u64 + KEPT_ANSWER_NS) is .None && kept.is_empty()
+    for i in 0u64..MAX_KEPT_ANSWERS + 3u64 { keep_answer(mut kept, "k${i}", "a", 100u64 + i) }
+    assert kept.len() == MAX_KEPT_ANSWERS && kept[0].key == "k3"
+}

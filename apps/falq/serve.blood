@@ -655,11 +655,6 @@ priv fn run_falq(
     for entry in cors.invalid {
         log_event(logs, .Warn, "falq.serve", "FALQ_CORS_ORIGIN: '${entry}' is not an origin like http://localhost:5733 and is ignored")
     }
-    let limiter = ClientLimiter.new(200u64, 400u64, std.sys.Env.var("FALQ_TRUSTED_PROXIES") ?? "", cors.allowed, settings.config.server.domain)?
-    defer { ClientLimiter.close(move limiter) }
-    for entry in limiter.invalid_proxies() {
-        log_event(logs, .Warn, "falq.serve", "FALQ_TRUSTED_PROXIES: '${entry}' is not an address or CIDR block and is ignored")
-    }
     let web = WebStatic.open(settings.web_dir)?
     defer { WebStatic.close(move web) }
     if !web.problem.is_empty() {
@@ -722,6 +717,11 @@ priv fn run_falq(
         let ext_host = fx.ext_host.share()
         defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
         std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st => st.secure_cookie = secure }
+        let limiter = ClientLimiter.new(200u64, 400u64, std.sys.Env.var("FALQ_TRUSTED_PROXIES") ?? "", cors.allowed, settings.config.server.domain, .Some(ext_host.share()))?
+        defer { ClientLimiter.close(move limiter) }
+        for entry in limiter.invalid_proxies() {
+            log_event(logs, .Warn, "falq.serve", "FALQ_TRUSTED_PROXIES: '${entry}' is not an address or CIDR block and is ignored")
+        }
         let cfg_shared = fx.config_shared.share()
         defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
         let discovery_cache = fx.discovery_cache.share()

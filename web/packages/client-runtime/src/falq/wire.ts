@@ -1495,14 +1495,41 @@ export const parseFalqWorkspaceEntries: FalqParser<FalqWorkspaceEntries> = (raw)
   };
 };
 
+export interface FalqWorkspaceEntriesBatchItem extends FalqWorkspaceEntries {
+  readonly ok: boolean;
+  readonly error: string;
+}
+
 export interface FalqWorkspaceEntriesBatch {
+  readonly ok: boolean;
+  readonly items: ReadonlyArray<FalqWorkspaceEntriesBatchItem>;
   readonly directories: ReadonlyArray<FalqWorkspaceEntries>;
 }
 
 export const parseFalqWorkspaceEntriesBatch: FalqParser<FalqWorkspaceEntriesBatch> = (raw) => {
   const o = obj(raw);
+  const ok = o.ok !== undefined ? flag(o, "ok") : true;
+  if (o.items !== undefined) {
+    const items = arr(o, "items", (item) => {
+      const itemObj = obj(item);
+      const base = parseFalqWorkspaceEntries(itemObj);
+      return {
+        ...base,
+        ok: itemObj.ok !== undefined ? flag(itemObj, "ok") : true,
+        error: str(itemObj, "error"),
+      };
+    });
+    return {
+      ok,
+      items,
+      directories: items.filter((item) => item.ok),
+    };
+  }
+  const directories = arr(o, "directories", parseFalqWorkspaceEntries);
   return {
-    directories: arr(o, "directories", parseFalqWorkspaceEntries),
+    ok,
+    items: directories.map((dir) => ({ ...dir, ok: true, error: "" })),
+    directories,
   };
 };
 
@@ -2753,10 +2780,37 @@ export interface FalqHarnessCatalogEntry {
   readonly skills: ReadonlyArray<FalqCommand>;
 }
 
+export interface FalqHarnessCatalogSkill {
+  readonly name: string;
+  readonly description: string;
+  readonly path: string;
+  readonly scope: string;
+  readonly source: string;
+  readonly kind: string;
+  readonly input_hint?: string;
+}
+
+export const parseFalqHarnessCatalogSkill: FalqParser<FalqHarnessCatalogSkill> = (raw) => {
+  const o = obj(raw);
+  const name = str(o, "name") || str(o, "id");
+  if (name === "") fail();
+  const inputHint = str(o, "input_hint");
+  return {
+    name,
+    description: str(o, "description"),
+    path: str(o, "path"),
+    scope: str(o, "scope"),
+    source: str(o, "source"),
+    kind: str(o, "kind"),
+    ...(inputHint !== "" ? { input_hint: inputHint } : {}),
+  };
+};
+
 export interface FalqHarnessCatalog {
   readonly cwd: string;
   readonly harnesses: ReadonlyArray<FalqHarnessCatalogEntry>;
   readonly commands?: ReadonlyArray<FalqCommand>;
+  readonly skills?: ReadonlyArray<FalqHarnessCatalogSkill>;
   readonly harness_commands?: Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>>;
 }
 
@@ -2773,6 +2827,7 @@ export const parseFalqHarnessCatalog: FalqParser<FalqHarnessCatalog> = (raw) => 
       };
     }),
     ...(o.commands !== undefined ? { commands: arr(o, "commands", parseFalqCommand) } : {}),
+    ...(o.skills !== undefined ? { skills: arr(o, "skills", parseFalqHarnessCatalogSkill) } : {}),
     ...(o.harness_commands !== undefined
       ? {
           harness_commands: rec(o, "harness_commands", (list) =>

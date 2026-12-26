@@ -132,9 +132,12 @@ pub struct ClientLimiter {
     pub server_domain: str = ""
     /// Whether whoever connects is one of `proxies`, so that its `X-Forwarded-Host` is believed.
     pub trusts_proxy: bool = false
+    /// Whose files spend no limit while they are in memory; see [[holds_ext_asset]].
+    priv ext_host: Option<std.sync.Shared<std.sync.Mutex<ExtHostState>>>
 }
 
-pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "", cors_origins: Vec<str> = [], server_domain: str = "") -> ClientLimiter fails { std.sys.IoError } {
+pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "", cors_origins: Vec<str> = [], server_domain: str = "", move ext_host: Option<std.sync.Shared<std.sync.Mutex<ExtHostState>>> = .None) -> ClientLimiter fails { std.sys.IoError } {
+    errdefer { release_ext_host(move ext_host) }
     let rate = match move (try store.new_sharded_api_limiter(per_second, burst, MAX_LIMITED_CLIENTS)) {
         .Ok(made) => move made
         .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "rate limit" }
@@ -147,7 +150,12 @@ pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "",
         cors_origins: cors_origins.clone(),
         server_domain: server_domain.clone(),
         trusts_proxy: trusts_proxy,
+        ext_host: move ext_host,
     }
+}
+
+priv fn release_ext_host(move ext_host: Option<std.sync.Shared<std.sync.Mutex<ExtHostState>>>) {
+    if move ext_host is .Some(h) { std.sync.Shared.release_mutex<ExtHostState>(move h) }
 }
 
 /// See [[readable_origins]].
@@ -157,7 +165,8 @@ priv fn ClientLimiter.readable(l: ClientLimiter, req: http.Request) -> Vec<str> 
 priv fn refuses_page(l: ClientLimiter, req: http.Request, allowed: Vec<str>) -> bool { is_cross_origin(req, allowed, l.server_domain, l.trusts_proxy) }
 
 pub fn ClientLimiter.close(move l: ClientLimiter) {
-    let ClientLimiter { rate, proxies, .. } = move l
+    let ClientLimiter { rate, proxies, ext_host, .. } = move l
+    release_ext_host(move ext_host)
     std.sync.Shared.release_with<ratelimit.ShardedKeyedLimiter<str>>(move rate) { move r => r.release() }
     std.sync.Shared.release<TrustedProxies>(move proxies)
 }
@@ -440,9 +449,13 @@ priv fn is_webhook_delivery(req: http.Request) -> bool {
 /// MCP clients also try other methods than POST there, and should hear that those are not supported.
 priv fn is_orchestrator_call(req: http.Request) -> bool { std.bytes.eq(req.path(), "/mcp/orchestrator") }
 
-/// Whether this reads a file of a built extension, whose path names its content.
-priv fn is_extension_asset(req: http.Request) -> bool {
-    (req.method() is .Get | .Head) && (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/extensions/ui/")
+/// Whether this reads the whole of a file of a built extension that is in memory.
+priv fn ClientLimiter.is_held_extension_asset(l: ClientLimiter, req: http.Request) -> bool {
+    let prefix = "/extensions/ui/"
+    let path = std.text.from_utf8_slice(req.path()) ?? return false
+    if !(req.method() is .Get | .Head) || req.header("Range") is .Some(_) || !path.starts_with(prefix) { return false }
+    let .Some(host) = l.ext_host else { return false }
+    holds_ext_asset(host, path[prefix.len()..path.len()])
 }
 
 /// Whether this is a public guest share link request (`GET /api/v1/guest/{token}`, its page at `/html`, or
@@ -492,11 +505,17 @@ priv fn admit(
         auth = VerifiedAuth { token: cookie, client_key: limiter.address_key(req, true), authorized: true }
     }
     // Asked for with every load of the page, and never changed. Who is not signed in still spends the limit by guessing.
-    let is_free = auth.authorized && is_extension_asset(req)
+    let is_free = auth.authorized && limiter.is_held_extension_asset(req)
     if !is_free && !within_rate(limiter, m, auth.client_key) {
         return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))
     }
-    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_orchestrator_call(req) || is_guest_share_call(req) || auth.authorized {
+    // Its body may be large, so its own token is checked before any of it is read.
+    if is_orchestrator_call(req) {
+        if verify_orchestrator_token(orchestrator_secret(jwt_secret), req.bearer() ?? "", wall_ns / 1000000000i64) is .Some(_) { return .Ok(auth) }
+        m.auth_rejected.inc()
+        return .Err(orchestrator_refusal())
+    }
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_guest_share_call(req) || auth.authorized {
         return .Ok(auth)
     }
     m.auth_rejected.inc()

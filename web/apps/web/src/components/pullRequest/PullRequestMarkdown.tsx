@@ -168,6 +168,7 @@ function PullRequestBodySegmentView({
             : {})}
         lineBreaks={lineBreaks}
         sourceControlContent
+        allowInteractiveHtmlFences={false}
         sourceControlMediaRepository={repository}
         onTaskListChange={
           onTaskListChange && segment.kind === "markdown"

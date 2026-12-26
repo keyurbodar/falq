@@ -304,6 +304,8 @@ interface ChatMarkdownProps {
   sourceControlContent?: boolean | undefined;
   /** The change request's repository, when it can differ from the checkout at `cwd`. */
   sourceControlMediaRepository?: string | undefined;
+  /** Whether interactive HTML fences (`html-preview`, `html-render`, `widget`, `html-widget`) auto-render. Defaults to `!sourceControlContent`. */
+  allowInteractiveHtmlFences?: boolean | undefined;
   headingLevelOffset?: number | undefined;
 }
 
@@ -768,6 +770,7 @@ function useChatMarkdownState(
     headingLevelOffset = 0,
     sourceControlContent = false,
     sourceControlMediaRepository,
+    allowInteractiveHtmlFences,
   }: ChatMarkdownProps,
   streamingBlocks: MarkdownStreamBlocks | null | undefined,
 ) {
@@ -1341,6 +1344,7 @@ function useChatMarkdownState(
     fileLinkChip,
     sourceControlContent,
     sourceControlMediaRepository,
+    allowInteractiveHtmlFences: allowInteractiveHtmlFences ?? !sourceControlContent,
     renderContextReference,
     headingLevelOffset,
     homeDirectory,
@@ -2215,6 +2219,7 @@ function MarkdownFence({
 }) {
   const gt = useGT();
   const {
+    allowInteractiveHtmlFences,
     resolvedTheme,
     diffThemeName,
     expandMedia,
@@ -2245,10 +2250,14 @@ function MarkdownFence({
     </RenderErrorBoundary>
   );
   // Its markup runs only once it is whole, in a frame of its own with no access to the app.
-  if (language === "html-widget" && (!isStreaming || isClosed())) {
+  if (allowInteractiveHtmlFences && language === "html-widget" && (!isStreaming || isClosed())) {
     return <SandboxedHtmlWidget html={code} title={fenceTitle ?? gt`Interactive widget`} />;
   }
-  if (isFencedHtmlRenderLanguage(language) && (!isStreaming || isClosed())) {
+  if (
+    allowInteractiveHtmlFences &&
+    isFencedHtmlRenderLanguage(language) &&
+    (!isStreaming || isClosed())
+  ) {
     return (
       <FencedHtmlRender
         html={code}

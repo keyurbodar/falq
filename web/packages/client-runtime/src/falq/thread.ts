@@ -2003,6 +2003,7 @@ export class FalqThreadModel {
 
   /** Shows a message this client is sending as its turn, before Falq reports anything of it. */
   send(turnId: string, prompt: FalqPrompt): void {
+    this.#flushPendingDeltas();
     this.#prompts.set(turnId, prompt);
     if (this.#turns.some((turn) => turn.id === turnId)) return;
     const before = this.#turns;
@@ -2050,7 +2051,10 @@ export class FalqThreadModel {
   }
 
   start(turnId: string, prompt: { readonly text: string; readonly atMs: number } | null): void {
-    batch(() => this.#start(turnId, prompt));
+    batch(() => {
+      this.#flushPendingDeltas();
+      this.#start(turnId, prompt);
+    });
   }
 
   #start(turnId: string, prompt: { readonly text: string; readonly atMs: number } | null): void {
@@ -2077,6 +2081,7 @@ export class FalqThreadModel {
 
   /** Falq took the steer into turn `turnId`, or with null did not. */
   steered(prompt: FalqPrompt, turnId: string | null): void {
+    this.#flushPendingDeltas();
     const steer = this.#steers.find((candidate) => candidate.prompt === prompt);
     if (steer === undefined || steer.shown) return;
     if (turnId === null) {
@@ -2092,6 +2097,7 @@ export class FalqThreadModel {
     state: "resolved" | "declined" | "cancelled",
     answers?: Readonly<Record<string, unknown>>,
   ): void {
+    this.#flushPendingDeltas();
     const active = this.#active;
     if (active === undefined) return;
     this.#change(active.id, (turn) =>

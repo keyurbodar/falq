@@ -136,6 +136,7 @@ const HOT_SNAPSHOT_MUTATING_EVENTS = new Set<string>([
   "branch_updated",
   "pr_updated",
   "thread_pull_requests_updated",
+  "goal_updated",
 ]);
 
 const PING_INTERVAL_MS = 10_000;
@@ -473,6 +474,9 @@ function followThreads(context: {
     };
     const listener: FalqChannelListener = {
       onEvent: (event) => {
+        if (event.event === "goal_updated") {
+          store.setThreadGoal(event.data.thread_id || threadId, event.data.goal);
+        }
         if (held !== null) {
           held.push(event);
           return;

@@ -11,7 +11,7 @@ import type {
   OrchestrationV2RunStatus,
 } from "@t3tools/contracts/orchestrationV2";
 
-import { falqUserMessageId, isOpenRun } from "./mapping.ts";
+import { falqUserMessageId, isOpenRun, normalizeIsoDateTime } from "./mapping.ts";
 import {
   decodeFalqEvent,
   type FalqDeferredTurnWork,
@@ -156,7 +156,9 @@ export type FalqTurnPart =
       readonly summary: string;
       readonly beforeTokens: number;
       readonly afterTokens: number;
+      readonly open?: boolean;
       readonly atMs: number;
+      readonly endedAtMs?: number | null;
       readonly seq?: number;
     }
   | {
@@ -211,6 +213,8 @@ export interface FalqTurnState {
   readonly startedAtMs: number;
   readonly completedAtMs: number | null;
   readonly error: string | null;
+  readonly errorCode: string | null;
+  readonly resetAt: string | null;
   /** Why the turn was interrupted; null for one a person stopped, and for any other. */
   readonly stopReason: string | null;
   readonly usage: FalqTurnUsage | null;
@@ -279,6 +283,8 @@ export const newFalqTurn = (
   startedAtMs,
   completedAtMs: null,
   error: null,
+  errorCode: null,
+  resetAt: null,
   stopReason: null,
   usage: null,
   context: null,
@@ -494,6 +500,8 @@ function settle(
     readonly phase: string;
     readonly text: string;
     readonly error: string;
+    readonly errorCode?: string | undefined;
+    readonly resetAt?: string | undefined;
     readonly stopReason?: string;
     readonly completedAtMs?: number;
     readonly hasProposedPlan?: boolean;
@@ -507,15 +515,19 @@ function settle(
   const separated = closed.some((part) => part.kind === "steer")
     ? separateSteeredText(closed, data.text)
     : closed;
-  let parts = endWaiting(separated, null, "cancelled", settledAt).map((part) =>
-    part.kind === "tool" && part.state === "running"
-      ? {
-          ...part,
-          state: status === "completed" ? ("completed" as const) : ("cancelled" as const),
-          endedAtMs: settledAt,
-        }
-      : part,
-  );
+  let parts = endWaiting(separated, null, "cancelled", settledAt).map((part) => {
+    if (part.kind === "tool" && part.state === "running") {
+      return {
+        ...part,
+        state: status === "completed" ? ("completed" as const) : ("cancelled" as const),
+        endedAtMs: settledAt,
+      };
+    }
+    if (part.kind === "compaction" && part.open === true) {
+      return { ...part, open: false, endedAtMs: settledAt };
+    }
+    return part;
+  });
   // The final text can carry a note that was never streamed, or be all there is of a turn whose
   // stream this client missed.
   const last = parts.at(-1);
@@ -529,12 +541,18 @@ function settle(
       parts = parts.with(-1, { ...last, text: data.text });
     }
   }
+  const errorCode =
+    status === "failed" ? (data.errorCode?.trim() || turn.errorCode || null) : null;
+  const resetAt =
+    status === "failed" ? (normalizeIsoDateTime(data.resetAt) ?? turn.resetAt ?? null) : null;
   return {
     ...turn,
     status,
     parts,
     completedAtMs: settledAt,
     error: status === "failed" ? (data.error === "" ? "The turn failed." : data.error) : null,
+    errorCode,
+    resetAt,
     stopReason: status === "interrupted" ? (data.stopReason ?? null) : null,
     turnEnded: true,
     hasProposedPlan: turn.hasProposedPlan || data.hasProposedPlan === true,
@@ -561,6 +579,7 @@ const TURN_EVENTS: ReadonlySet<FalqEvent["event"]> = new Set([
   "card_resolved",
   "turn_cancelled",
   "turn_steered",
+  "compaction_started",
   "compaction_completed",
   "context_handoff",
   "turn_settled",
@@ -876,16 +895,53 @@ export function applyFalqTurnEvent(
         usage: usageOf(event.data),
         turnEnded: true,
       };
-    case "compaction_completed":
+    case "compaction_started": {
+      if (turn.parts.some((part) => part.kind === "compaction" && part.open === true)) {
+        return turn;
+      }
+      return withParts(
+        append(turn.parts, {
+          kind: "compaction",
+          summary: "",
+          beforeTokens: 0,
+          afterTokens: 0,
+          open: true,
+          atMs,
+          endedAtMs: null,
+        }),
+      );
+    }
+    case "compaction_completed": {
+      const openIndex = turn.parts.findLastIndex(
+        (part) => part.kind === "compaction" && part.open === true,
+      );
+      if (openIndex !== -1) {
+        const existing = turn.parts[openIndex];
+        if (existing?.kind === "compaction") {
+          return withParts(
+            replaceAt(turn.parts, openIndex, {
+              ...existing,
+              summary: event.data.summary,
+              beforeTokens: event.data.before_tokens,
+              afterTokens: event.data.after_tokens,
+              open: false,
+              endedAtMs: atMs,
+            }),
+          );
+        }
+      }
       return withParts(
         append(turn.parts, {
           kind: "compaction",
           summary: event.data.summary,
           beforeTokens: event.data.before_tokens,
           afterTokens: event.data.after_tokens,
+          open: false,
           atMs,
+          endedAtMs: atMs,
         }),
       );
+    }
     case "context_handoff":
       return withParts(
         append(turn.parts, {
@@ -921,6 +977,8 @@ export function applyFalqTurnEvent(
           phase: event.data.phase,
           text: event.data.text,
           error: event.data.error,
+          ...(event.data.error_code !== undefined ? { errorCode: event.data.error_code } : {}),
+          ...(event.data.reset_at !== undefined ? { resetAt: event.data.reset_at } : {}),
           ...(event.data.completed_at > 0 ? { completedAtMs: event.data.completed_at } : {}),
           hasProposedPlan: event.data.has_proposed_plan,
         },
@@ -979,7 +1037,7 @@ export function isAlwaysInlineCardTool(name: string): boolean {
     const idx = base.lastIndexOf(sep);
     if (idx !== -1 && idx + 1 < base.length) base = base.slice(idx + 1);
   }
-  return base === "html_render";
+  return base === "html_render" || base === "send_to_user";
 }
 
 export const FALQ_QUESTION_ID = "answer";
@@ -1204,7 +1262,9 @@ function applyItem(
         summary: item.content,
         beforeTokens: numberIn(meta, "before_tokens"),
         afterTokens: numberIn(meta, "after_tokens"),
+        open: false,
         atMs,
+        endedAtMs: atMs,
         ...seqField,
       });
     }
@@ -1365,12 +1425,22 @@ function applyItem(
         ...seqField,
       });
     }
-    case "error":
+    case "error": {
+      const meta = readMeta(item);
+      const errorCode = textIn(meta, "error_code") ?? undefined;
+      const resetAt = textIn(meta, "reset_at") ?? undefined;
       return settle(
         turn,
-        { phase: phaseOf(item) ?? "failed", text: "", error: item.content },
+        {
+          phase: phaseOf(item) ?? "failed",
+          text: "",
+          error: item.content,
+          ...(errorCode !== undefined ? { errorCode } : {}),
+          ...(resetAt !== undefined ? { resetAt } : {}),
+        },
         atMs,
       );
+    }
     default: {
       // The answer, or what was said on the way to it; old messages name their author instead.
       const next = said("text");

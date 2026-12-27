@@ -8,7 +8,7 @@ import type {
   OrchestrationV2ThreadLaunchInput,
   ThreadGroup,
 } from "@t3tools/contracts/orchestrationV2";
-import { sameThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import { parseGoalCommand, sameThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -27,6 +27,7 @@ import {
 import {
   FALQ_BUILTIN_HARNESS,
   falqConfigOverrides,
+  falqGoalFromJson,
   falqModelFields,
   falqThreadModes,
   falqThreadWorktreePath,
@@ -242,6 +243,67 @@ const dispatchMessage = Effect.fnUntraced(function* (
   if (compact !== null) {
     yield* client.compactThread(threadId, compact[1]?.trim() ?? "");
     return;
+  }
+  const goalCommand = parseGoalCommand(command);
+  if (goalCommand !== null) {
+    const existingGoal = falqGoalFromJson(store.thread(threadId)?.goal_json);
+    switch (goalCommand.type) {
+      case "set":
+        store.setThreadGoal(threadId, {
+          objective: goalCommand.objective,
+          status: "active",
+        });
+        break;
+      case "pause":
+        if (existingGoal !== null) {
+          store.setThreadGoal(threadId, {
+            objective: existingGoal.objective,
+            status: "paused",
+            ...(existingGoal.tokensUsed !== undefined
+              ? { tokens_used: existingGoal.tokensUsed }
+              : {}),
+            ...(existingGoal.tokenBudget !== undefined
+              ? { token_budget: existingGoal.tokenBudget }
+              : {}),
+            ...(existingGoal.timeUsedSeconds !== undefined
+              ? { time_used_seconds: existingGoal.timeUsedSeconds }
+              : {}),
+            ...(existingGoal.checks !== undefined ? { checks: existingGoal.checks } : {}),
+            ...(existingGoal.lastCheck !== undefined
+              ? { last_check: existingGoal.lastCheck }
+              : {}),
+            ...(existingGoal.resumeOnWake === true ? { resume_on_wake: true } : {}),
+          });
+        }
+        break;
+      case "resume":
+        if (existingGoal !== null) {
+          store.setThreadGoal(threadId, {
+            objective: existingGoal.objective,
+            status: "active",
+            ...(existingGoal.tokensUsed !== undefined
+              ? { tokens_used: existingGoal.tokensUsed }
+              : {}),
+            ...(existingGoal.tokenBudget !== undefined
+              ? { token_budget: existingGoal.tokenBudget }
+              : {}),
+            ...(existingGoal.timeUsedSeconds !== undefined
+              ? { time_used_seconds: existingGoal.timeUsedSeconds }
+              : {}),
+            ...(existingGoal.checks !== undefined ? { checks: existingGoal.checks } : {}),
+            ...(existingGoal.lastCheck !== undefined
+              ? { last_check: existingGoal.lastCheck }
+              : {}),
+            ...(existingGoal.resumeOnWake === true ? { resume_on_wake: true } : {}),
+          });
+        }
+        break;
+      case "clear":
+        store.setThreadGoal(threadId, null);
+        break;
+      case "show":
+        break;
+    }
   }
   const { type: mode } = command.dispatchMode;
   if (running && (command.deliveryIntent === "restart" || mode === "restart_active")) {

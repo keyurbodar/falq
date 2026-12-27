@@ -1108,14 +1108,16 @@ export function providerGoalControls(input: {
   /** The thread's provider driver; unset until its provider is known. */
   readonly driver: ProviderDriverKind | null | undefined;
   readonly busy: boolean;
+  /** Set when the server natively supports `/goal clear` & `/goal resume` across all drivers. */
+  readonly allowNativeGoalControls?: boolean | undefined;
 }) {
-  const { driver, goal } = input;
-  const canClear = driver !== "antigravity";
+  const { driver, goal, allowNativeGoalControls } = input;
+  const canClear = allowNativeGoalControls === true || driver !== "antigravity";
   return {
     canClear,
     canResume:
       canClear &&
-      driver !== "claudeAgent" &&
+      (allowNativeGoalControls === true || driver !== "claudeAgent") &&
       !input.busy &&
       goal.status !== "active" &&
       goal.status !== "complete",

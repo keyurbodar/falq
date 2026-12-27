@@ -36,6 +36,7 @@ import {
   falqAppThread,
   falqEnvironmentId,
   falqFolderProject,
+  falqGoalFromJson,
   falqModelFields,
   falqModelSelection,
   falqPlatformOs,
@@ -49,6 +50,8 @@ import {
   type FalqThreadExtras,
   findFalqProject,
   isOpenRun,
+  isUsageLimitErrorCode,
+  normalizeIsoDateTime,
 } from "./mapping.ts";
 import {
   decodeFalqProjectUiMetaJson,
@@ -58,9 +61,11 @@ import {
   type FalqSettings,
 } from "./settings.ts";
 import type { FalqCursor, FalqCursors } from "./socket.ts";
+import { falqTerminalKey } from "./terminals.ts";
 import {
   type FalqBtwEvent,
   type FalqBtwTurnState,
+  type FalqRunningTerminal,
   type FalqSubagentState,
   FalqThreadModel,
   type FalqWorktreeSetupState,
@@ -73,6 +78,7 @@ import {
   type FalqEvent,
   type FalqExtensionEvent,
   type FalqGitPr,
+  type FalqGoal,
   type FalqHarnessCatalog,
   type FalqHarnessCommand,
   type FalqHotSnapshotV1,
@@ -258,6 +264,10 @@ export class FalqStore {
   readonly #cloneListeners = new Set<Listener<ReadonlyArray<FalqClone>>>();
   readonly #guestShares = new Map<string, ThreadGuestShare | null>();
   #bootstrapTerminals: ReadonlyArray<FalqTerminal> = [];
+  readonly #runningTerminals = new Map<
+    string,
+    { readonly threadId: string; readonly terminalId: string; readonly label: string }
+  >();
   #localServers: FalqLocalServerSnapshot = { servers: [], scannedAtMs: 0 };
   readonly #localServerListeners = new Set<Listener<FalqLocalServerSnapshot>>();
   #settings: FalqSettings = {};
@@ -648,6 +658,19 @@ export class FalqStore {
       this.#threadPrLinks.set(threadId, links);
     }
     this.#bootstrapTerminals = bootstrap.terminals;
+    this.#runningTerminals.clear();
+    for (const term of bootstrap.terminals) {
+      if (!term.has_running_subprocess || term.status === "exited" || term.status === "closed") {
+        continue;
+      }
+      const key = falqTerminalKey(term.id);
+      if (key === null) continue;
+      this.#runningTerminals.set(term.id, {
+        threadId: key.threadId,
+        terminalId: key.terminalId,
+        label: term.label.trim(),
+      });
+    }
     this.#localServers = {
       servers: bootstrap.local_servers,
       scannedAtMs: bootstrap.server_time_ms || this.#now(),
@@ -816,6 +839,38 @@ export class FalqStore {
       case "thread_removed":
         this.#coalescer?.invalidate("/api/v1/threads/");
         return this.removeThread(event.data.thread_id);
+      case "goal_updated": {
+        const { thread_id: threadId, goal } = event.data;
+        if (threadId !== "") this.setThreadGoal(threadId, goal);
+        return;
+      }
+      case "terminal_updated": {
+        const { terminal_id: wireId, kind, has_running_subprocess: running, label } = event.data;
+        const key = falqTerminalKey(wireId);
+        if (key === null) return;
+        const prev = this.#runningTerminals.get(wireId);
+        const active = running && kind !== "closed" && kind !== "exited";
+        if (active) {
+          const next = { threadId: key.threadId, terminalId: key.terminalId, label: label.trim() };
+          if (
+            prev !== undefined &&
+            prev.threadId === next.threadId &&
+            prev.terminalId === next.terminalId &&
+            prev.label === next.label
+          ) {
+            return;
+          }
+          this.#runningTerminals.set(wireId, next);
+        } else {
+          if (prev === undefined) return;
+          this.#runningTerminals.delete(wireId);
+        }
+        this.#models
+          .get(key.threadId)
+          ?.setRunningTerminals(this.#runningTerminalsOf(key.threadId));
+        this.#emitThread(key.threadId);
+        return;
+      }
       case "thread_wait_changed": {
         const { thread_id: id, waiting } = event.data;
         const had = this.#waitingThreads.has(id);
@@ -973,6 +1028,8 @@ export class FalqStore {
           turn_id: turnId,
           phase,
           error,
+          error_code: errorCode,
+          reset_at: resetAt,
           completed_at: completedAt,
           has_proposed_plan: hasPlan,
         } = event.data;
@@ -1006,11 +1063,22 @@ export class FalqStore {
             model.apply(event);
           }
         }
+        const failed = phase !== "done" && phase !== "cancelled";
+        const resolvedErrorCode = failed ? (errorCode?.trim() || null) : null;
+        const resolvedErrorClass = failed
+          ? isUsageLimitErrorCode(resolvedErrorCode)
+            ? ("usage_limit" as const)
+            : ("provider_error" as const)
+          : null;
+        const resolvedResetAt = failed ? normalizeIsoDateTime(resetAt) : null;
         this.#setActivity(threadId, {
           turnId,
           status: phase === "done" ? "completed" : phase === "cancelled" ? "interrupted" : "failed",
           completedAtMs,
-          error: phase === "failed" ? error : null,
+          error: failed ? error : null,
+          errorClass: resolvedErrorClass,
+          errorCode: resolvedErrorCode,
+          resetAt: resolvedResetAt,
         });
         return;
       }
@@ -1130,6 +1198,16 @@ export class FalqStore {
     this.#emitThread(effectiveRow.id);
   }
 
+  setThreadGoal(threadId: string, goal: FalqGoal | null): void {
+    const row = this.#threads.get(threadId);
+    if (row === undefined) return;
+    const goal_json = goal === null ? "" : JSON.stringify(goal);
+    if ((row.goal_json ?? "") === goal_json) return;
+    this.#threads.set(threadId, { ...row, goal_json });
+    this.#syncModel(threadId);
+    this.#emitThread(threadId);
+  }
+
   removeThread(id: string): void {
     this.#removeThread(id);
   }
@@ -1145,6 +1223,9 @@ export class FalqStore {
     this.#guestShares.delete(id);
     this.#selections.delete(id);
     this.#worktreeSetups.delete(id);
+    for (const [wireId, term] of this.#runningTerminals) {
+      if (term.threadId === id) this.#runningTerminals.delete(wireId);
+    }
     this.dropModel(id);
     this.#emitShell({
       kind: "thread.removed",
@@ -1230,8 +1311,19 @@ export class FalqStore {
     return found?.path == null ? null : (this.#branches.get(folderKey(found.project.cwd)) ?? null);
   }
 
+  #runningTerminalsOf(threadId: string): ReadonlyArray<FalqRunningTerminal> {
+    const out: Array<FalqRunningTerminal> = [];
+    for (const term of this.#runningTerminals.values()) {
+      if (term.threadId === threadId) {
+        out.push({ terminalId: term.terminalId, label: term.label });
+      }
+    }
+    return out;
+  }
+
   #extras(row: FalqThread): FalqThreadExtras {
     const tasks = this.#tasksOf(row.id);
+    const runningTerminals = this.#runningTerminalsOf(row.id);
     const modelSelection =
       this.selection(row) ?? falqModelSelection(row.harness, row.model, row.model_options_json);
     const pullRequests = this.#threadPrLinks.get(row.id);
@@ -1239,11 +1331,16 @@ export class FalqStore {
     return {
       branch: this.#branchOf(row),
       runningSubagentCount: tasks.filter(({ status }) => status === "running").length,
-      pendingBackgroundTasks: pendingBackgroundTasksOf(tasks, modelSelection.instanceId),
+      pendingBackgroundTasks: pendingBackgroundTasksOf(
+        tasks,
+        modelSelection.instanceId,
+        runningTerminals,
+      ),
       blockedOnThreadWait: this.#waitingThreads.has(row.id),
       requestedAtMs: this.activity(row.id)?.requestedAtMs,
       hasActionableProposedPlan:
         (row.has_proposed_plan ?? false) || this.#models.get(row.id)?.hasProposedPlan() === true,
+      goal: falqGoalFromJson(row.goal_json),
       ...(pullRequests !== undefined ? { pullRequests } : {}),
       ...(branchPullRequest !== undefined ? { branchPullRequest } : {}),
     };
@@ -1574,6 +1671,7 @@ export class FalqStore {
       thread: this.#appThread(row),
       cwd: row.cwd,
       contextWindow: this.#contextWindow(row),
+      goal: falqGoalFromJson(row.goal_json),
       attachments: this.attachments,
       nextSequence: this.nextSequence,
       now: this.#now,
@@ -1584,6 +1682,7 @@ export class FalqStore {
     const setup = this.#worktreeSetups.get(id);
     if (setup !== undefined) model.setWorktreeSetup(setup);
     model.setSubagents(this.#tasksOf(id));
+    model.setRunningTerminals(this.#runningTerminalsOf(id));
     this.#models.set(id, model);
     for (const [other, candidate] of this.#models) {
       if (this.#models.size <= KEPT_THREADS) break;
@@ -1667,7 +1766,14 @@ export class FalqStore {
   #syncModel(id: string): void {
     const row = this.#threads.get(id);
     if (row === undefined) return;
-    this.#models.get(id)?.setThread(this.#appThread(row), row.cwd, this.#contextWindow(row));
+    this.#models
+      .get(id)
+      ?.setThread(
+        this.#appThread(row),
+        row.cwd,
+        this.#contextWindow(row),
+        falqGoalFromJson(row.goal_json),
+      );
   }
 
   // ---- projects ----

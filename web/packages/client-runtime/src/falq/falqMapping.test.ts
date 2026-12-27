@@ -123,7 +123,7 @@ describe("Falq bootstrap mapping", () => {
   it("offers Falq's commands to its own agent, apart from the skills", () => {
     expect(
       config.providers.map(({ slashCommands }) => slashCommands.map(({ name }) => name)),
-    ).toEqual([["compact", "deploy"], [], []]);
+    ).toEqual([["compact", "deploy", "goal"], ["goal"], ["goal"]]);
     expect(config.providers[0]?.slashCommands[1]).toEqual({
       name: "deploy",
       description: "Ships it",
@@ -165,7 +165,14 @@ describe("Falq bootstrap mapping", () => {
       { name: "goal", description: "Run an autonomous goal", input: { hint: "goal text" } },
       { name: "plan", description: "Plan before coding" },
     ]);
-    expect(claude?.slashCommands).toEqual([{ name: "review", description: "Review PR" }]);
+    expect(claude?.slashCommands).toEqual([
+      { name: "review", description: "Review PR" },
+      {
+        name: "goal",
+        description: "Pursue a long-running goal autonomously",
+        input: { hint: "objective, pause, resume, or clear" },
+      },
+    ]);
     expect(agy?.skills).toEqual([
       {
         name: "review",

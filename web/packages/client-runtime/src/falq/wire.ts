@@ -201,6 +201,62 @@ export const parseFalqProject: FalqParser<FalqProject> = (raw) => {
   };
 };
 
+export interface FalqGoal {
+  readonly objective: string;
+  readonly status: string;
+  readonly tokens_used?: number;
+  readonly token_budget?: number | null;
+  readonly time_used_seconds?: number;
+  readonly checks?: number;
+  readonly last_check?: string;
+  readonly resume_on_wake?: boolean;
+}
+
+export const parseFalqGoal: FalqParser<FalqGoal> = (raw) => {
+  const o = obj(raw);
+  const objective = reqStr(o, "objective");
+  const status = str(o, "status", "active");
+  const readOptNum = (snake: string, camel: string): number | undefined => {
+    const v = o[snake] !== undefined ? o[snake] : o[camel];
+    if (v === undefined || v === null) return undefined;
+    return typeof v === "number" && !Number.isNaN(v) ? v : fail();
+  };
+  const readOptNullableNum = (snake: string, camel: string): number | null | undefined => {
+    const hasSnake = snake in o && o[snake] !== undefined;
+    const hasCamel = camel in o && o[camel] !== undefined;
+    if (!hasSnake && !hasCamel) return undefined;
+    const v = hasSnake ? o[snake] : o[camel];
+    if (v === null) return null;
+    return typeof v === "number" && !Number.isNaN(v) ? v : fail();
+  };
+  const readOptStr = (snake: string, camel: string): string | undefined => {
+    const v = o[snake] !== undefined ? o[snake] : o[camel];
+    if (v === undefined || v === null) return undefined;
+    return typeof v === "string" ? v : fail();
+  };
+  const readOptBool = (snake: string, camel: string): boolean | undefined => {
+    const v = o[snake] !== undefined ? o[snake] : o[camel];
+    if (v === undefined || v === null) return undefined;
+    return typeof v === "boolean" ? v : fail();
+  };
+  const tokens_used = readOptNum("tokens_used", "tokensUsed");
+  const token_budget = readOptNullableNum("token_budget", "tokenBudget");
+  const time_used_seconds = readOptNum("time_used_seconds", "timeUsedSeconds");
+  const checks = readOptNum("checks", "checks");
+  const last_check = readOptStr("last_check", "lastCheck");
+  const resume_on_wake = readOptBool("resume_on_wake", "resumeOnWake");
+  return {
+    objective,
+    status,
+    ...(tokens_used !== undefined ? { tokens_used } : {}),
+    ...(token_budget !== undefined ? { token_budget } : {}),
+    ...(time_used_seconds !== undefined ? { time_used_seconds } : {}),
+    ...(checks !== undefined ? { checks } : {}),
+    ...(last_check !== undefined ? { last_check } : {}),
+    ...(resume_on_wake !== undefined ? { resume_on_wake } : {}),
+  };
+};
+
 export interface FalqThread {
   readonly id: string;
   readonly title: string;
@@ -229,6 +285,7 @@ export interface FalqThread {
   readonly last_run_error?: string;
   readonly has_proposed_plan?: boolean;
   readonly model_options_json?: string;
+  readonly goal_json?: string;
 }
 
 export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
@@ -270,6 +327,9 @@ export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
       : {}),
     ...(o.model_options_json !== undefined
       ? { model_options_json: str(o, "model_options_json", "{}") }
+      : {}),
+    ...(o.goal_json !== undefined
+      ? { goal_json: o.goal_json === null ? "" : str(o, "goal_json") }
       : {}),
   };
 };
@@ -4043,6 +4103,13 @@ const eventParsers = {
       created_at: num(o, "created_at"),
     };
   },
+  compaction_started: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id"),
+      turn_id: str(o, "turn_id"),
+    };
+  },
   compaction_completed: (raw: unknown) => {
     const o = obj(raw);
     return {
@@ -4051,6 +4118,14 @@ const eventParsers = {
       summary: str(o, "summary"),
       before_tokens: num(o, "before_tokens"),
       after_tokens: num(o, "after_tokens"),
+    };
+  },
+  goal_updated: (raw: unknown) => {
+    const o = obj(raw);
+    const goal = optNull(o, "goal", parseFalqGoal) ?? null;
+    return {
+      thread_id: str(o, "thread_id"),
+      goal,
     };
   },
   context_handoff: (raw: unknown) => {
@@ -4111,6 +4186,8 @@ const eventParsers = {
   // `thread:<id>` and `app:events`
   turn_settled: (raw: unknown) => {
     const o = obj(raw);
+    const error_code = str(o, "error_code");
+    const reset_at = str(o, "reset_at");
     return {
       turn_id: reqStr(o, "turn_id"),
       thread_id: str(o, "thread_id"),
@@ -4119,6 +4196,8 @@ const eventParsers = {
       error: str(o, "error"),
       completed_at: num(o, "completed_at"),
       has_proposed_plan: flag(o, "has_proposed_plan"),
+      ...(error_code !== "" ? { error_code } : {}),
+      ...(reset_at !== "" ? { reset_at } : {}),
     };
   },
   request_resolved: (raw: unknown) => {

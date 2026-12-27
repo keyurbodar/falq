@@ -30,6 +30,8 @@ import type { ProjectIconOverride } from "@t3tools/contracts/project";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2PendingBackgroundTask,
+  OrchestrationV2ProviderFailureClass,
+  OrchestrationV2ProviderGoal,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
@@ -59,18 +61,21 @@ import { SCRATCH_PROJECT_TITLE } from "../state/scratchProjectTitle.ts";
 import { FALQ_BLOB_MAX_BYTES, type FalqThreadPatch } from "./client.ts";
 import type { FalqProjectFields, FalqSettings } from "./settings.ts";
 import { falqOrganization, falqTags } from "./organize.ts";
-import type {
-  FalqBootstrap,
-  FalqCommand,
-  FalqHarness,
-  FalqHarnessCommand,
-  FalqHealth,
-  FalqLineage,
-  FalqModel,
-  FalqProject,
-  FalqProjectIdentity,
-  FalqThread,
-  FalqThreadPrLink,
+import {
+  type FalqBootstrap,
+  type FalqCommand,
+  type FalqGoal,
+  type FalqHarness,
+  type FalqHarnessCommand,
+  type FalqHealth,
+  type FalqLineage,
+  type FalqModel,
+  type FalqProject,
+  type FalqProjectIdentity,
+  type FalqThread,
+  type FalqThreadPrLink,
+  parseFalqGoal,
+  tryDecode,
 } from "./wire.ts";
 
 export const at = (epochMs: number) => DateTime.makeUnsafe(Math.max(0, epochMs));
@@ -212,6 +217,99 @@ const COMPACT_COMMAND = {
   name: "compact",
   description: "Replace the conversation so far with a summary of it",
 };
+
+/** Universal `/goal` command supported natively by Falq across all harnesses. */
+const GOAL_COMMAND = {
+  name: "goal",
+  description: "Pursue a long-running goal autonomously",
+  hint: "objective, pause, resume, or clear",
+};
+
+const GOAL_STATUSES: Readonly<Record<string, OrchestrationV2ProviderGoal["status"]>> = {
+  active: "active",
+  paused: "paused",
+  blocked: "blocked",
+  usage_limited: "usage_limited",
+  budget_limited: "budget_limited",
+  complete: "complete",
+  completed: "complete",
+};
+
+export function falqGoalToContract(
+  goal: FalqGoal | null | undefined,
+): OrchestrationV2ProviderGoal | null {
+  if (goal == null) return null;
+  const objective = goal.objective.trim();
+  if (objective === "") return null;
+  const status = GOAL_STATUSES[goal.status.trim().toLowerCase()] ?? "active";
+  const tokensUsed =
+    typeof goal.tokens_used === "number" && Number.isFinite(goal.tokens_used)
+      ? Math.max(0, Math.floor(goal.tokens_used))
+      : undefined;
+  const tokenBudget =
+    goal.token_budget === null
+      ? null
+      : typeof goal.token_budget === "number" && Number.isFinite(goal.token_budget)
+        ? Math.max(0, Math.floor(goal.token_budget))
+        : undefined;
+  const timeUsedSeconds =
+    typeof goal.time_used_seconds === "number" && Number.isFinite(goal.time_used_seconds)
+      ? Math.max(0, Math.floor(goal.time_used_seconds))
+      : undefined;
+  const checks =
+    typeof goal.checks === "number" && Number.isFinite(goal.checks)
+      ? Math.max(0, Math.floor(goal.checks))
+      : undefined;
+  const lastCheck =
+    typeof goal.last_check === "string" && goal.last_check !== "" ? goal.last_check : undefined;
+  return {
+    objective,
+    status,
+    ...(goal.resume_on_wake === true ? { resumeOnWake: true as const } : {}),
+    ...(tokensUsed !== undefined ? { tokensUsed } : {}),
+    ...(tokenBudget !== undefined ? { tokenBudget } : {}),
+    ...(timeUsedSeconds !== undefined ? { timeUsedSeconds } : {}),
+    ...(checks !== undefined ? { checks } : {}),
+    ...(lastCheck !== undefined ? { lastCheck } : {}),
+  };
+}
+
+export function falqGoalFromJson(raw: string | undefined): OrchestrationV2ProviderGoal | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "null" || trimmed === "{}") return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    const decoded = tryDecode(parseFalqGoal, parsed);
+    return falqGoalToContract(decoded);
+  } catch {
+    return null;
+  }
+}
+
+export function isUsageLimitErrorCode(errorCode: string | null | undefined): boolean {
+  if (typeof errorCode !== "string") return false;
+  const normalized = errorCode.trim().toLowerCase();
+  if (normalized === "") return false;
+  return (
+    normalized === "usage_limit" ||
+    normalized === "usagelimitexceeded" ||
+    normalized === "usage_limit_exceeded" ||
+    normalized === "rate_limit" ||
+    normalized === "rate_limited" ||
+    normalized === "rate_limit_exceeded" ||
+    normalized.includes("usage_limit") ||
+    normalized.includes("rate_limit")
+  );
+}
+
+export function normalizeIsoDateTime(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
 
 /** The ACP setting category every agent uses for how long its model thinks. */
 export const FALQ_REASONING_OPTION = "thought_level";
@@ -358,6 +456,7 @@ export function falqSlashCommands(
       push(cmd.id, cmd.description);
     }
   }
+  push(GOAL_COMMAND.name, GOAL_COMMAND.description, GOAL_COMMAND.hint);
   return out;
 }
 
@@ -420,6 +519,7 @@ export function falqProviders(input: {
           : { message: `${harness.binary || harness.id} was not found in Falq's PATH.` }),
         supportsConversationRollback: true,
         supportsTextGeneration: false,
+        supportsNativeGoals: true,
         showInteractionModeToggle: true,
         supportedRuntimeModes: ["approval-required", "auto", "full-access"],
         models: [
@@ -762,6 +862,9 @@ export interface FalqThreadActivity {
   readonly requestedAtMs: number;
   readonly completedAtMs: number | null;
   readonly error: string | null;
+  readonly errorClass?: OrchestrationV2ProviderFailureClass | null;
+  readonly errorCode?: string | null;
+  readonly resetAt?: string | null;
   readonly request: {
     readonly callId: string;
     readonly kind: ProviderRequestKind | "user_input";
@@ -911,6 +1014,7 @@ export interface FalqThreadExtras {
   readonly pullRequests?: ReadonlyArray<ThreadPullRequestLink>;
   readonly branchPullRequest?: ThreadLinkedPullRequest | null;
   readonly hasActionableProposedPlan?: boolean;
+  readonly goal?: OrchestrationV2ProviderGoal | null;
 }
 
 /** Rows do not say whether a thread ever ran, but a summary or an agent's session comes of it. */
@@ -1052,6 +1156,10 @@ export function falqThreadShell(
     activeRunId: open ? falqRunId(activity.turnId) : null,
     status: activity?.status ?? (settled === null ? "idle" : "completed"),
     lastError: activity?.error ?? null,
+    ...(activity?.errorClass !== undefined ? { lastErrorClass: activity.errorClass } : {}),
+    ...(activity?.errorCode !== undefined ? { lastErrorCode: activity.errorCode } : {}),
+    ...(activity?.resetAt !== undefined ? { usageLimitResetAt: activity.resetAt } : {}),
+    goal: extras.goal !== undefined ? extras.goal : falqGoalFromJson(row.goal_json),
     pendingRuntimeRequest:
       activity?.request == null
         ? null

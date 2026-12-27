@@ -134,6 +134,7 @@ export function goalNowItem(
     /** The driver of the thread's provider; it decides which controls the server accepts. */
     readonly driver: ProviderDriverKind | null;
     readonly isWorking: boolean;
+    readonly allowNativeGoalControls?: boolean | undefined;
     readonly onSendCommand: (text: string, failureMessage: string) => Promise<void>;
     readonly locale: string | undefined;
   },
@@ -145,6 +146,7 @@ export function goalNowItem(
     goal: input.goal,
     driver: input.driver,
     busy: isWorking,
+    allowNativeGoalControls: input.allowNativeGoalControls,
   });
   return {
     id: `goal:${input.threadId}`,

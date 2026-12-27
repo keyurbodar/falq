@@ -658,6 +658,14 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   };
   const sendStandaloneCommandStable = useStableCallback(sendStandaloneCommand);
   const activeGoal = activeThreadShell?.goal ?? null;
+  const environmentProviders = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
+  const activeProviderSupportsNativeGoals =
+    activeThread !== undefined &&
+    environmentProviders?.some(
+      (provider) =>
+        provider.instanceId === activeThread.providerInstanceId &&
+        provider.supportsNativeGoals === true,
+    ) === true;
   const goalNow =
     activeThread && activeGoal !== null
       ? goalNowItem(
@@ -666,6 +674,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
             goal: activeGoal,
             driver: threadDriver,
             isWorking,
+            allowNativeGoalControls: activeProviderSupportsNativeGoals,
             onSendCommand: sendStandaloneCommandStable,
             locale,
           },

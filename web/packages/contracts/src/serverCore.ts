@@ -290,6 +290,7 @@ export const ServerProvider = /* @__PURE__ */ (() =>
     supportedRuntimeModes: Schema.optional(ForwardCompatibleArray(RuntimeMode)),
     supportsConversationRollback: Schema.optional(Schema.Boolean),
     supportsTextGeneration: Schema.optional(Schema.Boolean),
+    supportsNativeGoals: Schema.optional(Schema.Boolean),
     /** Its text generation can read a checkout, which review guides need. */
     investigatesCheckout: Schema.optional(Schema.Boolean),
     setup: Schema.optional(

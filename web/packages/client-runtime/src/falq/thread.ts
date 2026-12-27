@@ -32,6 +32,7 @@ import type {
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ProviderGoal,
   OrchestrationV2ProviderSession,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
@@ -46,11 +47,15 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { RUN_STOPPED_BY_USER_REASON } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntime";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type {
   ProviderApprovalPushHooks,
   ProviderRequestKind,
 } from "@t3tools/contracts/providerPolicy";
+import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -66,6 +71,7 @@ import {
   falqSessionId,
   falqUserMessageId,
   isOpenRun,
+  isUsageLimitErrorCode,
 } from "./mapping.ts";
 import type { FalqAnswerInput } from "./client.ts";
 import {
@@ -163,6 +169,7 @@ const BASE_SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] 
     exposesNativeThreadId: true,
   },
   turns: {
+    supportsNativeGoals: true,
     exposesNativeTurnId: true,
     emitsTurnStarted: true,
     emitsTurnCompleted: true,
@@ -266,7 +273,15 @@ const EDIT_TOOLS = new Set([
   "edit",
   "write",
 ]);
-const FILE_READ_TOOLS = new Set(["read_file", "hashline_read", "read"]);
+const FILE_READ_TOOLS = new Set([
+  "read_file",
+  "hashline_read",
+  "read",
+  "view_file",
+  "view_image",
+  "read_image",
+  "image_view",
+]);
 const READ_TOOLS = new Set([...FILE_READ_TOOLS, "glob", "grep", "fuzzy_find"]);
 
 const textArg = (args: Readonly<Record<string, unknown>>, ...names: ReadonlyArray<string>) => {
@@ -469,6 +484,7 @@ interface ThreadContext {
   readonly cwd: string;
   /** How many tokens the thread's model takes, when Falq knows. */
   readonly contextWindow: number | null;
+  readonly goal?: OrchestrationV2ProviderGoal | null;
 }
 
 const providerTurnId = (turn: FalqTurnState) => ProviderTurnId.make(turn.id);
@@ -534,11 +550,17 @@ function runOf(context: ThreadContext, turn: FalqTurnState): OrchestrationV2Run 
   };
 }
 
+export interface FalqRunningTerminal {
+  readonly terminalId: string;
+  readonly label: string;
+}
+
 export function pendingBackgroundTasksOf(
   subagents: ReadonlyArray<FalqSubagentState>,
   fallbackProviderInstanceId: ProviderInstanceId,
+  runningTerminals: ReadonlyArray<FalqRunningTerminal> = [],
 ): ReadonlyArray<OrchestrationV2PendingBackgroundTask> {
-  return subagents
+  const subagentTasks: Array<OrchestrationV2PendingBackgroundTask> = subagents
     .filter((task) => task.status === "running")
     .map((task): OrchestrationV2PendingBackgroundTask => {
       const description = (task.title || task.prompt).trim();
@@ -553,17 +575,70 @@ export function pendingBackgroundTasksOf(
         ...(description === "" ? {} : { description }),
       };
     });
+  const terminalTasks: Array<OrchestrationV2PendingBackgroundTask> = runningTerminals.map(
+    (terminal): OrchestrationV2PendingBackgroundTask => {
+      const label = terminal.label.trim();
+      return {
+        kind: "command",
+        taskId: `terminal:${terminal.terminalId}`,
+        ...(label === "" ? {} : { description: label }),
+      };
+    },
+  );
+  return [...subagentTasks, ...terminalTasks];
+}
+
+function contextUsageOf(
+  context: ThreadContext,
+  turns: ReadonlyArray<FalqTurnState>,
+): { readonly snapshot: ThreadTokenUsageSnapshot; readonly atMs: number } | null {
+  const source = turns.findLast((turn) => turn.context !== null || turn.usage !== null);
+  if (source === undefined) return null;
+  const usedTokens = Math.max(
+    0,
+    Math.floor(
+      source.context !== null
+        ? source.context.usedTokens
+        : (source.usage?.inputTokens ?? 0) + (source.usage?.outputTokens ?? 0),
+    ),
+  );
+  const maxTokens =
+    context.contextWindow !== null && context.contextWindow > 0
+      ? Math.floor(context.contextWindow)
+      : undefined;
+  const atMs = source.context?.atMs ?? source.completedAtMs ?? source.startedAtMs;
+  return {
+    atMs,
+    snapshot: {
+      usedTokens,
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(source.usage !== null
+        ? {
+            inputTokens: Math.max(0, Math.floor(source.usage.inputTokens)),
+            outputTokens: Math.max(0, Math.floor(source.usage.outputTokens)),
+            cachedInputTokens: Math.max(0, Math.floor(source.usage.cachedInputTokens)),
+          }
+        : {}),
+    },
+  };
 }
 
 function providerThreadOf(
-  { thread }: ThreadContext,
+  context: ThreadContext,
   turns: ReadonlyArray<FalqTurnState>,
   handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>,
   subagents: ReadonlyArray<FalqSubagentState> = [],
+  runningTerminals: ReadonlyArray<FalqRunningTerminal> = [],
 ): OrchestrationV2ProviderThread {
+  const { thread } = context;
   const active = turns.some((turn) => isOpenRun(turn.status) && turn.status !== "queued");
   const first = turns[0];
   const last = turns.at(-1);
+  const contextUsage = contextUsageOf(context, turns);
+  const updatedAtMs = Math.max(
+    DateTime.toEpochMillis(thread.updatedAt),
+    contextUsage?.atMs ?? 0,
+  );
   return {
     id: falqProviderThreadId(thread.id),
     driver: driverOf(thread.providerInstanceId),
@@ -578,12 +653,17 @@ function providerThreadOf(
     lastRunOrdinal: last === undefined ? null : last.ordinal,
     handoffIds: handoffs.map((handoff) => handoff.id),
     forkedFrom: null,
-    pendingBackgroundTasks: pendingBackgroundTasksOf(subagents, thread.providerInstanceId),
-    contextUsage: null,
-    nativeMetadata: null,
-    goal: null,
+    pendingBackgroundTasks: pendingBackgroundTasksOf(
+      subagents,
+      thread.providerInstanceId,
+      runningTerminals,
+    ),
+    contextUsage: contextUsage?.snapshot ?? null,
+    nativeMetadata:
+      last === undefined ? null : { modelSelection: turnModelSelection(context, last) },
+    goal: context.goal ?? null,
     createdAt: thread.createdAt,
-    updatedAt: thread.updatedAt,
+    updatedAt: at(updatedAtMs),
   };
 }
 
@@ -1065,6 +1145,47 @@ function searchResults(output: string): ReadonlyArray<OrchestrationV2FileSearchR
   });
 }
 
+function isSendToUserTool(name: string): boolean {
+  if (resolveT3McpToolId(name) === "send_to_user") return true;
+  let base = name.trim().toLowerCase();
+  if (base.startsWith("mcp tool ")) base = base.slice(9).trim();
+  const du = base.lastIndexOf("__");
+  if (du !== -1 && du + 2 < base.length) base = base.slice(du + 2);
+  for (const sep of [":", ".", "/"] as const) {
+    const idx = base.lastIndexOf(sep);
+    if (idx !== -1 && idx + 1 < base.length) base = base.slice(idx + 1);
+  }
+  return base === "send_to_user";
+}
+
+function normalizeSendToUserOutput(
+  toolName: string,
+  args: Readonly<Record<string, unknown>>,
+  rawOutput: string,
+  state: Extract<FalqTurnPart, { readonly kind: "tool" }>["state"],
+): unknown {
+  if (state !== "completed") return rawOutput === "" ? undefined : rawOutput;
+  if (sentMessageFromToolItem({ toolName, output: rawOutput }) !== undefined) {
+    return rawOutput;
+  }
+  const parsed = readJsonRecord(rawOutput);
+  if (
+    parsed.isError === true ||
+    parsed.is_error === true ||
+    parsed.error != null ||
+    parsed.ok === false
+  ) {
+    return rawOutput === "" ? undefined : rawOutput;
+  }
+  const message =
+    textArg(parsed, "sentMessage", "sent_message", "message", "text") ??
+    textArg(args, "text", "message", "sentMessage", "content");
+  if (message !== undefined) {
+    return JSON.stringify({ ok: true, sentMessage: message });
+  }
+  return rawOutput === "" ? undefined : rawOutput;
+}
+
 function toolItem(
   base: ReturnType<typeof itemBase>,
   part: Extract<FalqTurnPart, { kind: "tool" }>,
@@ -1078,11 +1199,32 @@ function toolItem(
     updatedAt: at(part.endedAtMs ?? part.atMs),
   };
   const output = part.output === "" ? {} : { output: part.output };
+  if (isSendToUserTool(part.name)) {
+    const toolName =
+      resolveT3McpToolId(part.name) === "send_to_user" ? part.name : "send_to_user";
+    const resolvedOutput = normalizeSendToUserOutput(toolName, args, part.output, part.state);
+    return {
+      ...timing,
+      ...(resolvedOutput === undefined ? {} : { output: resolvedOutput }),
+      type: "dynamic_tool",
+      toolName,
+      input: args,
+    };
+  }
   const command = textArg(args, "command", "cmd");
   if (COMMAND_TOOLS.has(name) && command !== undefined) {
     return { ...timing, ...output, type: "command_execution", input: command };
   }
-  const path = textArg(args, "path", "file_path");
+  const path = textArg(
+    args,
+    "path",
+    "file_path",
+    "filePath",
+    "Path",
+    "absolute_path",
+    "AbsolutePath",
+    "target_file",
+  );
   // A file change shows its diff and has no place for the reason it failed.
   const failed = part.state === "failed" && part.output !== "";
   if (name === "hashline_edit" && path !== undefined && !failed) {
@@ -1102,12 +1244,15 @@ function toolItem(
     };
   }
   if (FILE_READ_TOOLS.has(name) && path !== undefined) {
+    const trimmedPath = path.trim();
+    const viewedImagePath = viewedImagePreviewPath(trimmedPath);
     return {
       ...timing,
       ...output,
       type: "dynamic_tool",
       toolName: name === "read" ? "read" : "read_file",
-      input: readInput(args, path.trim()),
+      ...(viewedImagePath !== undefined ? { viewedImagePath } : {}),
+      input: readInput(args, trimmedPath),
     };
   }
   const pattern = textArg(args, "pattern", "query");
@@ -1223,19 +1368,24 @@ function partEntities(
           questions: questionsOf(part),
         },
       };
-    case "compaction":
+    case "compaction": {
+      const isOpen = part.open === true;
+      const endMs = part.endedAtMs ?? part.atMs;
       return {
         item: {
           ...base,
+          providerThreadId: falqProviderThreadId(context.thread.id),
+          updatedAt: at(isOpen ? part.atMs : endMs),
           type: "compaction",
-          status: "completed",
-          completedAt: at(part.atMs),
+          status: isOpen ? "running" : "completed",
+          completedAt: isOpen ? null : at(endMs),
           driver: driverOf(context.thread.providerInstanceId),
           ...(part.summary === "" ? {} : { summary: part.summary }),
           ...(part.beforeTokens > 0 ? { beforeTokenCount: part.beforeTokens } : {}),
           ...(part.afterTokens > 0 ? { afterTokenCount: part.afterTokens } : {}),
         },
       };
+    }
     case "secret": {
       const url = part.url?.trim() ?? "";
       const placeholder = part.placeholder?.trim() ?? "";
@@ -1432,16 +1582,22 @@ function errorItem(
 ): OrchestrationV2TurnItem | null {
   if (turn.error === null) return null;
   const atMs = turn.completedAtMs ?? turn.startedAtMs;
+  const usageLimit = isUsageLimitErrorCode(turn.errorCode);
+  const code =
+    turn.errorCode !== null && turn.errorCode.trim() !== ""
+      ? turn.errorCode.trim().slice(0, 128)
+      : null;
   return {
     ...itemBase(context, turn, `${turn.id}:error`, turnMaxOrdinal(turn, liveFloorSeq) + 2, atMs),
     type: "error",
     status: "failed",
     completedAt: at(atMs),
     failure: {
-      class: "provider_error",
+      class: usageLimit ? "usage_limit" : "provider_error",
       message: nonEmpty(turn.error.slice(0, 4_096), "The turn failed."),
-      code: null,
-      retryable: null,
+      code,
+      retryable: usageLimit ? true : null,
+      ...(turn.resetAt !== null ? { resetAt: turn.resetAt } : {}),
     },
   };
 }
@@ -1751,6 +1907,8 @@ const turnRecordChanged = (previous: FalqTurnState, next: FalqTurnState) =>
   previous.turnEnded !== next.turnEnded ||
   previous.hasProposedPlan !== next.hasProposedPlan ||
   previous.completedAtMs !== next.completedAtMs ||
+  previous.errorCode !== next.errorCode ||
+  previous.resetAt !== next.resetAt ||
   previous.usage !== next.usage ||
   previous.context !== next.context ||
   previous.files !== next.files;
@@ -1808,6 +1966,7 @@ export interface FalqThreadModelOptions {
   readonly thread: OrchestrationV2AppThread;
   readonly cwd: string;
   readonly contextWindow: number | null;
+  readonly goal?: OrchestrationV2ProviderGoal | null;
   /** Files by blob id, which Falq's rows only name. */
   readonly attachments: ReadonlyMap<string, ChatAttachment>;
   /** The next number in the client's one event sequence. */
@@ -1877,6 +2036,7 @@ export class FalqThreadModel {
   >();
   #todos: ReadonlyArray<FalqTodo> = [];
   #subagents: ReadonlyArray<FalqSubagentState> = [];
+  #runningTerminals: ReadonlyArray<FalqRunningTerminal> = [];
   /** Kept once found, so that a subagent's row stays put while the turn around it grows. */
   readonly #subagentPlaces = new Map<string, SubagentPlace>();
   #steers: ReadonlyArray<OutgoingSteer> = [];
@@ -1897,8 +2057,8 @@ export class FalqThreadModel {
 
   constructor(options: FalqThreadModelOptions) {
     this.#options = options;
-    const { thread, cwd, contextWindow } = options;
-    this.#context = { thread, cwd, contextWindow };
+    const { thread, cwd, contextWindow, goal = null } = options;
+    this.#context = { thread, cwd, contextWindow, goal };
   }
 
   get loaded(): boolean {
@@ -1945,12 +2105,21 @@ export class FalqThreadModel {
     const request = turn.parts.findLast(
       (part): part is FalqRequestPart => isRequestPart(part) && part.state === "pending",
     );
+    const errorClass =
+      turn.status === "failed"
+        ? isUsageLimitErrorCode(turn.errorCode)
+          ? ("usage_limit" as const)
+          : ("provider_error" as const)
+        : null;
     return {
       turnId: turn.id,
       status: turn.status,
       requestedAtMs: turn.startedAtMs,
       completedAtMs: turn.completedAtMs,
       error: turn.error,
+      errorClass,
+      errorCode: turn.status === "failed" ? turn.errorCode : null,
+      resetAt: turn.status === "failed" ? turn.resetAt : null,
       request:
         request === undefined
           ? null
@@ -2410,6 +2579,14 @@ export class FalqThreadModel {
       this.#update(id, (turn) => steerFalqTurn(turn, prompt));
       return;
     }
+    if (
+      (event.event === "compaction_started" || event.event === "compaction_completed") &&
+      event.data.turn_id !== "" &&
+      this.#turns.some((turn) => turn.id === event.data.turn_id)
+    ) {
+      this.#update(event.data.turn_id, (turn) => applyFalqTurnEvent(turn, event, nowMs));
+      return;
+    }
     if (event.event === "context_handoff" && event.data.turn_id !== "") {
       const targetId = event.data.turn_id;
       if (this.#turns.some((turn) => turn.id === targetId)) {
@@ -2420,7 +2597,9 @@ export class FalqThreadModel {
     // A thread can be compacted or handed off between two turns, which then belongs to the one before.
     const active =
       this.#active ??
-      (event.event === "compaction_completed" || event.event === "context_handoff"
+      (event.event === "compaction_started" ||
+      event.event === "compaction_completed" ||
+      event.event === "context_handoff"
         ? this.#turns.at(-1)
         : undefined);
     if (active !== undefined) {
@@ -2727,10 +2906,49 @@ export class FalqThreadModel {
       );
       events.push({
         type: "provider-thread.updated",
-        payload: providerThreadOf(this.#context, this.#turns, handoffs, this.#subagents),
+        payload: providerThreadOf(
+          this.#context,
+          this.#turns,
+          handoffs,
+          this.#subagents,
+          this.#runningTerminals,
+        ),
       });
     }
     this.#emit(events);
+  }
+
+  setRunningTerminals(terminals: ReadonlyArray<FalqRunningTerminal>): void {
+    const same =
+      terminals.length === this.#runningTerminals.length &&
+      terminals.every(
+        (term, index) =>
+          term.terminalId === this.#runningTerminals[index]?.terminalId &&
+          term.label === this.#runningTerminals[index]?.label,
+      );
+    if (same) return;
+    this.#runningTerminals = terminals;
+    if (!this.loaded || this.#turns.length === 0) return;
+    const liveFloorSeq = this.#liveFloorSeq;
+    const handoffs = this.#turns.flatMap((turn) =>
+      turn.parts.flatMap((part, index) =>
+        part.kind === "handoff"
+          ? (partEntities(this.#context, turn, part, index, liveFloorSeq).handoff ?? [])
+          : [],
+      ),
+    );
+    this.#emit([
+      {
+        type: "provider-thread.updated",
+        payload: providerThreadOf(
+          this.#context,
+          this.#turns,
+          handoffs,
+          this.#subagents,
+          this.#runningTerminals,
+        ),
+      },
+    ]);
   }
 
   #subagentEntities(context: ThreadContext, task: FalqSubagentState, index: number) {
@@ -2832,17 +3050,40 @@ export class FalqThreadModel {
     thread: OrchestrationV2AppThread,
     cwd: string,
     contextWindow: number | null = this.#context.contextWindow,
+    goal: OrchestrationV2ProviderGoal | null = this.#context.goal ?? null,
   ): void {
     const before = this.#context.thread.forkedFrom;
-    this.#context = { thread, cwd, contextWindow };
+    const goalChanged = JSON.stringify(this.#context.goal ?? null) !== JSON.stringify(goal);
+    this.#context = { thread, cwd, contextWindow, goal };
     if (!this.loaded) return;
     // The row that marks a fork is told of only in a snapshot.
     if (!this.#sameForkedFrom(before, thread.forkedFrom)) this.#emitSnapshot();
     else {
-      this.#emit([
+      const events: Array<EventBody> = [
         { type: "thread.metadata-updated", payload: thread },
         { type: "provider-session.updated", payload: sessionOf(this.#context, this.#turns) },
-      ]);
+      ];
+      if (goalChanged && this.#turns.length > 0) {
+        const liveFloorSeq = this.#liveFloorSeq;
+        const handoffs = this.#turns.flatMap((turn) =>
+          turn.parts.flatMap((part, index) =>
+            part.kind === "handoff"
+              ? (partEntities(this.#context, turn, part, index, liveFloorSeq).handoff ?? [])
+              : [],
+          ),
+        );
+        events.push({
+          type: "provider-thread.updated",
+          payload: providerThreadOf(
+            this.#context,
+            this.#turns,
+            handoffs,
+            this.#subagents,
+            this.#runningTerminals,
+          ),
+        });
+      }
+      this.#emit(events);
     }
   }
 
@@ -2885,7 +3126,15 @@ export class FalqThreadModel {
       providerThreads:
         this.#turns.length === 0
           ? []
-          : [providerThreadOf(effectiveContext, this.#turns, handoffs, this.#subagents)],
+          : [
+              providerThreadOf(
+                effectiveContext,
+                this.#turns,
+                handoffs,
+                this.#subagents,
+                this.#runningTerminals,
+              ),
+            ],
       providerTurns: this.#turns.map((turn) => providerTurnOf(effectiveContext, turn)),
       runtimeRequests: entities.flatMap(({ request }) => request ?? []),
       messages: entities.flatMap(({ message }) => message ?? []),
@@ -3022,7 +3271,12 @@ export class FalqThreadModel {
         }
         if (item !== null) events.push({ type: "turn-item.updated", payload: item });
       }
-      if (turn.status !== old?.status || turn.error !== old.error) {
+      if (
+        turn.status !== old?.status ||
+        turn.error !== old.error ||
+        turn.errorCode !== old.errorCode ||
+        turn.resetAt !== old.resetAt
+      ) {
         for (const item of endItems(context, turn, liveFloorSeq)) {
           events.push({ type: "turn-item.updated", payload: item });
         }
@@ -3043,7 +3297,13 @@ export class FalqThreadModel {
         },
         {
           type: "provider-thread.updated",
-          payload: providerThreadOf(context, this.#turns, handoffs, this.#subagents),
+          payload: providerThreadOf(
+            context,
+            this.#turns,
+            handoffs,
+            this.#subagents,
+            this.#runningTerminals,
+          ),
         },
       );
     }

@@ -731,6 +731,7 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
+        publish_thread_event(fx, id, "compaction_started", std.json.encode(CompactionStartedWire { thread_id: id.clone() }))
         // The last exchange stays as it is.
         let compacted = provide { GuidedLlm(asked.instructions.trim()) } { maybe_compact_thread(fx.db, id, wall_ms(), 1u64, 1u64, 2u64) }
         let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadCompaction>>(db_ref) { mut s => s.latest_compaction(id) ?? .None }

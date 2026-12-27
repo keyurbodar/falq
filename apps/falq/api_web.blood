@@ -132,6 +132,8 @@ pub struct ThreadPatchRequest {
     pub has_proposed_plan: Option<bool> = .None
     /// Provider/model option overrides as JSON object (e.g. `{"thought_level":"low"}`).
     pub model_options_json: Option<str> = .None
+    /// Active/paused/completed thread goal as JSON (`ThreadGoal`), or `""` to clear.
+    pub goal_json: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -949,6 +951,9 @@ priv fn checked_patch(body: ThreadPatchRequest) -> store.ThreadPatch fails { htt
             fail answered(400u16, "invalid_model_options", "model_options_json must be a JSON object")
         }
         patch.model_options_json = .Some(normalized)
+    }
+    if body.goal_json is .Some(raw) {
+        patch.goal_json = .Some(checked_goal_json(raw)?)
     }
     if body.interaction_mode is .Some(mode) {
         patch.interaction_mode = .Some(checked_interaction_mode(mode)?)
@@ -2098,6 +2103,7 @@ pub layer FalqWebApiLive(
             close_kept_agents(fx, id)
         }
         // Published before the store is free again, so events come in the order of the writes.
+        let goal_changed = body.goal_json.is_some()
         let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(db_ref) { mut s =>
             if moved is .Some(cwd) && (try s.move_thread(id, cwd)) is .Err(e) { return .Err(e) }
             let res = try s.update_thread_meta(id, patch)
@@ -2105,6 +2111,9 @@ pub layer FalqWebApiLive(
                 publish_whole_thread(hub, mut s, row)
             }
             res
+        }
+        if goal_changed && done is .Ok(.Some(row)) {
+            publish_goal_updated(hub, id, decode_thread_goal(row.goal_json))
         }
         if done is .Ok(.Some(_)) && body.regenerate_title {
             if !regenerate_title(fx, id) { fail answered(409u16, "no_title", "nothing was asked in thread '${id}' that names it") }

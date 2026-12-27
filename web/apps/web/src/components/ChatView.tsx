@@ -489,19 +489,28 @@ import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { observeResize } from "~/lib/observeResize";
+import { lazyPanel } from "~/lib/lazyPanel";
+import {
+  preloadChatRightPanel,
+  preloadThreadTerminalDrawer,
+} from "./terminal/preloadThreadTerminalDrawer";
 import { ThreadVisitWatermark } from "./chat/ThreadVisitWatermark";
-const LazyChatTerminalDrawers = lazy(() =>
-  import("./chat/ChatTerminalDrawers").then((mod) => ({ default: mod.ChatTerminalDrawers })),
-);
-const LazyRightPanelTerminalReconciler = lazy(() =>
-  import("./PersistentThreadTerminals").then((mod) => ({
-    default: mod.RightPanelTerminalReconciler,
-  })),
-);
+const LazyChatTerminalDrawers = lazyPanel(async () => ({
+  default: (await import("./chat/ChatTerminalDrawers")).ChatTerminalDrawers,
+}));
+const LazyRightPanelTerminalReconciler = lazyPanel(async () => ({
+  default: (await import("./PersistentThreadTerminals")).RightPanelTerminalReconciler,
+}));
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
 
-const LazyChatRightPanel = lazy(() =>
-  import("./chat/ChatRightPanel").then((mod) => ({ default: mod.ChatRightPanel })),
+const LazyChatRightPanel = lazyPanel(
+  async () => ({ default: (await import("./chat/ChatRightPanel")).ChatRightPanel }),
+  <div
+    aria-hidden
+    data-workspace-area="panel"
+    className="hidden h-full shrink-0 border-l border-border bg-background md:block"
+    style={{ width: "min(45vw, 540px)" }}
+  />,
 );
 const LazyThreadPreviewMiniPlayerHost = lazy(() =>
   import("./preview/ThreadPreviewMiniPlayerHost").then((mod) => ({
@@ -1069,6 +1078,27 @@ export default function ChatView(props: ChatViewProps) {
   if (hasAnyOpenTerminalDrawer && !terminalDrawersMounted) {
     setTerminalDrawersMounted(true);
   }
+
+  // Warm up terminal drawer + right panel chunks during idle time right after boot so first click
+  // opens instantaneously with zero Suspense or chunk-fetch lag.
+  useEffect(() => {
+    if (embedded) return;
+    const warm = () => {
+      preloadThreadTerminalDrawer();
+      preloadChatRightPanel();
+      void LazyChatTerminalDrawers.preload();
+      void LazyRightPanelTerminalReconciler.preload();
+      void LazyChatRightPanel.preload();
+    };
+    const timer = window.setTimeout(() => {
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(warm, { timeout: 2_000 });
+      } else {
+        warm();
+      }
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [embedded]);
 
   const fallbackDraftProjectRef = draftThread
     ? scopeProjectRef(draftThread.environmentId, draftThread.projectId)
@@ -4902,36 +4932,31 @@ export default function ChatView(props: ChatViewProps) {
         </div>
 
         {embedded || !terminalDrawersMounted ? null : (
-          <Suspense fallback={null}>
-            <LazyChatTerminalDrawers
-              activeThreadKey={activeThreadKey}
-              activeTerminalOpen={Boolean(terminalUiState.terminalOpen)}
-              composerHeight={composerReservedHeight}
-              launchContext={activeTerminalLaunchContext ?? null}
-              onTerminalOpenChange={setTerminalOpenStable}
-              toggleShortcutLabel={toggleTerminalShortcutLabel ?? undefined}
-              splitShortcutLabel={splitTerminalShortcutLabel ?? undefined}
-              splitVerticalShortcutLabel={splitTerminalVerticalShortcutLabel ?? undefined}
-              newShortcutLabel={newTerminalShortcutLabel ?? undefined}
-              closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}
-              keybindings={keybindings}
-              onAddTerminalContext={addTerminalContextToDraftStable}
-            />
-          </Suspense>
+          <LazyChatTerminalDrawers
+            activeThreadKey={activeThreadKey}
+            activeTerminalOpen={Boolean(terminalUiState.terminalOpen)}
+            composerHeight={composerReservedHeight}
+            launchContext={activeTerminalLaunchContext ?? null}
+            onTerminalOpenChange={setTerminalOpenStable}
+            toggleShortcutLabel={toggleTerminalShortcutLabel ?? undefined}
+            splitShortcutLabel={splitTerminalShortcutLabel ?? undefined}
+            splitVerticalShortcutLabel={splitTerminalVerticalShortcutLabel ?? undefined}
+            newShortcutLabel={newTerminalShortcutLabel ?? undefined}
+            closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}
+            keybindings={keybindings}
+            onAddTerminalContext={addTerminalContextToDraftStable}
+          />
         )}
         {activeThreadRef &&
         !embedded &&
         (rightPanelOpen || renderedRightPanelSurfaces.some((surface) => surface.kind === "terminal")) ? (
-          <Suspense fallback={null}>
-            <LazyRightPanelTerminalReconciler threadRef={activeThreadRef} />
-          </Suspense>
+          <LazyRightPanelTerminalReconciler threadRef={activeThreadRef} />
         ) : null}
       </div>
 
       {rightPanelPresent && activeThreadRef && !embedded ? (
-        <Suspense fallback={null}>
-          <LazyChatRightPanel
-            ref={rightPanelTabsRef}
+        <LazyChatRightPanel
+          ref={rightPanelTabsRef}
           threadRef={activeThreadRef}
           sheet={shouldUsePlanSidebarSheet}
           workspaceLayoutElement={workspaceLayoutElement}
@@ -4996,7 +5021,6 @@ export default function ChatView(props: ChatViewProps) {
         >
           {rightPanelContent}
         </LazyChatRightPanel>
-        </Suspense>
       ) : null}
 
       <RevertConfirmHost

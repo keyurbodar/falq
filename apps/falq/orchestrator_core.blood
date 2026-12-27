@@ -1930,7 +1930,7 @@ pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRunt
         specs.push(html_render_spec())
         // Nobody is there to answer when nobody is ever asked.
         let is_interactive = fx.current_config().agent.approval_mode != "never"
-        specs.append_move([s.clone() for s in card_tool_specs() if is_interactive || s.name.starts_with("todo_") || s.name == "propose_plan"])
+        specs.append_move([s.clone() for s in card_tool_specs() if is_interactive || s.name.starts_with("todo_") || s.name == "propose_plan" || s.name == "send_to_user"])
         [OrchestratorToolDef { name: s.name.clone(), description: s.description.clone(), input_schema_json: s.params_json.clone() }
             for s in specs
             if agent.is_tool_allowed_by_list(s.name, allowed.view_of()) && !(is_subagent && agent.is_top_level_only_tool(s.name))]

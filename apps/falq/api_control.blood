@@ -467,6 +467,9 @@ priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest, parent: ot
     } else {
         return SendReply { ok: false, turn_id: turn_id, harness: harness, error: "interaction_mode must be default, plan or ${agent.MODE_APPROVAL_REQUIRED}" }
     }
+    if handle_goal_send(fx, id, turn_id, harness, body) is .Some(instant) {
+        return instant
+    }
     let res = submit_turn(fx, agent.TurnJob {
         turn_id: turn_id.clone(),
         thread_id: id.clone(),

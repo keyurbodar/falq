@@ -247,7 +247,7 @@ let warmupScheduled = false;
  * Warms up `falq-compute.wasm` in low-priority idle time well after boot, skipping metered/Save-Data
  * connections so boot bandwidth and main-thread time stay untouched.
  */
-export function scheduleFalqComputeWarmup(delayMs = 4_000): void {
+export function scheduleFalqComputeWarmup(delayMs = 600): void {
   if (warmupScheduled || compute !== null || loading !== null) return;
   if (typeof window === "undefined") return;
   const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;

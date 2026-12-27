@@ -330,6 +330,11 @@ pub fn interactive_card_tool_specs() -> Vec<ToolSpec> {
             description: "Show an interactive HTML visualization in the chat, such as a chart or a diagram. html is a complete, self-contained document; height is in pixels.",
             params_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"html\":{\"type\":\"string\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"title\",\"html\"]}",
         },
+        ToolSpec {
+            name: "send_to_user",
+            description: "Send a short progress update or message card inline to the user while continuing to work.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Short plain-text or Markdown update to show inline to the user.\"}},\"required\":[\"text\"]}",
+        },
     ]
     for name in ["ask_user", "todo_write", "todo_read", "propose_plan", "request_machine_link", "request_thread_handoff"] {
         out.append_move([s.clone() for s in shared if s.name == name])
@@ -345,7 +350,7 @@ priv fn is_mcp_gateway_tool(name: str) -> bool {
 /// [[thread_hop_error]] stops it at [[MAX_THREAD_DEPTH]].
 pub fn is_top_level_only_tool(name: str) -> bool {
     match name {
-        "ask_user" | "ask_secret" | "request_secret" | "propose_plan" | "request_machine_link" | "request_thread_handoff" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "ext_new" | "ext_apply" | "ext_verify" => true
+        "ask_user" | "ask_secret" | "request_secret" | "propose_plan" | "request_machine_link" | "request_thread_handoff" | "send_to_user" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "ext_new" | "ext_apply" | "ext_verify" => true
         _ => false
     }
 }

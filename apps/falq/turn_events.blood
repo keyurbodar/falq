@@ -12,6 +12,10 @@ pub struct TurnSettledWire {
     /// Unix milliseconds on this server, the same as the thread's `last_run_completed_at_ms`.
     pub completed_at: i64 = 0i64
     pub has_proposed_plan: bool = false
+    @std.Json(omit_empty)
+    pub error_code: str = ""
+    @std.Json(omit_empty)
+    pub reset_at: str = ""
 }
 
 /// What `request_resolved` carries.

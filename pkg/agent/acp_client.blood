@@ -557,6 +557,8 @@ pub struct AcpSessionSnapshot {
     pub plan_json: str = ""
     /// The agent's latest `availableCommands`, as JSON.
     pub commands_json: str = "[]"
+    /// The agent's latest `goal_update` / `goal` payload as JSON; empty when none.
+    pub goal_json: str = ""
     pub available_modes: Vec<str> = []
     pub available_models: Vec<str> = []
     pub supports_images: bool = false
@@ -628,6 +630,7 @@ pub struct AcpSession {
     priv models_api: bool = false
     priv last_plan_json: str = ""
     priv available_commands_json: str = "[]"
+    priv last_goal_json: str = ""
     priv agent: AcpAgentInfo = AcpAgentInfo { protocol_version: 0i64 }
     priv flavor: HarnessFlavor = HarnessFlavor { id: "" }
     /// What the session was started for; see [[AcpSession.fits]].
@@ -662,6 +665,7 @@ priv enum AcpStateChange {
     Commands
     Settings
     Usage
+    Goal
 }
 
 /// Names of the [[Event.ToolOutputDelta]]s that carry an ACP session's state to live clients. The
@@ -676,6 +680,8 @@ pub const ACP_EVENT_COMMANDS: str = "commands_updated"
 pub const ACP_EVENT_SESSION: str = "acp_session_update"
 /// `{session_id, used_tokens, max_tokens, cost_micro_usd}`: the context window and the session's cost so far.
 pub const ACP_EVENT_USAGE: str = "usage_updated"
+/// `{session_id, goal}`: the agent's active/paused/completed goal state, or `null` when cleared.
+pub const ACP_EVENT_GOAL: str = "goal_updated"
 /// One changed file of a tool call: an ACP `{type: "diff", path, oldText, newText}` and a newline. The
 /// event's `call_id` is the tool call's.
 pub const ACP_EVENT_DIFF: str = "tool_diff"
@@ -701,6 +707,7 @@ priv fn AcpSession.report(s: AcpSession, change: AcpStateChange) needs { EventSi
         .Commands => (ACP_EVENT_COMMANDS, acp_state_payload(s.session_id, "commands", s.available_commands_json))
         .Settings => (ACP_EVENT_SESSION, std.json.encode(s.snapshot()))
         .Usage => (ACP_EVENT_USAGE, s.usage_payload())
+        .Goal => (ACP_EVENT_GOAL, acp_state_payload(s.session_id, "goal", if s.last_goal_json.is_empty() { "null" } else { s.last_goal_json.clone() }))
     }
     EventSink.emit(.ToolOutputDelta { call_id: "acp:${s.session_id}", name: name.clone(), chunk: payload, is_stderr: false })
 }
@@ -760,6 +767,7 @@ pub fn AcpSession.snapshot(s: AcpSession) -> AcpSessionSnapshot {
         config_options_json: std.json.encode(s.config_options),
         plan_json: s.last_plan_json.clone(),
         commands_json: s.available_commands_json.clone(),
+        goal_json: s.last_goal_json.clone(),
         available_modes: s.available_modes.clone(),
         available_models: s.available_models.clone(),
         supports_images: s.agent.images,
@@ -2507,6 +2515,16 @@ priv fn AcpSession.absorb_state(mut s: AcpSession, u: AcpUpdate) -> Option<AcpSt
                 s.cost_micro_usd = total
             }
             .Some(.Usage)
+        }
+        "goal_update" | "goal" => {
+            s.last_goal_json = if u.body.get_view("goal") is .Some(g) {
+                if g.is_null() { "" } else { g.encode() }
+            } else if u.body.get_view("objective") is .Some(_) {
+                u.body.encode()
+            } else {
+                ""
+            }
+            .Some(.Goal)
         }
         _ => .None
     }

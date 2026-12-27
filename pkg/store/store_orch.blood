@@ -151,22 +151,22 @@ priv fn db_get_thread_lineage(mut db: bsqlite.Database, thread_id: str) -> Optio
 }
 
 /// The columns [[decode_thread_row]] reads, then those of [[decode_family_node]].
-priv const FAMILY_NODE_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, parent_thread_id, root_thread_id, relationship, is_side_chat, forked_from_turn_id, cohort_id, workspace_strategy, worktree_path, worktree_branch"
+priv const FAMILY_NODE_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json, parent_thread_id, root_thread_id, relationship, is_side_chat, forked_from_turn_id, cohort_id, workspace_strategy, worktree_path, worktree_branch"
 
 priv fn decode_family_node(vals: [bsqlite.OwnedVal]) -> ThreadFamilyNode {
     ThreadFamilyNode {
         thread: decode_thread_row(vals),
         lineage: ThreadLineage {
             thread_id: val_text(vals[0]),
-            parent_thread_id: val_text(vals[27]),
-            root_thread_id: val_text(vals[28]),
-            relationship: val_text(vals[29]),
-            is_side_chat: val_int(vals[30]) != 0i64,
-            forked_from_turn_id: val_text(vals[31]),
-            cohort_id: val_text(vals[32]),
-            workspace_strategy: val_text(vals[33]),
-            worktree_path: val_text(vals[34]),
-            worktree_branch: val_text(vals[35]),
+            parent_thread_id: val_text(vals[28]),
+            root_thread_id: val_text(vals[29]),
+            relationship: val_text(vals[30]),
+            is_side_chat: val_int(vals[31]) != 0i64,
+            forked_from_turn_id: val_text(vals[32]),
+            cohort_id: val_text(vals[33]),
+            workspace_strategy: val_text(vals[34]),
+            worktree_path: val_text(vals[35]),
+            worktree_branch: val_text(vals[36]),
         },
     }
 }
@@ -268,7 +268,7 @@ priv fn db_get_thread_family(mut db: bsqlite.Database, thread_id: str) -> Vec<Th
 }
 
 /// Hinted for the same reason as [[LIST_THREADS_SQL]].
-priv const LIST_TOP_LEVEL_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json FROM threads INDEXED BY idx_threads_updated WHERE relationship != 'subagent' AND is_side_chat = 0 ORDER BY updated_at DESC LIMIT ?"
+priv const LIST_TOP_LEVEL_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json FROM threads INDEXED BY idx_threads_updated WHERE relationship != 'subagent' AND is_side_chat = 0 ORDER BY updated_at DESC LIMIT ?"
 
 /// The threads a thread list shows, latest first: all but subagents and side chats.
 pub fn Store.list_top_level_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {

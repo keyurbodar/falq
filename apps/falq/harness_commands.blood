@@ -131,11 +131,16 @@ priv layer HarnessCommandSink(
     db: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     harness: str,
+    thread_id: str,
 ): agent.EventSink needs { agent.EventSink, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     fn emit(ev: agent.Event) {
         // The call id tells it from the output of a tool that has this name.
-        if !harness.is_empty() && ev is .ToolOutputDelta { call_id, name, chunk, .. } && name == agent.ACP_EVENT_COMMANDS && call_id.starts_with("acp:") {
-            learn_harness_commands(db, hub, harness, chunk)
+        if ev is .ToolOutputDelta { call_id, name, chunk, .. } && call_id.starts_with("acp:") {
+            if !harness.is_empty() && name == agent.ACP_EVENT_COMMANDS {
+                learn_harness_commands(db, hub, harness, chunk)
+            } else if !thread_id.is_empty() && name == agent.ACP_EVENT_GOAL {
+                merge_acp_goal_update(db, hub, thread_id, chunk)
+            }
         }
         agent.EventSink.emit(ev)
     }

@@ -17,7 +17,10 @@ import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { useMobileSidebarSheetMounted } from "../ui/sidebar";
 import { Toggle } from "../ui/toggle";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { preloadThreadTerminalDrawer } from "../terminal/preloadThreadTerminalDrawer";
+import {
+  preloadChatRightPanel,
+  preloadThreadTerminalDrawer,
+} from "../terminal/preloadThreadTerminalDrawer";
 
 /** Matches the right inset of `ThreadPanelHeaderControl`. */
 const THREAD_PANEL_HEADER_INSET_PX = 12;
@@ -142,6 +145,8 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
           <Toggle
             className="shrink-0 [-webkit-app-region:no-drag]"
             pressed={rightPanelOpen}
+            onPointerEnter={rightPanelAvailable ? preloadChatRightPanel : undefined}
+            onFocus={rightPanelAvailable ? preloadChatRightPanel : undefined}
             onPointerDown={() => {
               // The press moves focus onto this button, so read where it was first.
               closeFromPanelByPointer.current =

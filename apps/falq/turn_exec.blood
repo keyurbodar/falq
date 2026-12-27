@@ -944,6 +944,8 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, compl
     let end_json = std.json.encode(end)
     let is_told = std.sync.Shared.with_mutex<Set<str>, bool>(fx.told_ends) { mut told => told.remove(job.turn_id) }
     if !is_told {
+        let err_code = if end.phase == "failed" { classify_turn_error_code(end.error) } else { "" }
+        let reset_at = if !err_code.is_empty() { extract_reset_at_iso(end.error) } else { "" }
         publish_thread_event(fx, job.thread_id, "turn_settled", std.json.encode(TurnSettledWire {
             thread_id: job.thread_id.clone(),
             turn_id: job.turn_id.clone(),
@@ -952,6 +954,8 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, compl
             error: end.error.clone(),
             completed_at: if completed_at > 0i64 { completed_at } else { now_ms },
             has_proposed_plan: has_proposed_plan,
+            error_code: err_code,
+            reset_at: reset_at,
         }))
     }
     // A turn writes much, and nothing else keeps the log of the database from growing.
@@ -1043,7 +1047,12 @@ priv const PLACEHOLDER_TITLES: [str; 4] = ["New Thread", "New thread", "Untitled
 
 /// The titles `input` gives a thread that is called `meta` now; `.None` leaves it as it is.
 priv fn next_titles(meta: store.ThreadTitleMeta, input: title.Input) -> Option<(str, str)> {
-    let decision = if meta.title.trim().is_empty() || PLACEHOLDER_TITLES.to_vec().contains(meta.title) {
+    // Web drafts pre-fill `title` with a raw prompt seed while leaving `sidebar_title` empty and
+    // `title_source = "auto"`; treat those as first-turn untitled threads so the neural title model runs.
+    let needs_initial_title = meta.title.trim().is_empty()
+        || PLACEHOLDER_TITLES.to_vec().contains(meta.title)
+        || (meta.title_source == "auto" && meta.sidebar_title.trim().is_empty())
+    let decision = if needs_initial_title {
         title.title_for_turn(input)
     } else {
         title.retitle_for_turn(meta.title, meta.title_source, input) ?? return .None
@@ -1210,6 +1219,15 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     // Free the thread before telling anyone, so a waiter can message it again at once.
     let unseen = fx.turns.finish(job.thread_id)
     settle_turn(fx, job, end, ended.completed_at, ended.has_proposed_plan)
+    if job.options.parent_thread_id.is_empty() {
+        let err_code = if end.phase == "failed" { classify_turn_error_code(end.error) } else { "" }
+        update_goal_after_turn(fx, job.thread_id, GoalTurnOutcome {
+            phase: end.phase.clone(),
+            text: end.text.clone(),
+            error: end.error.clone(),
+            error_code: err_code,
+        }, spent, ran_ns)
+    }
     // Only the catalog waits for this, so it comes after everyone who waits for the turn.
     if result.is_ok() && is_external_harness(route.harness, fx.current_config()) { learn_harness_models(fx, route.harness, job.thread_id) }
     // Slow in a large repository. Whoever needs the worktree meanwhile waits for it in [[lease_workspace]].
@@ -1586,7 +1604,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active:
         let out = provide { agent.RedactingEventSink(id.clone(), fx.hub, fx.scrubber), RuntimeProcessTracker(fx.processes, fx.children, holder) } {
             // Its text comes back whole as the answer, so the timeline keeps the pieces only of a turn that was cut off.
             provide { TimelineSink(fx.db, fx.telemetry.logs, id.clone(), job.turn_id.clone(), fx.scrubber, track, false), CardTurnControl(fx.turns, fx.db, fx.hub, id.clone(), job.turn_id.clone()), TimelineSteer(fx.db, fx.telemetry.logs, id.clone(), job.turn_id.clone()), PooledNativeSessions(fx.native_agents), AdoptedTerminals(fx.processes, fx.children, holder), BookedApprovals(fx.approvals, job.turn_id) } {
-                provide { RememberedApprovals(fx.approvals, fx.db, id), TaskProgressSink(if is_subagent { id } else { "" }, o.parent_thread_id, fx.hub), HarnessCommandSink(fx.db, fx.hub, if is_remote { "" } else { harness }) } {
+                provide { RememberedApprovals(fx.approvals, fx.db, id), TaskProgressSink(if is_subagent { id } else { "" }, o.parent_thread_id, fx.hub), HarnessCommandSink(fx.db, fx.hub, if is_remote { "" } else { harness }, id.clone()) } {
                     run_external_turn(
                         ExternalTurn {
                             harness: harness.clone(),

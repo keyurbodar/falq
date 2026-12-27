@@ -34,10 +34,12 @@ test "every harness is offered the cards and the todo list once each, a subagent
         let claims = card_claims(fx, agent.TurnOptions { runtime_mode: agent.RUNTIME_APPROVAL_REQUIRED })?
         provide { OrchestratorDispatchLive(cell) } {
             let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
-            for tool in ["request_secret", "ask_user", "todo_write", "todo_read", "propose_plan", "request_machine_link", "request_thread_handoff", "html_render", "ext_docs"] {
+            for tool in ["request_secret", "ask_user", "todo_write", "todo_read", "propose_plan", "request_machine_link", "request_thread_handoff", "send_to_user", "html_render", "ext_docs"] {
                 assert [n.clone() for n in names if n == tool].len() == 1u64
                 assert !is_mutating_orchestrator_tool(tool)
             }
+            let sent = OrchestratorDispatch.call_tool(claims, "send_to_user", "{\"text\":\"Checking build status...\"}")
+            assert !sent.is_error && sent.text.contains("\"sentMessage\":\"Checking build status...\"")
             assert !OrchestratorDispatch.call_tool(claims, "todo_write", "{\"items\":[{\"id\":\"1\",\"content\":\"Paint it\",\"status\":\"in_progress\"}]}").is_error
             let read = OrchestratorDispatch.call_tool(claims, "todo_read", "{}")
             assert !read.is_error && read.text.contains("Paint it") && read.text.contains("in_progress")

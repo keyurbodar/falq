@@ -6,7 +6,7 @@ namespace falq
 /// may be asked.
 priv fn is_card_tool(name: str) -> bool {
     match name {
-        "request_secret" | "ask_secret" | "ask_user" | "todo_write" | "todo_read" | "propose_plan" | "request_machine_link" | "request_thread_handoff" => true
+        "request_secret" | "ask_secret" | "ask_user" | "todo_write" | "todo_read" | "propose_plan" | "request_machine_link" | "request_thread_handoff" | "send_to_user" => true
         _ => false
     }
 }
@@ -54,8 +54,23 @@ priv fn run_card_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall,
         "propose_plan" => .Some(run_propose_plan(fx, job, call)?)
         "request_machine_link" => .Some(run_request_machine_link(fx, job, call, mcp_since_ns)?)
         "request_thread_handoff" => .Some(run_request_thread_handoff(fx, job, call, mcp_since_ns)?)
+        "send_to_user" => .Some(run_send_to_user(fx, call)?)
         _ => .None
     }
+}
+
+priv const MAX_SENT_MESSAGE_BYTES: u64 = 4_000u64
+
+/// Emits a non-blocking inline progress update card (`sentMessage`) to the user.
+priv fn run_send_to_user(fx: FalqRuntime, call: agent.ToolCall) -> str fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw = agent.arg_req_str(a, "text")?
+    let clean = redact(fx, raw).trim()
+    if clean.is_empty() {
+        fail tool_error(call.name, "'text' must not be empty")
+    }
+    let body = clipped(clean, MAX_SENT_MESSAGE_BYTES)
+    "{\"ok\":true,\"sentMessage\":${std.json.encode(body)}}"
 }
 
 priv fn run_todo_write(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {

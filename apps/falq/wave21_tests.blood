@@ -202,7 +202,7 @@ test "a probe learns the commands of Claude and Pi, a turn learns new ones, and 
             let at = app_events(f.hub, 0u64).len()
             provide { QuietEvents } {
                 for harness in ["antigravity", "codex", ""] {
-                    provide { HarnessCommandSink(f.db, f.hub, harness.clone()) } {
+                    provide { HarnessCommandSink(f.db, f.hub, harness.clone(), "") } {
                         for _ in 0u64..2u64 { agent.EventSink.emit(.ToolOutputDelta { call_id: "acp:s", name: agent.ACP_EVENT_COMMANDS, chunk: told.clone(), is_stderr: false }) }
                         // Neither an empty list nor a tool's own output says anything.
                         agent.EventSink.emit(.ToolOutputDelta { call_id: "acp:s", name: agent.ACP_EVENT_COMMANDS, chunk: "{\"session_id\":\"s\",\"commands\":[]}", is_stderr: false })

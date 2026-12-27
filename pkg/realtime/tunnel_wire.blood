@@ -10,7 +10,12 @@ namespace realtime
 pub const TUNNEL_METHOD_TOOL_EXEC: str = "tool.exec"
 pub const TUNNEL_METHOD_FS_READ: str = "fs.read"
 pub const TUNNEL_METHOD_FS_WRITE: str = "fs.write"
+pub const TUNNEL_METHOD_FS_ENTRIES: str = "fs.entries"
 pub const TUNNEL_METHOD_SCM_DIFF: str = "scm.diff"
+pub const TUNNEL_METHOD_GIT_STATUS: str = "git.status"
+pub const TUNNEL_METHOD_GIT_DIFF: str = "git.diff"
+pub const TUNNEL_METHOD_GIT_WORKTREE: str = "git.worktree"
+pub const TUNNEL_METHOD_HARNESSES_LIST: str = "harnesses.list"
 pub const TUNNEL_METHOD_SYS_STATS: str = "sys.stats"
 
 @derive(Eq, Show)

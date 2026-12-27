@@ -476,6 +476,22 @@ describe("Falq's machines", () => {
         const { resumed } = yield* launch(session, "t2", { type: "root" });
         expect(resumed).toBe(true);
         expect(server.requested("POST /api/v1/threads")).toHaveLength(1);
+
+        // When the server supports remote falq-node git worktree RPC, remote worktree launch succeeds!
+        server.on("POST /api/v1/machines/vps/git/worktree", () => ({
+          ok: true,
+          output: "Preparing worktree",
+          path: "/srv/app-wt-t10",
+          branch: "falq/t10",
+          error: "",
+        }));
+        yield* launch(session, "t10", { type: "worktree", baseRef: "main" }).pipe(Effect.ignore);
+        expect(bodies(server, "POST /api/v1/machines/vps/git/worktree")).toContainEqual(
+          expect.objectContaining({ op: "create", cwd: "/srv/app", branch: "falq/t10", base_ref: "main" }),
+        );
+        expect(bodies(server, "POST /api/v1/threads")).toContainEqual(
+          expect.objectContaining({ id: "t10", machine_id: "vps", cwd: "/srv/app-wt-t10" }),
+        );
       }),
     );
   });

@@ -3412,6 +3412,59 @@ export const parseFalqHarnesses: FalqParser<FalqHarnesses> = (raw) => ({
   harnesses: arr(obj(raw), "harnesses", parseFalqHarness),
 });
 
+export interface FalqMachineWorktreeReply {
+  readonly ok: boolean;
+  readonly output: string;
+  readonly path: string;
+  readonly branch: string;
+  readonly error: string;
+}
+
+export const parseFalqMachineWorktreeReply: FalqParser<FalqMachineWorktreeReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok"),
+    output: str(o, "output"),
+    path: str(o, "path"),
+    branch: str(o, "branch"),
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqMachineFsEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly is_dir: boolean;
+  readonly size: number;
+}
+
+export interface FalqMachineFsEntriesReply {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly entries: ReadonlyArray<FalqMachineFsEntry>;
+  readonly truncated: boolean;
+  readonly error: string;
+}
+
+export const parseFalqMachineFsEntriesReply: FalqParser<FalqMachineFsEntriesReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok"),
+    path: str(o, "path"),
+    entries: arr(o, "entries", (item) => {
+      const e = obj(item);
+      return {
+        name: str(e, "name"),
+        path: str(e, "path"),
+        is_dir: flag(e, "is_dir"),
+        size: num(e, "size"),
+      };
+    }),
+    truncated: flag(o, "truncated"),
+    error: str(o, "error"),
+  };
+};
+
 export interface FalqHarnessProbe {
   readonly ok: boolean;
   readonly version: string;

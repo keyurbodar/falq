@@ -1878,6 +1878,35 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     closeTerminal: (id: string) =>
       accepted(Wire.parseFalqOk, `/api/v1/terminals/${segment(id)}`, { method: "DELETE" }),
 
+    // ---- remote machine discovery, worktrees & entries ----
+    machineHarnesses: (machineId: string) =>
+      request(Wire.parseFalqHarnesses, `/api/v1/machines/${segment(machineId)}/harnesses`),
+    machineGitWorktree: (
+      machineId: string,
+      input: {
+        readonly op: "list" | "create" | "remove";
+        readonly cwd?: string;
+        readonly path?: string;
+        readonly branch?: string;
+        readonly base_ref?: string;
+        readonly force?: boolean;
+      },
+    ) =>
+      request(
+        Wire.parseFalqMachineWorktreeReply,
+        `/api/v1/machines/${segment(machineId)}/git/worktree`,
+        { method: "POST", json: input },
+      ),
+    machineFsEntries: (
+      machineId: string,
+      input: { readonly path?: string; readonly limit?: number },
+    ) =>
+      request(
+        Wire.parseFalqMachineFsEntriesReply,
+        `/api/v1/machines/${segment(machineId)}/fs/entries`,
+        { method: "POST", json: input },
+      ),
+
     // ---- local servers ----
     localServers: optional(
       "discovering local servers",

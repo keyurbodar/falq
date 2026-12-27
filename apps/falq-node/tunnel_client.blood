@@ -115,8 +115,18 @@ pub fn dispatch_rpc(request: realtime.TunnelRpcRequest) -> realtime.TunnelRpcRep
             std.json.encode(NodeApi.fs_read(decode_params<ReadReq>(method, params)?))
         } else if method == realtime.TUNNEL_METHOD_FS_WRITE {
             std.json.encode(NodeApi.fs_write(decode_params<WriteReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_FS_ENTRIES {
+            std.json.encode(NodeApi.fs_entries(decode_params<NodeFsEntriesReq>(method, params)?))
         } else if method == realtime.TUNNEL_METHOD_SCM_DIFF {
             std.json.encode(NodeApi.diff(decode_params<NodeDiffReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_GIT_STATUS {
+            std.json.encode(NodeApi.git_status(decode_params<NodeGitReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_GIT_DIFF {
+            std.json.encode(NodeApi.git_diff(decode_params<NodeGitDiffReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_GIT_WORKTREE {
+            std.json.encode(NodeApi.git_worktree(decode_params<NodeWorktreeReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_HARNESSES_LIST {
+            std.json.encode(NodeApi.harnesses())
         } else if method == realtime.TUNNEL_METHOD_SYS_STATS {
             std.json.encode(NodeApi.stats())
         } else {

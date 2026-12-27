@@ -1,0 +1,81 @@
+/// Tests for remote VPS `falq-node` RPCs: harness auto-discovery, confined directory listing,
+/// hardened git status/diff, and git worktree create/list/remove over both `NodeApi` and `dispatch_rpc`.
+namespace falq_node
+
+test "falq-node remote harnesses.list, fs.entries, and git status/diff/worktree work and enforce root confinement" {
+    provide { std.sys.Host } {
+        let tmp = "/tmp/falq-node-rpc-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(tmp)?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let bin_dir = "${tmp}/bin"
+        let repo_dir = "${tmp}/repo"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        // Put a fake executable `codex` binary in fake PATH to prove stat-only discovery.
+        let fake_codex = "${bin_dir}/codex"
+        std.sys.write_text(fake_codex, "#!/bin/sh\necho ok\n")?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/chmod",
+            args: ["+x", fake_codex.clone()],
+            cwd: tmp.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+
+        // Initialize a real git repository inside confined root.
+        let _ = store.run_hardened_git(repo_dir, "git", ["init", "-b", "main"], [], 10_000_000_000u64, false)?
+        let _ = store.run_hardened_git(repo_dir, "git", ["config", "user.email", "test@falq.local"], [], 10_000_000_000u64, false)?
+        let _ = store.run_hardened_git(repo_dir, "git", ["config", "user.name", "Falq Test"], [], 10_000_000_000u64, false)?
+        std.sys.write_text("${repo_dir}/hello.txt", "v1\n")?
+        let _ = store.run_hardened_git(repo_dir, "git", ["add", "hello.txt"], [], 10_000_000_000u64, false)?
+        let _ = store.run_hardened_git(repo_dir, "git", ["commit", "-m", "init"], [], 10_000_000_000u64, false)?
+        std.sys.write_text("${repo_dir}/hello.txt", "v2-updated\n")?
+
+        let env: Vec<str> = ["PATH=${bin_dir}:/usr/bin:/bin"]
+        provide { NodeApiLive(tmp, env) } {
+            // 1. Remote harness auto-discovery over tunnel RPC.
+            let hr_rpc = dispatch_rpc(realtime.TunnelRpcRequest { method: realtime.TUNNEL_METHOD_HARNESSES_LIST, params_json: "{}" })
+            assert hr_rpc.ok
+            let hr = std.json.decode<NodeHarnessesReply>(hr_rpc.result_json)?
+            assert hr.ok && hr.harnesses.any({ h => h.id == "codex" && h.installed && h.path == fake_codex })
+
+            // 2. Confined fs.entries over tunnel RPC.
+            let entries_rpc = dispatch_rpc(realtime.TunnelRpcRequest { method: realtime.TUNNEL_METHOD_FS_ENTRIES, params_json: "{\"path\":\"repo\"}" })
+            assert entries_rpc.ok
+            let entries = std.json.decode<NodeFsEntriesReply>(entries_rpc.result_json)?
+            assert entries.ok && entries.entries.any({ e => e.name == "hello.txt" && !e.is_dir })
+            let escape = NodeApi.fs_entries(NodeFsEntriesReq { path: "../../etc" })
+            assert !escape.ok && escape.error.contains("outside")
+
+            // 3. Hardened git status & diff over tunnel RPC.
+            let st_rpc = dispatch_rpc(realtime.TunnelRpcRequest { method: realtime.TUNNEL_METHOD_GIT_STATUS, params_json: "{\"cwd\":\"repo\"}" })
+            assert st_rpc.ok
+            let st = std.json.decode<NodeGitStatusReply>(st_rpc.result_json)?
+            assert st.ok && st.output.contains("hello.txt")
+
+            let diff_rpc = dispatch_rpc(realtime.TunnelRpcRequest { method: realtime.TUNNEL_METHOD_GIT_DIFF, params_json: "{\"cwd\":\"repo\"}" })
+            assert diff_rpc.ok
+            let diff = std.json.decode<NodeGitDiffReply>(diff_rpc.result_json)?
+            assert diff.error == ""
+            assert diff.ok
+            assert diff.patch.contains("-v1") && diff.patch.contains("+v2")
+
+            // 4. Remote git worktree create -> list -> remove over tunnel RPC.
+            let wt_create = dispatch_rpc(realtime.TunnelRpcRequest {
+                method: realtime.TUNNEL_METHOD_GIT_WORKTREE,
+                params_json: "{\"op\":\"create\",\"cwd\":\"repo\",\"path\":\"wt-1\",\"branch\":\"feat/remote-wt\"}",
+            })
+            assert wt_create.ok
+            let created = std.json.decode<NodeWorktreeReply>(wt_create.result_json)?
+            assert created.error == "" && created.ok && created.branch == "feat/remote-wt"
+
+            let wt_list = NodeApi.git_worktree(NodeWorktreeReq { op: "list", cwd: "repo" })
+            assert wt_list.ok && wt_list.output.contains("feat/remote-wt")
+
+            let wt_rm = NodeApi.git_worktree(NodeWorktreeReq { op: "remove", cwd: "repo", path: "wt-1", force: true })
+            assert wt_rm.ok
+        }
+    }
+}

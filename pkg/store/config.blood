@@ -464,6 +464,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
 }
 
 /// Built-in default external harnesses used only when not overridden or disabled in `config.toml`.
+/// Every entry is checked with a stat-only PATH probe (~20 us); uninstalled CLIs stay hidden automatically.
 pub fn default_harnesses() -> Vec<(str, HarnessConfig)> {
     [
         ("claude", HarnessConfig {
@@ -474,10 +475,17 @@ pub fn default_harnesses() -> Vec<(str, HarnessConfig)> {
             plan_mode_args: ["--permission-mode", "plan"],
             full_access_args: ["--dangerously-skip-permissions"],
         }),
-        ("codex", HarnessConfig { driver: "acp", command: "codex-acp", args: [], enabled: true }),
+        ("codex", HarnessConfig { driver: "codex-app-server", command: "codex", args: [], enabled: true }),
+        ("codex-acp", HarnessConfig { driver: "acp", command: "codex-acp", args: [], enabled: true }),
         ("opencode", HarnessConfig { driver: "acp", command: "opencode", args: ["acp"], enabled: true }),
         ("antigravity", HarnessConfig { driver: "acp", command: "agy", args: ["acp"], enabled: true }),
         ("pi", HarnessConfig { driver: "pi-rpc", command: "pi", args: ["--mode", "rpc"], enabled: true }),
+        ("gemini", HarnessConfig { driver: "acp", command: "gemini", args: ["--experimental-acp"], enabled: true }),
+        ("copilot", HarnessConfig { driver: "acp", command: "copilot", args: ["--acp"], enabled: true }),
+        ("cursor", HarnessConfig { driver: "acp", command: "cursor-agent", args: ["acp"], enabled: true }),
+        ("kiro", HarnessConfig { driver: "acp", command: "kiro-cli", args: ["acp"], enabled: true }),
+        ("amp", HarnessConfig { driver: "acp", command: "amp", args: ["acp"], enabled: true }),
+        ("cline", HarnessConfig { driver: "acp", command: "cline", args: ["acp"], enabled: true }),
     ]
 }
 

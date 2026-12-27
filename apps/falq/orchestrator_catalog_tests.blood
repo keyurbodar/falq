@@ -1,0 +1,88 @@
+/// Tests for the two-tier Deferred MCP Capability Catalog (`falq_tool_search`, `falq_tool_call`,
+/// `schedule_task`, threads/queues/projects, docs/memory/admin, preview_status) and expanded auto-discovery.
+namespace falq
+
+test "default_harnesses includes native codex-app-server and all major zero-config ACP CLIs" {
+    let defs = store.default_harnesses()
+    let ids = [id.clone() for (id, _) in defs]
+    for wanted in ["claude", "codex", "codex-acp", "opencode", "antigravity", "pi", "gemini", "copilot", "cursor", "kiro", "amp", "cline"] {
+        assert ids.contains(wanted)
+    }
+    assert store.default_harness("codex") is .Some(c) && c.driver == "codex-app-server" && c.command == "codex"
+    assert store.default_harness("gemini") is .Some(g) && g.driver == "acp" && g.command == "gemini"
+}
+
+test "MCP orchestrator exposes falq_tool_search, falq_tool_call, and schedule_task with full deferred execution and safety" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        provide { OrchestratorDispatchLive(cell) } {
+            let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            assert names.contains(FALQ_TOOL_SEARCH)
+            assert names.contains(FALQ_TOOL_CALL)
+            assert names.contains(SCHEDULE_TASK_TOOL)
+
+            // Search discovers all packs on demand.
+            let found_sched = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"schedule\"}")
+            assert !found_sched.is_error && found_sched.text.contains("list_scheduled_tasks") && found_sched.text.contains("run_scheduled_task_now")
+            let found_wt = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"worktree\"}")
+            assert !found_wt.is_error && found_wt.text.contains("worktree_create") && found_wt.text.contains("worktree_remove")
+            let found_prev = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"preview\"}")
+            assert !found_prev.is_error && found_prev.text.contains("preview_status") && found_prev.text.contains("preview_screenshot")
+
+            // Scheduling full CRUD + run via eager schedule_task and deferred falq_tool_call.
+            let created = OrchestratorDispatch.call_tool(claims, SCHEDULE_TASK_TOOL, "{\"id\":\"rt-check\",\"name\":\"Nightly check\",\"schedule\":\"*/15 * * * *\",\"prompt\":\"Check health\"}")
+            assert !created.is_error && created.text.contains("\"id\":\"rt-check\"")
+            let listed = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"list_scheduled_tasks\",\"arguments\":{}}")
+            assert !listed.is_error && listed.text.contains("Nightly check")
+            let updated = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"update_scheduled_task\",\"arguments\":{\"id\":\"rt-check\",\"enabled\":false,\"schedule\":\"every:30m\"}}")
+            assert !updated.is_error && updated.text.contains("\"enabled\":false") && updated.text.contains("every:30m")
+            let deleted = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"delete_scheduled_task\",\"arguments\":{\"id\":\"rt-check\"}}")
+            assert !deleted.is_error && deleted.text.contains("\"deleted\":\"rt-check\"")
+
+            // Threads, queues, docs, memory, core memory, machines, and preview_status.
+            let launched = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"thread_launch\",\"arguments\":{\"title\":\"Audit Thread\",\"cwd\":\"/tmp\"}}")
+            assert !launched.is_error && launched.text.contains("\"thread_id\":")
+            let org = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"thread_organize\",\"arguments\":{\"thread_id\":\"p\",\"pinned\":true,\"tags\":[\"vip\"]}}")
+            assert !org.is_error && org.text.contains("\"pinned\":true")
+            let upd = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"thread_update\",\"arguments\":{\"thread_id\":\"p\",\"goal_objective\":\"Ship MCP catalog\"}}")
+            assert !upd.is_error && upd.text.contains("Ship MCP catalog")
+            let q_enq = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"queue_enqueue\",\"arguments\":{\"content\":\"follow up\"}}")
+            assert !q_enq.is_error && q_enq.text.contains("follow up")
+            let q_list = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"queue_list\",\"arguments\":{}}")
+            assert !q_list.is_error && q_list.text.contains("follow up")
+
+            let dw = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"doc_write\",\"arguments\":{\"id\":\"spec-1\",\"title\":\"Spec\",\"content\":\"Hello spec\"}}")
+            assert !dw.is_error && dw.text.contains("Hello spec")
+            let dr = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"doc_read\",\"arguments\":{\"id\":\"spec-1\"}}")
+            assert !dr.is_error && dr.text.contains("Hello spec")
+            let ms = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"memory_save\",\"arguments\":{\"content\":\"Falq runs pure Blood 0.0.23\",\"tags\":\"arch\"}}")
+            assert !ms.is_error
+            let cm = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"core_memory_set\",\"arguments\":{\"key\":\"rule\",\"content\":\"zero unsafe\"}}")
+            assert !cm.is_error
+            let cml = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"core_memory_list\",\"arguments\":{}}")
+            assert !cml.is_error && cml.text.contains("zero unsafe")
+            let ps = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"preview_status\",\"arguments\":{}}")
+            assert !ps.is_error && ps.text.contains("\"available\":")
+        }
+    }
+}
+
+test "plan mode blocks mutating deferred tools via falq_tool_call while allowing read-only tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions { interaction_mode: "plan" })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let blocked = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"schedule_task\",\"arguments\":{\"name\":\"Nope\",\"schedule\":\"every:10m\",\"prompt\":\"hi\"}}")
+            assert blocked.is_error && blocked.text.contains("plan mode")
+            let allowed = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"list_scheduled_tasks\",\"arguments\":{}}")
+            assert !allowed.is_error && allowed.text.contains("\"ok\":true")
+        }
+    }
+}

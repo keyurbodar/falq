@@ -103,6 +103,15 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/machines/token", body_plan: .Worker)
     fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply
 
+    @http.get(path: "/api/v1/machines/{id}/harnesses", body_plan: .Worker)
+    fn machine_harnesses(id: str) -> HarnessesReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/machines/{id}/git/worktree", body_plan: .Worker)
+    fn machine_git_worktree(id: str, body: MachineWorktreeRequest) -> MachineWorktreeReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/machines/{id}/fs/entries", body_plan: .Worker)
+    fn machine_fs_entries(id: str, body: MachineFsEntriesRequest) -> MachineFsEntriesReply fails { http.Answered }
+
     @http.get(path: "/api/v1/routines", body_plan: .Worker)
     fn list_routines() -> RoutinesReply
 
@@ -686,6 +695,51 @@ pub layer FalqApiLive(
     }
 
     fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply { mint_node_token(jwt_secret, body) }
+
+    fn machine_harnesses(id: str) -> HarnessesReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if id.is_empty() || id == "local" {
+            return HarnessesReply { harnesses: installed_harnesses(fx) }
+        }
+        let raw = try {
+            agent.NodeTunnel.call(id, realtime.TUNNEL_METHOD_HARNESSES_LIST, "{}", 5_000u64)?
+        } catch {
+            agent.NodeTunnelError { message } => fail answered(502u16, "machine_unreachable", message)
+        }
+        let decoded = try { std.json.decode<HarnessesReply>(raw)? } catch {
+            _ => fail answered(502u16, "invalid_node_reply", "remote machine returned invalid harnesses payload")
+        }
+        decoded
+    }
+
+    fn machine_git_worktree(id: str, body: MachineWorktreeRequest) -> MachineWorktreeReply fails { http.Answered } {
+        if id.is_empty() || id == "local" {
+            fail answered(400u16, "invalid_machine", "use local git endpoints for local machine")
+        }
+        let raw = try {
+            agent.NodeTunnel.call(id, realtime.TUNNEL_METHOD_GIT_WORKTREE, std.json.encode(body), 15_000u64)?
+        } catch {
+            agent.NodeTunnelError { message } => fail answered(502u16, "machine_unreachable", message)
+        }
+        try { std.json.decode<MachineWorktreeReply>(raw)? } catch {
+            _ => fail answered(502u16, "invalid_node_reply", "remote machine returned invalid worktree payload")
+        }
+    }
+
+    fn machine_fs_entries(id: str, body: MachineFsEntriesRequest) -> MachineFsEntriesReply fails { http.Answered } {
+        if id.is_empty() || id == "local" {
+            fail answered(400u16, "invalid_machine", "use local workspace entries endpoint for local machine")
+        }
+        let raw = try {
+            agent.NodeTunnel.call(id, realtime.TUNNEL_METHOD_FS_ENTRIES, std.json.encode(body), 10_000u64)?
+        } catch {
+            agent.NodeTunnelError { message } => fail answered(502u16, "machine_unreachable", message)
+        }
+        try { std.json.decode<MachineFsEntriesReply>(raw)? } catch {
+            _ => fail answered(502u16, "invalid_node_reply", "remote machine returned invalid directory payload")
+        }
+    }
 
     fn list_routines() -> RoutinesReply {
         let fx = FalqRuntime.from_cell(cell)

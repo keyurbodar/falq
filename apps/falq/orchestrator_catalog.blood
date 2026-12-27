@@ -1,0 +1,1232 @@
+/// Two-tier Deferred MCP Capability Catalog (`falq_tool_search` + `falq_tool_call` + eager `schedule_task`)
+/// exposing Falq's scheduling, thread/queue/project, git/worktree/PR, docs/memory/admin, and headless browser
+/// preview capabilities to ALL harnesses (Claude, Codex, Antigravity, Gemini, Pi, OpenCode, built-in `adk`)
+/// with zero eager prompt bloat.
+namespace falq
+
+pub const FALQ_TOOL_SEARCH: str = "falq_tool_search"
+pub const FALQ_TOOL_CALL: str = "falq_tool_call"
+pub const SCHEDULE_TASK_TOOL: str = "schedule_task"
+
+/// Eager discovery + scheduling specs added to `/mcp/orchestrator`.
+priv fn orchestrator_catalog_eager_specs() -> Vec<agent.ToolSpec> {
+    [
+        agent.ToolSpec {
+            name: FALQ_TOOL_SEARCH,
+            description: "Search Falq's deferred capability catalog by keyword or category (schedule, thread, queue, project, git, worktree, pr, doc, memory, mcp, machine, preview) to get exact tool names and JSON schemas for falq_tool_call.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Keyword, tool name, or category (empty returns a summary of all categories).\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        agent.ToolSpec {
+            name: FALQ_TOOL_CALL,
+            description: "Invoke any deferred Falq capability tool discovered via falq_tool_search by exact name and JSON arguments object.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+        },
+        deferred_schedule_task_spec(),
+    ]
+}
+
+priv fn deferred_schedule_task_spec() -> agent.ToolSpec {
+    agent.ToolSpec {
+        name: SCHEDULE_TASK_TOOL,
+        description: "Schedule a recurring cron, interval, one-shot, or watch-command task on Falq (e.g. schedule '*/5 * * * *', 'every:15m', or 'once:<unix_sec>').",
+        params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"schedule\":{\"type\":\"string\",\"description\":\"Cron expression, every:<N>s|m|h, or once:<unix_sec>\"},\"prompt\":{\"type\":\"string\"},\"watch_cmd\":{\"type\":\"string\"},\"thread_id\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"},\"timezone_offset_min\":{\"type\":\"integer\"},\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"prompt\"]}",
+    }
+}
+
+priv struct DeferredToolEntry {
+    pub category: str
+    pub mutating: bool
+    pub top_level_only: bool
+    pub spec: agent.ToolSpec
+}
+
+/// Complete catalog of deferred capabilities exposed to every harness through `falq_tool_search` / `falq_tool_call`.
+priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
+    [
+        // ---- Pack 1: Scheduling ----
+        DeferredToolEntry { category: "schedule", mutating: true, top_level_only: true, spec: deferred_schedule_task_spec() },
+        DeferredToolEntry {
+            category: "schedule",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "list_scheduled_tasks",
+                description: "List all scheduled tasks/routines with their schedule, enabled flag, thread_id, and failure count.",
+                params_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "schedule",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "update_scheduled_task",
+                description: "Update an existing scheduled task's schedule, prompt, watch_cmd, or enabled flag by id.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"schedule\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"watch_cmd\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "schedule",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "delete_scheduled_task",
+                description: "Delete a scheduled task/routine by id.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "schedule",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "run_scheduled_task_now",
+                description: "Immediately execute a scheduled task/routine by id and return its turn_id and thread_id.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+            },
+        },
+
+        // ---- Pack 2: Threads, Queues & Projects ----
+        DeferredToolEntry {
+            category: "thread",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "thread_launch",
+                description: "Create a new top-level thread in cwd with optional title, harness, model, and initial prompt.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"cwd\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "thread",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "thread_fork",
+                description: "Fork an existing thread into a new thread preserving its transcript and compactions.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"source_thread_id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}},\"required\":[\"source_thread_id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "thread",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "thread_search",
+                description: "Full-text FTS5 search across all Falq thread titles, briefs, and message history with highlighted snippets.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "thread",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "thread_organize",
+                description: "Pin, unpin, archive, unarchive, settle, snooze, or tag a thread.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"},\"pinned\":{\"type\":\"boolean\"},\"archived\":{\"type\":\"boolean\"},\"settled\":{\"type\":\"boolean\"},\"snoozed_until_ms\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"thread_id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "thread",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "thread_update",
+                description: "Rename a thread, update its model/harness/interaction_mode/runtime_mode/brief, or set/clear its goal.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"brief\":{\"type\":\"string\"},\"interaction_mode\":{\"type\":\"string\"},\"runtime_mode\":{\"type\":\"string\"},\"goal_objective\":{\"type\":\"string\"},\"clear_goal\":{\"type\":\"boolean\"}},\"required\":[\"thread_id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "queue",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "queue_list",
+                description: "List follow-up messages queued on a thread and whether the queue is held.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "queue",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "queue_enqueue",
+                description: "Queue a follow-up message behind a thread's active turn.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"content\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "queue",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "queue_resume",
+                description: "Release a held follow-up queue on a thread so queued messages run.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "project",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "project_list",
+                description: "List all registered Falq projects (id, name, cwd, machine_id, default_harness, default_model).",
+                params_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "project",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "project_create",
+                description: "Register a project directory in Falq.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"},\"default_harness\":{\"type\":\"string\"},\"default_model\":{\"type\":\"string\"}},\"required\":[\"name\",\"cwd\"]}",
+            },
+        },
+
+        // ---- Pack 3: Git, Worktrees & Pull Requests ----
+        DeferredToolEntry {
+            category: "git",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "git_status",
+                description: "Run hardened `git status --porcelain=v2 --branch` in cwd (defaults to current thread cwd).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "git",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "git_diff",
+                description: "Run hardened `git diff` in cwd with optional staged, ignore_whitespace, base_ref, head_ref, and path.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"staged\":{\"type\":\"boolean\"},\"ignore_whitespace\":{\"type\":\"boolean\"},\"base_ref\":{\"type\":\"string\"},\"head_ref\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "worktree",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "worktree_list",
+                description: "List all git worktrees of a repository (`git worktree list --porcelain`).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "worktree",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "worktree_create",
+                description: "Create a new git worktree at path (optionally creating branch from base_ref).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"branch\":{\"type\":\"string\"},\"base_ref\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "worktree",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "worktree_remove",
+                description: "Remove a git worktree at path.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "pull_request_list",
+                description: "List pull requests linked to a thread (defaults to current thread).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "link_pull_request",
+                description: "Link a pull request URL (`https://<host>/<owner>/<repo>/pull/<number>`) to a thread.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"thread_id\":{\"type\":\"string\"}},\"required\":[\"url\"]}",
+            },
+        },
+
+        // ---- Pack 4: Docs, Memory & Admin ----
+        DeferredToolEntry {
+            category: "doc",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "doc_write",
+                description: "Create or revise a versioned project document (plan, spec, notes).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"}},\"required\":[\"id\",\"title\",\"content\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "doc",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "doc_read",
+                description: "Read the latest revision of a project document by id.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "doc",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "doc_list",
+                description: "List project documents (optionally filtered by project_id).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "memory",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "memory_search",
+                description: "Search long-term archival memories and past thread events by keywords.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "memory",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "memory_save",
+                description: "Save a durable fact, decision, or preference to Falq archival memory.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"}},\"required\":[\"content\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "memory",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "core_memory_set",
+                description: "Set a persistent core memory block injected into every future turn.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"key\",\"content\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "memory",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "core_memory_list",
+                description: "List all persistent core memory blocks.",
+                params_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "mcp",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "mcp_servers_list",
+                description: "List configured MCP servers and their discovered tools.",
+                params_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "machine",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "machines_list",
+                description: "List all local and remote VPS machines registered in Falq.",
+                params_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        },
+
+        // ---- Pack 5: Browser Preview (Headless Chromium / CDP) ----
+        DeferredToolEntry {
+            category: "preview",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "preview_status",
+                description: "Check whether local Chromium/Chrome headless browser preview is available on this host.",
+                params_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "preview_snapshot",
+                description: "Render a local or http(s) URL in headless Chromium (`--dump-dom`) and return the bounded DOM snapshot.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"url\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "preview_screenshot",
+                description: "Capture a PNG screenshot of a URL using headless Chromium into output_path.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"output_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"url\",\"output_path\"]}",
+            },
+        },
+    ]
+}
+
+priv fn find_deferred_entry(name: str) -> Option<DeferredToolEntry> {
+    for entry in deferred_catalog_entries() {
+        if entry.spec.name == name {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `name` is a mutating deferred tool (checked by `approve_mcp_call` and plan mode).
+priv fn is_mutating_deferred_tool(name: str) -> bool {
+    if find_deferred_entry(name) is .Some(e) { e.mutating } else { false }
+}
+
+/// Whether `name` is a deferred tool restricted to top-level threads.
+priv fn is_top_level_only_deferred_tool(name: str) -> bool {
+    if find_deferred_entry(name) is .Some(e) { e.top_level_only } else { false }
+}
+
+/// Handles `falq_tool_search`, `falq_tool_call`, or direct calls to any deferred tool in `/mcp/orchestrator`.
+priv fn run_orchestrator_catalog_tool(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    thread_cwd: str,
+    call: agent.ToolCall,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    if call.name == FALQ_TOOL_SEARCH {
+        return .Some(run_falq_tool_search(job, call)?)
+    }
+    if call.name == FALQ_TOOL_CALL {
+        return .Some(run_falq_tool_call(fx, job, thread_cwd, call)?)
+    }
+    if find_deferred_entry(call.name) is .Some(entry) {
+        return .Some(execute_deferred_entry(fx, job, thread_cwd, entry, call)?)
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct ToolSearchMatch {
+    pub name: str
+    pub category: str
+    pub description: str
+    pub input_schema_json: str
+}
+
+@derive(std.Json)
+priv struct ToolSearchReply {
+    pub query: str
+    pub total_catalog_tools: u64
+    pub matches: Vec<ToolSearchMatch>
+}
+
+priv fn run_falq_tool_search(job: agent.TurnJob, call: agent.ToolCall) -> str fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let query = agent.arg_str(a, "query")?.trim()
+    let raw_limit = agent.arg_i64(a, "limit", 12i64)?
+    let limit: u64 = if raw_limit <= 0i64 { 12u64 } else if raw_limit > 50i64 { 50u64 } else { raw_limit.to_u64() }
+    let is_subagent = !job.options.parent_thread_id.is_empty()
+    let lower_q = std.text.ascii_lower_str(query)
+    let terms: Vec<str> = [t.trim() for t in lower_q.split(" ") if !t.trim().is_empty()]
+    let entries = deferred_catalog_entries()
+    let total = entries.len()
+    let matches: Vec<ToolSearchMatch> = []
+    for e in entries {
+        if is_subagent && e.top_level_only { continue }
+        let hay = std.text.ascii_lower_str("${e.spec.name} ${e.category} ${e.spec.description}")
+        let hit = terms.is_empty() || terms.any({ t => hay.contains(t) })
+        if hit {
+            matches.push(ToolSearchMatch {
+                name: e.spec.name.clone(),
+                category: e.category.clone(),
+                description: e.spec.description.clone(),
+                input_schema_json: e.spec.params_json.clone(),
+            })
+            if matches.len() >= limit { break }
+        }
+    }
+    std.json.encode(ToolSearchReply { query: query, total_catalog_tools: total, matches: matches })
+}
+
+priv fn run_falq_tool_call(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    thread_cwd: str,
+    call: agent.ToolCall,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let target = agent.arg_req_str(a, "name")?.trim()
+    let raw_args = agent.arg_raw_json(a, "arguments", "{}")?
+    let inner_args = if raw_args.is_empty() || raw_args == "null" { "{}" } else { raw_args }
+    let .Some(entry) = find_deferred_entry(target) else {
+        fail tool_error(call.name, "unknown deferred tool '${target}'; call ${FALQ_TOOL_SEARCH} first")
+    }
+    let inner = agent.ToolCall { id: "${call.id}:${target}", name: target.clone(), args_json: inner_args }
+    if !job.options.parent_thread_id.is_empty() && entry.top_level_only {
+        fail tool_error(target, "'${target}' is only available on top-level threads")
+    }
+    if job.options.interaction_mode == "plan" && entry.mutating {
+        fail tool_error(target, "'${target}' is not available in plan mode")
+    }
+    approve_mcp_call(fx, job, inner)?
+    execute_deferred_entry(fx, job, thread_cwd, entry, inner)?
+}
+
+priv fn execute_deferred_entry(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    thread_cwd: str,
+    entry: DeferredToolEntry,
+    call: agent.ToolCall,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let name = entry.spec.name
+    match name {
+        "schedule_task" => run_deferred_schedule_task(fx, job, call)?
+        "list_scheduled_tasks" => run_deferred_list_schedules(fx)
+        "update_scheduled_task" => run_deferred_update_schedule(fx, call)?
+        "delete_scheduled_task" => run_deferred_delete_schedule(fx, call)?
+        "run_scheduled_task_now" => run_deferred_run_schedule(fx, call)?
+        "thread_launch" => run_deferred_thread_launch(fx, call)?
+        "thread_fork" => run_deferred_thread_fork(fx, call)?
+        "thread_search" => run_deferred_thread_search(fx, call)?
+        "thread_organize" => run_deferred_thread_organize(fx, call)?
+        "thread_update" => run_deferred_thread_update(fx, call)?
+        "queue_list" => run_deferred_queue_list(fx, job, call)?
+        "queue_enqueue" => run_deferred_queue_enqueue(fx, job, call)?
+        "queue_resume" => run_deferred_queue_resume(fx, job, call)?
+        "project_list" => run_deferred_project_list(fx)
+        "project_create" => run_deferred_project_create(fx, call)?
+        "git_status" => run_deferred_git_status(thread_cwd, call)?
+        "git_diff" => run_deferred_git_diff(thread_cwd, call)?
+        "worktree_list" => run_deferred_worktree_list(thread_cwd, call)?
+        "worktree_create" => run_deferred_worktree_create(thread_cwd, call)?
+        "worktree_remove" => run_deferred_worktree_remove(thread_cwd, call)?
+        "pull_request_list" => run_deferred_pr_list(fx, job, call)?
+        "link_pull_request" => run_deferred_link_pr(fx, job, call)?
+        "doc_write" => run_deferred_doc_write(fx, job, call)?
+        "doc_read" => run_deferred_doc_read(fx, call)?
+        "doc_list" => run_deferred_doc_list(fx, call)?
+        "memory_search" => run_deferred_memory_search(fx, call)?
+        "memory_save" => run_deferred_memory_save(fx, call)?
+        "core_memory_set" => run_deferred_core_memory_set(fx, call)?
+        "core_memory_list" => run_deferred_core_memory_list(fx)
+        "mcp_servers_list" => run_deferred_mcp_servers_list(fx)
+        "machines_list" => run_deferred_machines_list(fx)
+        "preview_status" => run_deferred_preview_status(fx)
+        "preview_snapshot" => run_deferred_preview_snapshot(fx, call)?
+        "preview_screenshot" => run_deferred_preview_screenshot(fx, call)?
+        _ => fail tool_error(name, "deferred tool '${name}' is not implemented")
+    }
+}
+
+// ---- Pack 1: Scheduling ----
+
+priv fn run_deferred_schedule_task(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let name = agent.arg_req_str(a, "name")?.trim()
+    let prompt = agent.arg_req_str(a, "prompt")?.trim()
+    let schedule = agent.arg_str(a, "schedule")?.trim()
+    let watch_cmd = agent.arg_str(a, "watch_cmd")?.trim()
+    if schedule.is_empty() && watch_cmd.is_empty() {
+        fail tool_error(call.name, "provide either 'schedule' (cron, every:<N>s|m|h, once:<unix_sec>) or 'watch_cmd'")
+    }
+    let tz = agent.arg_i64(a, "timezone_offset_min", 0i64)?
+    if !schedule.is_empty() && agent.parse_routine_schedule(schedule, tz) == .Never {
+        fail tool_error(call.name, "'${schedule}' is not a valid schedule; use cron, every:<N>s|m|h, or once:<unix_sec>")
+    }
+    let raw_id = agent.arg_str(a, "id")?.trim()
+    let id = if raw_id.is_empty() { "rt-${wall_ms()}-${std.sync.next_unique_id()}" } else { raw_id }
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let raw_mid = agent.arg_str(a, "machine_id")?.trim()
+    let mid = if raw_mid.is_empty() { "local" } else { raw_mid }
+    let enabled = agent.arg_bool(a, "enabled", true)?
+    let row = store.RoutineRow {
+        id: id.clone(),
+        name: name,
+        schedule: schedule,
+        machine_id: mid,
+        prompt: prompt,
+        enabled: enabled,
+        updated_at: wall_ms(),
+        watch_cmd: watch_cmd,
+        thread_id: tid,
+        timezone_offset_min: tz,
+    }
+    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_routine(row.clone())).is_ok() }
+    if !ok { fail tool_error(call.name, "failed to save scheduled task") }
+    "{\"ok\":true,\"task\":${std.json.encode(row)}}"
+}
+
+priv fn run_deferred_list_schedules(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
+    "{\"ok\":true,\"tasks\":${std.json.encode(rows)}}"
+}
+
+priv fn run_deferred_update_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let id = agent.arg_req_str(a, "id")?.trim()
+    let existing = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineRow>>(fx.db) { mut s =>
+        let rows = s.list_routines() ?? []
+        for r in rows {
+            if r.id == id { return .Some(r.clone()) }
+        }
+        .None
+    }
+    let .Some(cur) = existing else { fail tool_error(call.name, "no scheduled task '${id}'") }
+    let name = agent.arg_str(a, "name")?.trim()
+    let schedule = agent.arg_str(a, "schedule")?.trim()
+    let prompt = agent.arg_str(a, "prompt")?.trim()
+    let watch_cmd = agent.arg_str(a, "watch_cmd")?.trim()
+    let enabled = agent.arg_bool(a, "enabled", cur.enabled)?
+    let next_sched = if schedule.is_empty() { cur.schedule.clone() } else { schedule }
+    if !next_sched.is_empty() && agent.parse_routine_schedule(next_sched, cur.timezone_offset_min) == .Never {
+        fail tool_error(call.name, "'${next_sched}' is not a valid schedule")
+    }
+    let updated = store.RoutineRow {
+        name: if name.is_empty() { cur.name.clone() } else { name },
+        schedule: next_sched,
+        prompt: if prompt.is_empty() { cur.prompt.clone() } else { prompt },
+        watch_cmd: if watch_cmd.is_empty() { cur.watch_cmd.clone() } else { watch_cmd },
+        enabled: enabled,
+        updated_at: wall_ms(),
+        ..cur
+    }
+    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_routine(updated.clone())).is_ok() }
+    if !ok { fail tool_error(call.name, "failed to update scheduled task '${id}'") }
+    "{\"ok\":true,\"task\":${std.json.encode(updated)}}"
+}
+
+priv fn run_deferred_delete_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let id = agent.arg_req_str(a, "id")?.trim()
+    let gone = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => s.delete_routine(id) ?? false }
+    if !gone { fail tool_error(call.name, "no scheduled task '${id}'") }
+    "{\"ok\":true,\"deleted\":${std.json.encode(id)}}"
+}
+
+priv fn run_deferred_run_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let id = agent.arg_req_str(a, "id")?.trim()
+    let found = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineRow>>(fx.db) { mut s =>
+        for r in s.list_routines() ?? [] {
+            if r.id == id { return .Some(r.clone()) }
+        }
+        .None
+    }
+    let .Some(r) = found else { fail tool_error(call.name, "no scheduled task '${id}'") }
+    let tid = if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() }
+    let op_id = "routine:${r.id}:${wall_ms()}-${std.sync.next_unique_id()}"
+    let turn_id = "turn:${tid}:${op_id}"
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: turn_id.clone(),
+        thread_id: tid.clone(),
+        op_id: op_id,
+        prompt: r.prompt.clone(),
+        options: agent.TurnOptions { machine_id: r.machine_id.clone(), routine_id: r.id.clone() },
+    })
+    match res {
+        .Queued => "{\"ok\":true,\"turn_id\":${std.json.encode(turn_id)},\"thread_id\":${std.json.encode(tid)}}"
+        .Duplicate { row } => "{\"ok\":true,\"turn_id\":${std.json.encode(row.id)},\"thread_id\":${std.json.encode(tid)}}"
+        .Rejected { error } => fail tool_error(call.name, error)
+    }
+}
+
+// ---- Pack 2: Threads, Queues & Projects ----
+
+priv fn run_deferred_thread_launch(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let cwd = agent.arg_req_str(a, "cwd")?.trim()
+    let title = agent.arg_str(a, "title")?.trim()
+    let harness = agent.arg_str(a, "harness")?.trim()
+    let model = agent.arg_str(a, "model")?.trim()
+    let raw_mid = agent.arg_str(a, "machine_id")?.trim()
+    let mid = if raw_mid.is_empty() { "local" } else { raw_mid }
+    let prompt = agent.arg_str(a, "prompt")?.trim()
+    let now_ms = wall_ms()
+    let id = "thr-${now_ms}-${std.sync.next_unique_id()}"
+    let row = store.ThreadRow {
+        id: id.clone(),
+        title: if title.is_empty() { "New Thread" } else { title },
+        cwd: cwd,
+        model: model.clone(),
+        harness: harness.clone(),
+        machine_id: mid.clone(),
+        interaction_mode: "default",
+        runtime_mode: "auto",
+        status: "idle",
+        brief: "",
+        provider_session_ids_json: "{}",
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        if (try s.upsert_thread(row.clone())).is_ok() {
+            publish_whole_thread(fx.hub, mut s, row.clone())
+            true
+        } else {
+            false
+        }
+    }
+    if !ok { fail tool_error(call.name, "failed to create thread") }
+    let turn_id = ""
+    if !prompt.is_empty() {
+        let op = "launch-${now_ms}"
+        let tid_turn = "turn:${id}:${op}"
+        if submit_turn(fx, agent.TurnJob {
+            turn_id: tid_turn.clone(),
+            thread_id: id.clone(),
+            op_id: op,
+            prompt: prompt,
+            options: agent.TurnOptions { model: model, harness: harness, machine_id: mid },
+        }) is .Queued {
+            turn_id = tid_turn
+        }
+    }
+    "{\"ok\":true,\"thread_id\":${std.json.encode(id)},\"turn_id\":${std.json.encode(turn_id)}}"
+}
+
+priv fn run_deferred_thread_fork(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let source_id = agent.arg_req_str(a, "source_thread_id")?.trim()
+    let title = agent.arg_str(a, "title")?.trim()
+    let cwd = agent.arg_str(a, "cwd")?.trim()
+    let now_ms = wall_ms()
+    let new_id = "fork-${now_ms}-${std.sync.next_unique_id()}"
+    let forked = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s =>
+        let res = (try s.fork_thread(store.ForkThreadInput {
+            source_id: source_id.clone(),
+            new_id: new_id.clone(),
+            title: title,
+            cwd: cwd,
+            now_ms: now_ms,
+        })).ok() ?? .None
+        if res is .Some(row) {
+            publish_whole_thread(fx.hub, mut s, row)
+            .Some(row)
+        } else {
+            .None
+        }
+    }
+    let .Some(row) = forked else { fail tool_error(call.name, "could not fork thread '${source_id}'") }
+    "{\"ok\":true,\"thread\":${std.json.encode(row)}}"
+}
+
+priv fn run_deferred_thread_search(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let query = agent.arg_req_str(a, "query")?.trim()
+    let limit = agent.arg_i64(a, "limit", 20i64)?
+    let hits = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadSearchHit>>(fx.db) { mut s =>
+        s.search_threads_rich(query, if limit <= 0i64 { 20i64 } else { limit }) ?? []
+    }
+    "{\"ok\":true,\"hits\":${std.json.encode(hits)}}"
+}
+
+priv fn run_deferred_thread_organize(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_obj = (try std.json.Value.parse(call.args_json)).ok() ?? fail tool_error(call.name, "invalid json args")
+    let tid = agent.arg_req_str(a, "thread_id")?.trim()
+    let patch = store.ThreadPatch {}
+    if raw_obj.get_view("pinned") is .Some(v) && v.as_bool() is .Some(b) { patch.pinned = .Some(b) }
+    if raw_obj.get_view("archived") is .Some(v) && v.as_bool() is .Some(b) { patch.archived = .Some(b) }
+    if raw_obj.get_view("settled") is .Some(v) && v.as_bool() is .Some(b) { patch.settled = .Some(b) }
+    if raw_obj.get_view("snoozed_until_ms") is .Some(v) && v.as_i64() is .Some(n) { patch.snoozed_until_ms = .Some(n) }
+    if raw_obj.get_view("tags") is .Some(v) && v.is_array() {
+        let tags = agent.arg_str_vec(a, "tags")?
+        patch.tags_json = .Some(std.json.encode(tags))
+    }
+    let updated = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s =>
+        if (try s.update_thread_meta(tid, patch)) is .Ok(.Some(row)) {
+            publish_whole_thread(fx.hub, mut s, row)
+            .Some(row)
+        } else {
+            .None
+        }
+    }
+    let .Some(row) = updated else { fail tool_error(call.name, "no thread '${tid}'") }
+    "{\"ok\":true,\"thread\":${std.json.encode(row)}}"
+}
+
+priv fn run_deferred_thread_update(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_obj = (try std.json.Value.parse(call.args_json)).ok() ?? fail tool_error(call.name, "invalid json args")
+    let tid = agent.arg_req_str(a, "thread_id")?.trim()
+    let patch = store.ThreadPatch {}
+    let title = agent.arg_str(a, "title")?.trim()
+    if !title.is_empty() { patch.title = .Some(title) }
+    let model = agent.arg_str(a, "model")?.trim()
+    if !model.is_empty() { patch.model = .Some(model) }
+    let harness = agent.arg_str(a, "harness")?.trim()
+    if !harness.is_empty() { patch.harness = .Some(harness) }
+    let brief = agent.arg_str(a, "brief")?
+    if raw_obj.get_view("brief") is .Some(_) { patch.brief = .Some(brief) }
+    let im = agent.arg_str(a, "interaction_mode")?.trim()
+    if !im.is_empty() {
+        let .Some(parsed) = store.InteractionMode.parse(im) else { fail tool_error(call.name, "invalid interaction_mode '${im}'") }
+        patch.interaction_mode = .Some(parsed.as_str())
+    }
+    let rm = agent.arg_str(a, "runtime_mode")?.trim()
+    if !rm.is_empty() {
+        let .Some(parsed) = store.RuntimeMode.parse(rm) else { fail tool_error(call.name, "invalid runtime_mode '${rm}'") }
+        patch.runtime_mode = .Some(parsed.as_str())
+    }
+    let goal_changed = false
+    if agent.arg_bool(a, "clear_goal", false)? {
+        patch.goal_json = .Some("")
+        goal_changed = true
+    } else {
+        let goal_obj = agent.arg_str(a, "goal_objective")?.trim()
+        if !goal_obj.is_empty() {
+            patch.goal_json = .Some(std.json.encode(ThreadGoal { objective: clipped(goal_obj, MAX_GOAL_OBJECTIVE_BYTES), status: "active" }))
+            goal_changed = true
+        }
+    }
+    let updated = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s =>
+        if (try s.update_thread_meta(tid, patch)) is .Ok(.Some(row)) {
+            publish_whole_thread(fx.hub, mut s, row)
+            .Some(row)
+        } else {
+            .None
+        }
+    }
+    let .Some(row) = updated else { fail tool_error(call.name, "no thread '${tid}'") }
+    if goal_changed {
+        publish_goal_updated(fx.hub, tid, decode_thread_goal(row.goal_json))
+    }
+    "{\"ok\":true,\"thread\":${std.json.encode(row)}}"
+}
+
+priv fn run_deferred_queue_list(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let (items, held) = std.sync.Shared.with_mutex<store.Store, (Vec<store.QueuedMessageRow>, bool)>(fx.db) { mut s =>
+        (s.list_queued_messages(tid) ?? [], s.is_queue_held(tid) ?? false)
+    }
+    "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"held\":${held},\"items\":${std.json.encode(items)}}"
+}
+
+priv fn run_deferred_queue_enqueue(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let content = agent.arg_req_str(a, "content")?.trim()
+    let now_ms = wall_ms()
+    let row = store.QueuedMessageRow {
+        id: "q-${now_ms}-${std.sync.next_unique_id()}",
+        thread_id: tid.clone(),
+        position: 0i64,
+        content: content,
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+    let saved = std.sync.Shared.with_mutex<store.Store, Option<store.QueuedMessageRow>>(fx.db) { mut s =>
+        (try s.enqueue_message(row)).ok()
+    }
+    let .Some(item) = saved else { fail tool_error(call.name, "failed to enqueue message") }
+    let all = std.sync.Shared.with_mutex<store.Store, Vec<store.QueuedMessageRow>>(fx.db) { mut s => s.list_queued_messages(tid) ?? [] }
+    publish_thread_event(fx, tid, "queue_updated", "{\"thread_id\":${std.json.encode(tid)},\"items\":${std.json.encode(all)}}")
+    "{\"ok\":true,\"item\":${std.json.encode(item)}}"
+}
+
+priv fn run_deferred_queue_resume(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    resume_followups(fx, tid)
+    "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"held\":false}"
+}
+
+priv fn run_deferred_project_list(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    "{\"ok\":true,\"projects\":${std.json.encode(rows)}}"
+}
+
+priv fn run_deferred_project_create(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let name = agent.arg_req_str(a, "name")?.trim()
+    let cwd = agent.arg_req_str(a, "cwd")?.trim()
+    if !std.path.is_abs(cwd) || cwd.contains("\0") {
+        fail tool_error(call.name, "'cwd' must be an absolute path")
+    }
+    let raw_id = agent.arg_str(a, "id")?.trim()
+    let id = if raw_id.is_empty() { "proj-${wall_ms()}-${std.sync.next_unique_id()}" } else { raw_id }
+    let raw_mid = agent.arg_str(a, "machine_id")?.trim()
+    let mid = if raw_mid.is_empty() { "local" } else { raw_mid }
+    let now_ms = wall_ms()
+    let row = store.ProjectRow {
+        id: id.clone(),
+        name: name,
+        cwd: cwd,
+        machine_id: mid,
+        setup_script: "",
+        created_at: now_ms,
+        updated_at: now_ms,
+        default_model: agent.arg_str(a, "default_model")?.trim(),
+        default_harness: agent.arg_str(a, "default_harness")?.trim(),
+    }
+    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        if (try s.upsert_project(row.clone())).is_ok() {
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row.clone() }))
+            true
+        } else {
+            false
+        }
+    }
+    if !ok { fail tool_error(call.name, "failed to create project") }
+    "{\"ok\":true,\"project\":${std.json.encode(row)}}"
+}
+
+// ---- Pack 3: Git, Worktrees & Pull Requests ----
+
+priv fn resolved_tool_cwd(thread_cwd: str, a: agent.ToolArgsCursor) -> str fails { agent.ToolError } {
+    let asked = agent.arg_str(a, "cwd")?.trim()
+    if !asked.is_empty() { asked } else if !thread_cwd.is_empty() { thread_cwd.clone() } else { "." }
+}
+
+priv fn run_deferred_git_status(thread_cwd: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let cwd = resolved_tool_cwd(thread_cwd, a)?
+    let out = try {
+        store.run_hardened_git(cwd, "git", ["status", "--porcelain=v2", "--branch"], [], 15_000_000_000u64, false)?
+    } catch {
+        store.ScmError { message, .. } => fail tool_error(call.name, message)
+    }
+    "{\"ok\":true,\"cwd\":${std.json.encode(cwd)},\"output\":${std.json.encode(out)}}"
+}
+
+priv fn run_deferred_git_diff(thread_cwd: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let cwd = resolved_tool_cwd(thread_cwd, a)?
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv"]
+    if agent.arg_bool(a, "staged", false)? { args.push("--cached") }
+    if agent.arg_bool(a, "ignore_whitespace", false)? { args.push("-w") }
+    let base_ref = agent.arg_str(a, "base_ref")?.trim()
+    let head_ref = agent.arg_str(a, "head_ref")?.trim()
+    if !base_ref.is_empty() {
+        if base_ref.starts_with("-") { fail tool_error(call.name, "invalid base_ref") }
+        if !head_ref.is_empty() {
+            if head_ref.starts_with("-") { fail tool_error(call.name, "invalid head_ref") }
+            args.push("${base_ref}...${head_ref}")
+        } else {
+            args.push(base_ref)
+        }
+    }
+    let path = agent.arg_str(a, "path")?.trim()
+    if !path.is_empty() {
+        if path.starts_with("-") { fail tool_error(call.name, "invalid path") }
+        args.push("--")
+        args.push(path)
+    }
+    let out = try {
+        store.run_hardened_git(cwd, "git", args, [], 15_000_000_000u64, false)?
+    } catch {
+        store.ScmError { message, .. } => fail tool_error(call.name, message)
+    }
+    let clipped_out = clipped(out, 65_536u64)
+    "{\"ok\":true,\"patch\":${std.json.encode(clipped_out)}}"
+}
+
+priv fn run_deferred_worktree_list(thread_cwd: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let cwd = resolved_tool_cwd(thread_cwd, a)?
+    let out = try {
+        store.run_hardened_git(cwd, "git", ["worktree", "list", "--porcelain"], [], 15_000_000_000u64, false)?
+    } catch {
+        store.ScmError { message, .. } => fail tool_error(call.name, message)
+    }
+    "{\"ok\":true,\"output\":${std.json.encode(out)}}"
+}
+
+priv fn run_deferred_worktree_create(thread_cwd: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let cwd = resolved_tool_cwd(thread_cwd, a)?
+    let path = agent.arg_req_str(a, "path")?.trim()
+    if path.starts_with("-") || path.contains("\0") { fail tool_error(call.name, "invalid worktree path") }
+    let branch = agent.arg_str(a, "branch")?.trim()
+    let base_ref = agent.arg_str(a, "base_ref")?.trim()
+    let args: Vec<str> = ["worktree", "add"]
+    if !branch.is_empty() {
+        if branch.starts_with("-") { fail tool_error(call.name, "invalid branch") }
+        args.push("-b")
+        args.push(branch.clone())
+    }
+    args.push(path.clone())
+    if !base_ref.is_empty() {
+        if base_ref.starts_with("-") { fail tool_error(call.name, "invalid base_ref") }
+        args.push(base_ref)
+    }
+    let out = try {
+        store.run_hardened_git(cwd, "git", args, [], 15_000_000_000u64, false)?
+    } catch {
+        store.ScmError { message, .. } => fail tool_error(call.name, message)
+    }
+    "{\"ok\":true,\"path\":${std.json.encode(path)},\"branch\":${std.json.encode(branch)},\"output\":${std.json.encode(out)}}"
+}
+
+priv fn run_deferred_worktree_remove(thread_cwd: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let cwd = resolved_tool_cwd(thread_cwd, a)?
+    let path = agent.arg_req_str(a, "path")?.trim()
+    if path.starts_with("-") || path.contains("\0") { fail tool_error(call.name, "invalid worktree path") }
+    let args: Vec<str> = ["worktree", "remove"]
+    if agent.arg_bool(a, "force", false)? { args.push("--force") }
+    args.push(path.clone())
+    let out = try {
+        store.run_hardened_git(cwd, "git", args, [], 15_000_000_000u64, false)?
+    } catch {
+        store.ScmError { message, .. } => fail tool_error(call.name, message)
+    }
+    "{\"ok\":true,\"removed\":${std.json.encode(path)},\"output\":${std.json.encode(out)}}"
+}
+
+priv fn run_deferred_pr_list(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let links = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadPrLink>>(fx.db) { mut s => s.list_thread_prs(tid) ?? [] }
+    "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"pull_requests\":${std.json.encode(links)}}"
+}
+
+priv fn run_deferred_link_pr(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let url = agent.arg_req_str(a, "url")?.trim()
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let refs = find_pr_refs(url)
+    if refs.is_empty() { fail tool_error(call.name, "invalid pull request URL '${url}'") }
+    let p = refs[0].clone()
+    let now_ms = wall_ms()
+    let linked = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let .Some(row) = s.get_thread(tid) ?? .None else { return false }
+        let ok = s.link_thread_pr(store.ThreadPrLink {
+            thread_id: tid.clone(),
+            host: p.host.clone(),
+            repository: p.repository.clone(),
+            number: p.number,
+            url: p.url(),
+            repository_web_url: "https://${p.host}/${p.repository}",
+            source: "agent",
+            linked_at_ms: now_ms,
+        }, false) ?? false
+        if ok { publish_whole_thread(fx.hub, mut s, row) }
+        ok
+    }
+    if !linked { fail tool_error(call.name, "could not link pull request to thread '${tid}'") }
+    publish_pr_refreshed(fx, p, "summary")
+    "{\"ok\":true,\"url\":${std.json.encode(p.url())},\"thread_id\":${std.json.encode(tid)}}"
+}
+
+// ---- Pack 4: Docs, Memory & Admin ----
+
+priv fn run_deferred_doc_write(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let id = agent.arg_req_str(a, "id")?.trim()
+    let title = agent.arg_req_str(a, "title")?.trim()
+    let content = agent.arg_req_str(a, "content")?
+    let kind = agent.arg_str(a, "kind")?.trim()
+    let project_id = agent.arg_str(a, "project_id")?.trim()
+    let now_ms = wall_ms()
+    let saved = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s =>
+        (try s.upsert_document(store.DocumentRow {
+            id: id,
+            project_id: project_id,
+            thread_id: job.thread_id.clone(),
+            title: title,
+            content: content,
+            kind: if kind.is_empty() { "markdown" } else { kind },
+            created_at: now_ms,
+            updated_at: now_ms,
+        }, now_ms)).ok()
+    }
+    let .Some(doc) = saved else { fail tool_error(call.name, "failed to write document") }
+    "{\"ok\":true,\"document\":${std.json.encode(doc)}}"
+}
+
+priv fn run_deferred_doc_read(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let id = agent.arg_req_str(a, "id")?.trim()
+    let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s => s.get_document(id) ?? .None }
+    let .Some(doc) = found else { fail tool_error(call.name, "no document '${id}'") }
+    "{\"ok\":true,\"document\":${std.json.encode(doc)}}"
+}
+
+priv fn run_deferred_doc_list(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let project_id = agent.arg_str(a, "project_id")?.trim()
+    let limit = agent.arg_i64(a, "limit", 50i64)?
+    let docs = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(fx.db) { mut s =>
+        s.list_documents(project_id, if limit <= 0i64 { 50i64 } else { limit }) ?? []
+    }
+    "{\"ok\":true,\"documents\":${std.json.encode(docs)}}"
+}
+
+priv fn run_deferred_memory_search(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let query = agent.arg_req_str(a, "query")?.trim()
+    let limit = agent.arg_i64(a, "limit", 10i64)?
+    let lim = if limit <= 0i64 { 10i64 } else { limit }
+    let (memories, threads) = std.sync.Shared.with_mutex<store.Store, (Vec<store.ArchivalMemoryRow>, Vec<store.ThreadSearchHit>)>(fx.db) { mut s =>
+        (s.search_archival_memory(query, lim) ?? [], s.search_threads_rich(query, lim) ?? [])
+    }
+    "{\"ok\":true,\"memories\":${std.json.encode(memories)},\"threads\":${std.json.encode(threads)}}"
+}
+
+priv fn run_deferred_memory_save(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let content = agent.arg_req_str(a, "content")?.trim()
+    let tags = agent.arg_str(a, "tags")?.trim()
+    let now_ms = wall_ms()
+    let id = "mem-${now_ms}-${std.sync.next_unique_id()}"
+    let row = store.ArchivalMemoryRow { id: id.clone(), tags: tags, content: content, created_at: now_ms }
+    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.archive_memory(row)).is_ok() }
+    if !ok { fail tool_error(call.name, "failed to save archival memory") }
+    "{\"ok\":true,\"id\":${std.json.encode(id)}}"
+}
+
+priv fn run_deferred_core_memory_set(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let key = agent.arg_req_str(a, "key")?.trim()
+    let content = agent.arg_req_str(a, "content")?
+    let block = store.CoreMemoryBlock { key: key.clone(), content: content, updated_at: wall_ms() }
+    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.set_core_memory(block)).is_ok() }
+    if !ok { fail tool_error(call.name, "failed to set core memory '${key}'") }
+    "{\"ok\":true,\"key\":${std.json.encode(key)}}"
+}
+
+priv fn run_deferred_core_memory_list(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+    let blocks = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(fx.db) { mut s => s.list_core_memory() ?? [] }
+    "{\"ok\":true,\"blocks\":${std.json.encode(blocks)}}"
+}
+
+priv fn run_deferred_mcp_servers_list(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+    let tools = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(fx.db) { mut s => s.list_mcp_tools() ?? [] }
+    let counts: Map<str, i64> = Map.new()
+    for t in tools {
+        let prev = counts.lookup_str(t.server) ?? 0i64
+        counts.insert(t.server.clone(), prev + 1i64)
+    }
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_bool("ok", true)
+        w.key("servers")
+        w.array { w =>
+            for name in counts.keys_view() {
+                w.object { w =>
+                    w.field_str("name", name)
+                    w.field_i64("tool_count", counts.lookup_str(name) ?? 0i64)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn run_deferred_machines_list(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
+    "{\"ok\":true,\"machines\":${std.json.encode(rows)}}"
+}
+
+// ---- Pack 5: Browser Preview (Headless Chromium) ----
+
+priv fn find_preview_browser(fx: FalqRuntime) -> Option<str> needs { std.sys.Fs } {
+    let path_str = child_path(agent.merge_child_env(fx.base_child_env.view_of(), []))
+    let env_map = std.sys.EnvMap.from([("PATH", path_str)]) ?? return .None
+    provide { std.sys.Env.Fixed(move env_map) } {
+        for bin in ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"] {
+            if agent.find_harness_binary(bin) is .Some(found) {
+                return .Some(found)
+            }
+        }
+        .None
+    }
+}
+
+priv fn valid_preview_url(url: str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://")) && !url.contains("\0") && !url.contains(" ")
+}
+
+priv fn run_deferred_preview_status(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+    let bin = find_preview_browser(fx) ?? ""
+    "{\"ok\":true,\"available\":${!bin.is_empty()},\"browser\":${std.json.encode(bin)}}"
+}
+
+priv fn run_deferred_preview_snapshot(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let url = agent.arg_req_str(a, "url")?.trim()
+    if !valid_preview_url(url) { fail tool_error(call.name, "url must be a valid http:// or https:// URL") }
+    let max_raw = agent.arg_i64(a, "max_bytes", 32_768i64)?
+    let max_bytes: u64 = if max_raw <= 0i64 { 32_768u64 } else if max_raw > 131_072i64 { 131_072u64 } else { max_raw.to_u64() }
+    let .Some(browser) = find_preview_browser(fx) else {
+        fail tool_error(call.name, "no chromium or google-chrome binary found on PATH")
+    }
+    let out = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: browser,
+            args: ["--headless=new", "--disable-gpu", "--no-sandbox", "--dump-dom", url.clone()],
+            cwd: "",
+            env: .Some(fx.base_child_env.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 20_000_000_000u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail tool_error(call.name, "failed to launch headless browser")
+    }
+    let dom = clipped(out.stdout, max_bytes)
+    "{\"ok\":true,\"url\":${std.json.encode(url)},\"dom\":${std.json.encode(dom)}}"
+}
+
+priv fn run_deferred_preview_screenshot(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let url = agent.arg_req_str(a, "url")?.trim()
+    if !valid_preview_url(url) { fail tool_error(call.name, "url must be a valid http:// or https:// URL") }
+    let out_path = agent.arg_req_str(a, "output_path")?.trim()
+    if !std.path.is_abs(out_path) || out_path.contains("\0") {
+        fail tool_error(call.name, "'output_path' must be an absolute path")
+    }
+    let width = agent.arg_i64(a, "width", 1280i64)?
+    let height = agent.arg_i64(a, "height", 800i64)?
+    let w = if width < 320i64 || width > 3840i64 { 1280i64 } else { width }
+    let h = if height < 240i64 || height > 2160i64 { 800i64 } else { height }
+    let .Some(browser) = find_preview_browser(fx) else {
+        fail tool_error(call.name, "no chromium or google-chrome binary found on PATH")
+    }
+    let out = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: browser,
+            args: ["--headless=new", "--disable-gpu", "--no-sandbox", "--window-size=${w},${h}", "--screenshot=${out_path}", url.clone()],
+            cwd: "",
+            env: .Some(fx.base_child_env.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 25_000_000_000u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail tool_error(call.name, "failed to launch headless browser")
+    }
+    match out.status {
+        .Code { code } => if code != 0u8 { fail tool_error(call.name, "headless browser exited with code ${code}: ${clipped(out.stderr, 512u64)}") }
+        _ => fail tool_error(call.name, "headless browser terminated abnormally")
+    }
+    "{\"ok\":true,\"url\":${std.json.encode(url)},\"path\":${std.json.encode(out_path)}}"
+}

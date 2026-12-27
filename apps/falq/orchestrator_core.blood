@@ -1849,7 +1849,7 @@ priv fn approval_wait_key(turn_id: str, call_id: str) -> str { "approval:${card_
 priv fn is_mutating_orchestrator_tool(name: str) -> bool {
     match name {
         "delegate_task" | "delegate_batch" | "task_cancel" | "send_to_thread" | "thread_interrupt" | "ext_new" | "ext_apply" | "ext_verify" => true
-        _ => false
+        _ => is_mutating_deferred_tool(name)
     }
 }
 
@@ -1928,12 +1928,13 @@ pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRunt
         specs.append_move(agent.ext_tool_specs())
         specs.push(ext_docs_spec())
         specs.push(html_render_spec())
+        specs.append_move(orchestrator_catalog_eager_specs())
         // Nobody is there to answer when nobody is ever asked.
         let is_interactive = fx.current_config().agent.approval_mode != "never"
         specs.append_move([s.clone() for s in card_tool_specs() if is_interactive || s.name.starts_with("todo_") || s.name == "propose_plan" || s.name == "send_to_user"])
         [OrchestratorToolDef { name: s.name.clone(), description: s.description.clone(), input_schema_json: s.params_json.clone() }
             for s in specs
-            if agent.is_tool_allowed_by_list(s.name, allowed.view_of()) && !(is_subagent && agent.is_top_level_only_tool(s.name))]
+            if agent.is_tool_allowed_by_list(s.name, allowed.view_of()) && !(is_subagent && (agent.is_top_level_only_tool(s.name) || is_top_level_only_deferred_tool(s.name)))]
     }
 
     fn call_tool(claims: OrchestratorClaims, name: str, args_json: str) -> OrchestratorToolReply {
@@ -1953,6 +1954,8 @@ pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRunt
                 redact_json(fx, answer)
             } else if run_ext_agent_tool(fx, thread_cwd, call)? is .Some(ext_out) {
                 redact_json(fx, ext_out)
+            } else if run_orchestrator_catalog_tool(fx, job, thread_cwd, call)? is .Some(cat_out) {
+                redact_json(fx, cat_out)
             } else {
                 run_orchestrator_tool(fx, job, call, true)?
             }

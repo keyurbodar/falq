@@ -583,12 +583,8 @@ export const launchFalqThread = Effect.fnUntraced(function* (
   }
   const existing = context.store.thread(id);
   const strategy = input.workspaceStrategy;
-  if (
-    strategy.type === "worktree" &&
-    !isLocalFalqMachine(existing?.machine_id ?? project.machine_id)
-  ) {
-    return yield* new FalqUnsupportedError({ method: "worktrees on another machine" });
-  }
+  const targetMachineId = existing?.machine_id ?? project.machine_id;
+  const isRemoteWorktree = strategy.type === "worktree" && !isLocalFalqMachine(targetMachineId);
   // A resent launch finds its thread in the worktree the first try made.
   const inWorktree = existing !== undefined && existing.cwd !== project.cwd;
   if (existing === undefined || (strategy.type === "worktree" && !inWorktree)) {
@@ -604,11 +600,33 @@ export const launchFalqThread = Effect.fnUntraced(function* (
       const { baseRef } = strategy;
       const remote = strategy.startFromOrigin === true && baseRef !== undefined;
       const branch = strategy.branch ?? `falq/${id.slice(0, 8)}`;
-      cwd = yield* createFalqWorktree(context, project.cwd, {
-        branch,
-        create: true,
-        baseRef: remote && !baseRef.startsWith("origin/") ? `origin/${baseRef}` : baseRef,
-      });
+      const resolvedBase = remote && !baseRef.startsWith("origin/") ? `origin/${baseRef}` : baseRef;
+      if (isRemoteWorktree) {
+        const wtPath = `${project.cwd.replace(/\/+$/, "")}-wt-${id.slice(0, 8)}`;
+        const created = yield* context.client
+          .machineGitWorktree(targetMachineId, {
+            op: "create",
+            cwd: project.cwd,
+            path: wtPath,
+            branch,
+            ...(resolvedBase !== undefined ? { base_ref: resolvedBase } : {}),
+          })
+          .pipe(
+            Effect.catchIf(isMissingRoute, () =>
+              Effect.fail(new FalqUnsupportedError({ method: "worktrees on another machine" })),
+            ),
+          );
+        if (!created.ok) {
+          return yield* falqRejection(created.error || "Failed to create worktree on remote machine.");
+        }
+        cwd = created.path || wtPath;
+      } else {
+        cwd = yield* createFalqWorktree(context, project.cwd, {
+          branch,
+          create: true,
+          baseRef: resolvedBase,
+        });
+      }
       context.store.setBranch(cwd, branch);
     }
     yield* createFalqThread(context, {

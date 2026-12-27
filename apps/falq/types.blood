@@ -880,3 +880,46 @@ pub struct MarkdownRenderReply {
     /// The start of the prose, on one line.
     pub excerpt: str = ""
 }
+
+@derive(std.Json, Eq, Show)
+pub struct MachineWorktreeRequest {
+    /// `"list"`, `"create"`, or `"remove"`.
+    pub op: str
+    pub cwd: str = ""
+    pub path: str = ""
+    pub branch: str = ""
+    pub base_ref: str = ""
+    pub force: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MachineWorktreeReply {
+    pub ok: bool
+    pub output: str = ""
+    pub path: str = ""
+    pub branch: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MachineFsEntriesRequest {
+    pub path: str = ""
+    pub limit: u64 = 500u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MachineFsEntry {
+    pub name: str
+    pub path: str
+    pub is_dir: bool
+    pub size: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MachineFsEntriesReply {
+    pub ok: bool
+    pub path: str = ""
+    pub entries: Vec<MachineFsEntry> = []
+    pub truncated: bool = false
+    pub error: str = ""
+}

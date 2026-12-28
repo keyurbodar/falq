@@ -1,4 +1,4 @@
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2TurnItem } from "@falq/contracts/orchestrationV2";
 
 import { isObject } from "./isObject.ts";
 

@@ -1,14 +1,14 @@
-import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { AuthProvidersManageScope } from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   type ProviderConsumeResetCreditOutcome,
   ProviderConsumeResetCreditInput,
   ServerProviderResetCredits,
   ServerProviderUsageWindow,
-} from "@t3tools/contracts/providerUsageLimits";
-import { ServerProvider } from "@t3tools/contracts/server";
-import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
-import { resetCreditFailureText } from "@t3tools/client-runtime/state/usage";
+} from "@falq/contracts/providerUsageLimits";
+import { ServerProvider } from "@falq/contracts/server";
+import { normalizeProviderAccentColor } from "@falq/client-runtime/state/provider-instance-display";
+import { resetCreditFailureText } from "@falq/client-runtime/state/usage";
 import {
   type LimitPace,
   paceOf,
@@ -16,7 +16,7 @@ import {
   remainingPercent,
   usageLimitDisplayPercent,
   type ResetCreditChoice,
-} from "@t3tools/shared/usageLimits";
+} from "@falq/shared/usageLimits";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { Fragment, useLayoutEffect, useState } from "react";
@@ -37,7 +37,7 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
-import { formatResetsIn, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
+import { formatResetsIn, resetCreditChoices } from "@falq/shared/usageLimitsCopy";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 

@@ -1,21 +1,21 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { promptLinkSourceControl } from "@t3tools/client-runtime/prompt-links";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { promptLinkSourceControl } from "@falq/client-runtime/prompt-links";
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
 import {
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
-} from "@t3tools/shared/composerContextReferences";
-import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { ServerProvider } from "@t3tools/contracts/server";
-import { trimMessageText } from "@t3tools/shared/model";
+} from "@falq/shared/composerContextReferences";
+import { repositoryGroupingKeyOf } from "@falq/contracts/environment";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { ServerProvider } from "@falq/contracts/server";
+import { trimMessageText } from "@falq/shared/model";
 import {
   buildNewThreadLink,
   PROMPT_LINK_MAX_PROMPT_LENGTH,
   type PromptLinkRepository,
   sanitizeLinkedPrompt,
-} from "@t3tools/shared/promptLinks";
+} from "@falq/shared/promptLinks";
 
 import { type ComposerThreadTarget, useComposerDraftStore } from "~/composerDraftStore";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";

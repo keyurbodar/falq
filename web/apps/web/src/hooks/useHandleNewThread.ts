@@ -2,12 +2,12 @@ import {
   scopedProjectKey,
   scopeProjectRef,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@t3tools/contracts/environment";
-import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
-import type { T3ProjectFile } from "@t3tools/contracts/t3ProjectFile";
+} from "@falq/client-runtime/environment";
+import type { ThreadId } from "@falq/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@falq/contracts/environment";
+import type { ThreadGroup } from "@falq/contracts/orchestrationV2";
+import { DEFAULT_SERVER_SETTINGS } from "@falq/contracts/settings";
+import type { T3ProjectFile } from "@falq/contracts/t3ProjectFile";
 import { type AnyRouter, useRouter } from "@tanstack/react-router";
 import {
   composerDraftHasUserContent,
@@ -26,8 +26,8 @@ import {
   resolveGroupDefaultProject,
   selectProjectGroupingSettings,
   type ProjectGroupingSettings,
-} from "@t3tools/client-runtime/state/project-grouping";
-import { resolveNewThreadEnvMode, resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@falq/client-runtime/state/project-grouping";
+import { resolveNewThreadEnvMode, resolveProjectSettings } from "@falq/shared/projectSettings";
 import {
   readProjects,
   readThreadShell,
@@ -42,7 +42,7 @@ import {
   resolveNewThreadModelSelectionOverride,
   threadHasStarted,
 } from "../lib/chatThreadActions";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
 import { trackPendingWorkspaceDefault } from "../lib/draftWorkspaceDefaults";
 import { peekT3ProjectFile, readT3ProjectFile } from "../lib/t3ProjectFileDefaults";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -62,7 +62,7 @@ import { defaultProjectFallbackReadyAtom } from "../state/projects";
 import { useThreadRouteTarget } from "./useThreadRouteTarget";
 import { readUnloadedThreadCount } from "../state/olderSettledShelf";
 import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
-import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import { resolveNewThreadModelSelection } from "@falq/shared/usageLimits";
 
 export const LAST_USED_PROJECT_STORAGE_KEY = "t3code:last-used-project:v1";
 export const lastUsedProjectKeySchema = nullableCodec(stringCodec);

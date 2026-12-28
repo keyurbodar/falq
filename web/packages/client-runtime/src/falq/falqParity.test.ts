@@ -6,19 +6,19 @@ import {
   CommandId,
   ProjectId,
   ThreadId,
-} from "@t3tools/contracts/baseSchemas";
-import type { GitActionProgressEvent } from "@t3tools/contracts/git";
+} from "@falq/contracts/baseSchemas";
+import type { GitActionProgressEvent } from "@falq/contracts/git";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2ThreadProjection,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+} from "@falq/contracts/orchestrationV2";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import type {
   TerminalAttachStreamEvent,
   TerminalMetadataStreamEvent,
-} from "@t3tools/contracts/terminal";
+} from "@falq/contracts/terminal";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

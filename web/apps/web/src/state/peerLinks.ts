@@ -4,9 +4,9 @@ import {
   linkedEnvironmentName,
   linkedEnvironmentNames,
   offersLinkedEnvironments,
-} from "@t3tools/client-runtime/link-request";
-import { createPeerLinkEnvironmentAtoms } from "@t3tools/client-runtime/state/peerLinks";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+} from "@falq/client-runtime/link-request";
+import { createPeerLinkEnvironmentAtoms } from "@falq/client-runtime/state/peerLinks";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
 import { useContext, useEffect, useEffectEvent } from "react";
 

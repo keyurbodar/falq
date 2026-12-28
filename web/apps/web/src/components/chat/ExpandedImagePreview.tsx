@@ -1,20 +1,20 @@
-import type { AssetCreateUrlResult, AssetResource } from "@t3tools/contracts/assets";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { SnapShotSource } from "@t3tools/contracts/chatAttachment";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { AssetCreateUrlResult, AssetResource } from "@falq/contracts/assets";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { SnapShotSource } from "@falq/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 
 import type { ComposerFileAttachment } from "../../composerDraftStore";
 import { type ChatFileAttachment, type ChatImageAttachment, isVideoAttachment } from "../../types";
-import { imageMimeType } from "@t3tools/shared/image";
-import { videoMimeType } from "@t3tools/shared/video";
+import { imageMimeType } from "@falq/shared/image";
+import { videoMimeType } from "@falq/shared/video";
 import { getMessages, msg } from "gt-react";
 
-import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
-import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+import { resolveMediaSource } from "@falq/client-runtime/media-source";
+import { resolveAssetUrl } from "@falq/client-runtime/state/assets";
 import {
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import { resolveExternalWebLinkHost } from "./externalLinkContextMenu";
 import type { MediaActionSource } from "../media/MediaActions";
 import { resolveProtocolRelativeMediaUrl } from "../media/mediaContent";

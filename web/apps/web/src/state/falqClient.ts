@@ -1,5 +1,5 @@
-import { falqBlobThumbnailUrl, makeFalqClient } from "@t3tools/client-runtime/falq";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { falqBlobThumbnailUrl, makeFalqClient } from "@falq/client-runtime/falq";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 
 export { falqBlobThumbnailUrl };

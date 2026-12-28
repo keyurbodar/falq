@@ -1,4 +1,4 @@
-import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
+import { decodeRelayJwt } from "@falq/shared/relayJwt";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

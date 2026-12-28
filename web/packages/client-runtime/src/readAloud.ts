@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   SPEECH_SYNTHESIS_MAX_TEXT,
   speechSpeedAppliedByProvider,
@@ -7,7 +7,7 @@ import {
   type SpeechSynthesisLevel,
   type SpeechSynthesisTimings,
   type SpeechSynthesisWord,
-} from "@t3tools/contracts/readAloud";
+} from "@falq/contracts/readAloud";
 import type * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
 import type { PreparedConnection } from "./connection/model.ts";
@@ -30,7 +30,7 @@ import {
   type ReadAloudPosition,
   type ReadAloudWords,
   type SpeakMath,
-} from "@t3tools/shared/read-aloud";
+} from "@falq/shared/read-aloud";
 import { prepareReadAloudEmoji } from "./readAloudEmoji.ts";
 import { mSource, msg, type M } from "gt-i18n";
 

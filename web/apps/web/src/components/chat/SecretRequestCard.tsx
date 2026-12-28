@@ -12,14 +12,14 @@ import {
   type SecretRequestInput,
   type SecretRequestItem,
   type SecretRequestReply,
-} from "@t3tools/client-runtime/secret-request";
+} from "@falq/client-runtime/secret-request";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
-import type { SecretProviderId } from "@t3tools/contracts/secretReference";
+} from "@falq/client-runtime/state/runtime";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@falq/contracts/orchestrationV2";
+import type { SecretProviderId } from "@falq/contracts/secretReference";
 import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,

@@ -1,6 +1,6 @@
 import { useAtomCommand } from "~/state/use-atom-command";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { PullRequestRef, PullRequestReviewerCandidate } from "@t3tools/contracts/pullRequest";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { PullRequestRef, PullRequestReviewerCandidate } from "@falq/contracts/pullRequest";
 import {
   hostReviewerQuery,
   reviewerCandidateView,
@@ -22,7 +22,7 @@ import { type MessageResolver } from "~/i18n/messages";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useEnvironmentQuery } from "~/state/query";
 import { useDebouncedValue } from "~/state/queries";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
 
 import { toastManager } from "../ui/toast";
 import { PullRequestCandidatePicker } from "./PullRequestCandidatePicker";

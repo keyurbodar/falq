@@ -5,12 +5,12 @@ import {
   NodeId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts/baseSchemas";
-import type { VcsStatusResult } from "@t3tools/contracts/git";
+} from "@falq/contracts/baseSchemas";
+import type { VcsStatusResult } from "@falq/contracts/git";
 import type {
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointScope,
-} from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 

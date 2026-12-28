@@ -1,5 +1,5 @@
-import { boundedZip } from "@t3tools/client-runtime/zip/bounded-zip";
-import { isZipError } from "@t3tools/client-runtime/zip/error";
+import { boundedZip } from "@falq/client-runtime/zip/bounded-zip";
+import { isZipError } from "@falq/client-runtime/zip/error";
 import { OFFICE_PREVIEW_MAX_BYTES, type OfficeWorkerRequest } from "./officePreviewProtocol";
 import { isPreviewError, PreviewError } from "./previewFailure";
 

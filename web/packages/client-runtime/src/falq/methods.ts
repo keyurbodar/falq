@@ -5,16 +5,16 @@ import {
   AssetWorkspaceAssetNotFoundError,
   AssetWorkspaceContextNotFoundError,
   type AssetResource,
-} from "@t3tools/contracts/assets";
-import { CommandId, ProjectId, type RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+} from "@falq/contracts/assets";
+import { CommandId, ProjectId, type RunId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
 import type {
   GitActionProgressEvent,
   GitActionProgressPhase,
   GitRunStackedActionInput,
   GitRunStackedActionResult,
   VcsStatusStreamEvent,
-} from "@t3tools/contracts/git";
+} from "@falq/contracts/git";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2DispatchCommandError,
@@ -26,22 +26,22 @@ import {
   OrchestrationV2ThreadLaunchError,
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts/orchestrationV2";
-import { FilesystemBrowseError } from "@t3tools/contracts/filesystem";
-import { PeerLinkRequestError, ThreadHandoffError } from "@t3tools/contracts/peerLink";
+} from "@falq/contracts/orchestrationV2";
+import { FilesystemBrowseError } from "@falq/contracts/filesystem";
+import { PeerLinkRequestError, ThreadHandoffError } from "@falq/contracts/peerLink";
 import {
   type DiscoveredLocalServer,
   type DiscoveredLocalServerList,
   PreviewStopLocalServerError,
-} from "@t3tools/contracts/preview";
+} from "@falq/contracts/preview";
 import {
   type ProjectMutation,
   ProjectMutationError,
   ProjectWriteFileError,
-} from "@t3tools/contracts/project";
-import { WS_METHODS, wsRpcMethodKind } from "@t3tools/contracts/rpc";
-import { TerminalNotRunningError } from "@t3tools/contracts/terminal";
-import { resolveAutoFeatureBranchName } from "@t3tools/shared/git";
+} from "@falq/contracts/project";
+import { WS_METHODS, wsRpcMethodKind } from "@falq/contracts/rpc";
+import { TerminalNotRunningError } from "@falq/contracts/terminal";
+import { resolveAutoFeatureBranchName } from "@falq/shared/git";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

@@ -1,13 +1,13 @@
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
 import type {
   OrchestrationV2TurnItemStatus,
   OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
-import type { ServerProvider } from "@t3tools/contracts/server";
-import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
-import { fileDisplayName } from "@t3tools/shared/path";
-import { graphemeCutIndex, trimCutPrefix } from "@t3tools/shared/String";
+} from "@falq/contracts/orchestrationV2";
+import type { ServerProvider } from "@falq/contracts/server";
+import { formatModelSlugName, resolveSelectableModel } from "@falq/shared/model";
+import { fileDisplayName } from "@falq/shared/path";
+import { graphemeCutIndex, trimCutPrefix } from "@falq/shared/String";
 import { resolveModelShortName } from "../providerClients.ts";
 import { isTerminalSubagentStatus } from "./subagentRuntime.ts";
 import { mSource, msg, part } from "gt-i18n";

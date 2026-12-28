@@ -6,9 +6,9 @@ import {
   thrownErrorMessage,
   withI18nMessage,
 } from "../errors/translatable.ts";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { DesktopUpdateChannel } from "@falq/contracts/ipc";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import {
   type ServerConfig,
   type ServerFeatureFlags,
@@ -16,27 +16,27 @@ import {
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateResult,
   ServerSelfUpdateError,
-} from "@t3tools/contracts/server";
+} from "@falq/contracts/server";
 import {
   SERVER_SETTINGS_DEFAULTS_DIGEST,
   resolveProviderInstanceEnabled,
   canReclaimDatabase,
   shouldRecommendDatabaseCompaction,
-} from "@t3tools/contracts/settings";
+} from "@falq/contracts/settings";
 import {
   USAGE_CONTRACT_VERSION,
   UsageSummary,
   type UsageSummaryInput,
-} from "@t3tools/contracts/usage";
+} from "@falq/contracts/usage";
 import {
   applyWorkflowRunsUpdate,
   type WorkflowRunsAboutInput,
   type WorkflowRunsSnapshot,
-} from "@t3tools/contracts/workflow";
+} from "@falq/contracts/workflow";
 import {
   KEYBINDINGS_DEFAULTS_DIGEST,
   mergeWithDefaultKeybindings,
-} from "@t3tools/shared/keybindings";
+} from "@falq/shared/keybindings";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

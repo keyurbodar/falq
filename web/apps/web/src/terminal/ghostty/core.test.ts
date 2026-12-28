@@ -7,23 +7,23 @@ import {
   readTerminalOutputUpdate,
   terminalOutputText,
   type TerminalBufferState,
-} from "@t3tools/client-runtime/state/terminal";
+} from "@falq/client-runtime/state/terminal";
 
 import {
   terminalPromptNavigationData,
   writeTerminalOutputUpdate,
 } from "../../components/ThreadTerminalDrawer";
-import { GHOSTTY_CELL_WIDE, GhosttyTerminalCore } from "@t3tools/terminal-ghostty/core";
+import { GHOSTTY_CELL_WIDE, GhosttyTerminalCore } from "@falq/terminal-ghostty/core";
 import {
   GhosttyRuntime,
   VT_CELL,
   VT_CELL_WORDS,
   VT_FLAG,
   VT_META,
-} from "@t3tools/terminal-ghostty/runtime";
+} from "@falq/terminal-ghostty/runtime";
 import "../../lib/falqCompute";
 import { terminalNavigationShortcutData } from "../../keybindings";
-import { trackKeyboardLayout } from "@t3tools/shared/keyboardLayout";
+import { trackKeyboardLayout } from "@falq/shared/keyboardLayout";
 
 vi.mock("../../wasm/falq-compute.wasm?url", async () => ({
   default: (await import("../../wasm/falq-compute.wasm?inline")).default,

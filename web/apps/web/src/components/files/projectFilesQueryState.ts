@@ -1,13 +1,13 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { useMessages, msg } from "gt-react";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   type ProjectListEntriesResult,
   type ProjectReadFileResult,
   ProjectReadFileError,
-} from "@t3tools/contracts/project";
-import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
+} from "@falq/contracts/project";
+import { T3_PROJECT_FILE_NAME } from "@falq/contracts/t3ProjectFile";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -18,10 +18,10 @@ import type { MessageResolver } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { projectEnvironment } from "~/state/projects";
-import type { OptimisticProjectFile } from "@t3tools/client-runtime/state/projects";
+import type { OptimisticProjectFile } from "@falq/client-runtime/state/projects";
 import { useProjectPathSearch } from "~/state/queries";
-import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
-import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
+import { revisionedQuery } from "@falq/client-runtime/state/revisionedQuery";
+import { fileContentRevision } from "@falq/shared/fileContentRevision";
 import { falqFileCache, type CachedProjectFileData } from "~/falqFileCache";
 
 const EMPTY_PROJECT_FILE_PATH = "";

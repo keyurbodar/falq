@@ -1,12 +1,12 @@
 /** Falq's routines as the app's scheduled tasks. A routine speaks to one thread, run after run. */
-import { ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { ScheduledTaskId, ThreadId } from "@falq/contracts/baseSchemas";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import {
   type ScheduledTask,
   ScheduledTaskError,
   type ScheduledTaskSchedule,
   type ScheduledTaskUpsertInput,
-} from "@t3tools/contracts/scheduledTask";
+} from "@falq/contracts/scheduledTask";
 import * as Effect from "effect/Effect";
 
 import type { FalqCommandContext } from "./commands.ts";

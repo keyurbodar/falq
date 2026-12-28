@@ -1,9 +1,9 @@
 import { Debouncer } from "./lib/debounce";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { PullRequestMergeMethod } from "@t3tools/contracts/pullRequest";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { PullRequestMergeMethod } from "@falq/contracts/pullRequest";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
-import { normalizeProjectPathForComparison } from "@t3tools/client-runtime/state/projects";
+import { normalizeProjectPathForComparison } from "@falq/client-runtime/state/projects";
 
 export const PERSISTED_STATE_KEY = "t3code:ui-state:v1";
 const TAB_PROJECT_SCOPE_KEY = "t3code:sidebar-project-scope:v1";

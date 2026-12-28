@@ -1,4 +1,4 @@
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -25,7 +25,7 @@ export class ConnectionResolver extends Context.Service<
       ConnectionAttemptError
     >;
   }
->()("@t3tools/client-runtime/connection/resolver/ConnectionResolver") {}
+>()("@falq/client-runtime/connection/resolver/ConnectionResolver") {}
 
 /** Prepares every connection that the primary transport does not, with code the first one loads. */
 export const layer = Layer.effect(

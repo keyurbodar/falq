@@ -226,7 +226,7 @@ export const AuthAccessStreamEvent = /* @__PURE__ */ Schema.Union([
 export type AuthAccessStreamEvent = typeof AuthAccessStreamEvent.Type;
 
 /**
- * The `software_id` another T3 Code environment registers with when it links
+ * The `software_id` another Falq environment registers with when it links
  * to this one. Its session is then a peer link: the work it starts here stays
  * within that link. Claiming it only ever adds limits.
  */

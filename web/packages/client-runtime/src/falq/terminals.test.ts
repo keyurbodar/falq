@@ -1,4 +1,4 @@
-import { retainedTerminalHistory } from "@t3tools/contracts/terminal";
+import { retainedTerminalHistory } from "@falq/contracts/terminal";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { FalqWebSocket, FalqWebSocketConstructor } from "./socket.ts";
@@ -125,7 +125,7 @@ describe("FalqTerminalHistory", () => {
     terminals.dispose();
   });
 
-  it("uses T3 Code's 'Terminal N' label when idle and preserves running subprocess labels", () => {
+  it("uses Falq's 'Terminal N' label when idle and preserves running subprocess labels", () => {
     const terminals = new FalqTerminals({
       wsBaseUrl: "ws://falq.test",
       token: null,

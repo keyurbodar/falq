@@ -4,7 +4,7 @@ import {
   MessageId,
   RunId,
   TurnItemId,
-} from "@t3tools/contracts/baseSchemas";
+} from "@falq/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2ConversationMessage,
@@ -12,8 +12,8 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts/orchestrationV2";
-import type { ServerConfig } from "@t3tools/contracts/server";
+} from "@falq/contracts/orchestrationV2";
+import type { ServerConfig } from "@falq/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

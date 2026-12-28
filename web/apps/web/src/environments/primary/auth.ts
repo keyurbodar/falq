@@ -2,21 +2,21 @@ import {
   markedTextEnglish,
   type MarkedText,
   thrownErrorMessage,
-} from "@t3tools/client-runtime/errors";
+} from "@falq/client-runtime/errors";
 import {
   type FalqRequestError,
   falqSessionState,
   makeFalqClient,
-} from "@t3tools/client-runtime/falq";
-import type { AuthSessionState } from "@t3tools/contracts/auth";
-import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts/ipc";
+} from "@falq/client-runtime/falq";
+import type { AuthSessionState } from "@falq/contracts/auth";
+import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@falq/contracts/ipc";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
   getPairingTokenFromUrl,
   stripPairingTokenFromUrl as stripPairingTokenUrl,
-} from "@t3tools/shared/remote";
+} from "@falq/shared/remote";
 
 import {
   clearStoredAccessKey,

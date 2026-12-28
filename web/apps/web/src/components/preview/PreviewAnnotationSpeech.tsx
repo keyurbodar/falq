@@ -1,12 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { scopeProjectRef } from "@falq/client-runtime/environment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 import type {
   DesktopPreviewAnnotationVoiceConfig,
   DesktopPreviewAnnotationVoiceEvent,
-} from "@t3tools/contracts/ipc";
+} from "@falq/contracts/ipc";
 import { useGT, useMessages } from "gt-react";
 import { lazy, Suspense, useEffect, useRef } from "react";
 

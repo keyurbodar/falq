@@ -1,5 +1,5 @@
-import { stripInlineContextReferences } from "@t3tools/client-runtime/composer-editor/inline-context-references";
-import { graphemeCutIndex, trimCutPrefix } from "@t3tools/shared/String";
+import { stripInlineContextReferences } from "@falq/client-runtime/composer-editor/inline-context-references";
+import { graphemeCutIndex, trimCutPrefix } from "@falq/shared/String";
 
 import { type TextDirection } from "~/textDirection";
 import {
@@ -7,14 +7,14 @@ import {
   type ChangeRequestTerminology,
 } from "~/components/pullRequest/compat/source-control-clients";
 import * as Schema from "effect/Schema";
-import { type PullRequestContextMetadata } from "@t3tools/contracts/composerContext";
-import { GitCommandError } from "@t3tools/contracts/git";
+import { type PullRequestContextMetadata } from "@falq/contracts/composerContext";
+import { GitCommandError } from "@falq/contracts/git";
 import {
   PullRequestDetail,
   type PullRequestActor,
   type PullRequestCommit,
   type PullRequestState,
-} from "@t3tools/contracts/pullRequest";
+} from "@falq/contracts/pullRequest";
 
 import { type M, msg } from "gt-react";
 

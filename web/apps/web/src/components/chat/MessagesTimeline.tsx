@@ -1,9 +1,9 @@
-import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
+import type { ProviderMentionSkill } from "@falq/client-runtime/providerSkills";
 import { getLoadedReadAloud, loadReadAloud } from "./ReadAloudLazy";
 import { toastReadAloudError } from "./ReadAloudButton";
 import { T, useGT, useMessages, Var } from "gt-react";
-import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
-import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
+import type { SideThreadOpenIntent } from "@falq/client-runtime/side-thread";
+import type { ThreadRunSummary } from "@falq/client-runtime/state/models";
 import {
   historyGapSeamsByRow,
   INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE,
@@ -14,7 +14,7 @@ import {
   type ThreadHistoryAutoLoadState,
   type ThreadHistoryAutoLoadViewport,
   type ThreadHistoryGapSeam,
-} from "@t3tools/client-runtime/state/threads";
+} from "@falq/client-runtime/state/threads";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
@@ -33,26 +33,26 @@ const LazyTimelinePendingApprovalRow = lazy(() =>
     default: mod.TimelinePendingApprovalRow,
   })),
 );
-import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
+import type { AssistantCitation } from "@falq/contracts/assistantCitations";
 import {
   type EnvironmentId,
   type MessageId,
   type RunAttemptId,
   type RunId,
   ThreadId,
-} from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
-import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
+} from "@falq/contracts/baseSchemas";
+import type { OrchestrationV2TurnItem } from "@falq/contracts/orchestrationV2";
+import type { WorktreeSetupSnapshot } from "@falq/contracts/worktreeSetup";
 import { deriveTimelineMinimapItems } from "./timelineMinimapItems";
-import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
+import { parseScopedThreadKey } from "@falq/client-runtime/environment";
 import {
   expandRunFold,
   INITIAL_RUN_FOLDS,
   runFoldsAfterLatestRunChange,
   toggleRunFold,
-} from "@t3tools/client-runtime/work-log/run-folds";
-import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
-import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
+} from "@falq/client-runtime/work-log/run-folds";
+import { resolveWorkGroupScrollAnchor } from "@falq/client-runtime/work-log/scroll-anchor";
+import type { WorkflowOpening } from "@falq/client-runtime/state/subagentRuntime";
 import { flushSync } from "react-dom";
 import { observeResize } from "~/lib/observeResize";
 import { preserveReadingPosition } from "~/lib/preserveReadingPosition";
@@ -64,7 +64,7 @@ const EMPTY_RESPONDING_REQUEST_IDS: TimelineRowSharedState["respondingRequestIds
 
 const NOOP_OPEN_ATTACHMENT = (_attachment: ChatFileAttachment) => {};
 
-import { resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
+import { resolveChatListAnchoredEndSpace } from "@falq/shared/chatList";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import {
   lazy,
@@ -91,7 +91,7 @@ import {
   type MaintainScrollAtEndOptions,
 } from "@legendapp/list/react";
 import { type PendingApproval, type TimelineEntry } from "../../session-logic";
-import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
+import type { CodexArtifactTemplate } from "@falq/shared/codexArtifactTemplates";
 import { type ChatFileAttachment, type TurnDiffSummary } from "../../types";
 import {
   ArrowRightIcon,
@@ -119,7 +119,7 @@ import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection
 import type { ShortcutMatchContext } from "~/keybindings";
 import { type AssistantCitationRequest } from "./AssistantCitationSource";
 import { useAssistantCitationTarget } from "./useAssistantCitationTarget";
-import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+import { worktreeSetupAgentStarted } from "@falq/client-runtime/worktree-setup";
 import { resolveCitationPhase, type CitedHistory } from "./citationProcedure";
 import {
   resolveTimelineIsAtEnd,
@@ -144,7 +144,7 @@ const LazyWorktreeSetupCard = lazy(() =>
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
-import { type TimestampFormat } from "@t3tools/contracts/settings";
+import { type TimestampFormat } from "@falq/contracts/settings";
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
 

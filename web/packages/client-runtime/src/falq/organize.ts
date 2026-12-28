@@ -2,7 +2,7 @@
  * How the user arranged a thread in the sidebar. Falq's rows have no columns for it, so it travels
  * as one tag among the thread's own, which the app does not show as a tag.
  */
-import { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import { ThreadGroup } from "@falq/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

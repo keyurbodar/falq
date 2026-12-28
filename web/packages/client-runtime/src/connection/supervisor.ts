@@ -1,7 +1,7 @@
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
-import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import { withRelayClientTracing } from "@falq/shared/relayTracing";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

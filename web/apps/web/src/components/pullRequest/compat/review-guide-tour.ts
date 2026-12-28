@@ -3,8 +3,8 @@ import type {
   PullRequestReviewGuideExcerpt,
   PullRequestReviewGuideResult,
   PullRequestReviewGuideStop,
-} from "@t3tools/contracts/pullRequestReviewGuide";
-import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+} from "@falq/contracts/pullRequestReviewGuide";
+import { quoteGitPatchPath } from "@falq/shared/gitPatchPath";
 import { mSource, msg, plural, part } from "gt-react";
 import type { M } from "gt-react";
 

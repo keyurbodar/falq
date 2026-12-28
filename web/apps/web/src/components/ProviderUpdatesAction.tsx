@@ -1,11 +1,11 @@
 import { useAtomSet } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { AuthProvidersManageScope } from "@falq/contracts/auth";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import { useRef } from "react";
 import { useMessages, useGT } from "gt-react";
 

@@ -1,12 +1,12 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import type { ProjectIconOverride } from "@t3tools/contracts/project";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
+import type { ProjectIconOverride } from "@falq/contracts/project";
 import {
   isAtomCommandInterrupted,
   mapAtomCommandResult,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
 import { type M, useMessages, msg } from "gt-react";

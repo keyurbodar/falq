@@ -1,4 +1,4 @@
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 

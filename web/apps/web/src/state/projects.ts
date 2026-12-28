@@ -1,21 +1,21 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
-import { createEnvironmentProjectAtoms } from "@t3tools/client-runtime/state/projects";
-import { createProjectEnvironmentAtoms } from "@t3tools/client-runtime/state/projects";
-import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@falq/client-runtime/state/models";
+import { createEnvironmentProjectAtoms } from "@falq/client-runtime/state/projects";
+import { createProjectEnvironmentAtoms } from "@falq/client-runtime/state/projects";
+import { createEnvironmentRpcQueryAtomFamily } from "@falq/client-runtime/state/runtime";
 import {
   buildProjectGroups,
   memberIconFallbacks,
   sameProjects,
   type ProjectGroupingSettings,
-} from "@t3tools/client-runtime/state/project-grouping";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+} from "@falq/client-runtime/state/project-grouping";
+import { WS_METHODS } from "@falq/contracts/rpc";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { environmentShell, environmentSnapshotAtom, expectsPrimaryEnvironment } from "./shell";
-import { parseScopedProjectKey } from "@t3tools/client-runtime/environment";
-import { AVAILABLE_CONNECTION_STATE } from "@t3tools/client-runtime/connection";
+import { parseScopedProjectKey } from "@falq/client-runtime/environment";
+import { AVAILABLE_CONNECTION_STATE } from "@falq/client-runtime/connection";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";

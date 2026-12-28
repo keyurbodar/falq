@@ -1,10 +1,10 @@
-import { isProviderCheckPending } from "@t3tools/client-runtime/state/provider-instance-display";
-import { toServerClock } from "@t3tools/client-runtime/clock";
-import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { isProviderCheckPending } from "@falq/client-runtime/state/provider-instance-display";
+import { toServerClock } from "@falq/client-runtime/clock";
+import { deriveThreadTitleSeed } from "@falq/client-runtime/operations";
+import { replaceComposerContextReferences } from "@falq/shared/composerContextReferences";
 import { mSource, getMessages, msg, plural, part } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
-import type { AssetCreateUrlInput, AssetCreateUrlResult } from "@t3tools/contracts/assets";
+import type { AssetCreateUrlInput, AssetCreateUrlResult } from "@falq/contracts/assets";
 import {
   type RunAttemptId,
   type CommandId,
@@ -14,71 +14,71 @@ import {
   type ThreadId,
   type RunId,
   ProjectId,
-} from "@t3tools/contracts/baseSchemas";
+} from "@falq/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type ChatFileAttachment,
-} from "@t3tools/contracts/chatAttachment";
+} from "@falq/contracts/chatAttachment";
 import type {
   OrchestrationMessageContext,
   ThreadContextRecord,
   EnvironmentContextRecord,
   ResponseContextRecord,
-} from "@t3tools/contracts/composerContext";
-import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
-import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+} from "@falq/contracts/composerContext";
+import type { ScopedProjectRef, ScopedThreadRef } from "@falq/contracts/environment";
+import type { PreviewAnnotationPayload } from "@falq/contracts/ipc";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@falq/contracts/model";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
 import {
   findProviderHandoffAtRewindBoundary,
   type OrchestrationV2ProviderTurn,
-} from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/orchestrationV2";
 import {
   isProviderDriverKind,
   ProviderDriverKind,
   type ProviderInstanceId,
-} from "@t3tools/contracts/providerInstance";
-import type { ServerProvider } from "@t3tools/contracts/server";
-import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
-import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
-import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
-import { COMPACT_COMMAND_PATTERN } from "@t3tools/client-runtime/state/context-window";
+} from "@falq/contracts/providerInstance";
+import type { ServerProvider } from "@falq/contracts/server";
+import type { ThreadLinkedPullRequest } from "@falq/contracts/threadPullRequest";
+import type { WorktreeSetupSnapshot } from "@falq/contracts/worktreeSetup";
+import { findRevertCheckpoint } from "@falq/client-runtime/state/thread-checkpoints";
+import { turnChanges } from "@falq/client-runtime/state/thread-repositories";
+import { COMPACT_COMMAND_PATTERN } from "@falq/client-runtime/state/context-window";
 import * as Option from "effect/Option";
 import type { SetStateAction } from "react";
 import {
   applyClaudePromptEffortPrefix,
   resolvePromptInjectedEffort,
   trimMessageText,
-} from "@t3tools/shared/model";
+} from "@falq/shared/model";
 import { getProviderModelCapabilities } from "../providerModels";
 import {
   translatableError,
   sanitizeThreadErrorMessage,
   thrownErrorMessage,
-} from "@t3tools/client-runtime/errors";
+} from "@falq/client-runtime/errors";
 import type {
   EnvironmentThread,
   ThreadOutline,
   ThreadRunSummary,
   ThreadStructure,
   ThreadStructureRuntime,
-} from "@t3tools/client-runtime/state/shell";
-import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+} from "@falq/client-runtime/state/shell";
+import { worktreeSetupAgentStarted } from "@falq/client-runtime/worktree-setup";
 import * as DateTime from "effect/DateTime";
-import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+import { resolveAssetUrl } from "@falq/client-runtime/state/assets";
 import {
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import { readComposerImageBytes } from "./chat/composerAttachmentFiles";
-import { videoMimeType } from "@t3tools/shared/video";
+import { videoMimeType } from "@falq/shared/video";
 import {
   appendCodexArtifactTemplateUsePrompt,
   codexArtifactTemplateUsePrompt,
   type CodexArtifactTemplate,
-} from "@t3tools/shared/codexArtifactTemplates";
-import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
+} from "@falq/shared/codexArtifactTemplates";
+import { presentThreadShell } from "@falq/client-runtime/state/shell";
 import {
   type ChatMessage,
   isFileAttachment,
@@ -107,13 +107,13 @@ import {
   formatInlineContextReference,
   removeInlineContextReference,
   stripInlineContextReferences,
-} from "@t3tools/client-runtime/composer-editor/inline-context-references";
+} from "@falq/client-runtime/composer-editor/inline-context-references";
 import {
   previewAnnotationContextLabel,
   reviewCommentContextLabel,
   terminalContextReference,
 } from "../lib/composerContextRecords";
-import type { ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
+import type { ComposerDispatchMode } from "@falq/client-runtime/state/composer-dispatch";
 import type { DraftThreadEnvMode } from "../composerDraftStore";
 import { type ComposerSubmissionIntent } from "../composer-logic";
 import type { ReviewCommentContext } from "../reviewCommentContext";
@@ -382,7 +382,7 @@ export {
   holdWorktreeSetupSnapshot,
   resolveVisibleWorktreeSetup,
   type HeldWorktreeSetup,
-} from "@t3tools/client-runtime/worktree-setup";
+} from "@falq/client-runtime/worktree-setup";
 
 export function resolveWorktreeSetupProgress(input: {
   threadId: ThreadId;
@@ -804,7 +804,7 @@ export function collectUserMessageBlobPreviewUrls(message: ChatMessage): string[
 
 export { readFileAsDataUrl } from "../lib/imageCompression";
 
-export { resolveSendEnvMode } from "@t3tools/shared/projectSettings";
+export { resolveSendEnvMode } from "@falq/shared/projectSettings";
 
 export function resolveBackgroundDraftWorkspaceOptions(input: {
   envMode: DraftThreadEnvMode;
@@ -1325,7 +1325,7 @@ export function mergeDirectPreviewAnnotation(input: {
   return { images, previewAnnotations };
 }
 
-export { isThreadWokeUnseen } from "@t3tools/client-runtime/state/thread-settled";
+export { isThreadWokeUnseen } from "@falq/client-runtime/state/thread-settled";
 
 export function formatOutgoingPrompt(params: {
   provider: ProviderDriverKind;

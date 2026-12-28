@@ -1,7 +1,7 @@
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
-} from "@t3tools/contracts/threadPullRequest";
+} from "@falq/contracts/threadPullRequest";
 import { resolveThreadCurrentPullRequestLink } from "~/components/pullRequest/compat/thread-pull-requests";
 
 export function threadPullRequestPanelTarget(thread: {

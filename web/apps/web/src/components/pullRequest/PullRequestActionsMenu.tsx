@@ -5,15 +5,15 @@ import {
   type MaintainerEditsChoice,
 } from "~/components/pullRequest/compat/pull-request-editing";
 import type { ChangeRequestTerminology } from "~/components/pullRequest/compat/source-control-clients";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 import type {
   PullRequestAction,
   PullRequestDetail,
   PullRequestMergeMethod,
   PullRequestRef,
-} from "@t3tools/contracts/pullRequest";
+} from "@falq/contracts/pullRequest";
 import {
   ArrowUpRightIcon,
   BookOpenIcon,

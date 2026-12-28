@@ -1,9 +1,9 @@
-import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2AppThread } from "@falq/contracts/orchestrationV2";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestKey,
   ThreadPullRequestLink,
-} from "@t3tools/contracts/threadPullRequest";
+} from "@falq/contracts/threadPullRequest";
 import { canonicalRepositoryPath } from "../git.ts";
 import { visibleThreadPullRequests } from "../threadPullRequests.ts";
 

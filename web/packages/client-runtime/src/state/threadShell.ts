@@ -1,16 +1,16 @@
 import { mSource, msg, select, part } from "gt-i18n";
 import type { M } from "gt-i18n";
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { EnvironmentId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@falq/contracts/environment";
 import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
   type OrchestrationV2ThreadShell,
   isListedThreadLineage,
   isProviderNativeSubagentThread,
-} from "@t3tools/contracts/orchestrationV2";
-import { requestOutlivesRun } from "@t3tools/shared/agentAwareness";
-import { backgroundWorkNeedsUserAction } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+} from "@falq/contracts/orchestrationV2";
+import { requestOutlivesRun } from "@falq/shared/agentAwareness";
+import { backgroundWorkNeedsUserAction } from "@falq/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";

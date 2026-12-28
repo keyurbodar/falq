@@ -1,7 +1,7 @@
 /** The setup script of a new worktree, which Falq runs in a terminal of its own. */
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
-import type { WorktreeSetupSnapshot, WorktreeSetupStage } from "@t3tools/contracts/worktreeSetup";
+import { ThreadId } from "@falq/contracts/baseSchemas";
+import { WS_METHODS } from "@falq/contracts/rpc";
+import type { WorktreeSetupSnapshot, WorktreeSetupStage } from "@falq/contracts/worktreeSetup";
 import * as Effect from "effect/Effect";
 
 import type { FalqClient } from "./client.ts";

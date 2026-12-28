@@ -1,4 +1,4 @@
-import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ProviderDriverKind } from "@falq/contracts/providerInstance";
 
 export interface ProviderIcon {
   readonly viewBox: string;

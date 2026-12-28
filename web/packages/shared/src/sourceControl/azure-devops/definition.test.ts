@@ -1,4 +1,4 @@
-import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
 import type { ChangeRequestProjectIdentity } from "../definition.ts";
 import { makeSourceControlDefinitionRegistry } from "../definition.ts";
 import { describe, expect, it } from "vite-plus/test";

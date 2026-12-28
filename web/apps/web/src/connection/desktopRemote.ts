@@ -1,5 +1,5 @@
 import { getMessages, msg } from "gt-react";
-import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
+import { bootstrapRemoteBearerSession } from "@falq/client-runtime/authorization";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
@@ -9,20 +9,20 @@ import {
   ConnectionTransientError,
   mapRemoteEnvironmentError,
   sshTargetKey,
-} from "@t3tools/client-runtime/connection";
-import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
-import { translatableDetail } from "@t3tools/client-runtime/errors";
+} from "@falq/client-runtime/connection";
+import { fetchRemoteEnvironmentDescriptor } from "@falq/client-runtime/environment";
+import { translatableDetail } from "@falq/client-runtime/errors";
 import {
   type AuthClientPresentationMetadata,
   AuthStandardClientScopes,
-} from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+} from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type {
   DesktopBridge,
   DesktopEnvironmentBootstrap,
   DesktopSshEnvironmentBootstrap,
   DesktopSshEnvironmentTarget,
-} from "@t3tools/contracts/ipc";
+} from "@falq/contracts/ipc";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -171,7 +171,7 @@ const authenticateDesktopSshEnvironment = Effect.fn(
       return new ConnectionBlockedError({
         reason: "configuration",
         detail: m(
-          msg`${{ label: descriptor.label }} runs T3 Code ${{ serverVersion: descriptor.serverVersion }}, but this desktop is ${{ appVersion: APP_VERSION }}, and that server could not accept its pairing. Restart the T3 server on ${{ label: descriptor.label }} so it runs ${{ appVersion: APP_VERSION }}, then retry.`,
+          msg`${{ label: descriptor.label }} runs Falq ${{ serverVersion: descriptor.serverVersion }}, but this desktop is ${{ appVersion: APP_VERSION }}, and that server could not accept its pairing. Restart the T3 server on ${{ label: descriptor.label }} so it runs ${{ appVersion: APP_VERSION }}, then retry.`,
         ),
       });
     },

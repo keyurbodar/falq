@@ -1,6 +1,6 @@
 import { Spinner } from "~/components/ui/spinner";
-import { AuthFilesystemReadScope } from "@t3tools/contracts/auth";
-import type { ProjectContentMatch } from "@t3tools/contracts/project";
+import { AuthFilesystemReadScope } from "@falq/contracts/auth";
+import type { ProjectContentMatch } from "@falq/contracts/project";
 
 import { plural, T, useGT, useMessages } from "gt-react";
 import { useState, type ReactNode } from "react";
@@ -14,7 +14,7 @@ import { useProjectContentSearch } from "~/state/queries";
 import {
   contentSearchFileCount,
   groupContentMatches,
-} from "@t3tools/client-runtime/project-content-search";
+} from "@falq/client-runtime/project-content-search";
 import { readEnvironmentScope } from "~/state/session";
 
 import { PierreEntryIcon } from "../chat/PierreEntryIcon";

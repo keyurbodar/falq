@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
-import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts/ipc";
-import { desktopDownloadPage } from "@t3tools/shared/cliRelease";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { managedUpdatesDenial } from "@falq/client-runtime/contract-labels";
+import type { DesktopBridge, DesktopUpdateState } from "@falq/contracts/ipc";
+import { desktopDownloadPage } from "@falq/shared/cliRelease";
 import { ArrowUpCircleIcon, TriangleAlertIcon } from "lucide-react";
 import { getMessages, msg, T, useGT, useMessages } from "gt-react";
 import { type ComponentProps, type ReactNode, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { settlePromise, squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { isElectron } from "../../env";
 import { stringCodec, useLocalStorage } from "../../hooks/useLocalStorage";
@@ -521,7 +521,7 @@ function SidebarUpdateControl() {
       rows={everything.rows}
       notes={
         manualVersion
-          ? [gt`Update T3 Code to ${{ version: manualVersion }} manually on this machine.`]
+          ? [gt`Update Falq to ${{ version: manualVersion }} manually on this machine.`]
           : []
       }
       releaseNotes={

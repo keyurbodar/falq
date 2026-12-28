@@ -1,5 +1,5 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@falq/contracts/environment";
 import {
   buildProjectGroups,
   isPickableProjectMember,
@@ -7,8 +7,8 @@ import {
   resolveScratchProjectScopeKey,
   selectGroupDefaultProject,
   type ProjectGroupingSettings,
-} from "@t3tools/client-runtime/state/project-grouping";
-import { selectProjectWithProvider } from "@t3tools/client-runtime/state/new-thread-project";
+} from "@falq/client-runtime/state/project-grouping";
+import { selectProjectWithProvider } from "@falq/client-runtime/state/new-thread-project";
 import { mSource } from "gt-react";
 
 import type { MessageResolver } from "./i18n/messages";

@@ -1,7 +1,7 @@
 import { msg } from "gt-i18n";
 import { detailFromError, translatableDetail } from "../errors/translatable.ts";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { resolveRemotePairingTarget } from "@falq/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -239,7 +239,7 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       }
       if (!supportsDirectPairing(prepared.descriptor)) {
         return yield* directPairingError(
-          msg("Update T3 Code on this environment to pair directly."),
+          msg("Update Falq on this environment to pair directly."),
         );
       }
       return yield* executeConnectedEnvironmentHttpRequest({

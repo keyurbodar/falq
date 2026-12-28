@@ -1,8 +1,8 @@
-import type { WorkEntryIconName } from "@t3tools/client-runtime/work-log/entry-icon";
+import type { WorkEntryIconName } from "@falq/client-runtime/work-log/entry-icon";
 import { PullRequestGlyph } from "../git/pullRequestIcons";
-import type { ToolActivityIcon } from "@t3tools/contracts/providerRuntime";
-import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
-import { getProjectFaviconCacheKey } from "@t3tools/shared/projectFavicon";
+import type { ToolActivityIcon } from "@falq/contracts/providerRuntime";
+import { toolActivityFaviconUrl } from "@falq/shared/favicon";
+import { getProjectFaviconCacheKey } from "@falq/shared/projectFavicon";
 import { use, useState } from "react";
 import { T3Wordmark } from "../T3Wordmark";
 import {

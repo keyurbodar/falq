@@ -1,4 +1,4 @@
-import { newestAgentSidebarRowLayout } from "@t3tools/client-runtime/thread-row-layout";
+import { newestAgentSidebarRowLayout } from "@falq/client-runtime/thread-row-layout";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";

@@ -1,7 +1,7 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { previewPdfAssetUrl } from "@t3tools/shared/preview";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { previewPdfAssetUrl } from "@falq/shared/preview";
 import { useEnvironmentHttpBaseUrl } from "~/state/environments";
 import { PanelRightIcon, PictureInPicture2, XIcon } from "lucide-react";
 import {

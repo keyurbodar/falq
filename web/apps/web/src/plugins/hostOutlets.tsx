@@ -49,7 +49,7 @@ export function useHasExtensions(): boolean {
 /**
  * Whether an active extension can replace core UI surfaces (`ui_replace`) or comes from an
  * untrusted workspace directory, requiring sensitive prompts (secrets/approvals) to move into
- * the sealed dialog. User-trusted theme/slot extensions keep T3 Code's native inline cards.
+ * the sealed dialog. User-trusted theme/slot extensions keep Falq's native inline cards.
  */
 export function useNeedsSealedPrompts(): boolean {
   const registry = use(PluginRuntimeContext)?.registry;

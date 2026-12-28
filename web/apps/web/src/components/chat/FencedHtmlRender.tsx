@@ -1,10 +1,10 @@
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 import {
   HTML_RENDER_COLUMN_WIDTH,
   htmlRenderFitHeight,
   injectHtmlRenderBootstrap,
   type HtmlRenderReference,
-} from "@t3tools/shared/htmlRender";
+} from "@falq/shared/htmlRender";
 import { T, useGT } from "gt-react";
 import { Maximize2Icon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";

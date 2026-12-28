@@ -1,4 +1,4 @@
-import type { EditorId } from "@t3tools/contracts/editor";
+import type { EditorId } from "@falq/contracts/editor";
 
 /** The command Falq starts for each editor of the app it can open. */
 export const FALQ_EDITORS: Readonly<Partial<Record<EditorId, string>>> = {

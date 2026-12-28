@@ -1,12 +1,12 @@
 // An in-process environment for app render scenarios: a fetch stub for its HTTP API and a
 // session that answers the shell, thread and config subscriptions from fixtures. Other RPCs
 // stay pending so nothing retries on timers. Everything above the wire is the app's own.
-import { MessageId, ProjectId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
-import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
-import type { VcsStatusStreamEvent } from "@t3tools/contracts/git";
-import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import { MessageId, ProjectId, RunId, ThreadId, TurnItemId } from "@falq/contracts/baseSchemas";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@falq/contracts/environment";
+import type { VcsStatusStreamEvent } from "@falq/contracts/git";
+import type { ResolvedKeybindingsConfig } from "@falq/contracts/keybindings";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
 import {
   OrchestrationV2DispatchCommandError,
   ORCHESTRATION_V2_WS_METHODS,
@@ -20,20 +20,20 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
-import { ServerConfig } from "@t3tools/contracts/server";
-import type { TerminalMetadataStreamEvent } from "@t3tools/contracts/terminal";
+} from "@falq/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { WS_METHODS, WsRpcGroup } from "@falq/contracts/rpc";
+import { ServerConfig } from "@falq/contracts/server";
+import type { TerminalMetadataStreamEvent } from "@falq/contracts/terminal";
 import type {
   ConnectionAttemptError,
   ConnectionCatalogEntry,
   EnvironmentConnectionLease,
   RouteCheck,
-} from "@t3tools/client-runtime/connection";
-import { falqEnvironmentId } from "@t3tools/client-runtime/falq";
-import type { WsRpcProtocolClient } from "@t3tools/client-runtime/rpc";
-import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+} from "@falq/client-runtime/connection";
+import { falqEnvironmentId } from "@falq/client-runtime/falq";
+import type { WsRpcProtocolClient } from "@falq/client-runtime/rpc";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@falq/shared/keybindings";
 import { APP_VERSION } from "~/branding";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

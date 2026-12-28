@@ -1,4 +1,4 @@
-import { UsageProviderKind } from "@t3tools/contracts/usage";
+import { UsageProviderKind } from "@falq/contracts/usage";
 import * as Cause from "effect/Cause";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";

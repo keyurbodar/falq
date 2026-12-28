@@ -1,6 +1,6 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
-import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment";
+import type { DesktopSshEnvironmentTarget } from "@falq/contracts/ipc";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -65,7 +65,7 @@ export class ConnectionOnboarding extends Context.Service<
       readonly environmentId: EnvironmentId;
     }) => Effect.Effect<boolean>;
   }
->()("@t3tools/client-runtime/connection/onboarding/ConnectionOnboarding") {}
+>()("@falq/client-runtime/connection/onboarding/ConnectionOnboarding") {}
 
 /** Whether a host can bind a pairing code to this device's key and renew what it redeems. */
 export function supportsDirectPairing(

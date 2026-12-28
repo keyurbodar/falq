@@ -7,32 +7,32 @@ import {
 import wordsWasm from "@pierre/words/wasm";
 import { decodeHtmlAttribute, decodeHtmlText } from "./htmlEntities";
 import { find, html as htmlSchema, svg as svgSchema } from "property-information";
-import { resolveCodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
-import { resolveCodexFileCitationLink } from "@t3tools/shared/codexFileCitations";
-import { blankCodexQuestionFences } from "@t3tools/shared/codexQuestionBlocks";
+import { resolveCodexArtifactTemplate } from "@falq/shared/codexArtifactTemplates";
+import { resolveCodexFileCitationLink } from "@falq/shared/codexFileCitations";
+import { blankCodexQuestionFences } from "@falq/shared/codexQuestionBlocks";
 import type { ReferenceAutolink } from "~/components/pullRequest/compat/source-control-clients";
 import { expandGithubEmojiAliases } from "~/components/pullRequest/compat/pull-request-markdown";
 import { resolveChangeRequestMediaUrl } from "~/components/pullRequest/compat/pull-request-references";
-import { expandIndentedCodeTabs } from "@t3tools/shared/markdownListIndentation";
-import { taskListMarkerOffset } from "@t3tools/shared/markdownTaskEdits";
+import { expandIndentedCodeTabs } from "@falq/shared/markdownListIndentation";
+import { taskListMarkerOffset } from "@falq/shared/markdownTaskEdits";
 import {
   GITHUB_ALERT_MARKER,
   GITHUB_ALERT_MARKER_PREFIX,
-} from "@t3tools/shared/markdownGithubAlerts";
-import { parseUrl } from "@t3tools/shared/url";
-import { isWindowsDrivePath } from "@t3tools/shared/path";
-import { absoluteFilePathMatches, literalFileLinkLabel } from "@t3tools/shared/markdownLinks";
+} from "@falq/shared/markdownGithubAlerts";
+import { parseUrl } from "@falq/shared/url";
+import { isWindowsDrivePath } from "@falq/shared/path";
+import { absoluteFilePathMatches, literalFileLinkLabel } from "@falq/shared/markdownLinks";
 import {
   rehypeNormalizeLocalFileLinks,
   rehypePreserveImageSourceMeta,
   sanitizeChatHast,
-} from "@t3tools/shared/markdownHast";
+} from "@falq/shared/markdownHast";
 
 import { rehypeChipPunctuation } from "../components/chat/markdownChipPunctuation";
 import { rehypeHeadingIds } from "../components/chat/markdownFragments";
 import { rehypeTextDirection } from "../components/chat/markdownTextDirection";
-import { setBareLinkMeasure, setClipboardMathRanges } from "@t3tools/shared/markdownClipboard";
-import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
+import { setBareLinkMeasure, setClipboardMathRanges } from "@falq/shared/markdownClipboard";
+import { THREAD_FIND_BLOCK_TAGS } from "@falq/shared/threadFindBlockTags";
 
 /** What a kind of message adds to chat Markdown. Pass a stable object: renderers cache by it. */
 export interface MarkdownExtensions {

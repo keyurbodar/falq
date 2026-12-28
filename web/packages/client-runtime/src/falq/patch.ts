@@ -1,5 +1,5 @@
 /** The files a unified git diff touches. Falq reports changes only as patches. */
-import { unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { unquoteGitPatchPath } from "@falq/shared/gitPatchPath";
 
 export interface FalqPatchFile {
   readonly path: string;

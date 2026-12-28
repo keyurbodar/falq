@@ -1,16 +1,16 @@
-import { TrimmedNonEmptyString, TrimmedString } from "@t3tools/contracts/baseSchemas";
-import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { TrimmedNonEmptyString, TrimmedString } from "@falq/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@falq/contracts/environment";
 import type {
   PullRequestAction,
   PullRequestActor,
   PullRequestReviewVerdict,
-} from "@t3tools/contracts/pullRequest";
-import { secretSetting } from "@t3tools/contracts/settings";
-import { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
+} from "@falq/contracts/pullRequest";
+import { secretSetting } from "@falq/contracts/settings";
+import { SettingsSecretValue } from "@falq/contracts/settingsSecretValue";
 import {
   SourceControlProviderKind,
   type SourceControlProviderInfo,
-} from "@t3tools/contracts/sourceControl";
+} from "@falq/contracts/sourceControl";
 import {
   canonicalRepositoryPath,
   normalizeGitRemoteUrl,

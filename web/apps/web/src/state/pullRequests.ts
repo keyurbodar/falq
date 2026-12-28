@@ -3,8 +3,8 @@ import {
   mergePullRequestLists,
   type MergedPullRequestList,
 } from "~/components/pullRequest/compat/pull-request-list-merge";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
+import { scopeProjectRef } from "@falq/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
 import {
@@ -16,12 +16,12 @@ import {
   createPullRequestEnvironmentAtoms,
   pullRequestPendingEditsFor,
   type PullRequestPendingEdit,
-} from "@t3tools/client-runtime/state/pull-requests";
-import { isAwaitingAnswer } from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/pull-requests";
+import { isAwaitingAnswer } from "@falq/client-runtime/state/runtime";
 
 export { newestPullRequestSummary };
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@falq/contracts/environment";
 import {
   PullRequestDetail,
   PullRequestListResult,
@@ -37,8 +37,8 @@ import {
   type PullRequestRef,
   type PullRequestStack,
   type PullRequestSummary,
-} from "@t3tools/contracts/pullRequest";
-import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+} from "@falq/contracts/pullRequest";
+import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
 import {
   resolveThreadPullRequestBadge,
   threadPullRequestKeyOf,

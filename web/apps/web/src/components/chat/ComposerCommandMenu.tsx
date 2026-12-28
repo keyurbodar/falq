@@ -1,15 +1,15 @@
-import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
-import type { ComposerPathSearchTarget } from "@t3tools/client-runtime/state/threads";
+import { formatProviderSkillDisplayName } from "@falq/shared/inlineSkills";
+import type { ComposerPathSearchTarget } from "@falq/client-runtime/state/threads";
 import {
   resolveProviderSkillSourceKind,
   type ProviderSkillSourceKind,
-} from "@t3tools/client-runtime/providerSkills";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { PullRequestContextMetadata } from "@t3tools/contracts/composerContext";
-import type { EnvironmentMachineKind, ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ProjectEntry } from "@t3tools/contracts/project";
-import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProviderSkill, ServerProviderSlashCommand } from "@t3tools/contracts/server";
+} from "@falq/client-runtime/providerSkills";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { PullRequestContextMetadata } from "@falq/contracts/composerContext";
+import type { EnvironmentMachineKind, ScopedThreadRef } from "@falq/contracts/environment";
+import type { ProjectEntry } from "@falq/contracts/project";
+import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { ServerProviderSkill, ServerProviderSlashCommand } from "@falq/contracts/server";
 import {
   BlocksIcon,
   FolderIcon,

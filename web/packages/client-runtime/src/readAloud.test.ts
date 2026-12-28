@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vite-plus/test";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { DEFAULT_READ_ALOUD_SETTINGS } from "@t3tools/contracts/readAloud";
-import { readAloudTapAtShown } from "@t3tools/shared/read-aloud";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { DEFAULT_READ_ALOUD_SETTINGS } from "@falq/contracts/readAloud";
+import { readAloudTapAtShown } from "@falq/shared/read-aloud";
 import {
   appleSystemSpeechRate,
   createReadAloudController,

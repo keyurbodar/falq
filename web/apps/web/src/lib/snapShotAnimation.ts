@@ -1,6 +1,6 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { SnapShotSource } from "@t3tools/contracts/chatAttachment";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { scopedThreadKey } from "@falq/client-runtime/environment";
+import type { SnapShotSource } from "@falq/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 
 import type { DraftId } from "../composerDraftStore";
 import { getDesktopSnapShotBridge } from "./desktopSnapShot";

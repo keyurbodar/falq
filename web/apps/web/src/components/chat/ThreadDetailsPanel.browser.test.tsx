@@ -1,11 +1,11 @@
 import { RegistryContext } from "@effect/atom-react";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { AuthSourceControlWriteScope, type AuthSessionState } from "@t3tools/contracts/auth";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { VcsRef } from "@t3tools/contracts/git";
-import { ThreadIssueLink } from "@t3tools/contracts/issue";
-import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+import { scopeProjectRef } from "@falq/client-runtime/environment";
+import { AuthSourceControlWriteScope, type AuthSessionState } from "@falq/contracts/auth";
+import { EnvironmentId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { VcsRef } from "@falq/contracts/git";
+import { ThreadIssueLink } from "@falq/contracts/issue";
+import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";

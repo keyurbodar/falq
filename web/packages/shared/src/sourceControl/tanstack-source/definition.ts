@@ -1,5 +1,5 @@
-import { makeProviderSettingsSchema } from "@t3tools/contracts/settings";
-import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import { makeProviderSettingsSchema } from "@falq/contracts/settings";
+import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
 import { canonicalRepositoryPath } from "../../git.ts";
 import {
   buildCommitUrl,

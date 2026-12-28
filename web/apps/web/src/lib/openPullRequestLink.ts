@@ -1,8 +1,8 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { scopedThreadKey } from "@falq/client-runtime/environment";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { parsePullRequestAnchor } from "~/components/pullRequest/compat/pullRequestAnchor";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { useRouter } from "@tanstack/react-router";
 import { type MouseEvent } from "react";

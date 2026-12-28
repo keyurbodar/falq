@@ -1,23 +1,23 @@
-import { builtInSourceControlDefinitions } from "@t3tools/shared/sourceControl/registry";
+import { builtInSourceControlDefinitions } from "@falq/shared/sourceControl/registry";
 import {
   HostCredentialSettings,
   type SourceControlAppSignIn,
   type SourceControlDefinition,
   type SourceControlHostSettingsSchema,
-} from "@t3tools/shared/sourceControl/definition";
-import { PullRequestUnavailableError } from "@t3tools/contracts/pullRequest";
-import type { ServerSettings } from "@t3tools/contracts/settings";
+} from "@falq/shared/sourceControl/definition";
+import { PullRequestUnavailableError } from "@falq/contracts/pullRequest";
+import type { ServerSettings } from "@falq/contracts/settings";
 import type {
   SourceControlAppAccessInput,
   SourceControlProviderDiscoveryItem,
   SourceControlProviderKind,
-} from "@t3tools/contracts/sourceControl";
-import { parseGitRemoteRepository } from "@t3tools/shared/git";
+} from "@falq/contracts/sourceControl";
+import { parseGitRemoteRepository } from "@falq/shared/git";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { mSource, msg, type M } from "gt-react";
 
-import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-labels";
+import { sourceControlInstallHintText } from "@falq/client-runtime/contract-labels";
 
 export {
   isMonochromeSourceControlIcon,
@@ -33,7 +33,7 @@ export {
   type SourceControlDefinition,
   type SourceControlHostCredentials,
   type SourceControlIcon,
-} from "@t3tools/shared/sourceControl/definition";
+} from "@falq/shared/sourceControl/definition";
 
 export const sourceControlClients = builtInSourceControlDefinitions;
 

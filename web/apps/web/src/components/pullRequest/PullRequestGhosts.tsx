@@ -1,5 +1,5 @@
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { PullRequestListEntry, PullRequestSummary } from "@t3tools/contracts/pullRequest";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { PullRequestListEntry, PullRequestSummary } from "@falq/contracts/pullRequest";
 import { textDirection } from "~/textDirection";
 import {
   ArrowLeftIcon,

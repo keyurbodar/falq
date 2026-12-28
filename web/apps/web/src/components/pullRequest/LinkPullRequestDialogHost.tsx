@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { scopedThreadKey } from "@falq/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";

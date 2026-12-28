@@ -4,7 +4,7 @@ import {
   connectionRoutes,
   hasRelayRoute,
   presentConnectionDiagnosis,
-} from "@t3tools/client-runtime/connection";
+} from "@falq/client-runtime/connection";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useMessages } from "gt-react";

@@ -1,5 +1,5 @@
-import type { RepositoryIdentity } from "@t3tools/contracts/environment";
-import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import type { RepositoryIdentity } from "@falq/contracts/environment";
+import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
 import { describe, expect, it } from "vite-plus/test";
 
 import { findProjectOnChangeRequestHost, projectChangeRequestUrl } from "./changeRequestLinks.ts";

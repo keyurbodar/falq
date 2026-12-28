@@ -1,11 +1,11 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   IssueListResult,
   type IssueAssigneeCandidate,
   type IssueCommentAudience,
   type IssueLabelCandidate,
   type IssueCandidatesInput,
-} from "@t3tools/contracts/issue";
+} from "@falq/contracts/issue";
 import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

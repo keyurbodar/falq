@@ -1,8 +1,8 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { EditorId } from "@t3tools/contracts/editor";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EditorId } from "@falq/contracts/editor";
+import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
 import { useMessages, T, useGT, Var } from "gt-react";
 
 import { useOpenInPreferredEditor } from "../editorPreferences";

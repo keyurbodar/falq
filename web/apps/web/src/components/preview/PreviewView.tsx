@@ -1,38 +1,38 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 
 import { useAtomValue } from "@effect/atom-react";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { scopedThreadKey } from "@falq/client-runtime/environment";
+import { settlePromise } from "@falq/client-runtime/state/runtime";
+import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
 import {
   DEFAULT_BROWSER_PROFILE_ID,
   INCOGNITO_BROWSER_PROFILE_ID,
-} from "@t3tools/contracts/browserProfile";
-import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+} from "@falq/contracts/browserProfile";
+import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@falq/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 import type {
   DesktopPreviewAnnotationVoiceConfig,
   DesktopPreviewScreenshotArtifact,
   PreviewAnnotationPayload,
-} from "@t3tools/contracts/ipc";
+} from "@falq/contracts/ipc";
 import {
   FILL_PREVIEW_VIEWPORT,
   DEFAULT_PREVIEW_ZOOM_FACTOR,
   PREVIEW_ZOOM_LEVELS,
   type PreviewAdjustInput,
-} from "@t3tools/contracts/preview";
-import { previewStreamDownloadUrl } from "@t3tools/client-runtime/preview/server-browser-stream";
+} from "@falq/contracts/preview";
+import { previewStreamDownloadUrl } from "@falq/client-runtime/preview/server-browser-stream";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import {
   normalizePreviewUrl,
   isPreviewUrlNormalizationError,
   resolveAddressBarInput,
   previewPdfAssetUrl,
   resolveSearchUrlTemplate,
-} from "@t3tools/shared/preview";
+} from "@falq/shared/preview";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
@@ -128,7 +128,7 @@ import { useComposerHandleContext } from "~/composerHandleContext";
 import {
   fileAttachmentTooLargeMessage,
   uploadTooLargeMessage,
-} from "@t3tools/client-runtime/state/attachments";
+} from "@falq/client-runtime/state/attachments";
 import { observeResize } from "~/lib/observeResize";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
@@ -1201,7 +1201,7 @@ export function PreviewView({
           ) : (
             <div className="flex h-full items-center justify-center p-8 text-center">
               <p className="max-w-sm text-sm text-muted-foreground">
-                <T>This tab is open in the T3 Code desktop app.</T>
+                <T>This tab is open in the Falq desktop app.</T>
               </p>
             </div>
           )

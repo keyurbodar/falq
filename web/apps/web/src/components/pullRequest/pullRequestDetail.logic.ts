@@ -4,12 +4,12 @@ import {
   pullRequestLinkCommit,
   resolvePullRequestReviewAnchor,
 } from "~/components/pullRequest/compat/pullRequestAnchor";
-import { stripInlineContextReferences } from "@t3tools/client-runtime/composer-editor/inline-context-references";
+import { stripInlineContextReferences } from "@falq/client-runtime/composer-editor/inline-context-references";
 import type { PullRequestDetailTab } from "~/rightPanelStore";
 import type { Nodes } from "hast";
-import { GITHUB_ALERT_MARKER } from "@t3tools/shared/markdownGithubAlerts";
-import { scriptNumber } from "@t3tools/shared/scriptNumber";
-import { graphemeCutIndex, trimCutPrefix } from "@t3tools/shared/String";
+import { GITHUB_ALERT_MARKER } from "@falq/shared/markdownGithubAlerts";
+import { scriptNumber } from "@falq/shared/scriptNumber";
+import { graphemeCutIndex, trimCutPrefix } from "@falq/shared/String";
 import { expandGithubEmojiAliases } from "~/components/pullRequest/compat/pull-request-markdown";
 import { pullRequestReviewerEntries } from "~/components/pullRequest/compat/pull-request-reviewers";
 import { matchesPullRequestCommentFilter } from "~/components/pullRequest/compat/pull-request-activity-filter";
@@ -18,7 +18,7 @@ import {
   allowedPullRequestUpdateMethods,
   canPerformPullRequestAction,
   type PullRequestActionSubject,
-} from "@t3tools/client-runtime/pull-request-actions";
+} from "@falq/client-runtime/pull-request-actions";
 
 import {
   isEscapedAlertQuote,
@@ -37,9 +37,9 @@ import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import {
   COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
   type PullRequestContextMetadata,
-} from "@t3tools/contracts/composerContext";
-import type { RepositoryIdentity } from "@t3tools/contracts/environment";
-import { GitCommandError, type VcsRef } from "@t3tools/contracts/git";
+} from "@falq/contracts/composerContext";
+import type { RepositoryIdentity } from "@falq/contracts/environment";
+import { GitCommandError, type VcsRef } from "@falq/contracts/git";
 import {
   PullRequestDetail,
   PullRequestOperationError,
@@ -59,12 +59,12 @@ import {
   type PullRequestReviewThread,
   type PullRequestState,
   type PullRequestUpdateMethod,
-} from "@t3tools/contracts/pullRequest";
-import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+} from "@falq/contracts/pullRequest";
+import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
-} from "@t3tools/contracts/threadPullRequest";
+} from "@falq/contracts/threadPullRequest";
 import {
   resolveThreadCurrentPullRequestLink,
   threadPullRequestKeysEqual,

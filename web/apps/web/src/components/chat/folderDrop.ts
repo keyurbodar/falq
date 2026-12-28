@@ -1,8 +1,8 @@
-import type { PreparedConnection } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts/ipc";
-import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import type { ProviderRuntimeModeLimit } from "@t3tools/contracts/server";
+import type { PreparedConnection } from "@falq/client-runtime/connection";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@falq/contracts/ipc";
+import type { RuntimeMode } from "@falq/contracts/providerPolicy";
+import type { ProviderRuntimeModeLimit } from "@falq/contracts/server";
 
 import { desktopLocalBackendId, isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isLoopbackHostname } from "~/environments/primary/target";

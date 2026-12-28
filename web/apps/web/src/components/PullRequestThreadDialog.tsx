@@ -1,10 +1,10 @@
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+} from "@falq/client-runtime/state/runtime";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 
 import { useDebouncedValue } from "~/lib/debounce";
 import { useRef, useState } from "react";

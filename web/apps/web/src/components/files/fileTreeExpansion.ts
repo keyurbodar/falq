@@ -1,4 +1,4 @@
-import type { ProjectEntry } from "@t3tools/contracts/project";
+import type { ProjectEntry } from "@falq/contracts/project";
 
 import { getLocalStorageItem, jsonCodec, setLocalStorageItem } from "~/hooks/useLocalStorage";
 

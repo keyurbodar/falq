@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { classifyMarkdownImageSource } from "@t3tools/client-runtime/markdown-images";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { classifyMarkdownImageSource } from "@falq/client-runtime/markdown-images";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import type { Nodes } from "hast";
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
@@ -26,16 +26,16 @@ import { FileMarkdownPreview, fileMarkdownBaseDir } from "./FileMarkdownPreview"
 import { RenderedMarkdownFind } from "./RenderedMarkdownFind";
 import { selectRenderedContentOnSelectAll } from "./fileSurfaceChrome";
 import { createPositionMemory, previewPositionKey } from "./previewPosition";
-import { buildFileLinkParentSuffixByPath, fileLinkLabel } from "@t3tools/shared/fileLinks";
-import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";
-import { chatMarkdownImageSource } from "@t3tools/shared/markdownHast";
+import { buildFileLinkParentSuffixByPath, fileLinkLabel } from "@falq/shared/fileLinks";
+import { maskMarkdownFrontmatter } from "@falq/shared/markdownFrontmatter";
+import { chatMarkdownImageSource } from "@falq/shared/markdownHast";
 import {
   isMarkdownFileLinkLabel,
   shouldRenderMarkdownImageAsFileLink,
-} from "@t3tools/shared/markdownLinks";
-import { mediaKindFromPath } from "@t3tools/shared/mediaPreview";
-import { isWindowsDrivePath } from "@t3tools/shared/path";
-import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
+} from "@falq/shared/markdownLinks";
+import { mediaKindFromPath } from "@falq/shared/mediaPreview";
+import { isWindowsDrivePath } from "@falq/shared/path";
+import { THREAD_FIND_BLOCK_TAGS } from "@falq/shared/threadFindBlockTags";
 import {
   buildMarkdownFootnotesSection,
   findFootnoteRefChunkIndex,
@@ -45,7 +45,7 @@ import {
   type MarkdownFootnotes,
   type MarkdownFootnotesSection,
   prepareMarkdownChunk,
-} from "@t3tools/shared/markdownChunks";
+} from "@falq/shared/markdownChunks";
 
 const ESTIMATED_LINE_PX = 24;
 const FOOTNOTE_TARGET_ID = /^fn-\d+$/;

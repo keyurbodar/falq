@@ -1,28 +1,28 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@falq/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import {
   deriveThreadQueueWorkflowState,
   queuedRunMoves,
-} from "@t3tools/client-runtime/state/thread-workflows";
+} from "@falq/client-runtime/state/thread-workflows";
 import {
   assistantCitationsToPlainText,
   collectAssistantCitations,
-} from "@t3tools/shared/assistantCitations";
-import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
-import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+} from "@falq/shared/assistantCitations";
+import { collectComposerModelMentions } from "@falq/client-runtime/composer-model-mentions";
+import { isSlashCommand } from "@falq/shared/composerTrigger";
 import {
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
-} from "@t3tools/shared/composerContextReferences";
-import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
-import type { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ChatAttachment as ContractChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { KeybindingShortcut } from "@t3tools/contracts/keybindings";
-import { parseGoalCommand } from "@t3tools/contracts/orchestrationV2";
-import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+} from "@falq/shared/composerContextReferences";
+import { composerFileLinksToPlainText } from "@falq/shared/composerInlineTokens";
+import type { EnvironmentId, MessageId, RunId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { ChatAttachment as ContractChatAttachment } from "@falq/contracts/chatAttachment";
+import type { KeybindingShortcut } from "@falq/contracts/keybindings";
+import { parseGoalCommand } from "@falq/contracts/orchestrationV2";
+import { resolveUserMessagePresentation } from "@falq/client-runtime/user-message";
 import {
   ArrowUpIcon,
   CalendarClockIcon,
@@ -35,26 +35,26 @@ import {
 } from "lucide-react";
 import * as DateTime from "effect/DateTime";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
-import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage, thrownErrorMessage } from "@falq/client-runtime/errors";
 import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection } from "../../state/entities";
 import { useThreadTitle } from "../../state/threadTitles";
-import { messageSenderReference, threadReferenceRef } from "@t3tools/client-runtime/thread-origin";
+import { messageSenderReference, threadReferenceRef } from "@falq/client-runtime/thread-origin";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
-import { trimMessageText } from "@t3tools/shared/model";
+import { trimMessageText } from "@falq/shared/model";
 import { formatShortcutKeyParts, formatShortcutLabel } from "../../keybindings";
 import { Button, InlineButton } from "../ui/button";
 import { Kbd, KbdGroup } from "../ui/kbd";
 import { toastManager } from "../ui/toast";
 
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import type { TimestampFormat } from "@t3tools/contracts/settings";
+import type { TimestampFormat } from "@falq/contracts/settings";
 import { AssistantCitationChip } from "./AssistantCitationChip";
 import { GuestMessageName } from "./guestMessageStyle";
 import { ModelMentionChip } from "./ModelMentionChip";
@@ -649,7 +649,7 @@ function QueuedMessage(props: {
     <>
       {attribution === "t3code" ? (
         <p className="me-1 text-2xs text-muted-foreground/70">
-          <T>Sent by T3 Code</T>
+          <T>Sent by Falq</T>
         </p>
       ) : null}
       {presentation?.guestName === undefined ? null : (

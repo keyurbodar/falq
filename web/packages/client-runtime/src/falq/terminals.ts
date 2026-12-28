@@ -8,8 +8,8 @@ import {
   type TerminalMetadataStreamEvent,
   type TerminalSessionSnapshot,
   type TerminalSummary,
-} from "@t3tools/contracts/terminal";
-import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
+} from "@falq/contracts/terminal";
+import { getTerminalLabel } from "@falq/shared/terminalLabels";
 
 import { FalqTerminalSocket, type FalqTerminalSocketOptions } from "./terminal.ts";
 import type { FalqTerminal } from "./wire.ts";

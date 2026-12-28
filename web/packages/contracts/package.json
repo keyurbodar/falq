@@ -1,5 +1,5 @@
 {
-  "name": "@t3tools/contracts",
+  "name": "@falq/contracts",
   "version": "0.1.17",
   "private": true,
   "sideEffects": false,

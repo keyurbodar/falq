@@ -6,14 +6,14 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts/baseSchemas";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+} from "@falq/contracts/baseSchemas";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2ThreadProjection,
-} from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+} from "@falq/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";

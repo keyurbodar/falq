@@ -14,7 +14,7 @@
     "generate-dts": "bun scripts/emit-sdk-dts.ts"
   },
   "dependencies": {
-    "@t3tools/shared": "workspace:*",
+    "@falq/shared": "workspace:*",
     "react": "catalog:"
   },
   "devDependencies": {

@@ -15,10 +15,10 @@ import {
   replaceCatalogValue,
   Persistence,
   ThreadTriageOutboxStore,
-} from "@t3tools/client-runtime/platform";
-import { TokenStore } from "@t3tools/client-runtime/authorization";
+} from "@falq/client-runtime/platform";
+import { TokenStore } from "@falq/client-runtime/authorization";
 import { getMessages, msg } from "gt-react";
-import { translatableDetail, translatableMessage } from "@t3tools/client-runtime/errors";
+import { translatableDetail, translatableMessage } from "@falq/client-runtime/errors";
 import {
   ConnectionTransientError,
   ConnectionBlockedError,
@@ -28,12 +28,12 @@ import {
   StoredPullRequestRoutingPermission,
   pullRequestRoutingConnectionKey,
   pullRequestRoutingPermissionFor,
-} from "@t3tools/client-runtime/connection";
-import { EnvironmentQueryStore } from "@t3tools/client-runtime/state/query-persistence";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { VcsListRefsResult } from "@t3tools/contracts/git";
-import type { OrchestrationV2ThreadDetailSnapshot } from "@t3tools/contracts/orchestrationV2";
-import type { ServerConfig } from "@t3tools/contracts/server";
+} from "@falq/client-runtime/connection";
+import { EnvironmentQueryStore } from "@falq/client-runtime/state/query-persistence";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { VcsListRefsResult } from "@falq/contracts/git";
+import type { OrchestrationV2ThreadDetailSnapshot } from "@falq/contracts/orchestrationV2";
+import type { ServerConfig } from "@falq/contracts/server";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

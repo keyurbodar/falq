@@ -1,11 +1,11 @@
-import { type ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
-import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
-import { weekdayShortLabel as sharedWeekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
-import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { type ScheduledTaskSchedule } from "@falq/contracts/scheduledTask";
+import { scheduleTimeZoneLabel } from "@falq/client-runtime/scheduled-task-time-zone";
+import { weekdayShortLabel as sharedWeekdayShortLabel } from "@falq/client-runtime/weekday-label";
+import type { TimestampFormat } from "@falq/contracts/settings";
 import { mSource, getLocale, msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
-import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
+import { formatRelativeTimeLabel } from "@falq/client-runtime/relative-time";
 import { formatDateTimeTimestamp, formatTimeOfDay } from "../../timestampFormat";
 
 /** Abbreviated weekday name, 0 = Sunday. */

@@ -1,5 +1,5 @@
-import type { WsSubscribeServerConfigRpc, WS_METHODS } from "@t3tools/contracts/rpc";
-import type { ServerConfig, ServerConfigStreamEvent } from "@t3tools/contracts/server";
+import type { WsSubscribeServerConfigRpc, WS_METHODS } from "@falq/contracts/rpc";
+import type { ServerConfig, ServerConfigStreamEvent } from "@falq/contracts/server";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -67,7 +67,7 @@ export type ServerConfigSubscriptionDefaults = Omit<
 
 /** Config subscription options the connection's sessions were opened with. */
 export const ServerConfigSubscription = Context.Reference<ServerConfigSubscriptionDefaults>(
-  "@t3tools/client-runtime/rpc/session/ServerConfigSubscription",
+  "@falq/client-runtime/rpc/session/ServerConfigSubscription",
   { defaultValue: () => ({}) },
 );
 
@@ -78,7 +78,7 @@ export class RpcSessionFactory extends Context.Service<
       connection: PreparedConnection,
     ) => Effect.Effect<RpcSession, ConnectionAttemptError, Scope.Scope>;
   }
->()("@t3tools/client-runtime/rpc/session/RpcSessionFactory") {}
+>()("@falq/client-runtime/rpc/session/RpcSessionFactory") {}
 
 /** Opens T3 WebSocket sessions, with code the first one loads. Falq has its own transport. */
 export const layer = (options: RpcSessionOptions) =>

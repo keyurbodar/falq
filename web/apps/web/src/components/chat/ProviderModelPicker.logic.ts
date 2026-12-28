@@ -1,5 +1,5 @@
-import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
-import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@falq/contracts/model";
+import type { ProviderDriverKind } from "@falq/contracts/providerInstance";
 
 import type { ModelEsque } from "./providerIconUtils";
 

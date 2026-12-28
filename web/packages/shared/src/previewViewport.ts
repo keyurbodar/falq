@@ -2,8 +2,8 @@ import {
   type PreviewViewportPresetId,
   type PreviewViewportSetting,
   PREVIEW_VIEWPORT_PRESET_IDS,
-} from "@t3tools/contracts/preview";
-import type { PreviewAutomationResizeInput } from "@t3tools/contracts/previewAutomation";
+} from "@falq/contracts/preview";
+import type { PreviewAutomationResizeInput } from "@falq/contracts/previewAutomation";
 
 export interface PreviewViewportPreset {
   readonly id: PreviewViewportPresetId;

@@ -6,13 +6,13 @@ import {
   ConnectionBlockedError,
   ConnectionOnboarding,
   EnvironmentRegistry,
-} from "@t3tools/client-runtime/connection";
+} from "@falq/client-runtime/connection";
 import {
   createAtomCommandScheduler,
   createRuntimeCommand,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+} from "@falq/client-runtime/state/runtime";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { resolveRemotePairingTarget } from "@falq/shared/remote";
 import * as Effect from "effect/Effect";
 
 import {

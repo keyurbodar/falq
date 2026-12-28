@@ -1,4 +1,4 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -7,14 +7,14 @@ import {
   isAtomCommandInterrupted,
   executeAtomQuery,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import {
   INITIAL_TERMINAL_OUTPUT_CURSOR,
   readTerminalOutputUpdate,
   type TerminalOutputCursor,
   type TerminalOutputUpdate,
   type TerminalSessionState,
-} from "@t3tools/client-runtime/state/terminal";
+} from "@falq/client-runtime/state/terminal";
 import {
   Plus,
   Square,
@@ -29,14 +29,14 @@ import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
-} from "@t3tools/contracts/auth";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ContextMenuItem } from "@t3tools/contracts/ipc";
-import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { TerminalProcessChangedError, type TerminalWriteInput } from "@t3tools/contracts/terminal";
-import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
+} from "@falq/contracts/auth";
+import type { ThreadId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ContextMenuItem } from "@falq/contracts/ipc";
+import type { ResolvedKeybindingsConfig } from "@falq/contracts/keybindings";
+import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { TerminalProcessChangedError, type TerminalWriteInput } from "@falq/contracts/terminal";
+import { getTerminalLabel } from "@falq/shared/terminalLabelsCopy";
 import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import {
@@ -60,7 +60,7 @@ import {
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
   type TerminalFindMatch,
-} from "@t3tools/terminal-ghostty/surface";
+} from "@falq/terminal-ghostty/surface";
 import { webGhosttyHost } from "~/terminal/ghostty/host";
 import { formatThreadFindCount } from "./chat/threadFind";
 import { FindBar } from "./FindBar";
@@ -68,9 +68,9 @@ import {
   type GhosttyColor,
   type GhosttyProgress,
   type GhosttyTheme,
-} from "@t3tools/terminal-ghostty/core";
+} from "@falq/terminal-ghostty/core";
 import { useOpenInPreferredEditor } from "../editorPreferences";
-import { isTerminalUrl, resolveTerminalLinkTarget } from "@t3tools/terminal-ghostty/links";
+import { isTerminalUrl, resolveTerminalLinkTarget } from "@falq/terminal-ghostty/links";
 import {
   isDiffToggleShortcut,
   isTerminalClearShortcut,

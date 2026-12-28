@@ -10,25 +10,25 @@ import {
   speechModelDownloadErrorDetail,
   VoiceTranscriptionError,
   voiceInputBlocksSubmission,
-} from "@t3tools/client-runtime/voice-input";
+} from "@falq/client-runtime/voice-input";
 import type {
   EnvironmentPresentation as BaseEnvironmentPresentation,
   PreparedConnection,
-} from "@t3tools/client-runtime/connection";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+} from "@falq/client-runtime/connection";
+import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import {
   CLOUD_SPEECH_LABELS,
   type EnvironmentSpeechModel,
   type EnvironmentSpeechStatus,
   type SpeechBenchmarkTier,
-} from "@t3tools/contracts/speech";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { chooseSetupSpeechModel, encodeSpeechWav } from "@t3tools/shared/speech";
+} from "@falq/contracts/speech";
+import { resolveProjectSettings } from "@falq/shared/projectSettings";
+import { chooseSetupSpeechModel, encodeSpeechWav } from "@falq/shared/speech";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
-import { translatableMessage } from "@t3tools/client-runtime/errors";
+import { translatableMessage } from "@falq/client-runtime/errors";
 import { useMessages, msg, useGT } from "gt-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 

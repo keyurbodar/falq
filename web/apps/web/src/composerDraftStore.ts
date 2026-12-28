@@ -7,7 +7,7 @@ import {
   clearComposerDraftHistory,
   clearComposerDraftHistoryWhere,
   forgetComposerDraftEditorState,
-} from "@t3tools/client-runtime/composer-editor/draft-history-cache";
+} from "@falq/client-runtime/composer-editor/draft-history-cache";
 import {
   clearPendingKeysWhere,
   hasPendingKeys,
@@ -16,38 +16,38 @@ import {
 import { countPreparingComposerImages } from "./components/chat/preparingComposerImages";
 import { base64Bytes } from "./lib/base64";
 import { elementContextToPreviewAnnotation } from "./lib/elementContext";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PastedTextAttachmentSource,
   SnapShotSource,
-} from "@t3tools/contracts/chatAttachment";
+} from "@falq/contracts/chatAttachment";
 import {
   ResponseContextRecord,
   ElementContextDetails,
   ThreadContextRecord,
   EnvironmentContextRecord,
-} from "@t3tools/contracts/composerContext";
-import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
+} from "@falq/contracts/composerContext";
+import type { ScopedProjectRef, ScopedThreadRef } from "@falq/contracts/environment";
 import {
   PreviewAnnotationPayloadSchema,
   type PreviewAnnotationPayload,
-} from "@t3tools/contracts/ipc";
+} from "@falq/contracts/ipc";
 import {
   DEFAULT_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
   ProviderOptionSelection,
   ProviderOptionSelections,
-} from "@t3tools/contracts/model";
-import { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { ThreadGroup, sameThreadGroup } from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/model";
+import { ModelSelection } from "@falq/contracts/modelSelection";
+import { ThreadGroup, sameThreadGroup } from "@falq/contracts/orchestrationV2";
 import {
   defaultInstanceIdForDriver,
   ProviderInstanceId,
   ProviderDriverKind,
-} from "@t3tools/contracts/providerInstance";
-import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import type { ServerProvider } from "@t3tools/contracts/server";
+} from "@falq/contracts/providerInstance";
+import { ProviderInteractionMode, RuntimeMode } from "@falq/contracts/providerPolicy";
+import type { ServerProvider } from "@falq/contracts/server";
 import {
   lazyScopedThreadKeySet,
   parseScopedProjectKey,
@@ -56,7 +56,7 @@ import {
   scopeProjectRef,
   scopedThreadKey,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
+} from "@falq/client-runtime/environment";
 import * as Schema from "effect/Schema";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
@@ -66,7 +66,7 @@ import {
   draftModelPickMatchesThread,
   normalizeCustomModelSlug,
   normalizeModelSlug,
-} from "@t3tools/shared/model";
+} from "@falq/shared/model";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
@@ -74,8 +74,8 @@ import * as Option from "effect/Option";
 import type {
   EnvironmentShellState,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import { subscribeMovedThreadDrafts } from "@t3tools/client-runtime/state/peerLinks";
+} from "@falq/client-runtime/state/shell";
+import { subscribeMovedThreadDrafts } from "@falq/client-runtime/state/peerLinks";
 import { waitForDraftHeroTransition } from "./components/chat/draftHeroTransition";
 import { getLocalStorageItem } from "./hooks/useLocalStorage";
 import { readThreadPreviewState } from "./previewStateStore";
@@ -102,7 +102,7 @@ import {
   ensureInlineContextReferences,
   formatInlineContextReference,
   removeInlineContextReference,
-} from "@t3tools/client-runtime/composer-editor/inline-context-references";
+} from "@falq/client-runtime/composer-editor/inline-context-references";
 import {
   fileContextReference,
   previewAnnotationContextId,
@@ -123,8 +123,8 @@ import {
   replaceComposerContextReferences,
   toComposerContextId,
   toKindScopedComposerContextId,
-} from "@t3tools/shared/composerContextReferences";
-import { UnifiedSettings } from "@t3tools/contracts/settings";
+} from "@falq/shared/composerContextReferences";
+import { UnifiedSettings } from "@falq/contracts/settings";
 
 const isElementContextDetails = Schema.is(ElementContextDetails);
 import { ReviewCommentContextSchema, type ReviewCommentContext } from "./reviewCommentContext";

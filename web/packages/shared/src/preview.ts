@@ -1,4 +1,4 @@
-import type { BrowserSearchEngine } from "@t3tools/contracts/settings";
+import type { BrowserSearchEngine } from "@falq/contracts/settings";
 
 import { isLocalLoopbackHost, isWildcardHost, normalizeHostname } from "./hostClassification.ts";
 import { TaggedError } from "./taggedError.ts";

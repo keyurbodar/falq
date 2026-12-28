@@ -1,6 +1,6 @@
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import { Spinner } from "~/components/ui/spinner";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import type {
   PullRequestActor,
   PullRequestFilterOptionsInput,
@@ -8,8 +8,8 @@ import type {
   PullRequestLabel,
   PullRequestListFilters,
   PullRequestListState,
-} from "@t3tools/contracts/pullRequest";
-import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+} from "@falq/contracts/pullRequest";
+import type { SourceControlProviderKind } from "@falq/contracts/sourceControl";
 import {
   CircleCheckIcon,
   CircleDashedIcon,

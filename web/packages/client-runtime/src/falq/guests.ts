@@ -1,6 +1,6 @@
 /** A thread's guest link: one browser without an access key that may watch and propose messages. */
-import { GuestMessageId, GuestShareId } from "@t3tools/contracts/baseSchemas";
-import { GUEST_SHARE_TTL_MS, type ThreadGuestShare } from "@t3tools/contracts/guestShare";
+import { GuestMessageId, GuestShareId } from "@falq/contracts/baseSchemas";
+import { GUEST_SHARE_TTL_MS, type ThreadGuestShare } from "@falq/contracts/guestShare";
 import * as Effect from "effect/Effect";
 
 import type { FalqClient } from "./client.ts";

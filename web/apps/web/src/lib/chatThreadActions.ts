@@ -1,8 +1,8 @@
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@t3tools/contracts/environment";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { scopeProjectRef } from "@falq/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@falq/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@falq/contracts/environment";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
 import type { ComposerThreadDraftState, DraftThreadEnvMode } from "../composerDraftStore";
 
 type ComposerModelSelectionState = Pick<

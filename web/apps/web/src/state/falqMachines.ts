@@ -1,7 +1,7 @@
-import { falqStoreOf, makeFalqClient } from "@t3tools/client-runtime/falq";
-import { EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { falqStoreOf, makeFalqClient } from "@falq/client-runtime/falq";
+import { EnvironmentId, type ProjectId } from "@falq/contracts/baseSchemas";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { ProviderInteractionMode, RuntimeMode } from "@falq/contracts/providerPolicy";
 import * as Effect from "effect/Effect";
 import { useSyncExternalStore } from "react";
 

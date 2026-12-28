@@ -2,23 +2,23 @@ import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { ComposerContextLabel } from "./ComposerContextLabel";
 import { useRightPanelStore } from "../rightPanelStore";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { resolveCheckoutBranch } from "@t3tools/client-runtime/checkout-branch";
+import { scopeProjectRef, scopeThreadRef } from "@falq/client-runtime/environment";
+import { resolveCheckoutBranch } from "@falq/client-runtime/checkout-branch";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
-} from "@t3tools/contracts/auth";
+} from "@falq/contracts/auth";
 import {
   trimAsciiWhitespace,
   type EnvironmentId,
   type ThreadId,
-} from "@t3tools/contracts/baseSchemas";
-import type { VcsRef } from "@t3tools/contracts/git";
-import type { ContextMenuItem } from "@t3tools/contracts/ipc";
+} from "@falq/contracts/baseSchemas";
+import type { VcsRef } from "@falq/contracts/git";
+import type { ContextMenuItem } from "@falq/contracts/ipc";
 import { msg, T, useGT, useMessages, Var, plural, part, select } from "gt-react";
 import { GitBranchIcon } from "lucide-react";
 import {
@@ -716,7 +716,7 @@ export function BranchToolbarBranchSelector({
   useEffect(() => {
     if (projectCloneDone) refreshStaleRefs();
   }, [projectCloneDone]);
-  // A checkout made outside T3 Code, such as a clone finishing, leaves refs listed before it.
+  // A checkout made outside Falq, such as a clone finishing, leaves refs listed before it.
   const statusBranch = branchStatusQuery.data?.refName ?? null;
   const refreshRefsMissingStatusBranch = useEffectEvent((branch: string | null) => {
     if (branch === null || branchCwd === null) return;

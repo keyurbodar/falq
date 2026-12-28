@@ -8,25 +8,25 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts/baseSchemas";
-import type { AuthSessionState, ServerAuthDescriptor } from "@t3tools/contracts/auth";
-import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+} from "@falq/contracts/baseSchemas";
+import type { AuthSessionState, ServerAuthDescriptor } from "@falq/contracts/auth";
+import { AuthStandardClientScopes } from "@falq/contracts/auth";
 import {
   type ExecutionEnvironmentDescriptor,
   type ExecutionEnvironmentPlatformOs,
   ORCHESTRATION_PROTOCOL_VERSION,
   type RepositoryIdentity,
-} from "@t3tools/contracts/environment";
-import type { ThreadGuestShare } from "@t3tools/contracts/guestShare";
+} from "@falq/contracts/environment";
+import type { ThreadGuestShare } from "@falq/contracts/guestShare";
 import type {
   ProviderInteractionMode,
   ProviderRequestKind,
   RuntimeMode,
-} from "@t3tools/contracts/providerPolicy";
-import type { EditorId } from "@t3tools/contracts/editor";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
-import type { ProjectIconOverride } from "@t3tools/contracts/project";
+} from "@falq/contracts/providerPolicy";
+import type { EditorId } from "@falq/contracts/editor";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
+import type { ProjectIconOverride } from "@falq/contracts/project";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2PendingBackgroundTask,
@@ -34,8 +34,8 @@ import type {
   OrchestrationV2ProviderGoal,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+} from "@falq/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
 import {
   ServerConfig,
   type ServerProvider,
@@ -43,8 +43,8 @@ import {
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
   type ServerProviderWorkspaceSnapshot,
-} from "@t3tools/contracts/server";
-import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+} from "@falq/contracts/server";
+import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
@@ -52,8 +52,8 @@ import type {
   ThreadPullRequestSnapshot,
   ThreadPullRequestStack,
   ThreadPullRequestWatch,
-} from "@t3tools/contracts/threadPullRequest";
-import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+} from "@falq/contracts/threadPullRequest";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@falq/shared/keybindings";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 

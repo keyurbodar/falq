@@ -175,16 +175,20 @@ pub layer FalqScmApiLive(
 
     fn put_settings(body: SettingsPutRequest) -> SettingsReply fails { http.Answered } {
         check_json_object("settings_json", body.settings_json, WEB_SETTINGS_MAX_BYTES)?
+        let sanitized = match protocol.merge_settings_json("{}", body.settings_json) {
+            .Ok(s) => s
+            .Err(msg) => fail answered(400u16, "bad_request", msg)
+        }
         // Published before the store is free again, so events come in the order of the writes.
         let done = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
-            let res = try s.set_meta(WEB_SETTINGS_KEY, body.settings_json)
+            let res = try s.set_meta(WEB_SETTINGS_KEY, sanitized)
             if res is .Ok(_) {
-                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "settings_updated", std.json.encode(SettingsUpdatedEvent { settings_json: body.settings_json.clone() }))
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "settings_updated", std.json.encode(SettingsUpdatedEvent { settings_json: sanitized.clone() }))
             }
             res
         }
         if done is .Err(e) { fail store_failed(e) }
-        SettingsReply { ok: true, settings_json: body.settings_json.clone() }
+        SettingsReply { ok: true, settings_json: sanitized }
     }
 
     fn preview_workspace_archive_entry(id: str, path: str, entry: str, cwd: Option<str>) -> ArchiveEntryReply fails { http.Answered } {

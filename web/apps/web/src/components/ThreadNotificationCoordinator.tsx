@@ -4,15 +4,15 @@ import {
   type EnvironmentThreadShell,
   type PendingSubagentRequest,
   presentThreadShell,
-} from "@t3tools/client-runtime/state/models";
-import { resolveThreadAlertKinds } from "@t3tools/client-runtime/state/thread-alert-kinds";
-import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
+} from "@falq/client-runtime/state/models";
+import { resolveThreadAlertKinds } from "@falq/client-runtime/state/thread-alert-kinds";
+import { isShownUnderParent } from "@falq/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
-import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
-import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import type { ClientSettings } from "@t3tools/contracts/settings";
+import { parseThreadKey, threadKey } from "@falq/client-runtime/state/entities";
+import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@falq/contracts/orchestrationV2";
+import { monitorHoldsWakeCompletion } from "@falq/shared/orchestrationV2PendingBackgroundWork";
+import type { ClientSettings } from "@falq/contracts/settings";
 import * as Option from "effect/Option";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import {
@@ -41,7 +41,7 @@ import { resolveBackgroundThreadRequest } from "./backgroundThreadAnnouncement";
 import {
   resolveThreadListStatus,
   type ThreadListStatus,
-} from "@t3tools/client-runtime/state/thread-status";
+} from "@falq/client-runtime/state/thread-status";
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
@@ -50,7 +50,7 @@ import {
 } from "./ThreadNotificationCoordinator.logic";
 import { isThreadPoppedOut, isThreadPopoutFocused, revealThreadPopout } from "../threadPopoutStore";
 import { toastManager } from "./ui/toast";
-import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
+import { selectProjectGroupingSettings } from "@falq/client-runtime/state/project-grouping";
 import {
   buildSidebarProjectSnapshots,
   resolveSidebarProjectScope,

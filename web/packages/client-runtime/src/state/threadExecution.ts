@@ -6,10 +6,10 @@ import {
   threadErrorSummary,
   usageLimitRunPresentedAsLatest,
   usageLimitNoticeResetAt,
-} from "@t3tools/shared/orchestrationV2ThreadError";
-import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES, type ProviderOptionDescriptor } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+} from "@falq/shared/orchestrationV2ThreadError";
+import type { RunId, ThreadId } from "@falq/contracts/baseSchemas";
+import { PROVIDER_DISPLAY_NAMES, type ProviderOptionDescriptor } from "@falq/contracts/model";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
 import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
@@ -23,14 +23,14 @@ import {
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2LimitRecovery,
   type OrchestrationV2ThreadProjection,
-} from "@t3tools/contracts/orchestrationV2";
-import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
+} from "@falq/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@falq/contracts/server";
 import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
   isPullRequestWatchTask,
-} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+} from "@falq/shared/orchestrationV2PendingBackgroundWork";
 import {
   DEFAULT_VARIANT_CHOICE_ID,
   getModelSelectionStringOptionValue,
@@ -38,9 +38,9 @@ import {
   getProviderOptionStatedValue,
   resolveSelectableModel,
   withLegacyUltracodeEffort,
-} from "@t3tools/shared/model";
-import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
-import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+} from "@falq/shared/model";
+import { unsentManualContinuationSource } from "@falq/shared/orchestrationV2ManualContinuation";
+import { formatDuration } from "@falq/shared/orchestrationTimingCopy";
 import * as DateTime from "effect/DateTime";
 
 import {

@@ -1,6 +1,6 @@
-import type { CommandOutputView } from "@t3tools/client-runtime/state/command-output";
-import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
-import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
+import type { CommandOutputView } from "@falq/client-runtime/state/command-output";
+import type { EnvironmentId, ThreadId, TurnItemId } from "@falq/contracts/baseSchemas";
+import { TERMINAL_PALETTES, terminalOutputSpans } from "@falq/shared/terminalOutput";
 import { useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import { T, Var, useGT, useMessages } from "gt-react";

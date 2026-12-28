@@ -1,5 +1,5 @@
 /** The Falq servers this page is connected to, for code that has only an environment's id. */
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type * as Effect from "effect/Effect";
 
 import type { FalqClient } from "./client.ts";

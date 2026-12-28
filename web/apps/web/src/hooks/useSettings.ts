@@ -1,8 +1,8 @@
 import { useRef, useSyncExternalStore, use } from "react";
 import { useSyncExternalStoreWithSelector } from "use-sync-external-store/with-selector";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import {
   DEFAULT_SERVER_SETTINGS,
   ServerSettings,
@@ -12,9 +12,9 @@ import {
   type ClientSettings,
   type EnvironmentIdentificationMode,
   type UnifiedSettings,
-} from "@t3tools/contracts/settings";
-import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+} from "@falq/contracts/settings";
+import { safeErrorLogAttributes } from "@falq/client-runtime/errors";
+import { runAtomCommand } from "@falq/client-runtime/state/runtime";
 import { ensureLocalApi } from "~/localApi";
 import { subscribeBrowserClientSettingsWrites } from "~/clientPersistenceStorage";
 import {
@@ -27,7 +27,7 @@ import {
 import {
   modelPreferencesMigrationPatch,
   resolveModelPreferences,
-} from "@t3tools/shared/serverSettings";
+} from "@falq/shared/serverSettings";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";

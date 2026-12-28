@@ -1,24 +1,24 @@
-import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { pastedSecretReferenceFiles } from "@falq/client-runtime/secret-request";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { useParams } from "@tanstack/react-router";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef } from "@falq/client-runtime/environment";
 import {
   getAddProjectInitialQuery,
   getCloneDestinationPath,
   getCloneDirectoryPath,
   projectSubdirectory,
-} from "@t3tools/client-runtime/operations/projects";
-import { resolvePastedPath } from "@t3tools/shared/path";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@t3tools/contracts/environment";
-import type { ProjectIgnoredFile } from "@t3tools/contracts/project";
-import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+} from "@falq/client-runtime/operations/projects";
+import { resolvePastedPath } from "@falq/shared/path";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@falq/contracts/environment";
+import type { ProjectIgnoredFile } from "@falq/contracts/project";
+import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
 import {
   type CloneProtocol,
   cloneUrlForProtocol,
   cloneUrlProtocol,
   withoutRemoteUrlCredentials,
-} from "@t3tools/shared/cloneUrl";
+} from "@falq/shared/cloneUrl";
 import { ArrowRightIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { useMessages, T, useGT, Var, plural, part } from "gt-react";

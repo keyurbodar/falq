@@ -1,6 +1,6 @@
-import type { PreparedConnection } from "@t3tools/client-runtime/connection";
-import { falqDescriptor, makeFalqClient } from "@t3tools/client-runtime/falq";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import type { PreparedConnection } from "@falq/client-runtime/connection";
+import { falqDescriptor, makeFalqClient } from "@falq/client-runtime/falq";
+import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment";
 import * as Effect from "effect/Effect";
 
 export const FALQ_BLOOD_ENGINE = "falq-blood";

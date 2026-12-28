@@ -1,5 +1,5 @@
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { ServerProvider } from "@falq/contracts/server";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import { isProviderCheckPending } from "./providerInstanceDisplay.ts";

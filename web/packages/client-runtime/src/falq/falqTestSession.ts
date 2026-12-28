@@ -1,12 +1,12 @@
 /** A Falq session over a `FalqTestServer`, and the app's view of it, for tests. */
 import { vi } from "@effect/vitest";
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, ThreadId } from "@falq/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ShellStreamItem,
-} from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";

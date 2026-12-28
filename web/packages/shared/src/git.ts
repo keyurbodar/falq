@@ -1,11 +1,11 @@
-import { trimAsciiWhitespace } from "@t3tools/contracts/baseSchemas";
+import { trimAsciiWhitespace } from "@falq/contracts/baseSchemas";
 import type {
   VcsRef,
   VcsStatusLocalResult,
   VcsStatusRemoteResult,
   VcsStatusResult,
   VcsStatusStreamEvent,
-} from "@t3tools/contracts/git";
+} from "@falq/contracts/git";
 
 import { foldLatinDiacritics, foldSearchText } from "./path.ts";
 

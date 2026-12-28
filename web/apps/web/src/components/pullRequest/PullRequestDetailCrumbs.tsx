@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
 import { type M, useMessages, T, useGT, select } from "gt-react";

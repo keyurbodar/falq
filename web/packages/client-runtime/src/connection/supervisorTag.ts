@@ -27,4 +27,4 @@ export class EnvironmentSupervisor extends Context.Service<
     readonly checkHttpOrigin?: Effect.Effect<void>;
     readonly updateEntry?: (entry: ConnectionCatalogEntry) => Effect.Effect<void>;
   }
->()("@t3tools/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
+>()("@falq/client-runtime/connection/supervisor/EnvironmentSupervisor") {}

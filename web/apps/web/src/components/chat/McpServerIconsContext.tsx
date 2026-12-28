@@ -1,5 +1,5 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ToolActivityIcon } from "@t3tools/contracts/providerRuntime";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ToolActivityIcon } from "@falq/contracts/providerRuntime";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages } from "gt-react";
 import { createContext, type ReactNode, use } from "react";

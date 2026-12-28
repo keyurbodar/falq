@@ -1,11 +1,11 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
-import { AuthAccessTokenType, connectDeviceVerificationCode } from "@t3tools/contracts/auth";
-import { type ClientConnectionMethod, EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
-import { RelayEnvironmentConnectScope } from "@t3tools/contracts/relay";
-import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import { AuthAccessTokenType, connectDeviceVerificationCode } from "@falq/contracts/auth";
+import { type ClientConnectionMethod, EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment";
+import { RelayEnvironmentConnectScope } from "@falq/contracts/relay";
+import * as KeyedLock from "@falq/shared/KeyedLock";
+import { withRelayClientTracing } from "@falq/shared/relayTracing";
 import {
   exchangeRemoteDpopAccessToken,
   type RemoteEnvironmentAuthError,

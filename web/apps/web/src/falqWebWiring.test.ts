@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
 
 import { promptLinkFor } from "./components/promptLinks/copyPromptLink";
 import {

@@ -1,15 +1,15 @@
-import * as ClientState from "@t3tools/client-runtime/state/client-state";
-import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
-import { falqLayerWithOptions } from "@t3tools/client-runtime/connection/falq-layer";
-import { makeFalqTransport } from "@t3tools/client-runtime/falq";
-import { ClientCapabilities } from "@t3tools/client-runtime/platform";
-import type { ServerConfigSubscriptionOptions } from "@t3tools/client-runtime/state/server";
-import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
+import * as ClientState from "@falq/client-runtime/state/client-state";
+import type { ConnectionTarget } from "@falq/client-runtime/connection";
+import { falqLayerWithOptions } from "@falq/client-runtime/connection/falq-layer";
+import { makeFalqTransport } from "@falq/client-runtime/falq";
+import { ClientCapabilities } from "@falq/client-runtime/platform";
+import type { ServerConfigSubscriptionOptions } from "@falq/client-runtime/state/server";
+import { ShellSnapshotLoader } from "@falq/client-runtime/state/shell";
 import {
   BoundedThreadSnapshotLoader,
   ThreadHistoryController,
-} from "@t3tools/client-runtime/state/threads";
-import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
+} from "@falq/client-runtime/state/threads";
+import { PullRequestDiffLoader } from "@falq/client-runtime/state/pull-requests";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";

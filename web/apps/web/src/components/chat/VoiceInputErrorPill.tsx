@@ -1,5 +1,5 @@
 import { msg, useGT, useMessages } from "gt-react";
-import type { VoiceInputErrorCode } from "@t3tools/client-runtime/voice-input";
+import type { VoiceInputErrorCode } from "@falq/client-runtime/voice-input";
 import { CircleAlertIcon, XIcon } from "lucide-react";
 
 import { Button } from "../ui/button";

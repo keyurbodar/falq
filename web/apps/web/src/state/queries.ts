@@ -1,10 +1,10 @@
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage } from "@falq/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages, msg } from "gt-react";
 import {
   type CheckpointDiffTarget,
   type ComposerPathSearchTarget,
-} from "@t3tools/client-runtime/state/threads";
+} from "@falq/client-runtime/state/threads";
 import {
   createThreadSearchResultsAtomFamily,
   makeThreadSearchKey,
@@ -14,15 +14,15 @@ import {
   type SettledThreadSearch,
   type ThreadSearchResultsState,
   type ThreadSearchScope,
-} from "@t3tools/client-runtime/state/thread-search";
+} from "@falq/client-runtime/state/thread-search";
 import {
   trimAsciiWhitespace,
   type EnvironmentId,
   type ThreadId,
   type TurnItemId,
-} from "@t3tools/contracts/baseSchemas";
-import type { VcsListRefsResult, VcsRef } from "@t3tools/contracts/git";
-import type { OrchestrationV2GetTurnItemResult } from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/baseSchemas";
+import type { VcsListRefsResult, VcsRef } from "@falq/contracts/git";
+import type { OrchestrationV2GetTurnItemResult } from "@falq/contracts/orchestrationV2";
 import {
   ProjectSearchContentsError,
   PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH,
@@ -30,12 +30,12 @@ import {
   type ProjectEntry,
   type ProjectEntryKind,
   type ProjectListEntriesResult,
-} from "@t3tools/contracts/project";
-import { messageSearchTokens } from "@t3tools/shared/paletteSearch";
-import { normalizeThreadSearchQuery } from "@t3tools/shared/String";
-import { projectFileWriteRevision } from "@t3tools/client-runtime/state/projects";
-import { PATH_QUERY_PREFIX_PATTERN, rankFuzzyBatch } from "@t3tools/shared/searchRanking";
-import { mergeBranchRefPages, type VcsRefTarget } from "@t3tools/client-runtime/state/vcs";
+} from "@falq/contracts/project";
+import { messageSearchTokens } from "@falq/shared/paletteSearch";
+import { normalizeThreadSearchQuery } from "@falq/shared/String";
+import { projectFileWriteRevision } from "@falq/client-runtime/state/projects";
+import { PATH_QUERY_PREFIX_PATTERN, rankFuzzyBatch } from "@falq/shared/searchRanking";
+import { mergeBranchRefPages, type VcsRefTarget } from "@falq/client-runtime/state/vcs";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";

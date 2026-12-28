@@ -1,5 +1,5 @@
-import type { ClientConnectionMethod, EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import type { ClientConnectionMethod, EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -97,7 +97,7 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly directConnection?: DirectDpopConnection;
     }) => Effect.Effect<void, ConnectionAttemptError>;
   }
->()("@t3tools/client-runtime/authorization/service/RemoteEnvironmentAuthorization") {}
+>()("@falq/client-runtime/authorization/service/RemoteEnvironmentAuthorization") {}
 
 /** Authorizes remote environments with code that the first of them loads. */
 export const layerWithOptions = (options: RemoteEnvironmentAuthorizationOptions = {}) =>

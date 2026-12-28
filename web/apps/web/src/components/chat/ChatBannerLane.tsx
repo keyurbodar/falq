@@ -1,6 +1,6 @@
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2ProviderFailureClass } from "@t3tools/contracts/orchestrationV2";
-import type { ServerProvider } from "@t3tools/contracts/server";
+import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { OrchestrationV2ProviderFailureClass } from "@falq/contracts/orchestrationV2";
+import type { ServerProvider } from "@falq/contracts/server";
 import type { Dispatch, SetStateAction } from "react";
 import {
   dismissProviderStatusBannerForSession,

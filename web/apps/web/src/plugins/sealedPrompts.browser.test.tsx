@@ -1,12 +1,12 @@
 import { sealedRoot } from "./watchShadowRoots";
 
 import { Tokens } from "@falq/sdk";
-import { NodeId, RuntimeRequestId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { NodeId, RuntimeRequestId, TurnItemId } from "@falq/contracts/baseSchemas";
 import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
-} from "@t3tools/contracts/orchestrationV2";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+} from "@falq/contracts/orchestrationV2";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import * as Effect from "effect/Effect";
 import type * as Context from "effect/Context";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";

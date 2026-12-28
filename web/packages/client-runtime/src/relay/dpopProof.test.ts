@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { DpopPublicJwk, verifyDpopProof } from "@t3tools/shared/dpop";
+import { DpopPublicJwk, verifyDpopProof } from "@falq/shared/dpop";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Signature from "effect/crypto/Signature";
 import * as Effect from "effect/Effect";

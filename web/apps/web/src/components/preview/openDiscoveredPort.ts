@@ -1,9 +1,9 @@
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { DiscoveredLocalServer } from "@t3tools/contracts/preview";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { DiscoveredLocalServer } from "@falq/contracts/preview";
 import {
   mapAtomCommandResult,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import {

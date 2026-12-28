@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import { ORCHESTRATION_V2_WS_METHODS } from "@falq/contracts/orchestrationV2";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";

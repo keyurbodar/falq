@@ -1,4 +1,4 @@
-import { isProviderSendTurnSupportedImageMimeType } from "@t3tools/contracts/chatAttachment";
+import { isProviderSendTurnSupportedImageMimeType } from "@falq/contracts/chatAttachment";
 
 import {
   HTML_RENDER_TOOL_NAME,

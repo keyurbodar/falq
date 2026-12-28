@@ -22,9 +22,9 @@ import type {
   SelectedLineRange,
 } from "@pierre/diffs";
 import type { CodeViewAnnotationArgs, CodeViewDiffItem, CodeViewHandle } from "@pierre/diffs/react";
-import { SOURCE_CONTROL_MEDIA_ASSET } from "@t3tools/contracts/assets";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { SOURCE_CONTROL_MEDIA_ASSET } from "@falq/contracts/assets";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 import type {
   PullRequestDetailView,
   PullRequestDiffSide,
@@ -34,7 +34,7 @@ import type {
   PullRequestReviewPosition,
   PullRequestReviewThread,
   PullRequestThreadCommentsResult,
-} from "@t3tools/contracts/pullRequest";
+} from "@falq/contracts/pullRequest";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -82,10 +82,10 @@ import {
   canResolvePullRequestThread,
 } from "~/components/pullRequest/compat/pull-request-editing";
 import { fileDiffRows } from "~/components/pullRequest/compat/review-guide-tour";
-import { isTestChangedFile } from "@t3tools/shared/changedFileKind";
+import { isTestChangedFile } from "@falq/shared/changedFileKind";
 import { orderDiffFilesForReview } from "~/components/pullRequest/compat/diff-file-order";
 import { orderByTime } from "~/components/pullRequest/compat/time-order";
-import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
+import { isWorkspaceImagePreviewPath } from "@falq/shared/mediaPreview";
 import {
   buildFileDiffContentVersion,
   buildFileDiffIdentityKey,

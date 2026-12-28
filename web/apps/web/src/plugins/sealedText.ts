@@ -1,4 +1,4 @@
-import { approvalTextParts } from "@t3tools/client-runtime/state/thread-requests";
+import { approvalTextParts } from "@falq/client-runtime/state/thread-requests";
 import type { useGT } from "gt-react";
 
 /**

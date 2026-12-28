@@ -1,4 +1,4 @@
-import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import { EnvironmentHttpApi } from "@falq/contracts/environmentHttp";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";

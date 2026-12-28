@@ -1,6 +1,6 @@
 import { Debouncer } from "~/lib/debounce";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { clampHtmlRenderFitHeight } from "@t3tools/shared/htmlRender";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { clampHtmlRenderFitHeight } from "@falq/shared/htmlRender";
 
 import {
   jsonCodec,

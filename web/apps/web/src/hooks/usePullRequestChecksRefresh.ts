@@ -1,5 +1,5 @@
 import { pullRequestChecksRefreshIntervalMs } from "~/components/pullRequest/compat/pull-request-checks";
-import type { PullRequestCheck } from "@t3tools/contracts/pullRequest";
+import type { PullRequestCheck } from "@falq/contracts/pullRequest";
 
 import { useLiveRefresh } from "./useLiveRefresh";
 

@@ -1,5 +1,5 @@
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
 import { expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../test/render";

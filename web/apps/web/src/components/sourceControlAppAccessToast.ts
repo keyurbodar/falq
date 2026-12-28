@@ -1,6 +1,6 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { appSignInTargetForRemote } from "~/components/pullRequest/compat/source-control-clients";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { runAtomCommand } from "@falq/client-runtime/state/runtime";
 import { getMessages, msg } from "gt-react";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";

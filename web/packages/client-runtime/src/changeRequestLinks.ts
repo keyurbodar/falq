@@ -1,7 +1,7 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { RepositoryIdentity } from "@t3tools/contracts/environment";
-import { canonicalRepositoryPath } from "@t3tools/shared/git";
-import type { ChangeRequestLink } from "@t3tools/shared/sourceControl/definition";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@falq/contracts/environment";
+import { canonicalRepositoryPath } from "@falq/shared/git";
+import type { ChangeRequestLink } from "@falq/shared/sourceControl/definition";
 
 import { sourceControlClients } from "./sourceControlClients.ts";
 

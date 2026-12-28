@@ -1,6 +1,6 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { DiscoveredLocalServer } from "@t3tools/contracts/preview";
-import { isLoopbackHost } from "@t3tools/shared/preview";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { DiscoveredLocalServer } from "@falq/contracts/preview";
+import { isLoopbackHost } from "@falq/shared/preview";
 
 import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
 import { useDiscoveredPortsState } from "~/portDiscoveryState";

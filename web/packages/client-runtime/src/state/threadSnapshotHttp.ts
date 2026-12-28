@@ -1,5 +1,5 @@
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2ThreadDetailSnapshot } from "@t3tools/contracts/orchestrationV2";
+import type { ThreadId } from "@falq/contracts/baseSchemas";
+import type { OrchestrationV2ThreadDetailSnapshot } from "@falq/contracts/orchestrationV2";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
@@ -36,4 +36,4 @@ export class ThreadSnapshotLoader extends Context.Service<
       options?: ThreadSnapshotLoadOptions,
     ) => Effect.Effect<ThreadSnapshotLoadResult>;
   }
->()("@t3tools/client-runtime/state/threadSnapshotHttp/ThreadSnapshotLoader") {}
+>()("@falq/client-runtime/state/threadSnapshotHttp/ThreadSnapshotLoader") {}

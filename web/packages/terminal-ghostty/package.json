@@ -1,5 +1,5 @@
 {
-  "name": "@t3tools/terminal-ghostty",
+  "name": "@falq/terminal-ghostty",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,7 +17,7 @@
     "./vendor/*": "./src/vendor/*"
   },
   "dependencies": {
-    "@t3tools/shared": "workspace:*"
+    "@falq/shared": "workspace:*"
   },
   "devDependencies": {
     "vite-plus": "catalog:"

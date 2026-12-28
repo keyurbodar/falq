@@ -1,33 +1,33 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@falq/client-runtime/environment";
 import {
   canCreateProjectInEnvironment,
   getAddProjectInitialQuery,
   getCloneDestinationPath,
   getCloneDirectoryName,
   getCloneDirectoryPath,
-} from "@t3tools/client-runtime/operations/projects";
+} from "@falq/client-runtime/operations/projects";
 import {
   findPromptLinkProjects,
   findPromptLinkPullRequestThread,
   pickPromptLinkPullRequestThread,
   resolvePromptLinkModelSelection,
-} from "@t3tools/client-runtime/prompt-links";
+} from "@falq/client-runtime/prompt-links";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+} from "@falq/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import {
   type NewThreadLink,
   type PromptLinkRepository,
   promptLinkRepositoryName,
-} from "@t3tools/shared/promptLinks";
+} from "@falq/shared/promptLinks";
 import { useAtomValue } from "@effect/atom-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import * as Atom from "effect/reactivity/Atom";
@@ -151,7 +151,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     }).catch(() => null);
     if (opened === null) {
       openedLinkKeys.delete(locationKey);
-      setState({ status: "failed", message: gt`T3 Code could not open a new thread.` });
+      setState({ status: "failed", message: gt`Falq could not open a new thread.` });
       return;
     }
     setState({ status: "opened" });
@@ -228,7 +228,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     if (environmentId === null || serverConfig === null || newProjectsRoot === null) {
       setState({
         status: "failed",
-        message: gt`This machine cannot clone from a link. Update T3 Code on it, or clone the repository from the command palette.`,
+        message: gt`This machine cannot clone from a link. Update Falq on it, or clone the repository from the command palette.`,
       });
       return;
     }

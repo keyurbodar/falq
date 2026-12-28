@@ -2,8 +2,8 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Layer from "effect/Layer";
 import * as Socket from "effect/socket/Socket";
 
-import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
-import * as RelayTracing from "@t3tools/shared/relayTracing";
+import { layerRemoteHttpClient } from "@falq/client-runtime/rpc";
+import * as RelayTracing from "@falq/shared/relayTracing";
 
 import * as Dpop from "../connection/dpop";
 import * as ManagedRelayLayer from "../connection/managedRelayLayer";

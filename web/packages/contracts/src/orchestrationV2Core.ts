@@ -1032,7 +1032,7 @@ export type OrchestrationV2SubagentWorkflow = typeof OrchestrationV2SubagentWork
 /**
  * Wire-only, for clients that opted in with `acceptDedupedBodies` or `dedupeBodies=1`: the field
  * was blanked because an earlier record on the same response or stream holds the same value.
- * Restore with `@t3tools/shared/orchestrationV2DedupedBodies`; never store or forward a marked
+ * Restore with `@falq/shared/orchestrationV2DedupedBodies`; never store or forward a marked
  * value. Clients restore only these fields, so blanking another field needs a new opt-in.
  */
 const DedupedBodyMarker = /* @__PURE__ */ (() => Schema.optionalKey(Schema.Literal(true)))();
@@ -1621,7 +1621,7 @@ export const OrchestrationV2Notification = /* @__PURE__ */ (() =>
   }))();
 export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Type;
 
-/** Why T3 Code compacted a thread on its own, on the `/compact` it sent. */
+/** Why Falq compacted a thread on its own, on the `/compact` it sent. */
 export const OrchestrationV2IdleCompaction = /* @__PURE__ */ Schema.Literals([
   "beforeCacheExpires",
   "onReturn",

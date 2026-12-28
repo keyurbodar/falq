@@ -6,25 +6,25 @@ import {
   AuthSettingsWriteScope,
   sessionGrantsScope,
   type AuthSessionState,
-} from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+} from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type {
   ServerConfig,
   ServerSetTelemetryTierInput,
   ServerTelemetryStatus,
-} from "@t3tools/contracts/server";
+} from "@falq/contracts/server";
 import {
   isTelemetryTierBelow,
   lowerTelemetryTier,
   type TelemetryTier,
-} from "@t3tools/contracts/settings";
+} from "@falq/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
-import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
-import { type AtomCommand, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentPresentation } from "@falq/client-runtime/connection";
+import { type AtomCommand, runAtomCommand } from "@falq/client-runtime/state/runtime";
 
 /** A telemetry choice and when the user made it. A default nobody chose has no time. */
 export interface TelemetryChoice {

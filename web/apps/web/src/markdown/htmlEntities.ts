@@ -4,4 +4,4 @@ export {
   decodeHtmlStrict,
   decodeHtmlText,
   type HtmlEntityDecodeMode,
-} from "@t3tools/shared/htmlEntities";
+} from "@falq/shared/htmlEntities";

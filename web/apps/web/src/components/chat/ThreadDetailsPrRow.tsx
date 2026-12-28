@@ -7,10 +7,10 @@ import { PullRequestChangeBreakdownRows } from "../pullRequest/PullRequestChange
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { preloadPullRequestDetailPanel } from "./rightPanelSurfacePreload";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
+import { selectEnvironmentQueryData } from "@falq/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { PullRequestRef } from "@falq/contracts/pullRequest";
 import {
   ArrowUpRightIcon,
   EyeIcon,
@@ -44,7 +44,7 @@ import {
   resolvePullRequestMergeMethod,
   resolveThreadPanelPullRequestAction,
 } from "../pullRequest/pullRequestDetail.logic";
-import { allowedPullRequestMergeMethods } from "@t3tools/client-runtime/pull-request-actions";
+import { allowedPullRequestMergeMethods } from "@falq/client-runtime/pull-request-actions";
 import { PullRequestChecksPopover } from "../pullRequest/PullRequestChecksPopover";
 import {
   pullRequestChecksState,

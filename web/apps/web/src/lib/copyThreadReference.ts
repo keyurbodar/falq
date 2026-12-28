@@ -1,21 +1,21 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { formatFilePathForClipboard } from "@t3tools/client-runtime/media-actions";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { scopeThreadRef } from "@falq/client-runtime/environment";
+import { formatFilePathForClipboard } from "@falq/client-runtime/media-actions";
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
 import {
   resolveThreadReferenceCopyTarget,
   threadChipCopyTarget,
   type ThreadReferenceCopyTarget,
-} from "@t3tools/client-runtime/thread-reference";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ComposerContextClipboardFragment } from "@t3tools/contracts/composerContextClipboard";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+} from "@falq/client-runtime/thread-reference";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ComposerContextClipboardFragment } from "@falq/contracts/composerContextClipboard";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextFragment,
-} from "@t3tools/shared/composerContextClipboard";
-import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
+} from "@falq/shared/composerContextClipboard";
+import { resolvePathLinkTarget } from "@falq/shared/fileLinks";
 import { mSource, getMessages, msg, select } from "gt-react";
 
 import { changeRequestTermKind } from "../components/git/changeRequestTerm";

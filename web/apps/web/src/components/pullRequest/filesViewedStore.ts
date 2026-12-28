@@ -2,9 +2,9 @@ import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
   runAtomCommand,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { PullRequestFilesViewedResult, PullRequestRef } from "@t3tools/contracts/pullRequest";
+} from "@falq/client-runtime/state/runtime";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { PullRequestFilesViewedResult, PullRequestRef } from "@falq/contracts/pullRequest";
 
 import { getMessages, msg } from "gt-react";
 

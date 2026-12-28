@@ -1,11 +1,11 @@
 /** Falq's git answers as the status, branch and review shapes the app renders. */
-import type { VcsRef, VcsStatusLocalResult, VcsStatusRemoteResult } from "@t3tools/contracts/git";
+import type { VcsRef, VcsStatusLocalResult, VcsStatusRemoteResult } from "@falq/contracts/git";
 import type {
   ReviewDiffFileContentsInput,
   ReviewDiffPreviewInput,
   ReviewDiffPreviewSource,
-} from "@t3tools/contracts/review";
-import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+} from "@falq/contracts/review";
+import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

@@ -1,5 +1,5 @@
-import type { ClientConnectionMethod, EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { EnvironmentAuthInvalidError } from "@t3tools/contracts/environmentHttp";
+import type { ClientConnectionMethod, EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentAuthInvalidError } from "@falq/contracts/environmentHttp";
 import { msg } from "gt-i18n";
 import { dpopFailureText } from "../relay/dpopFailureText.ts";
 import type { RemoteEnvironmentAuthError } from "../authorization/remote.ts";
@@ -44,7 +44,7 @@ export function environmentMismatchError(input: {
   return new ConnectionBlockedError({
     reason: "configuration",
     ...translatableDetail(
-      msg`This address now runs a different T3 Code install (${{ actual: input.actual }}, not ${{ expected: input.expected }}). Remove this connection and add it again.`,
+      msg`This address now runs a different Falq install (${{ actual: input.actual }}, not ${{ expected: input.expected }}). Remove this connection and add it again.`,
     ),
   });
 }

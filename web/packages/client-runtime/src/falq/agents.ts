@@ -5,11 +5,11 @@ import {
   type AgentSessionProjectCandidate,
   AgentSessionScanError,
   type AgentSessionSource,
-} from "@t3tools/contracts/agentSessions";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { type ProviderInstallState, ProviderSetupError } from "@t3tools/contracts/providerSetup";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+} from "@falq/contracts/agentSessions";
+import { ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { type ProviderInstallState, ProviderSetupError } from "@falq/contracts/providerSetup";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 

@@ -17,7 +17,7 @@ import type {
   RelayPublicClientId,
   RelayT3ChatLinkRequestResponse,
   RelayT3ChatLinkResponse,
-} from "@t3tools/contracts/relay";
+} from "@falq/contracts/relay";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -45,7 +45,7 @@ export class ManagedRelayDpopSigner extends Context.Service<
       input: ManagedRelayDpopProofInput,
     ) => Effect.Effect<string, ManagedRelayDpopProofCreationError>;
   }
->()("@t3tools/client-runtime/relay/managedRelay/ManagedRelayDpopSigner") {}
+>()("@falq/client-runtime/relay/managedRelay/ManagedRelayDpopSigner") {}
 
 export interface ManagedRelayAccessTokenCacheEntry {
   readonly accountId: string;
@@ -148,7 +148,7 @@ export class ManagedRelayClient extends Context.Service<
     }) => Effect.Effect<RelayAgentActivitySnapshotResponse, ManagedRelayClientError>;
     readonly resetTokenCache: Effect.Effect<void>;
   }
->()("@t3tools/client-runtime/relay/managedRelay/ManagedRelayClient") {}
+>()("@falq/client-runtime/relay/managedRelay/ManagedRelayClient") {}
 
 /** The relay client, loaded by the first request that a signed-in account makes. */
 export const layer = (options: ManagedRelayClientLayerOptions) =>

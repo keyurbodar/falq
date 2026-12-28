@@ -1,4 +1,4 @@
-import { registerFuzzyBatchRanker, type FuzzyBatchMatch } from "@t3tools/shared/searchRanking";
+import { registerFuzzyBatchRanker, type FuzzyBatchMatch } from "@falq/shared/searchRanking";
 import {
   registerBloodVtBackend,
   VT_CELL_WORDS,
@@ -6,7 +6,7 @@ import {
   VT_RUN_WORDS,
   type BloodVtBackend,
   type BloodVtFrame,
-} from "@t3tools/terminal-ghostty/runtime";
+} from "@falq/terminal-ghostty/runtime";
 import wasmUrl from "../wasm/falq-compute.wasm?url";
 
 /** The exports of `falq-web-wasm/compute.blood`. A slice is a pointer and a length. */

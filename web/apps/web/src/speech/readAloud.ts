@@ -6,8 +6,8 @@ import {
   isAppleWebKit,
   type SpeechPlayback,
   type SpokenWord,
-} from "@t3tools/client-runtime/read-aloud";
-import { spokenWordAt } from "@t3tools/shared/read-aloud";
+} from "@falq/client-runtime/read-aloud";
+import { spokenWordAt } from "@falq/shared/read-aloud";
 import { readPreparedConnection } from "../state/session";
 import { canCapturePlayback, playbackLevels } from "./playbackLevels";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";

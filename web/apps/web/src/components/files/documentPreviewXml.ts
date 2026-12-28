@@ -1,6 +1,6 @@
-import { readImageDimensions } from "@t3tools/shared/imageDimensions";
+import { readImageDimensions } from "@falq/shared/imageDimensions";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import { decodeHtmlStrict as decodeEntities } from "@t3tools/shared/htmlEntities";
+import { decodeHtmlStrict as decodeEntities } from "@falq/shared/htmlEntities";
 import { PreviewError } from "./previewFailure";
 import {
   expandXmlName,
@@ -8,7 +8,7 @@ import {
   MAX_XML_NODES,
   tryParseXmlFast,
   type XmlNode,
-} from "@t3tools/client-runtime/xml-document";
+} from "@falq/client-runtime/xml-document";
 
 export type { XmlNode };
 

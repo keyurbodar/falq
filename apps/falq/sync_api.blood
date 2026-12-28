@@ -383,3 +383,59 @@ priv fn handle_ext_lua_ui_action(
 priv fn handle_system_pressure() -> http.Response needs { std.sys.Fs } {
     http.Response.json(200u16, sample_system_pressure())
 }
+
+/// `GET /api/v1/settings/schema`: returns canonical default `protocol.FalqSettings` values.
+priv fn handle_settings_schema() -> http.Response {
+    http.Response.json(200u16, protocol.normalize_settings(protocol.FalqSettings {}))
+}
+
+/// `PATCH /api/v1/settings`: merges a partial settings JSON object into persisted settings,
+/// strips legacy cloud/Clerk/Electron keys, and broadcasts `settings_updated` to all devices.
+priv fn handle_settings_patch(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let raw_patch = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "settings patch must be valid UTF-8")
+    }
+    if raw_patch.len() > WEB_SETTINGS_MAX_BYTES {
+        return http.Response.error_json(413u16, "payload_too_large", "settings patch exceeds 256 KiB")
+    }
+    // Support both raw patch object `{...}` and `{ "settings_json": "{...}" }` wrapper.
+    let patch_json = if (try std.json.decode<SettingsPutRequest>(raw_patch)) is .Ok(wrapped) && !std.text.trim(wrapped.settings_json).is_empty() {
+        wrapped.settings_json
+    } else {
+        raw_patch
+    }
+    let result: Result<str, str> = std.sync.Shared.with_mutex<store.Store, Result<str, str>>(fx.db) { mut s =>
+        let cur = match try s.get_meta(WEB_SETTINGS_KEY) {
+            .Ok(.Some(v)) => v
+            .Ok(.None) => "{}"
+            .Err(e) => return .Err("db_error: ${std.text.show(e)}")
+        }
+        let merged = match protocol.merge_settings_json(cur, patch_json) {
+            .Ok(m) => m
+            .Err(msg) => return .Err("bad_request: ${msg}")
+        }
+        if merged.len() > WEB_SETTINGS_MAX_BYTES {
+            return .Err("payload_too_large: merged settings exceed 256 KiB")
+        }
+        if (try s.set_meta(WEB_SETTINGS_KEY, merged)) is .Err(e) {
+            return .Err("db_error: ${std.text.show(e)}")
+        }
+        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "settings_updated", std.json.encode(SettingsUpdatedEvent { settings_json: merged.clone() }))
+        .Ok(merged)
+    }
+    match result {
+        .Ok(merged) => http.Response.json(200u16, SettingsReply { ok: true, settings_json: merged })
+        .Err(msg) => {
+            if msg.starts_with("payload_too_large:") {
+                http.Response.error_json(413u16, "payload_too_large", msg)
+            } else if msg.starts_with("bad_request:") {
+                http.Response.error_json(400u16, "bad_request", msg)
+            } else {
+                http.Response.error_json(500u16, "db_error", msg)
+            }
+        }
+    }
+}

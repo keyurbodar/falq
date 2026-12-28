@@ -1,6 +1,6 @@
 import { Slots, type TokenComponentProps, Tokens, type WorkspaceLayoutProps } from "@falq/sdk";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { scopeThreadRef } from "@falq/client-runtime/environment";
+import { ThreadId } from "@falq/contracts/baseSchemas";
 import type * as Context from "effect/Context";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";

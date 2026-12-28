@@ -1,5 +1,5 @@
 /** One open Falq thread as the projection and stream items the app's thread store consumes. */
-import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { AuthMcpClientAccess } from "@falq/contracts/auth";
 import {
   CheckpointId,
   CheckpointRef,
@@ -16,8 +16,8 @@ import {
   RunAttemptId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts/baseSchemas";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+} from "@falq/contracts/baseSchemas";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2Checkpoint,
@@ -44,18 +44,18 @@ import type {
   OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
   OrchestrationV2UserInputQuestion,
-} from "@t3tools/contracts/orchestrationV2";
-import { RUN_STOPPED_BY_USER_REASON } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntime";
-import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+} from "@falq/contracts/orchestrationV2";
+import { RUN_STOPPED_BY_USER_REASON } from "@falq/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { ThreadTokenUsageSnapshot } from "@falq/contracts/providerRuntime";
+import type { ChatAttachment } from "@falq/contracts/chatAttachment";
 import type {
   ProviderApprovalPushHooks,
   ProviderRequestKind,
-} from "@t3tools/contracts/providerPolicy";
-import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
-import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
-import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
+} from "@falq/contracts/providerPolicy";
+import { viewedImagePreviewPath } from "@falq/shared/mediaPreview";
+import { resolveT3McpToolId } from "@falq/shared/t3McpToolPresentation";
+import { sentMessageFromToolItem } from "@falq/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 

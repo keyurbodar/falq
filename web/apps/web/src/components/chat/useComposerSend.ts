@@ -1,13 +1,13 @@
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { falqStoreOf } from "@t3tools/client-runtime/falq";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { falqStoreOf } from "@falq/client-runtime/falq";
 
 import {
   isClearComposerCommand,
   isForkComposerCommand,
   parseSideChatCommand,
-} from "@t3tools/shared/composerTrigger";
+} from "@falq/shared/composerTrigger";
 import { readWorktreeBaseBranch } from "../../worktreeRepositoryChoiceStore";
 import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
 import {
@@ -25,36 +25,36 @@ import {
   withMessageContext,
   makeThreadErrorSetter,
 } from "../ChatView.logic";
-import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
-import { isSkillReloadCommand } from "@t3tools/client-runtime/providerSkills";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isUsageLimitsCommand } from "@falq/shared/usageLimits";
+import { isSkillReloadCommand } from "@falq/client-runtime/providerSkills";
+import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import type {
   ComposerContextRecord,
   ResponseContextRecord,
   ThreadContextRecord,
-} from "@t3tools/contracts/composerContext";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
-import { DEFAULT_MODEL } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import { wasBootstrapThreadDeleted, wasLaunchThreadIdTaken } from "@t3tools/client-runtime/errors";
+} from "@falq/contracts/composerContext";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { PreviewAnnotationPayload } from "@falq/contracts/ipc";
+import { DEFAULT_MODEL } from "@falq/contracts/model";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import { ProviderInteractionMode, RuntimeMode } from "@falq/contracts/providerPolicy";
+import { wasBootstrapThreadDeleted, wasLaunchThreadIdTaken } from "@falq/client-runtime/errors";
 import {
   declinePendingApprovals,
   sendApprovalFeedback,
-} from "@t3tools/client-runtime/state/thread-requests";
+} from "@falq/client-runtime/state/thread-requests";
 import {
   parseCodexFeedbackCommand,
   submitCodexFeedback,
   type CodexFeedbackSubmission,
-} from "@t3tools/client-runtime/state/threads";
+} from "@falq/client-runtime/state/threads";
 import {
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
-import { createModelSelection } from "@t3tools/shared/model";
+} from "@falq/client-runtime/environment";
+import { createModelSelection } from "@falq/shared/model";
 import { type SetStateAction, useLayoutEffect, useRef } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -62,7 +62,7 @@ import {
   settlePromise,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import {
   type ComposerSubmissionIntent,
   collapseExpandedComposerCursor,
@@ -74,7 +74,7 @@ import { rememberCopiedComposerAttachments } from "~/lib/copiedComposerAttachmen
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextFragment,
-} from "@t3tools/shared/composerContextClipboard";
+} from "@falq/shared/composerContextClipboard";
 import { newMessageId, newThreadId } from "~/lib/utils";
 import { planAdvanceToNextThread } from "../../advanceToNextThread";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
@@ -100,7 +100,7 @@ import {
   collectInlineContextIds,
   ensureInlineContextReferences,
   formatInlineContextReference,
-} from "@t3tools/client-runtime/composer-editor/inline-context-references";
+} from "@falq/client-runtime/composer-editor/inline-context-references";
 import {
   asKnownContextRecord,
   buildMessageContext,
@@ -129,7 +129,7 @@ import {
   FORK_UNAVAILABLE,
   type ComposerDispatchMode,
   type ForkLatest,
-} from "@t3tools/client-runtime/state/composer-dispatch";
+} from "@falq/client-runtime/state/composer-dispatch";
 import {
   getUploadedAttachments,
   refreshExpiredAttachmentUploads,
@@ -177,7 +177,7 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   threadContextsOutsideEnvironment,
-} from "@t3tools/shared/composerContextReferences";
+} from "@falq/shared/composerContextReferences";
 import {
   draftFanoutSelectionsAtom,
   draftSendState,
@@ -189,7 +189,7 @@ import {
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@falq/client-runtime/state/shell";
 import type { Dispatch } from "react";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
 import type { ProviderInstanceEntry } from "../../providerInstances";

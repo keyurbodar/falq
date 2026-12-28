@@ -1,8 +1,8 @@
-import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
+import type { ProviderMentionSkill } from "@falq/client-runtime/providerSkills";
 import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
-import { filePreviewKind } from "@t3tools/shared/filePreview";
-import { voiceMessageDuration } from "@t3tools/shared/speech";
+import { filePreviewKind } from "@falq/shared/filePreview";
+import { voiceMessageDuration } from "@falq/shared/speech";
 import type { MarkdownExtensions } from "~/markdown/wordsHast";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { findRevealRef } from "./markdownFindContext";
@@ -11,29 +11,29 @@ import {
   type MessageId,
   type ScheduledTaskId,
   ThreadId,
-} from "@t3tools/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
-import type { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
-// Inlined from @t3tools/contracts/orchestratorMcp to avoid pulling 54 KB of Effect schemas into ChatView.
+} from "@falq/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@falq/contracts/environment";
+import type { OrchestrationV2LinkedSender } from "@falq/contracts/orchestrationV2";
+// Inlined from @falq/contracts/orchestratorMcp to avoid pulling 54 KB of Effect schemas into ChatView.
 const isThreadMoveMessage = (message: {
   readonly id: string;
   readonly linkedSender?: unknown;
 }): boolean =>
   message.linkedSender !== undefined && /^thread:import:[0-9a-f]+:continue$/.test(message.id);
-import { messageSenderReference, threadReferenceRef } from "@t3tools/client-runtime/thread-origin";
+import { messageSenderReference, threadReferenceRef } from "@falq/client-runtime/thread-origin";
 import {
   resolveUserMessageDelivery,
   resolveUserMessagePresentation,
   splitUserMessageFileQuotes,
-} from "@t3tools/client-runtime/user-message";
+} from "@falq/client-runtime/user-message";
 import { SideThreadsOpenContext } from "../../hooks/useSideThreadTrigger";
 import { useThreadTitle } from "../../state/threadTitles";
 import { useEnvironmentLabel, useEnvironmentMachine } from "../../state/environments";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
-import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
+import { replaceComposerContextReferences } from "@falq/shared/composerContextReferences";
+import { composerFileLinksToPlainText } from "@falq/shared/composerInlineTokens";
 import { lazy, memo, Suspense, use, useState, type ReactNode } from "react";
 import {
   createMessageAttachmentPreviewProjector,
@@ -89,13 +89,13 @@ import {
 import {
   collectComposerContextReferences,
   formatComposerContextReference,
-} from "@t3tools/shared/composerContextReferences";
+} from "@falq/shared/composerContextReferences";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextClipboardHtml,
   encodeComposerContextFragment,
-} from "@t3tools/shared/composerContextClipboard";
-import { chatMarkdownClipboardPayload } from "@t3tools/shared/markdownClipboard";
+} from "@falq/shared/composerContextClipboard";
+import { chatMarkdownClipboardPayload } from "@falq/shared/markdownClipboard";
 import type { ChatMarkdownContextReference } from "../ChatMarkdown";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection, textDirection } from "~/textDirection";
@@ -112,7 +112,7 @@ import {
   OwnerMessageAuthorContext,
   TimelineRowTimestamp,
 } from "./TimelineRowParts";
-import { linkPastedSecretReferences } from "@t3tools/client-runtime/secret-request";
+import { linkPastedSecretReferences } from "@falq/client-runtime/secret-request";
 import { SavedSecretChip } from "./SavedSecretChip";
 import { UserMessageContextReferenceChip } from "./UserMessageContextChips";
 import {
@@ -706,7 +706,7 @@ function UserTimelineRow({
   const userMessage = resolveUserMessagePresentation(row.message);
   const ownerAuthor =
     use(OwnerMessageAuthorContext) ?? gt({ context: "author of the user's own message" })`You`;
-  const author = userMessage.attribution === "t3code" ? "T3 Code" : ownerAuthor;
+  const author = userMessage.attribution === "t3code" ? "Falq" : ownerAuthor;
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
   const [expanded, setExpanded] = useState(false);
@@ -1156,7 +1156,7 @@ function UserTimelineRow({
           className="me-1 text-2xs text-muted-foreground/70"
           data-user-message-attribution="t3code"
         >
-          <T>Sent by T3 Code</T>
+          <T>Sent by Falq</T>
         </p>
       ) : null}
       {/* The row's heading already names the guest for screen readers. */}

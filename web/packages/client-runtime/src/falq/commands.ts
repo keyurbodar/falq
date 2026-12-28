@@ -1,18 +1,18 @@
 /** The app's thread commands as Falq API calls. */
-import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import { ComposerContextRecord } from "@t3tools/contracts/composerContext";
-import type { MessageId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@falq/contracts/chatAttachment";
+import { ComposerContextRecord } from "@falq/contracts/composerContext";
+import type { MessageId } from "@falq/contracts/baseSchemas";
 import type {
   OrchestrationV2Command,
   OrchestrationV2ServerCommand,
   OrchestrationV2ThreadLaunchInput,
   ThreadGroup,
-} from "@t3tools/contracts/orchestrationV2";
-import { parseGoalCommand, sameThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
-import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+} from "@falq/contracts/orchestrationV2";
+import { parseGoalCommand, sameThreadGroup } from "@falq/contracts/orchestrationV2";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { OrchestrationMessageContext } from "@falq/contracts/composerContext";
+import type { ProviderInteractionMode, RuntimeMode } from "@falq/contracts/providerPolicy";
+import { projectComposerContextForProvider } from "@falq/shared/composerContextReferences";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

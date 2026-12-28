@@ -1,4 +1,4 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

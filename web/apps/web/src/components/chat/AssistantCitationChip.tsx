@@ -1,10 +1,10 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
-import type { ResponseContextRecord } from "@t3tools/contracts/composerContext";
+import { scopeThreadRef } from "@falq/client-runtime/environment";
+import type { AssistantCitation } from "@falq/contracts/assistantCitations";
+import type { ResponseContextRecord } from "@falq/contracts/composerContext";
 import {
   assistantCitationLabel,
   serializeAssistantCitation,
-} from "@t3tools/shared/assistantCitations";
+} from "@falq/shared/assistantCitations";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import { PencilIcon, QuoteIcon } from "lucide-react";

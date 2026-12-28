@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "@effect/vitest";
-import { ProjectId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { ProjectId, RuntimeRequestId, ThreadId } from "@falq/contracts/baseSchemas";
+import { ORCHESTRATION_V2_WS_METHODS } from "@falq/contracts/orchestrationV2";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -30,8 +30,8 @@ import {
 import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
-import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+} from "@falq/contracts/orchestrationV2";
+import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
 
 function shellRow(
   items: ReadonlyArray<OrchestrationV2ShellStreamItem>,

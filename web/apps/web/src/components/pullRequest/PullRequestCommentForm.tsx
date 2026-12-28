@@ -1,8 +1,8 @@
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
-import { canPerformPullRequestAction } from "@t3tools/client-runtime/pull-request-actions";
+import { canPerformPullRequestAction } from "@falq/client-runtime/pull-request-actions";
 import { useAtomCommand } from "~/state/use-atom-command";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { PullRequestDetailView, PullRequestRef } from "@t3tools/contracts/pullRequest";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { PullRequestDetailView, PullRequestRef } from "@falq/contracts/pullRequest";
 import { SendIcon } from "lucide-react";
 import { getMessages, msg, T, useGT, select } from "gt-react";
 import { useEffect, useState, type RefObject } from "react";

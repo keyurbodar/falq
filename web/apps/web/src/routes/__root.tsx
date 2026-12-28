@@ -1,7 +1,7 @@
 import { useBroadcastMode } from "~/hooks/useBroadcastMode";
 import { reportClientError } from "~/lib/clientErrorReporting";
-import type { ServerLifecycleWelcomePayload } from "@t3tools/contracts/server";
-import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { ServerLifecycleWelcomePayload } from "@falq/contracts/server";
+import { scopedProjectKey, scopeProjectRef } from "@falq/client-runtime/environment";
 import {
   Outlet,
   Link,
@@ -11,7 +11,7 @@ import {
   useNavigate,
   useRouter,
 } from "@tanstack/react-router";
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage } from "@falq/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
@@ -43,7 +43,7 @@ import {
   deriveLogicalProjectKeyFromSettings,
   derivePhysicalProjectKeyFromPath,
   selectProjectGroupingSettings,
-} from "@t3tools/client-runtime/state/project-grouping";
+} from "@falq/client-runtime/state/project-grouping";
 import { useUiStateStore } from "../uiStateStore";
 import { browserTraceUploadAtom } from "../state/browserTraceUpload";
 import {

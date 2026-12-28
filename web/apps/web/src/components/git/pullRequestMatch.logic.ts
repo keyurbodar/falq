@@ -1,17 +1,17 @@
 import { pullRequestMergeReadinessTier } from "~/components/pullRequest/compat/thread-pull-requests";
 
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import {
   type PullRequestListEntry,
   type PullRequestListResult,
-} from "@t3tools/contracts/pullRequest";
+} from "@falq/contracts/pullRequest";
 
 import {
   compareUpdateTimestamps,
   type EnvironmentPullRequestEntry,
 } from "~/components/pullRequest/compat/pull-request-list-merge";
-import { toSortableTimestamp } from "@t3tools/client-runtime/state/thread-sort";
-import { foldPullRequestCompletionSearch } from "@t3tools/shared/pullRequestComposerTrigger";
+import { toSortableTimestamp } from "@falq/client-runtime/state/thread-sort";
+import { foldPullRequestCompletionSearch } from "@falq/shared/pullRequestComposerTrigger";
 
 export type PullRequestGroupKey = "reviewRequested" | "authored" | "others";
 

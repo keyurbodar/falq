@@ -9,17 +9,17 @@ import {
   parseScopedThreadKey,
   scopedThreadKey,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
+} from "@falq/client-runtime/environment";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/models";
+} from "@falq/client-runtime/state/models";
 import {
   hasUnseenCompletion,
   resolveThreadListStatus,
-} from "@t3tools/client-runtime/state/thread-status";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+} from "@falq/client-runtime/state/thread-status";
+import type { ThreadId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 
 import { environmentCatalog } from "../connection/catalog";
 import type { DraftId } from "../composerDraftStore";

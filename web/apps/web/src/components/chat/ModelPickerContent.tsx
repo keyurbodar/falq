@@ -1,16 +1,16 @@
 import { useGT, useLocale, useMessages, plural, part } from "gt-react";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   type ResolvedKeybindingsConfig,
   MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
-} from "@t3tools/contracts/keybindings";
-import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
-import type { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import { resolveSelectableModel } from "@t3tools/shared/model";
+} from "@falq/contracts/keybindings";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@falq/contracts/model";
+import type { ProviderInstanceId, ProviderDriverKind } from "@falq/contracts/providerInstance";
+import { resolveSelectableModel } from "@falq/shared/model";
 import { useAtomValue } from "@effect/atom-react";
-import { formatProviderUpdateRequiredNotice } from "@t3tools/client-runtime/providerUpdateRequiredModels";
-import { groupModelsBySubProvider } from "@t3tools/client-runtime/providerSubProviders";
+import { formatProviderUpdateRequiredNotice } from "@falq/client-runtime/providerUpdateRequiredModels";
+import { groupModelsBySubProvider } from "@falq/client-runtime/providerSubProviders";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
   memo,
@@ -33,7 +33,7 @@ import {
   parseModelPickerLegacySectionKey,
   parseModelPickerModelKey,
 } from "./modelPickerKeys";
-import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
+import { rankModelPickerSearch } from "@falq/client-runtime/model-search";
 import {
   Combobox,
   ComboboxEmpty,

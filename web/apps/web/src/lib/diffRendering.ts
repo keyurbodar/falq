@@ -5,7 +5,7 @@ import {
   resolveTheme,
 } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
-import type { ThemeSyntax } from "@t3tools/shared/themePalettes";
+import type { ThemeSyntax } from "@falq/shared/themePalettes";
 import { type M, mSource, msg } from "gt-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 

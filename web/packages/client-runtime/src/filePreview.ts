@@ -6,7 +6,7 @@ import {
   decodeFilePreviewText,
   FILE_TEXT_PREVIEW_MAX_BYTES,
   isFilePreviewDecodeError,
-} from "@t3tools/shared/filePreview";
+} from "@falq/shared/filePreview";
 
 export { filePreviewResponseSize } from "./filePreviewSize.ts";
 

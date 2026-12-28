@@ -1,6 +1,6 @@
 import { MarkedText, markedTextEnglish, translatableMessage } from "../errors/translatable.ts";
 import { msg, type Msg } from "gt-i18n";
-import type { EnvironmentScopeRequiredError } from "@t3tools/contracts/environmentConnectHttp";
+import type { EnvironmentScopeRequiredError } from "@falq/contracts/environmentConnectHttp";
 import {
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
@@ -10,8 +10,8 @@ import {
   type EnvironmentOperationForbiddenError,
   type EnvironmentRequestInvalidError,
   type EnvironmentResourceNotFoundError,
-} from "@t3tools/contracts/environmentHttp";
-import * as HttpObservability from "@t3tools/shared/httpObservability";
+} from "@falq/contracts/environmentHttp";
+import * as HttpObservability from "@falq/shared/httpObservability";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

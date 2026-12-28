@@ -1,4 +1,4 @@
-import { parseCssColorToOklch } from "@t3tools/shared/colorMath";
+import { parseCssColorToOklch } from "@falq/shared/colorMath";
 
 const format = (value: number, precision: number): string => String(Number(value.toFixed(precision)));
 

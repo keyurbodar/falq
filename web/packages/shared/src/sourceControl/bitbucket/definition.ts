@@ -1,7 +1,7 @@
-import { TrimmedString } from "@t3tools/contracts/baseSchemas";
-import { makeProviderSettingsSchema } from "@t3tools/contracts/settings";
-import { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
-import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import { TrimmedString } from "@falq/contracts/baseSchemas";
+import { makeProviderSettingsSchema } from "@falq/contracts/settings";
+import { SettingsSecretValue } from "@falq/contracts/settingsSecretValue";
+import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {

@@ -1,11 +1,11 @@
 import { copySnapshot } from "./copySnapshot";
-import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
-import { voiceMessageDuration } from "@t3tools/shared/speech";
+import { composerRequiresModifier } from "@falq/client-runtime/composer-shortcut-context";
+import { voiceMessageDuration } from "@falq/shared/speech";
 import { recordingFile } from "../files/voiceWaveform";
 import { readVoiceRecording, saveVoiceRecording } from "../../lib/voiceRecordingStore";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
-import type { ComposerAttachmentInsertion } from "@t3tools/client-runtime/composer-editor/attachment-insertion";
+import type { ComposerAttachmentInsertion } from "@falq/client-runtime/composer-editor/attachment-insertion";
 import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { isPreviewFocused } from "../../lib/previewFocus";
@@ -35,67 +35,67 @@ import {
   trackPendingUserInputRequest,
   useQuestionAttachmentPreparation,
 } from "../../questionAttachments";
-import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { AssistantCitation } from "@falq/contracts/assistantCitations";
+import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
 import type {
   EnvironmentId,
   ProjectId,
   RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts/baseSchemas";
+} from "@falq/contracts/baseSchemas";
 import {
   type ChatAttachment as ContractChatAttachment,
   type ChatFileAttachment,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-} from "@t3tools/contracts/chatAttachment";
+} from "@falq/contracts/chatAttachment";
 import type {
   ComposerContextId,
   ResponseContextRecord,
   ThreadContextRecord,
   EnvironmentContextRecord,
   ComposerContextRecord,
-} from "@t3tools/contracts/composerContext";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { EnvironmentRequestInvalidError } from "@t3tools/contracts/environmentHttp";
+} from "@falq/contracts/composerContext";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { EnvironmentRequestInvalidError } from "@falq/contracts/environmentHttp";
 import {
   type PreviewAnnotationPayload,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
-} from "@t3tools/contracts/ipc";
-import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
-import { clampManagedRuntimeMode } from "@t3tools/contracts/managedPolicy";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import type { ServerProvider } from "@t3tools/contracts/server";
-import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+} from "@falq/contracts/ipc";
+import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@falq/contracts/keybindings";
+import { clampManagedRuntimeMode } from "@falq/contracts/managedPolicy";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { OrchestrationV2Run } from "@falq/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { RuntimeMode } from "@falq/contracts/providerPolicy";
+import type { ServerProvider } from "@falq/contracts/server";
+import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
 import type {
   EnvironmentConnectionPresentation,
   IndirectUploadRoute,
-} from "@t3tools/client-runtime/connection";
+} from "@falq/client-runtime/connection";
 import {
   executeAtomQuery,
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { projectEnvironment } from "../../state/projects";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { formatComposerModelMention } from "@t3tools/client-runtime/composer-model-mentions";
-import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
+import { formatComposerModelMention } from "@falq/client-runtime/composer-model-mentions";
+import { isPasteAsTextShortcut } from "@falq/client-runtime/text-paste";
 import {
   detectPastedSecrets,
   pastedSecretReference,
   pastedSecretReferenceFiles,
   secretRequestFailureMessage,
   type PastedSecretSource,
-} from "@t3tools/client-runtime/secret-request";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { isTriggerAtPromptStart, serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+} from "@falq/client-runtime/secret-request";
+import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
+import { isTriggerAtPromptStart, serializeComposerFileLink } from "@falq/shared/composerTrigger";
 import {
   canFallbackLocalFileToPath,
   type FolderDropTarget,
@@ -104,8 +104,8 @@ import {
 } from "./folderDrop";
 import { wslImagePasteReader } from "./composerFocusRedirect";
 import { splitTransferredFiles } from "./workspaceFileDrop";
-import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
-import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
+import { createModelSelection, normalizeModelSlug } from "@falq/shared/model";
+import { USAGE_LIMITS_COMMAND } from "@falq/shared/usageLimits";
 import {
   lazy,
   memo,
@@ -227,7 +227,7 @@ import {
   formatComposerContextReference,
   threadContextRecord,
   toKindScopedComposerContextId,
-} from "@t3tools/shared/composerContextReferences";
+} from "@falq/shared/composerContextReferences";
 import {
   shouldUseCompactComposerPrimaryActions,
   shouldUseCompactComposerFooter,
@@ -254,7 +254,7 @@ import {
   insertInlineContextReference,
   inlineContextReferenceReplacement,
   leadingBoundary,
-} from "@t3tools/client-runtime/composer-editor/inline-context-references";
+} from "@falq/client-runtime/composer-editor/inline-context-references";
 import {
   attachmentContextRecord,
   copyableAttachmentContextRecord,
@@ -273,7 +273,7 @@ import { useThreadContextDrop, threadContextDropTargetProps } from "./threadCont
 import { droppedThreadContextRecord } from "./threadContextDrop.logic";
 import { readThreadShell } from "~/state/entities";
 import { useLinkedEnvironments } from "~/state/peerLinks";
-import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
+import { encodeComposerContextFragment } from "@falq/shared/composerContextClipboard";
 import { threadContextAttachment } from "~/lib/threadContextAttachment";
 import type { ComposerCommandItem } from "./ComposerCommandMenu";
 import { composerSuggestionOptionId } from "./composerCommandKey";
@@ -328,21 +328,21 @@ import { observeResize } from "~/lib/observeResize";
 const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
 import { toastManager } from "../ui/toast";
 import { Slots, Tokens } from "@falq/sdk";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { useExtensionCommands } from "../../plugins/composerExtensions";
 import { publicTargetId, publicThreadId } from "../../plugins/hostModels";
 import { HostOutlet, HostSlot } from "../../plugins/hostOutlets";
 
 import { ArrowRightIcon, BuildingIcon, PlayIcon, ReplyIcon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
-import { assistantCitationLabel } from "@t3tools/shared/assistantCitations";
+import { assistantCitationLabel } from "@falq/shared/assistantCitations";
 import { openAssistantCitation, sideChatParentId } from "../../lib/assistantCitationNavigation";
 import { Button } from "../ui/button";
 import { closeOpenPopups } from "../ui/open-popups";
 import { Spinner } from "../ui/spinner";
 import { useManagedPolicy } from "../../state/managedPolicy";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
-import type { UnifiedSettings } from "@t3tools/contracts/settings";
+import type { UnifiedSettings } from "@falq/contracts/settings";
 import { isVideoAttachment, type SessionPhase, type Thread } from "../../types";
 import {
   type ComposerPromptHistory,
@@ -355,14 +355,14 @@ import {
   resolveComposerDispatchMode,
   type ComposerDispatchMode,
   type ForkLatest,
-} from "@t3tools/client-runtime/state/composer-dispatch";
-import { parseCodexFeedbackCommand } from "@t3tools/client-runtime/state/threads";
+} from "@falq/client-runtime/state/composer-dispatch";
+import { parseCodexFeedbackCommand } from "@falq/client-runtime/state/threads";
 import {
   providerSkillHasFile,
   providerSkillInstructions,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
-} from "@t3tools/client-runtime/providerSkills";
+} from "@falq/client-runtime/providerSkills";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { Kbd } from "../ui/kbd";
 import { fillPendingSecretRequest } from "./pendingSecretRequests";

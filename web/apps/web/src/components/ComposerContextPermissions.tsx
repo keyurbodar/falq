@@ -1,6 +1,6 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { RuntimeMode } from "@falq/contracts/providerPolicy";
 import { useAtomValue } from "@effect/atom-react";
 import { T, useGT, useMessages } from "gt-react";
 

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
-import { ServerConfig } from "@t3tools/contracts/server";
-import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
-import { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerConfig } from "@falq/contracts/server";
+import { resolveReportedProviderEnabled } from "@falq/contracts/settings";
+import { OrchestrationV2ThreadShell } from "@falq/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
 import * as Schema from "effect/Schema";
 
 import { projectRow, threadRow } from "./falqTestServer.ts";

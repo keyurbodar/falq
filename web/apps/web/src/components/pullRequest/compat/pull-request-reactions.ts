@@ -1,12 +1,12 @@
 import { mSource, msg, plural, part, type Msg } from "gt-react";
 import type { M } from "gt-react";
-import { formatConjunctionList } from "@t3tools/client-runtime/list-format";
+import { formatConjunctionList } from "@falq/client-runtime/list-format";
 import type {
   PullRequestComment,
   PullRequestDetail,
   PullRequestReaction,
   PullRequestReactionContent,
-} from "@t3tools/contracts/pullRequest";
+} from "@falq/contracts/pullRequest";
 
 export function canReactPullRequestComment(
   detail: Pick<PullRequestDetail, "provider" | "capabilities">,

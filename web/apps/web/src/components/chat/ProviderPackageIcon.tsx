@@ -1,6 +1,6 @@
 import { useId, type CSSProperties, type SVGProps } from "react";
 
-import type { ProviderIcon } from "@t3tools/shared/providers/client";
+import type { ProviderIcon } from "@falq/shared/providers/client";
 
 import { cn } from "~/lib/utils";
 

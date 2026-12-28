@@ -1,4 +1,4 @@
-import type { WorktreeLayoutCommandKind } from "@t3tools/contracts/workspaceFolders";
+import type { WorktreeLayoutCommandKind } from "@falq/contracts/workspaceFolders";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useSyncExternalStore } from "react";
 

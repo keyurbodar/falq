@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { fetchFalqWorkspaceCsvPreview, resolveFalqEnvironmentTarget } from "~/state/falqClient";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 

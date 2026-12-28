@@ -4,7 +4,7 @@
  * Connects directly to the primary Falq server via `primaryTransport` (`makeFalqTransport`),
  * pulling in ZERO T3 cloud relay, DPoP proof, legacy multi-route supervisor, or WS-RPC code.
  */
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";

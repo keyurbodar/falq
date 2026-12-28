@@ -10,11 +10,11 @@ import {
   resolveAssetUrl,
   retainShownAssetUrl,
   type ShownAssetUrl,
-} from "@t3tools/client-runtime/state/assets";
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { AssetResource } from "@t3tools/contracts/assets";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+} from "@falq/client-runtime/state/assets";
+import type { EnvironmentConnectionPhase } from "@falq/client-runtime/connection";
+import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
+import { AssetResource } from "@falq/contracts/assets";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { useState } from "react";
@@ -25,7 +25,7 @@ import { environmentPresentations } from "~/state/presentation";
 import { usePreparedConnection } from "~/state/session";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
-export { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+export { resolveAssetUrl } from "@falq/client-runtime/state/assets";
 
 export type AssetUrlState = RuntimeAssetUrlState & { readonly waiting?: boolean };
 

@@ -34,14 +34,14 @@ function markdownFlowLineLookup(source: string): (line: number) => FlowLineKind 
   }
   return (line: number) => kinds.get(line);
 }
-import { markdownLinkDestinationScanner } from "@t3tools/shared/markdownLinks";
+import { markdownLinkDestinationScanner } from "@falq/shared/markdownLinks";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { sourceControlClients } from "./source-control-clients";
 export {
   githubEmojiAliases,
   expandGithubEmojiAliases,
-} from "@t3tools/client-runtime/pull-request-markdown";
+} from "@falq/client-runtime/pull-request-markdown";
 
 /** `id` is positional on purpose: the same attachment can be embedded twice in one body. */
 export type PullRequestBodySegment =

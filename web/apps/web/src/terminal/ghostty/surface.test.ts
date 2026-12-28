@@ -3,7 +3,7 @@ import {
   applyTerminalAttachStreamEvent,
   INITIAL_TERMINAL_OUTPUT_CURSOR,
   nextTerminalAttachSeedState,
-} from "@t3tools/client-runtime/state/terminal";
+} from "@falq/client-runtime/state/terminal";
 import { synchronizeTerminalSession } from "../../components/ThreadTerminalDrawer";
 import "../../lib/falqCompute";
 import { webGhosttyHost } from "./host";
@@ -12,8 +12,8 @@ import {
   GhosttyTerminalCore,
   type GhosttyCell,
   type GhosttyRow,
-} from "@t3tools/terminal-ghostty/core";
-import { extractTerminalLinks } from "@t3tools/terminal-ghostty/links";
+} from "@falq/terminal-ghostty/core";
+import { extractTerminalLinks } from "@falq/terminal-ghostty/links";
 import {
   advanceTerminalSelectionClickSequence,
   applyTerminalCopyEvent,
@@ -23,13 +23,13 @@ import {
   terminalWheelDeltaRows,
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
-} from "@t3tools/terminal-ghostty/surface";
+} from "@falq/terminal-ghostty/surface";
 
 vi.mock("../../wasm/falq-compute.wasm?url", async () => ({
   default: (await import("../../wasm/falq-compute.wasm?inline")).default,
 }));
-vi.mock("@t3tools/terminal-ghostty/links", async (importOriginal) => {
-  const links = await importOriginal<typeof import("@t3tools/terminal-ghostty/links")>();
+vi.mock("@falq/terminal-ghostty/links", async (importOriginal) => {
+  const links = await importOriginal<typeof import("@falq/terminal-ghostty/links")>();
   return { ...links, extractTerminalLinks: vi.fn(links.extractTerminalLinks) };
 });
 

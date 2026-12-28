@@ -6,11 +6,11 @@ import {
   ProjectId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts/baseSchemas";
-import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
-import type { TerminalAttachStreamEvent } from "@t3tools/contracts/terminal";
+} from "@falq/contracts/baseSchemas";
+import { ORCHESTRATION_V2_WS_METHODS } from "@falq/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { WS_METHODS } from "@falq/contracts/rpc";
+import type { TerminalAttachStreamEvent } from "@falq/contracts/terminal";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";

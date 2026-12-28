@@ -712,7 +712,7 @@ export class RelayClientPrincipal
         readonly proofKeyThumbprint?: string;
         readonly dpopScopes?: ReadonlyArray<RelayDpopAccessTokenScope>;
       }
-    >()("@t3tools/contracts/relay/RelayClientPrincipal"))() {}
+    >()("@falq/contracts/relay/RelayClientPrincipal"))() {}
 
 export class RelayEnvironmentPrincipal
   extends /* @__PURE__ */ (() =>
@@ -722,7 +722,7 @@ export class RelayEnvironmentPrincipal
         readonly environmentId: string;
         readonly environmentPublicKey: string;
       }
-    >()("@t3tools/contracts/relay/RelayEnvironmentPrincipal"))() {}
+    >()("@falq/contracts/relay/RelayEnvironmentPrincipal"))() {}
 
 const RelayClientBearerAuthorization = /* @__PURE__ */ (() =>
   HttpApiSecurity.http({ scheme: "bearer" }).pipe(
@@ -1506,7 +1506,7 @@ export const RelayApi = /* @__PURE__ */ (() =>
       RelayMobileTelemetryGroup,
       RelayAccountWebhooksGroup,
     )
-    .annotate(OpenApi.Title, "T3 Code Relay API")
+    .annotate(OpenApi.Title, "Falq Relay API")
     .annotate(OpenApi.Version, "1.0.0")
     .annotate(
       OpenApi.Description,

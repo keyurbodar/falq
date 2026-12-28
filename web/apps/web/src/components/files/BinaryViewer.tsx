@@ -1,8 +1,8 @@
-import type { FalqWorkspacePreviewBinaryInfo } from "@t3tools/client-runtime/falq";
+import type { FalqWorkspacePreviewBinaryInfo } from "@falq/client-runtime/falq";
 import { FilePasswordPrompt } from "./FilePasswordPrompt";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { decodeFilePreviewText, filePreviewKind } from "@t3tools/shared/filePreview";
-import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { decodeFilePreviewText, filePreviewKind } from "@falq/shared/filePreview";
+import { formatAttachmentSize } from "@falq/client-runtime/state/attachments";
 import {
   fetchFalqWorkspaceArchiveEntryPreview,
   fetchFalqWorkspaceArchivePreview,

@@ -2,10 +2,10 @@
  * The app's settings for a Falq server. Falq has no place for them, so those this app carries out by
  * itself are kept in the browser. None of them is a secret.
  */
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
-import { ServerSettings, type ServerSettingsPatch } from "@t3tools/contracts/settings";
-import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
+import { ServerSettings, type ServerSettingsPatch } from "@falq/contracts/settings";
+import { applyServerSettingsPatch } from "@falq/shared/serverSettings";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

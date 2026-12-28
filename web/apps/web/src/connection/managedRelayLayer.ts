@@ -1,4 +1,4 @@
-import { ManagedRelay } from "@t3tools/client-runtime/connection";
+import { ManagedRelay } from "@falq/client-runtime/connection";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 

@@ -4,8 +4,8 @@ import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import {
   formatComposerContextReference,
   projectComposerContextForProvider,
-} from "@t3tools/shared/composerContextReferences";
-import { isFileQuoteReviewComment } from "@t3tools/shared/reviewCommentFormat";
+} from "@falq/shared/composerContextReferences";
+import { isFileQuoteReviewComment } from "@falq/shared/reviewCommentFormat";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

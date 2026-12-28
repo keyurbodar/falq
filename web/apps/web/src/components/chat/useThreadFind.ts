@@ -1,9 +1,9 @@
-import type { InlineSkill } from "@t3tools/shared/inlineSkills";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { OrchestrationV2SearchThreadResult } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { noneSelectedLabel } from "@t3tools/client-runtime/work-log/user-input";
+import type { InlineSkill } from "@falq/shared/inlineSkills";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { OrchestrationV2SearchThreadResult } from "@falq/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { scopedThreadKey } from "@falq/client-runtime/environment";
+import { noneSelectedLabel } from "@falq/client-runtime/work-log/user-input";
 import { useMessages } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useStore } from "zustand";

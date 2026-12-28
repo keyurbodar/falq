@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "falqcore"],
+  "apple": {
+    "moduleName": "FalqCore"
+  },
+  "android": {
+    "namespace": ["app", "falqcore"],
+    "cxxLibName": "FalqCore"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm"]
+}

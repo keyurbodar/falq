@@ -6,12 +6,12 @@ import {
   secretRequestReasonParts,
   type SecretRequestItem,
   type SecretRequestReply,
-} from "@t3tools/client-runtime/secret-request";
-import { scopedThreadKey, parseScopedThreadKey } from "@t3tools/client-runtime/environment";
+} from "@falq/client-runtime/secret-request";
+import { scopedThreadKey, parseScopedThreadKey } from "@falq/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import {
   fullAccessOverrideExplanation,
   PROJECT_APPROVAL_LABEL,
@@ -19,11 +19,11 @@ import {
   PUSH_HOOKS_APPROVAL_QUESTION,
   pushHooksApprovalRows,
   type ThreadPendingApproval,
-} from "@t3tools/client-runtime/state/thread-requests";
-import { AuthOrchestrationOperateScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ProviderApprovalOption } from "@t3tools/contracts/providerPolicy";
+} from "@falq/client-runtime/state/thread-requests";
+import { AuthOrchestrationOperateScope, AuthSettingsWriteScope } from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ProviderApprovalOption } from "@falq/contracts/providerPolicy";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";

@@ -1,4 +1,4 @@
-import { THEME_CSS_MAX_LENGTH } from "@t3tools/contracts/server";
+import { THEME_CSS_MAX_LENGTH } from "@falq/contracts/server";
 
 import {
   RESERVED_THEME_IDS,

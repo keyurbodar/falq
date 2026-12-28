@@ -1,31 +1,31 @@
-import { ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
-import type { ChatAttachment, ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
+import { ScheduledTaskId } from "@falq/contracts/baseSchemas";
+import type { ChatAttachment, ChatFileAttachment } from "@falq/contracts/chatAttachment";
 import type {
   ComposerContextRecord,
   GuestMessageAttribution,
   OrchestrationMessageContext,
   ReviewCommentContextRecord,
-} from "@t3tools/contracts/composerContext";
+} from "@falq/contracts/composerContext";
 import type {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2IdleCompaction,
   OrchestrationV2TurnItem,
   OrchestrationV2UserMessageInputIntent,
-} from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/orchestrationV2";
 import {
   collectComposerContextReferences,
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
-} from "@t3tools/shared/composerContextReferences";
-import { filePreviewKind } from "@t3tools/shared/filePreview";
-import { imageMimeType } from "@t3tools/shared/image";
-import { isFileQuoteReviewComment } from "@t3tools/shared/reviewCommentFormat";
-import { voiceMessageDuration } from "@t3tools/shared/speech";
-import { videoMimeType } from "@t3tools/shared/video";
+} from "@falq/shared/composerContextReferences";
+import { filePreviewKind } from "@falq/shared/filePreview";
+import { imageMimeType } from "@falq/shared/image";
+import { isFileQuoteReviewComment } from "@falq/shared/reviewCommentFormat";
+import { voiceMessageDuration } from "@falq/shared/speech";
+import { videoMimeType } from "@falq/shared/video";
 import { msg } from "gt-i18n";
 
-/** The working row while T3 Code's own compaction runs. */
+/** The working row while Falq's own compaction runs. */
 export const IDLE_COMPACTING_LABELS = {
   beforeCacheExpires: msg("Compacting before the cache expires…"),
   onReturn: msg("Compacting…"),

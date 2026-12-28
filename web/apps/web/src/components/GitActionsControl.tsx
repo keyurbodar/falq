@@ -1,5 +1,5 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-labels";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { sourceControlInstallHintText } from "@falq/client-runtime/contract-labels";
 import { mSource, msg, T, useGT, useMessages, Var, select } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
 import { changeRequestTermKind } from "./git/changeRequestTerm";
@@ -9,21 +9,21 @@ import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
-} from "@t3tools/contracts/auth";
-import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { GitStackedAction, VcsStatusResult } from "@t3tools/contracts/git";
+} from "@falq/contracts/auth";
+import type { ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { GitStackedAction, VcsStatusResult } from "@falq/contracts/git";
 import {
   SourceControlProviderKind,
   type SourceControlCloneProtocol,
   type SourceControlProviderDiscoveryItem,
   type SourceControlPublishRepositoryResult,
   type SourceControlRepositoryVisibility,
-} from "@t3tools/contracts/sourceControl";
+} from "@falq/contracts/sourceControl";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import { memo, useEffect, useEffectEvent, useId, useRef, useState } from "react";
@@ -110,7 +110,7 @@ import { reviewEnvironment } from "~/state/review";
 import {
   branchChangesStatusRevision,
   revisionedQuery,
-} from "@t3tools/client-runtime/state/revisionedQuery";
+} from "@falq/client-runtime/state/revisionedQuery";
 import {
   selectThreadBranchBaseRef,
   useDiffPanelSessionStore,
@@ -136,9 +136,9 @@ import { getSourceControlPresentation, sourceControlIcon } from "~/sourceControl
 import {
   isSourceControlProviderOffered,
   type OfferedSourceControlProviders,
-} from "@t3tools/client-runtime/operations/projects";
+} from "@falq/client-runtime/operations/projects";
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef } from "@falq/client-runtime/environment";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { ChangeBreakdownGrid } from "./git/ChangeBreakdownGrid";
 import { useOpenLink } from "~/browser/useOpenLink";

@@ -3,30 +3,30 @@ import {
   scopeProjectRef,
   scopedThreadKey,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
+} from "@falq/client-runtime/environment";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { readRightPanelSheetLayout } from "~/hooks/useRightPanelSheetLayout";
 
-import { pullRequestDetailToVcsStatus } from "@t3tools/client-runtime/state/pull-requests";
+import { pullRequestDetailToVcsStatus } from "@falq/client-runtime/state/pull-requests";
 import {
   findNamedThreadPullRequest,
   foldSearchQuery,
   referencesNameLink,
-} from "@t3tools/shared/paletteSearch";
+} from "@falq/shared/paletteSearch";
 import {
   threadSearchPullRequests,
   visibleThreadPullRequests,
-} from "@t3tools/shared/threadPullRequests";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { VcsStatusResult } from "@t3tools/contracts/git";
-import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
+} from "@falq/shared/threadPullRequests";
+import type { EnvironmentThreadShell } from "@falq/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { VcsStatusResult } from "@falq/contracts/git";
+import type { PullRequestSummary } from "@falq/contracts/pullRequest";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
-} from "@t3tools/contracts/threadPullRequest";
+} from "@falq/contracts/threadPullRequest";
 import { mSource, msg, T, useGT, useMessages, Var, plural, part, select } from "gt-react";
 import { FolderGit2Icon, TerminalIcon } from "lucide-react";
 import type { MessageResolver } from "../i18n/messages";

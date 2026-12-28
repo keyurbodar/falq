@@ -1,5 +1,5 @@
-import { type SecretProviderId } from "@t3tools/contracts/secretReference";
-import type { SecretProviderKind } from "@t3tools/contracts/settings";
+import { type SecretProviderId } from "@falq/contracts/secretReference";
+import type { SecretProviderKind } from "@falq/contracts/settings";
 import { useGT } from "gt-react";
 import { KeyRoundIcon, TypeIcon } from "lucide-react";
 import { type ComponentType } from "react";

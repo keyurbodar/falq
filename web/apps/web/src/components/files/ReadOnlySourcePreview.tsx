@@ -1,11 +1,11 @@
 import type { CodeViewItem, File as FileInstance, FileDiff, PostRenderPhase } from "@pierre/diffs";
 import type { FileOptions } from "@pierre/diffs/react";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import {
   getCachedFalqInlineSyntax,
   type FalqWorkspaceSymbol,
   type FalqWorkspaceSyntaxTokens,
-} from "@t3tools/client-runtime/falq";
+} from "@falq/client-runtime/falq";
 import { type ClipboardEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";

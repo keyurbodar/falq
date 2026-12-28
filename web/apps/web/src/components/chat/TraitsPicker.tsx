@@ -4,19 +4,19 @@ import {
   replaceDescriptorCurrentValue,
   selectableProviderOptionChoices,
   isReasoningSelect,
-} from "@t3tools/client-runtime/model-traits";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProviderModel } from "@t3tools/contracts/server";
+} from "@falq/client-runtime/model-traits";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@falq/contracts/model";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { ServerProviderModel } from "@falq/contracts/server";
 import {
   buildProviderOptionSelectionsFromDescriptors,
   getProviderOptionCurrentLabel,
   getProviderOptionDescriptors,
   isClaudeUltrathinkPrompt,
   resolveSelectableModel,
-} from "@t3tools/shared/model";
+} from "@falq/shared/model";
 import { type M, mSource, msg, useMessages, type Msg } from "gt-react";
 import { useComposerDraftStore, DraftId } from "../../composerDraftStore";
 import { getProviderModelCapabilities, keepsUnavailableModelOptions } from "../../providerModels";

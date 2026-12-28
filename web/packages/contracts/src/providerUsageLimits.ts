@@ -126,7 +126,7 @@ export const UsageLimitSourceSnapshot = /* @__PURE__ */ (() =>
     checkedAt: IsoDateTime,
     accounts: ForwardCompatibleArray(UsageLimitSourceAccount),
     quotaAccounts: Schema.optional(ForwardCompatibleArray(HttpQuotaAccount)),
-    /** Hub provider names of enabled accounts that T3 Code cannot read. */
+    /** Hub provider names of enabled accounts that Falq cannot read. */
     unreadProviders: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
     error: Schema.optional(TrimmedNonEmptyString),
   }))();

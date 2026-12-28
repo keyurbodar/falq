@@ -1,0 +1,198 @@
+/// Canonical multi-device settings schema, sanitizer, and JSON merge logic shared across
+/// `bin/falq`, Web, Android, and iOS. Automatically strips legacy/unused cloud/Clerk/Electron keys.
+namespace protocol
+
+@derive(std.Json, Eq, Show)
+pub struct FalqSettings {
+    // Appearance & Theme
+    pub appearance: str = "system"
+    pub theme_id: str = "default"
+    pub compact_density: bool = false
+    pub font_scale: f64 = 1.0
+
+    // Chat & Agent Defaults
+    pub default_harness: str = ""
+    pub default_model: str = ""
+    pub default_reasoning_effort: str = ""
+    pub follow_up_behavior: str = "steer"
+    pub auto_scroll: bool = true
+    pub show_tool_timings: bool = true
+    pub project_grouping: str = "project"
+
+    // Multi-Device Push & Notifications
+    pub push_enabled: bool = true
+    pub push_on_turn_done: bool = true
+    pub push_on_needs_input: bool = true
+    pub push_suppress_when_active: bool = true
+    pub quiet_hours_start: str = ""
+    pub quiet_hours_end: str = ""
+
+    // Voice & Mobile Ergonomics
+    pub voice_enabled: bool = true
+    pub voice_auto_send: bool = false
+    pub tts_enabled: bool = false
+    pub tts_rate: f64 = 1.0
+    pub haptics_enabled: bool = true
+
+    // Terminal & Diff
+    pub terminal_font_size: u32 = 13u32
+    pub terminal_scrollback: u32 = 5000u32
+    pub diff_view_mode: str = "unified"
+    pub diff_context_lines: u32 = 3u32
+
+    // Workspace & Safety
+    pub confirm_dangerous_commands: bool = true
+    pub auto_prune_worktrees: bool = true
+    pub psi_throttle_subagents: bool = true
+}
+
+/// Returns `true` for legacy cloud/Clerk/Electron keys that Falq intentionally drops.
+pub fn is_dropped_legacy_setting_key(key: str) -> bool {
+    let k = std.text.ascii_lower_str(std.text.trim(key))
+    k.starts_with("clerk")
+        || k.starts_with("t3connect")
+        || k.starts_with("t3_connect")
+        || k.starts_with("cloudrelay")
+        || k.starts_with("cloud_relay")
+        || k.starts_with("electron")
+        || k == "enabledevicesupport"
+        || k == "enable_device_support"
+}
+
+/// Clamps and normalizes typed `FalqSettings` fields into valid ranges.
+pub fn normalize_settings(s: FalqSettings) -> FalqSettings {
+    let appearance = match std.text.ascii_lower_str(std.text.trim(s.appearance)) {
+        "light" => "light"
+        "dark" => "dark"
+        _ => "system"
+    }
+    let follow_up = match std.text.ascii_lower_str(std.text.trim(s.follow_up_behavior)) {
+        "queue" => "queue"
+        "interrupt" => "interrupt"
+        _ => "steer"
+    }
+    let grouping = match std.text.ascii_lower_str(std.text.trim(s.project_grouping)) {
+        "recent" => "recent"
+        "none" => "none"
+        _ => "project"
+    }
+    let diff_mode = match std.text.ascii_lower_str(std.text.trim(s.diff_view_mode)) {
+        "split" => "split"
+        _ => "unified"
+    }
+    let font_scale = if s.font_scale < 0.85 { 0.85 } else if s.font_scale > 1.4 { 1.4 } else { s.font_scale }
+    let tts_rate = if s.tts_rate < 0.5 { 0.5 } else if s.tts_rate > 2.0 { 2.0 } else { s.tts_rate }
+    let term_font = if s.terminal_font_size < 10u32 { 10u32 } else if s.terminal_font_size > 24u32 { 24u32 } else { s.terminal_font_size }
+    let term_sb = if s.terminal_scrollback < 500u32 { 500u32 } else if s.terminal_scrollback > 20000u32 { 20000u32 } else { s.terminal_scrollback }
+    let diff_ctx = if s.diff_context_lines < 1u32 { 1u32 } else if s.diff_context_lines > 12u32 { 12u32 } else { s.diff_context_lines }
+    let theme_id = if std.text.trim(s.theme_id).is_empty() { "default" } else { std.text.trim(s.theme_id).clone() }
+
+    FalqSettings {
+        appearance,
+        theme_id,
+        compact_density: s.compact_density,
+        font_scale,
+        default_harness: std.text.trim(s.default_harness).clone(),
+        default_model: std.text.trim(s.default_model).clone(),
+        default_reasoning_effort: std.text.trim(s.default_reasoning_effort).clone(),
+        follow_up_behavior: follow_up,
+        auto_scroll: s.auto_scroll,
+        show_tool_timings: s.show_tool_timings,
+        project_grouping: grouping,
+        push_enabled: s.push_enabled,
+        push_on_turn_done: s.push_on_turn_done,
+        push_on_needs_input: s.push_on_needs_input,
+        push_suppress_when_active: s.push_suppress_when_active,
+        quiet_hours_start: std.text.trim(s.quiet_hours_start).clone(),
+        quiet_hours_end: std.text.trim(s.quiet_hours_end).clone(),
+        voice_enabled: s.voice_enabled,
+        voice_auto_send: s.voice_auto_send,
+        tts_enabled: s.tts_enabled,
+        tts_rate,
+        haptics_enabled: s.haptics_enabled,
+        terminal_font_size: term_font,
+        terminal_scrollback: term_sb,
+        diff_view_mode: diff_mode,
+        diff_context_lines: diff_ctx,
+        confirm_dangerous_commands: s.confirm_dangerous_commands,
+        auto_prune_worktrees: s.auto_prune_worktrees,
+        psi_throttle_subagents: s.psi_throttle_subagents,
+    }
+}
+
+priv fn decode_json_object(raw: str) -> Result<Vec<(str, std.json.Value)>, str> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .Ok([])
+    }
+    let val = std.json.decode<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => return .Err("settings must be valid JSON")
+    }
+    match val {
+        .Object { keys, values } => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            let i = 0u64
+            while i < keys.len() && i < values.len() {
+                pairs.push((keys[i].clone(), values[i].clone()))
+                i += 1u64
+            }
+            .Ok(pairs)
+        }
+        _ => .Err("settings must be a JSON object")
+    }
+}
+
+/// Merges `patch_json` onto `base_json` (shallow object merge), dropping legacy cloud/Clerk/Electron keys,
+/// and returns canonical compact JSON.
+pub fn merge_settings_json(base_json: str, patch_json: str) -> Result<str, str> {
+    let base_pairs = match decode_json_object(base_json) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let patch_pairs = match decode_json_object(patch_json) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+
+    for pair in base_pairs {
+        let (k, v) = pair
+        if !is_dropped_legacy_setting_key(k) {
+            out_keys.push(k.clone())
+            out_vals.push(v.clone())
+        }
+    }
+
+    for pair in patch_pairs {
+        let (k, v) = pair
+        if !is_dropped_legacy_setting_key(k) {
+            let replaced = false
+            let idx = 0u64
+            while idx < out_keys.len() {
+                if out_keys[idx] == k {
+                    out_vals[idx] = v.clone()
+                    replaced = true
+                    break
+                }
+                idx += 1u64
+            }
+            if !replaced {
+                out_keys.push(k.clone())
+                out_vals.push(v.clone())
+            }
+        }
+    }
+
+    let out = "{"
+    let i = 0u64
+    while i < out_keys.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(std.json.encode(out_keys[i]))
+        out.push(":")
+        out.push(std.json.encode(out_vals[i]))
+        i += 1u64
+    }
+    out.push("}")
+    .Ok(out)
+}

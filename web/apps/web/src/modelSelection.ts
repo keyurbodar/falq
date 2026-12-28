@@ -2,15 +2,15 @@ import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderInstanceId,
-} from "@t3tools/contracts/providerInstance";
-import type { ServerProvider } from "@t3tools/contracts/server";
-import { UnifiedSettings } from "@t3tools/contracts/settings";
+} from "@falq/contracts/providerInstance";
+import type { ServerProvider } from "@falq/contracts/server";
+import { UnifiedSettings } from "@falq/contracts/settings";
 import {
   type CustomModelDefinition,
   normalizeCustomModelSlug,
   readCustomModelEntries,
   resolveSelectableModel,
-} from "@t3tools/shared/model";
+} from "@falq/shared/model";
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
 import {
@@ -22,7 +22,7 @@ import {
 } from "./providerModels";
 import { type ProviderInstanceEntry, deriveProviderInstanceEntries } from "./providerInstances";
 import { sortModelsForProviderInstance } from "./modelOrdering";
-import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
+import { resolveModelShortName } from "@falq/client-runtime/provider-clients";
 
 export const MAX_CUSTOM_MODEL_LENGTH = 256;
 

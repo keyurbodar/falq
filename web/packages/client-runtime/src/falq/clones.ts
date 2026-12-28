@@ -1,7 +1,7 @@
 /** Repositories Falq is cloning, as the projects they become. */
-import { ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { ProjectCloneSnapshot, ProjectCloneStartInput } from "@t3tools/contracts/projectClone";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { ProjectId } from "@falq/contracts/baseSchemas";
+import type { ProjectCloneSnapshot, ProjectCloneStartInput } from "@falq/contracts/projectClone";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import * as Effect from "effect/Effect";
 
 import type { FalqClient } from "./client.ts";

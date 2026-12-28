@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { FalqStore } from "@t3tools/client-runtime/falq";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { FalqStore } from "@falq/client-runtime/falq";
 
 import { askFalqBtw, type FalqBtwStreamEvent, type FalqBtwStreamState } from "../../lib/falqBtw";
 
 type BtwNotification = Parameters<Parameters<FalqStore["listenBtw"]>[0]>[0];
 const btwListeners = new Set<(notification: BtwNotification) => void>();
 
-vi.mock("@t3tools/client-runtime/falq", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@t3tools/client-runtime/falq")>();
+vi.mock("@falq/client-runtime/falq", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@falq/client-runtime/falq")>();
   return {
     ...actual,
     falqStoreOf: (environmentId: EnvironmentId) =>

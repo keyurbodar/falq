@@ -1,8 +1,8 @@
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
-import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
+import { CommandId, MessageId, ThreadId } from "@falq/contracts/baseSchemas";
+import { canonicalJsonDigest } from "@falq/contracts/canonicalDigest";
+import type { OrchestrationMessageContext } from "@falq/contracts/composerContext";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { remapComposerContextAttachments } from "@falq/shared/composerContextReferences";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-i18n";

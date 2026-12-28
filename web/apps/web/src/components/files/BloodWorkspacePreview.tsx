@@ -2,9 +2,9 @@ import type {
   FalqWorkspacePreviewBinaryInfo,
   FalqWorkspacePreviewDocument,
   FalqWorkspacePreviewParquet,
-} from "@t3tools/client-runtime/falq";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+} from "@falq/client-runtime/falq";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { formatAttachmentSize } from "@falq/client-runtime/state/attachments";
 import { useMessages } from "gt-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 

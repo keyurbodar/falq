@@ -2,8 +2,8 @@ import {
   pullRequestRepositoryKey,
   type AssignableProject,
 } from "~/components/pullRequest/compat/pull-request-list-merge";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@falq/contracts/environment";
 
 export interface PickableEnvironment {
   readonly environmentId: EnvironmentId;

@@ -1,18 +1,18 @@
-import { AuthStandardClientScopes, type AuthEnvironmentScope } from "@t3tools/contracts/auth";
-import { ClientActivityReportInput } from "@t3tools/contracts/background";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { AuthStandardClientScopes, type AuthEnvironmentScope } from "@falq/contracts/auth";
+import { ClientActivityReportInput } from "@falq/contracts/background";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   ORCHESTRATION_PROTOCOL_VERSION,
   type ExecutionEnvironmentDescriptor,
-} from "@t3tools/contracts/environment";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+} from "@falq/contracts/environment";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import {
   ServerConfig,
   ServerConfigStreamEvent,
   type ServerConfig as ServerConfigType,
   type ServerConfigStreamEvent as ServerConfigStreamEventType,
-} from "@t3tools/contracts/server";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+} from "@falq/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@falq/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

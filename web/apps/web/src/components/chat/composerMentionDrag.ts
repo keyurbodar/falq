@@ -1,5 +1,5 @@
-import { PullRequestContextMetadata } from "@t3tools/contracts/composerContext";
-import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+import { PullRequestContextMetadata } from "@falq/contracts/composerContext";
+import { serializeComposerFileLink } from "@falq/shared/composerTrigger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

@@ -3,7 +3,7 @@ import {
   type LinkPairing,
   linkDestination,
   linkPairingNotice,
-} from "@t3tools/client-runtime/link-request";
+} from "@falq/client-runtime/link-request";
 import { T, useGT, useMessages } from "gt-react";
 import { CloudOffIcon } from "lucide-react";
 

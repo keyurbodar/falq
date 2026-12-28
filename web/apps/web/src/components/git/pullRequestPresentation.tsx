@@ -3,7 +3,7 @@ import type {
   PullRequestCheck,
   PullRequestChecksState,
   PullRequestState,
-} from "@t3tools/contracts/pullRequest";
+} from "@falq/contracts/pullRequest";
 import { mSource } from "gt-react";
 import { useState } from "react";
 

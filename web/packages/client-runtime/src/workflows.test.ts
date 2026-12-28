@@ -3,7 +3,7 @@ import {
   type WorkflowQuestion,
   type WorkflowRun,
   type WorkflowStep,
-} from "@t3tools/contracts/workflow";
+} from "@falq/contracts/workflow";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

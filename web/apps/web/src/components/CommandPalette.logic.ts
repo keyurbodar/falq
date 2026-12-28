@@ -1,5 +1,5 @@
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+import { errorDisplayMessage } from "@falq/client-runtime/errors";
+import { resolveThreadActivityTimestamp } from "@falq/client-runtime/state/thread-sort";
 import {
   foldSearchQuery,
   isMessagePhraseMatch,
@@ -13,12 +13,12 @@ import {
   type SearchMatchHint,
   type SearchRange,
   type ThreadSearchSubject,
-} from "@t3tools/shared/paletteSearch";
+} from "@falq/shared/paletteSearch";
 import {
   filterSearchableThreads,
   insertLead,
   threadSearchSubject,
-} from "@t3tools/client-runtime/state/thread-search";
+} from "@falq/client-runtime/state/thread-search";
 import type { CommandPaletteLinkedThreads } from "../commandPaletteBus";
 import type { DraftId } from "../composerDraftStore";
 import type { ShortcutMatchContext } from "../keybindings";
@@ -28,23 +28,23 @@ import {
   buildAddProjectRemoteSourceReadiness,
   type AddProjectRemoteSource,
   type AddProjectRemoteSourceReadiness,
-} from "@t3tools/client-runtime/operations/projects";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef, EnvironmentMachineKind } from "@t3tools/contracts/environment";
-import type { FilesystemBrowseEntry } from "@t3tools/contracts/filesystem";
+} from "@falq/client-runtime/operations/projects";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef, EnvironmentMachineKind } from "@falq/contracts/environment";
+import type { FilesystemBrowseEntry } from "@falq/contracts/filesystem";
 import {
   type KeybindingCommand,
   THREAD_JUMP_KEYBINDING_COMMANDS,
-} from "@t3tools/contracts/keybindings";
+} from "@falq/contracts/keybindings";
 import type {
   SourceControlDiscoveryResult,
   SourceControlRepositoryInfo,
-} from "@t3tools/contracts/sourceControl";
-import { filterFilesystemBrowseEntries } from "@t3tools/client-runtime/state/filesystem";
+} from "@falq/contracts/sourceControl";
+import { filterFilesystemBrowseEntries } from "@falq/client-runtime/state/filesystem";
 import { type ReactNode } from "react";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
-import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
+import { formatRelativeTimeLabel } from "@falq/client-runtime/relative-time";
 import type { Project, SidebarThreadSummary, Thread } from "../types";
 
 export const RECENT_THREAD_LIMIT = 12;

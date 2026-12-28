@@ -4,23 +4,23 @@ import {
   resolvePullRequestReviewAnchor,
   type PullRequestAnchor,
 } from "~/components/pullRequest/compat/pullRequestAnchor";
-import { PULL_REQUEST_ACTIVITY_STALE_TIME_MS } from "@t3tools/client-runtime/state/pull-requests";
+import { PULL_REQUEST_ACTIVITY_STALE_TIME_MS } from "@falq/client-runtime/state/pull-requests";
 import { normalizeThreadPullRequestKey } from "~/components/pullRequest/compat/thread-pull-requests";
 import { useAtomValue } from "@effect/atom-react";
 import { usePullRequestStack } from "~/state/usePullRequestStack";
 import { pullRequestReferenceHostTarget } from "~/components/pullRequest/compat/change-request-links";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@falq/client-runtime/environment";
 import {
   executeAtomQuery,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
-} from "@t3tools/contracts/auth";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+} from "@falq/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
 import type {
   PullRequestAction,
   PullRequestDetail,
@@ -29,9 +29,9 @@ import type {
   PullRequestUpdateMethod,
   PullRequestRef,
   PullRequestSummary,
-} from "@t3tools/contracts/pullRequest";
-import type { PullRequestReviewGuideStop } from "@t3tools/contracts/pullRequestReviewGuide";
-import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+} from "@falq/contracts/pullRequest";
+import type { PullRequestReviewGuideStop } from "@falq/contracts/pullRequestReviewGuide";
+import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
 import {
   ArrowDownUpIcon,
   ArrowLeftIcon,
@@ -52,7 +52,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var, select, plural, part, type Msg } from "gt-react";
 
 import { useFormattingLocale } from "~/i18n/I18nProvider";
@@ -183,7 +183,7 @@ import {
 import {
   allowedPullRequestMergeMethods,
   canPerformPullRequestAction,
-} from "@t3tools/client-runtime/pull-request-actions";
+} from "@falq/client-runtime/pull-request-actions";
 import { resolvePickableEnvironments } from "./pullRequestProjectAssignment.logic";
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ThreadId } from "@falq/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 
 import {

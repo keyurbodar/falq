@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";

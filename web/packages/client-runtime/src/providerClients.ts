@@ -1,5 +1,5 @@
-import { isProviderDriverKind, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import { makeProviderClientRegistry } from "@t3tools/shared/providers/client";
+import { isProviderDriverKind, ProviderDriverKind } from "@falq/contracts/providerInstance";
+import { makeProviderClientRegistry } from "@falq/shared/providers/client";
 import {
   acpRegistryClient,
   cursorClient,
@@ -8,8 +8,8 @@ import {
   museClient,
   openCodeClient,
   piClient,
-} from "@t3tools/shared/providers/registry";
-import { modelShortName } from "@t3tools/shared/providers/modelShortName";
+} from "@falq/shared/providers/registry";
+import { modelShortName } from "@falq/shared/providers/modelShortName";
 
 export const providerClients = makeProviderClientRegistry([
   {

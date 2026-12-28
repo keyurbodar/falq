@@ -1,15 +1,15 @@
 import { useGT } from "gt-react";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { EditorId } from "@t3tools/contracts/editor";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
-import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
-import type { ProjectScript } from "@t3tools/contracts/project";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { EditorId } from "@falq/contracts/editor";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { PreviewAnnotationPayload } from "@falq/contracts/ipc";
+import type { ResolvedKeybindingsConfig } from "@falq/contracts/keybindings";
+import type { ProjectScript } from "@falq/contracts/project";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
-} from "@t3tools/contracts/threadPullRequest";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+} from "@falq/contracts/threadPullRequest";
+import { scopedThreadKey } from "@falq/client-runtime/environment";
 import { lazy, Suspense } from "react";
 import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
@@ -202,7 +202,7 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
         return (
           <PullRequestsUnavailableState
             title={gt`Pull requests unavailable`}
-            error={gt`Update this environment's T3 Code server to view pull requests.`}
+            error={gt`Update this environment's Falq server to view pull requests.`}
           />
         );
       }

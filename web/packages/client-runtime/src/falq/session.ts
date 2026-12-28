@@ -1,7 +1,7 @@
 /** Connects the app to the Falq server it is served from, in place of a T3 RPC session. */
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";

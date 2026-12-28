@@ -1,4 +1,4 @@
-import { type ServerConfig, ServerNpmReleaseError } from "@t3tools/contracts/server";
+import { type ServerConfig, ServerNpmReleaseError } from "@falq/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-react";

@@ -1,4 +1,4 @@
-import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { AuthMcpClientAccess } from "@falq/contracts/auth";
 import { msg, type Msg } from "gt-react";
 import { EyeIcon, type LucideIcon } from "lucide-react";
 

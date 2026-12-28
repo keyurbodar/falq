@@ -1423,7 +1423,7 @@ export const ServerSettings = /* @__PURE__ */ (() =>
     backgroundCompactionEnabled: Schema.Boolean.pipe(
       Schema.withDecodingDefault(Effect.succeed(false)),
     ),
-    /** T3 Code's command servers that start with every session; the others start on first use. */
+    /** Falq's command servers that start with every session; the others start on first use. */
     eagerMcpServers: Schema.Array(Schema.String).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
     ),

@@ -5,8 +5,8 @@ import {
 import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
 import { msg } from "gt-react";
 
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@falq/contracts/environment";
 import {
   resolvePullRequestAuthorFilter,
   type PullRequestListEntry,
@@ -21,19 +21,19 @@ import {
   type PullRequestListState,
   type PullRequestState,
   type PullRequestSummary,
-} from "@t3tools/contracts/pullRequest";
-import type { ThreadPullRequestSnapshot } from "@t3tools/contracts/threadPullRequest";
+} from "@falq/contracts/pullRequest";
+import type { ThreadPullRequestSnapshot } from "@falq/contracts/threadPullRequest";
 
-import { isStalePullRequestReply } from "@t3tools/client-runtime/pull-request-reply";
+import { isStalePullRequestReply } from "@falq/client-runtime/pull-request-reply";
 import {
   compareUpdateTimestamps,
   sortPullRequestsByRecency,
   type EnvironmentPullRequestEntry,
   type MergedPullRequestList,
 } from "~/components/pullRequest/compat/pull-request-list-merge";
-import { toSortableTimestamp } from "@t3tools/client-runtime/state/thread-sort";
-import { resolveEventKeys, type ShortcutEventLike } from "@t3tools/shared/keybindingMatching";
-import { foldPullRequestCompletionSearch } from "@t3tools/shared/pullRequestComposerTrigger";
+import { toSortableTimestamp } from "@falq/client-runtime/state/thread-sort";
+import { resolveEventKeys, type ShortcutEventLike } from "@falq/shared/keybindingMatching";
+import { foldPullRequestCompletionSearch } from "@falq/shared/pullRequestComposerTrigger";
 import type { PullRequestListSort } from "./pullRequestListPreferences";
 
 export interface EnvironmentPullRequestStat extends PullRequestDiffStat {

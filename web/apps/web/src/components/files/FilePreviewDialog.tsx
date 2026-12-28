@@ -1,8 +1,8 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { EditorId } from "@t3tools/contracts/editor";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
+import { scopedThreadKey } from "@falq/client-runtime/environment";
+import type { ProjectId } from "@falq/contracts/baseSchemas";
+import type { EditorId } from "@falq/contracts/editor";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ResolvedKeybindingsConfig } from "@falq/contracts/keybindings";
 import { useNavigate } from "@tanstack/react-router";
 import { T } from "gt-react";
 import { PanelRightIcon } from "lucide-react";

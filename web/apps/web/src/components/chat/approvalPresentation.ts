@@ -1,4 +1,4 @@
-import type { ProviderApprovalOption } from "@t3tools/contracts/providerPolicy";
+import type { ProviderApprovalOption } from "@falq/contracts/providerPolicy";
 import { msg, type Msg } from "gt-react";
 
 import type { Unresolved } from "~/i18n/messages";

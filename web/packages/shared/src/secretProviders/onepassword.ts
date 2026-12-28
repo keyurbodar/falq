@@ -1,4 +1,4 @@
-import { SecretProviderKind } from "@t3tools/contracts/settings";
+import { SecretProviderKind } from "@falq/contracts/settings";
 import { defineSecretProvider } from "./definition.ts";
 import * as Schema from "effect/Schema";
 

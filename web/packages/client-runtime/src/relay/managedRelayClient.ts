@@ -18,10 +18,10 @@ import {
   RelayMobileDeviceNotRegisteredError,
   type RelayProtectedError as RelayProtectedErrorType,
   RelayUnregisterDeviceEndpoint,
-} from "@t3tools/contracts/relay";
-import { encodeOAuthScope, oauthScopeSetEquals } from "@t3tools/shared/oauthScope";
-import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+} from "@falq/contracts/relay";
+import { encodeOAuthScope, oauthScopeSetEquals } from "@falq/shared/oauthScope";
+import { withRelayClientTracing } from "@falq/shared/relayTracing";
+import { normalizeSecureRelayUrl } from "@falq/shared/relayUrl";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

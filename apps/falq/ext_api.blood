@@ -51,6 +51,8 @@ priv const ROUTE_SYNC_PUSH_DELETE: u32 = 9987u32
 priv const ROUTE_EXT_LUA_UI_GET: u32 = 9988u32
 priv const ROUTE_EXT_LUA_UI_ACTION: u32 = 9989u32
 priv const ROUTE_SYNC_SYSTEM_PRESSURE: u32 = 9990u32
+priv const ROUTE_SYNC_SETTINGS_SCHEMA: u32 = 9991u32
+priv const ROUTE_SYNC_SETTINGS_PATCH: u32 = 9992u32
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
@@ -1210,6 +1212,8 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     b.add(.Get, "/api/v1/extensions/{id}/ui", ROUTE_EXT_LUA_UI_GET, policy)?
     b.add(.Post, "/api/v1/extensions/{id}/ui/action", ROUTE_EXT_LUA_UI_ACTION, policy)?
     b.add(.Get, "/api/v1/system/pressure", ROUTE_SYNC_SYSTEM_PRESSURE, policy)?
+    b.add(.Get, "/api/v1/settings/schema", ROUTE_SYNC_SETTINGS_SCHEMA, policy)?
+    b.add(.Patch, "/api/v1/settings", ROUTE_SYNC_SETTINGS_PATCH, policy)?
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
@@ -1403,6 +1407,12 @@ pub layer FalqExtApi(
                 handle_ext_lua_ui_action(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""))
             }
             ROUTE_SYNC_SYSTEM_PRESSURE => handle_system_pressure()
+            ROUTE_SYNC_SETTINGS_SCHEMA => handle_settings_schema()
+            ROUTE_SYNC_SETTINGS_PATCH => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_settings_patch(fx, req)
+            }
             ROUTE_EXT_ERRORS_CLEAR => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)

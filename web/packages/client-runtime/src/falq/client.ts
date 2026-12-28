@@ -2113,6 +2113,20 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         method: "POST",
         json: payload,
       }),
+    patchSettings: (patch: Record<string, unknown>) =>
+      request(
+        (raw) => {
+          const o = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+          return {
+            ok: o.ok === true,
+            settings_json: typeof o.settings_json === "string" ? o.settings_json : "{}",
+          };
+        },
+        "/api/v1/settings",
+        { method: "PATCH", json: patch },
+      ),
+    getSettingsSchema: () =>
+      request((raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}), "/api/v1/settings/schema"),
   };
 }
 

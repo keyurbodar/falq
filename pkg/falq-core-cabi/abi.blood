@@ -1,4 +1,4 @@
-/// Exported C-ABI entry points for `libfalq_core.so` (`android-arm64` & Linux host).
+/// Exported C-ABI entry points for `libfalq_core.so` (`android-arm64`) & `libfalq_core.xcframework` (`ios-arm64`).
 /// Pure bytes-in -> bytes-out into caller-owned buffers; zero `unsafe`, zero network sockets.
 ///
 /// Return code convention for buffer-writing functions:
@@ -12,8 +12,14 @@ pub const ERR_INVALID_UTF8: i64 = -1i64
 pub const ERR_INVALID_INPUT: i64 = -2i64
 pub const ERR_BUFFER_TOO_SMALL: i64 = -3i64
 
-priv fn write_str_out(text: str, mut out: [u8]) -> i64 {
-    let bytes = std.bytes.of_str(text)
+@derive(std.Json)
+priv struct HighlightSpan {
+    pub s: u64
+    pub e: u64
+    pub t: str
+}
+
+priv fn write_bytes_out(bytes: [u8], mut out: [u8]) -> i64 {
     let n = bytes.len()
     if n > out.len() {
         return ERR_BUFFER_TOO_SMALL
@@ -24,6 +30,33 @@ priv fn write_str_out(text: str, mut out: [u8]) -> i64 {
         i += 1u64
     }
     n.to_i64()
+}
+
+priv fn write_str_out(text: str, mut out: [u8]) -> i64 {
+    let bytes = std.bytes.of_str(text)
+    write_bytes_out(bytes.view_of(), mut out)
+}
+
+priv fn tone_name(tone: syntax.Tone) -> str {
+    match tone {
+        .Plain => "plain"
+        .Space => "space"
+        .Keyword => "keyword"
+        .StringLit => "string"
+        .Comment => "comment"
+        .Number => "number"
+        .Type => "type"
+        .Function => "function"
+        .Property => "property"
+        .Parameter => "parameter"
+        .Variable => "variable"
+        .Constant => "constant"
+        .Operator => "operator"
+        .Punctuation => "punctuation"
+        .Addition => "addition"
+        .Deletion => "deletion"
+        .Info => "info"
+    }
 }
 
 priv fn build_ws_resume(base_url: str, epoch: u64, seq: u64) -> str {
@@ -46,11 +79,11 @@ priv fn build_ws_resume(base_url: str, epoch: u64, seq: u64) -> str {
     "${endpoint}?epoch=${epoch}&after_seq=${seq}"
 }
 
-/// Returns the ABI version (`1`).
+/// Returns the ABI version (`2`).
 @export("falq_core_abi_version")
-pub fn c_abi_version() -> u32 { 1u32 }
+pub fn c_abi_version() -> u32 { 2u32 }
 
-/// Parses a `falq://pair?s=...&t=...` URI and writes canonical JSON `{"server_url":...,"token":...}` into `out`.
+/// Parses a `falq://pair?url=...&token=...` URI and writes canonical JSON `{"server_url":...,"token":...}` into `out`.
 @export("falq_parse_pair_uri")
 pub fn c_parse_pair_uri(uri_bytes: [u8], mut out: [u8]) -> i64 {
     let .Ok(uri) = try std.text.from_utf8_slice(uri_bytes) else {
@@ -111,4 +144,60 @@ pub fn c_vt_render_plain(vt_bytes: [u8], cols: u32, rows: u32, mut out: [u8]) ->
     term.feed(vt_bytes)
     let plain = term.format_plain(0u64)
     write_str_out(plain, mut out)
+}
+
+/// Feeds raw PTY/ANSI bytes into Blood's VT100 `vt.Terminal` and writes styled HTML into `out`.
+@export("falq_vt_render_html")
+pub fn c_vt_render_html(vt_bytes: [u8], cols: u32, rows: u32, mut out: [u8]) -> i64 {
+    let c = if cols == 0u32 { 80u64 } else if cols > 512u32 { 512u64 } else { cols.to_u64() }
+    let r = if rows == 0u32 { 24u64 } else if rows > 256u32 { 256u64 } else { rows.to_u64() }
+    let term = vt.Terminal.new(r, c)
+    term.feed(vt_bytes)
+    let html_out = term.format_html(0u64)
+    write_str_out(html_out, mut out)
+}
+
+/// Lexes `code_bytes` with Blood's zero-C `pkg/syntax` lexer for `lang_bytes` (e.g. `"ts"`, `"blood"`, `"rust"`, `"kotlin"`)
+/// and writes per-line token spans JSON `[[{s,e,t},...],...]` into `out`.
+@export("falq_highlight_json")
+pub fn c_highlight_json(code_bytes: [u8], lang_bytes: [u8], mut out: [u8]) -> i64 {
+    let .Ok(code) = try std.text.from_utf8_slice(code_bytes) else {
+        return ERR_INVALID_UTF8
+    }
+    let .Ok(lang) = try std.text.from_utf8_slice(lang_bytes) else {
+        return ERR_INVALID_UTF8
+    }
+    let lexer = syntax.start(lang)
+    let all_lines: Vec<Vec<HighlightSpan>> = []
+    let raw_spans: Vec<syntax.Span> = []
+    for line in std.text.lines(code) {
+        raw_spans.clear()
+        syntax.lex_line(mut lexer, line, mut raw_spans)
+        let line_spans: Vec<HighlightSpan> = Vec.with_capacity(raw_spans.len())
+        for sp in raw_spans {
+            if sp.tone != .Space {
+                line_spans.push(HighlightSpan { s: sp.start, e: sp.end, t: tone_name(sp.tone) })
+            }
+        }
+        all_lines.push(line_spans)
+    }
+    write_str_out(std.json.encode(all_lines), mut out)
+}
+
+/// Computes a unified diff between `old_bytes` and `new_bytes` using Blood's `pkg/diff` and writes it into `out`.
+@export("falq_diff_unified")
+pub fn c_diff_unified(old_bytes: [u8], new_bytes: [u8], context: u32, mut out: [u8]) -> i64 {
+    let ctx = if context > 32u32 { 32u64 } else { context.to_u64() }
+    let unified = diff.format_unified(old_bytes, new_bytes, "a", "b", ctx)
+    write_bytes_out(unified.view_of(), mut out)
+}
+
+/// Renders Markdown UTF-8 bytes into HTML using Blood's `pkg/md` streaming renderer and writes it into `out`.
+@export("falq_md_render_html")
+pub fn c_md_render_html(md_bytes: [u8], mut out: [u8]) -> i64 {
+    let .Ok(src) = try std.text.from_utf8_slice(md_bytes) else {
+        return ERR_INVALID_UTF8
+    }
+    let rendered = md.to_html_with(src, md.Options.gfm())
+    write_str_out(rendered, mut out)
 }

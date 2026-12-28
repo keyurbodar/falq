@@ -3,7 +3,7 @@ import { type ComposerCommandItem } from "./ComposerCommandMenu";
 import {
   type ComposerDispatchMode,
   resolveComposerDispatchMode,
-} from "@t3tools/client-runtime/state/composer-dispatch";
+} from "@falq/client-runtime/state/composer-dispatch";
 import { type ComposerPromptEditorHandle } from "../ComposerPromptEditorTiptap";
 import {
   type ComposerPromptHistory,
@@ -21,14 +21,14 @@ import { promptSuggestionToAccept } from "./usePromptSuggestion";
 import type {
   EnvironmentContextRecord,
   ThreadContextRecord,
-} from "@t3tools/contracts/composerContext";
+} from "@falq/contracts/composerContext";
 import { composerTargetKey } from "../../composerDraftStore";
 import {
   type ComposerListEdit,
   listContinuationForEnter,
   listIndentForTab,
   listOutdentForTab,
-} from "@t3tools/client-runtime/composer-editor/list-continuation";
+} from "@falq/client-runtime/composer-editor/list-continuation";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 
 export function composerSuggestionOptionId(listId: string, itemId: string): string {

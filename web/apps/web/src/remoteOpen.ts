@@ -2,13 +2,13 @@ import {
   connectionRoutes,
   type ConnectionRoute,
   type ConnectionTarget,
-} from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+} from "@falq/client-runtime/connection";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   REMOTE_CAPABLE_EDITOR_IDS,
   type EditorId,
   type RemoteOpenTarget,
-} from "@t3tools/contracts/editor";
+} from "@falq/contracts/editor";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import { useAtomValue } from "@effect/atom-react";

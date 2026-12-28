@@ -2,16 +2,16 @@ import {
   type WorkEntryIconName,
   toolGroupSummaryIconName,
   workEntryIconName,
-} from "@t3tools/client-runtime/work-log/entry-icon";
+} from "@falq/client-runtime/work-log/entry-icon";
 import { WorkLogButton, WorkLogList, WorkLogRow } from "./WorkLog";
-import type { ToolActivityIcon } from "@t3tools/contracts/providerRuntime";
-import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
+import type { ToolActivityIcon } from "@falq/contracts/providerRuntime";
+import type { WorktreeSetupSnapshot } from "@falq/contracts/worktreeSetup";
 import {
   liveThoughtLine,
   resolveViewedImageAsset,
   workEntriesViewedImagePaths,
-} from "@t3tools/client-runtime/work-log/presentation";
-import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
+} from "@falq/client-runtime/work-log/presentation";
+import { resolveWorkGroupScrollAnchor } from "@falq/client-runtime/work-log/scroll-anchor";
 import { useAssetUrls } from "~/assets/assetUrls";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
@@ -46,7 +46,7 @@ const LazyTimelinePendingApprovalRow = lazy(() =>
 );
 import { cn } from "~/lib/utils";
 import { textDirection, type TextDirection } from "~/textDirection";
-import { type TimestampFormat } from "@t3tools/contracts/settings";
+import { type TimestampFormat } from "@falq/contracts/settings";
 import {
   TimelineRowCtx,
   TimelineRowActivityCtx,

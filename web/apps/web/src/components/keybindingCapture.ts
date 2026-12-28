@@ -1,14 +1,14 @@
-import { type KeybindingWhenNode } from "@t3tools/contracts/keybindings";
+import { type KeybindingWhenNode } from "@falq/contracts/keybindings";
 import {
   DEFAULT_RESOLVED_KEYBINDINGS,
   createKeybindingShortcutMatcher,
   ctrlShiftPunctuationKey,
   duplicateSymbolLetterKey,
   US_SHIFTED_TO_UNSHIFTED_KEYS,
-} from "@t3tools/shared/keybindings";
+} from "@falq/shared/keybindings";
 
 import { shortcutKeyFromEvent } from "../keybindings";
-import { getKeyboardLayoutMap } from "@t3tools/shared/keyboardLayout";
+import { getKeyboardLayoutMap } from "@falq/shared/keyboardLayout";
 import { isMacPlatform } from "../lib/utils";
 
 export type KeybindingSource = "Default" | "Custom" | "Project";

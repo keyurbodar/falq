@@ -3,7 +3,7 @@ import {
   ClientCapabilities,
   PlatformConnectionSource,
   Persistence,
-} from "@t3tools/client-runtime/platform";
+} from "@falq/client-runtime/platform";
 import {
   ConnectionBlockedError,
   type ConnectionAttemptError,
@@ -13,11 +13,11 @@ import {
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
   Wakeups,
-} from "@t3tools/client-runtime/connection";
-import { fetchFalqDescriptor } from "@t3tools/client-runtime/falq";
-import { clearIssueCommentDraftsEnvironment } from "@t3tools/client-runtime/state/issues";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts/ipc";
+} from "@falq/client-runtime/connection";
+import { fetchFalqDescriptor } from "@falq/client-runtime/falq";
+import { clearIssueCommentDraftsEnvironment } from "@falq/client-runtime/state/issues";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@falq/contracts/ipc";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -50,7 +50,7 @@ import * as ConnectionStorage from "./storage";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 import { clientPresentationMetadata } from "./clientMetadata";
 import { setPrimaryFalqEnvironmentId } from "../state/falqMachines";
-import { translatableDetail } from "@t3tools/client-runtime/errors";
+import { translatableDetail } from "@falq/client-runtime/errors";
 
 function currentNetworkStatus(): "unknown" | "offline" | "online" {
   if (typeof navigator === "undefined") {

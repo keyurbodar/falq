@@ -1,5 +1,5 @@
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProvider } from "@t3tools/contracts/server";
+import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { ServerProvider } from "@falq/contracts/server";
 import { expect, it } from "vite-plus/test";
 
 import { getProviderVersionAdvisoryPresentation } from "./providerUpdate.ts";

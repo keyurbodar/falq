@@ -1,5 +1,5 @@
 // Adapted from opencode (MIT). Copyright (c) 2025 opencode. See LICENSE.opencode.
-import { parseUrl } from "@t3tools/shared/url";
+import { parseUrl } from "@falq/shared/url";
 
 /** The schemes the host opens outside the app; it refuses any other, such as `javascript:`, `file:` or `tel:`. */
 const schemes = new Set(["http:", "https:", "mailto:"]);

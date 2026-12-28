@@ -1,5 +1,5 @@
-import { sessionHasLegacyPermissions } from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { sessionHasLegacyPermissions } from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { msg } from "gt-react";
 import * as Atom from "effect/reactivity/Atom";
 

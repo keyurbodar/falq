@@ -1,12 +1,12 @@
 import { ReadAloudButton, toastReadAloudError } from "./ReadAloudButton";
 import { getLoadedReadAloud, loadReadAloud } from "./ReadAloudLazy";
-import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
-import { MessageId, type TurnItemId } from "@t3tools/contracts/baseSchemas";
-import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
+import { shouldPreserveAssistantLineBreaks } from "@falq/shared/assistantInsights";
+import { MessageId, type TurnItemId } from "@falq/contracts/baseSchemas";
+import { canForkProjectedAssistantItem } from "@falq/client-runtime/state/thread-workflows";
 import {
   agentDelegateWorktrees,
   agentWorkingDirectories,
-} from "@t3tools/client-runtime/workspace-basename-lookup";
+} from "@falq/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
 import { use, useCallback, useState } from "react";
 import { type ChatMessage } from "../../types";
@@ -80,7 +80,7 @@ export function AssistantTimelineRow({
   return (
     <>
       <div className="relative min-w-0 px-1 py-0.5">
-        <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
+        <MessageAuthorHeading>Falq</MessageAuthorHeading>
         <div
           data-thread-find-text="true"
           ref={readAloudRef}
@@ -183,7 +183,7 @@ export function HomeWidgetTimelineRow() {
         </p>
         <p className="text-muted-foreground text-xs">
           <T>
-            Home Screen widgets aren't supported on this platform. The next version of the T3 Code
+            Home Screen widgets aren't supported on this platform. The next version of the Falq
             phone app can add this widget.
           </T>
         </p>
@@ -202,7 +202,7 @@ export function SentMessageTimelineRow({
 
   return (
     <div className="min-w-0 px-1 py-0.5">
-      <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
+      <MessageAuthorHeading>Falq</MessageAuthorHeading>
       {/* Sent messages have no message id; citations name their turn item instead. */}
       <AssistantCitationSource
         messageId={MessageId.make(row.id)}

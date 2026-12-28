@@ -1,5 +1,5 @@
-import type { DesktopBridge } from "@t3tools/contracts/ipc";
-import { FALQ_AUTH } from "@t3tools/client-runtime/falq";
+import type { DesktopBridge } from "@falq/contracts/ipc";
+import { FALQ_AUTH } from "@falq/client-runtime/falq";
 import { createBrowserHistory } from "@tanstack/react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 

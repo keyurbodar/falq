@@ -1,11 +1,11 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type {
   ServerInstallation,
   ServerSelfUpdateCapability,
-} from "@t3tools/contracts/environment";
-import type { ServerConfig } from "@t3tools/contracts/server";
-import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
-import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
+} from "@falq/contracts/environment";
+import type { ServerConfig } from "@falq/contracts/server";
+import type { ServerUpdateState } from "@falq/client-runtime/state/server";
+import { compareSemverVersions, parseSemver } from "@falq/shared/semver";
 import { mSource, msg } from "gt-react";
 
 import { APP_VERSION } from "./branding";
@@ -85,7 +85,7 @@ export function resolveVersionMismatch(
     clientVersion: normalizedClientVersion,
     serverVersion: normalizedServerVersion,
     hint: resolve(
-      msg("Version mismatch. Try syncing the client and server to the same T3 Code version."),
+      msg("Version mismatch. Try syncing the client and server to the same Falq version."),
     ),
   };
 }

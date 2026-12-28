@@ -1,6 +1,6 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
-import type { PullRequestReviewGuide } from "@t3tools/contracts/pullRequestReviewGuide";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { PullRequestRef } from "@falq/contracts/pullRequest";
+import type { PullRequestReviewGuide } from "@falq/contracts/pullRequestReviewGuide";
 import { T, Var } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 

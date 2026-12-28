@@ -1,9 +1,9 @@
 import { ThreadDetailsMoreButton } from "./ThreadDetailsControl";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { VcsStatusResult } from "@t3tools/contracts/git";
-import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { VcsStatusResult } from "@falq/contracts/git";
+import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
+import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
 import {
   pullRequestListLines,
   resolveThreadPullRequestChains,

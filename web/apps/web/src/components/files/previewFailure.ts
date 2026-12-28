@@ -1,4 +1,4 @@
-import { isZipError } from "@t3tools/client-runtime/zip/error";
+import { isZipError } from "@falq/client-runtime/zip/error";
 import type { PreviewFailureCode } from "./previewFailureMessages";
 
 /** A preview failure that crosses a worker boundary: a code the window translates, or text from a library. */

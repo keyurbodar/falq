@@ -1,7 +1,7 @@
 import { resolveSidebarRowLayout, type SidebarRowLayout } from "../threadRowLayout.ts";
-import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import type { ProjectIconColor } from "@t3tools/contracts/project";
-import { foldSearchText } from "@t3tools/shared/path";
+import type { ThreadGroup } from "@falq/contracts/orchestrationV2";
+import type { ProjectIconColor } from "@falq/contracts/project";
+import { foldSearchText } from "@falq/shared/path";
 import {
   legacyThreadPullRequestKey,
   resolveThreadCurrentPullRequestLink,

@@ -1,4 +1,4 @@
-import type { MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { MessageId, ThreadId } from "@falq/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
 import type { SetStateAction } from "react";
 import { type ChatMessage, isImageAttachment } from "../../types";

@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type {
   EnvironmentTheme,
   ServerConfig,
@@ -6,19 +6,19 @@ import type {
   ServerLifecycleLegacyThreadMigrationPayload,
   ServerLifecycleWelcomePayload,
   ServerProvider,
-} from "@t3tools/contracts/server";
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
+} from "@falq/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@falq/contracts/settings";
 import {
   AVAILABLE_CONNECTION_STATE,
   presentConnectionState,
   type EnvironmentPresentation,
-} from "@t3tools/client-runtime/connection";
+} from "@falq/client-runtime/connection";
 import {
   createServerEnvironmentAtoms,
   nudgeReconnectDuringUpdateRestart,
-} from "@t3tools/client-runtime/state/server";
-import { createEnvironmentServerConfigsAtom } from "@t3tools/client-runtime/state/shell";
-import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
+} from "@falq/client-runtime/state/server";
+import { createEnvironmentServerConfigsAtom } from "@falq/client-runtime/state/shell";
+import { mergeWithDefaultKeybindings } from "@falq/shared/keybindings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";

@@ -1,17 +1,17 @@
 import { errorDisplayMessage } from "./errors/translatable.ts";
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
-import { SecretReference, type SecretProviderId } from "@t3tools/contracts/secretReference";
+import type { OrchestrationV2TurnItem } from "@falq/contracts/orchestrationV2";
+import { SecretReference, type SecretProviderId } from "@falq/contracts/secretReference";
 import {
   secretRequestPageUrl,
   type SecretRequestAnswerInput,
-} from "@t3tools/contracts/secretRequest";
-import type { ServerSettings } from "@t3tools/contracts/settings";
-import { builtInSecretProviderDefinitions } from "@t3tools/shared/secretProviders/registry";
+} from "@falq/contracts/secretRequest";
+import type { ServerSettings } from "@falq/contracts/settings";
+import { builtInSecretProviderDefinitions } from "@falq/shared/secretProviders/registry";
 import {
   formatComposerContextHref,
   markdownLinkExclusionRanges,
   toComposerContextId,
-} from "@t3tools/shared/composerContextReferences";
+} from "@falq/shared/composerContextReferences";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { mSource, msg, type Msg } from "gt-i18n";

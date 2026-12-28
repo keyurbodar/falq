@@ -1,0 +1,46 @@
+/// Tests for `protocol.FalqSettings`, normalization, and legacy-key-stripping JSON merge.
+namespace protocol
+
+test "normalize_settings clamps numeric bounds and canonicalizes enums" {
+    let s = normalize_settings(FalqSettings {
+        appearance: "DARK",
+        theme_id: "  ",
+        font_scale: 9.0,
+        follow_up_behavior: "QUEUE",
+        project_grouping: "invalid",
+        tts_rate: 0.1,
+        terminal_font_size: 4u32,
+        terminal_scrollback: 999999u32,
+        diff_view_mode: "SPLIT",
+        diff_context_lines: 0u32,
+    })
+    assert s.appearance == "dark"
+    assert s.theme_id == "default"
+    assert s.font_scale == 1.4
+    assert s.follow_up_behavior == "queue"
+    assert s.project_grouping == "project"
+    assert s.tts_rate == 0.5
+    assert s.terminal_font_size == 10u32
+    assert s.terminal_scrollback == 20000u32
+    assert s.diff_view_mode == "split"
+    assert s.diff_context_lines == 1u32
+}
+
+test "merge_settings_json merges partial patches and strips legacy Clerk/cloud/Electron keys" {
+    let base = r#"{"appearance":"dark","clerkToken":"secret","t3ConnectUrl":"https://x","terminal_font_size":14}"#
+    let patch = r#"{"terminal_font_size":16,"haptics_enabled":false,"enableDeviceSupport":true,"electronZoom":1.2}"#
+    let merged = match merge_settings_json(base, patch) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+    assert merged.contains("\"appearance\":\"dark\"")
+    assert merged.contains("\"terminal_font_size\":16")
+    assert merged.contains("\"haptics_enabled\":false")
+    assert !merged.contains("clerk")
+    assert !merged.contains("t3Connect")
+    assert !merged.contains("enableDeviceSupport")
+    assert !merged.contains("electronZoom")
+}

@@ -1,23 +1,23 @@
 import "../../composer-markdown-math";
-import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import { resolveUserMessagePresentation } from "@falq/client-runtime/user-message";
 import {
   EnvironmentContextRecord,
   ThreadContextRecord,
   type OrchestrationMessageContext,
-} from "@t3tools/contracts/composerContext";
+} from "@falq/contracts/composerContext";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   collectComposerContextReferences,
   replaceComposerContextReferences,
-} from "@t3tools/shared/composerContextReferences";
+} from "@falq/shared/composerContextReferences";
 import {
   indexOfStandaloneTerminalLabel,
   legacyReviewCommentSpans,
-} from "@t3tools/shared/composerContextLegacy";
-import { restoreTrailingTokenSpace } from "@t3tools/shared/composerInlineTokens";
-import { trimMessageText } from "@t3tools/shared/model";
+} from "@falq/shared/composerContextLegacy";
+import { restoreTrailingTokenSpace } from "@falq/shared/composerInlineTokens";
+import { trimMessageText } from "@falq/shared/model";
 import * as Schema from "effect/Schema";
-import { collectComposerPromptInlineTokens } from "@t3tools/client-runtime/composer-editor/mentions";
+import { collectComposerPromptInlineTokens } from "@falq/client-runtime/composer-editor/mentions";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "../../proposedPlan";
 
 const CLAUDE_ULTRATHINK_PREFIX = "Ultrathink:\n";

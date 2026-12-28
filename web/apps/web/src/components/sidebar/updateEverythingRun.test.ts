@@ -1,5 +1,5 @@
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ServerConfig, ServerSelfUpdateOutcome } from "@t3tools/contracts/server";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ServerConfig, ServerSelfUpdateOutcome } from "@falq/contracts/server";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";

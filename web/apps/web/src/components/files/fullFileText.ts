@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import { createLegacyTextEncodingDetector } from "@t3tools/shared/filePreview";
-import { splitMarkdown, type SplitMarkdown } from "@t3tools/shared/markdownChunks";
+import { createLegacyTextEncodingDetector } from "@falq/shared/filePreview";
+import { splitMarkdown, type SplitMarkdown } from "@falq/shared/markdownChunks";
 import * as Atom from "effect/reactivity/Atom";
 
 import { useClientSettings } from "~/hooks/useSettings";

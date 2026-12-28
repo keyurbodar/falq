@@ -1,5 +1,5 @@
-import type { RelayClientEnvironmentRecord } from "@t3tools/contracts/relay";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { RelayClientEnvironmentRecord } from "@falq/contracts/relay";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

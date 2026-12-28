@@ -1,7 +1,7 @@
 import { msg } from "gt-react";
-import { MarkedText, translatableMessage } from "@t3tools/client-runtime/errors";
-import type { DpopProof } from "@t3tools/client-runtime/relay";
-import { computeDpopJwkThumbprint, DpopPublicJwk } from "@t3tools/shared/dpop";
+import { MarkedText, translatableMessage } from "@falq/client-runtime/errors";
+import type { DpopProof } from "@falq/client-runtime/relay";
+import { computeDpopJwkThumbprint, DpopPublicJwk } from "@falq/shared/dpop";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

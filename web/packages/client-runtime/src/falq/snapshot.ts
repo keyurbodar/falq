@@ -1,9 +1,9 @@
 /** How a thread's history is read with one request for its end and the rest behind it. */
-import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import { type ChatAttachment, ChatAttachmentId } from "@falq/contracts/chatAttachment";
 import type {
   OrchestrationV2ThreadDetailSnapshot,
   OrchestrationV2ThreadHistoryPage,
-} from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 
 import type { PreparedConnection } from "../connection/model.ts";

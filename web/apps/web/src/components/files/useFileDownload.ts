@@ -1,5 +1,5 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { useMessages, useGT } from "gt-react";
 
 import { downloadMedia } from "../media/mediaContent";

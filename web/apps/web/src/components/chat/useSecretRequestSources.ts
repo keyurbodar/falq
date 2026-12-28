@@ -1,11 +1,11 @@
 import {
   configuredSecretSources,
   type SecretRequestSource,
-} from "@t3tools/client-runtime/secret-request";
-import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
-import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ServerSettings } from "@t3tools/contracts/settings";
+} from "@falq/client-runtime/secret-request";
+import { hasFeatureFlag } from "@falq/client-runtime/state/server";
+import { AuthProvidersManageScope } from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ServerSettings } from "@falq/contracts/settings";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages } from "gt-react";
 

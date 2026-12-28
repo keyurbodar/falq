@@ -1,10 +1,10 @@
 /** Full GitHub PR RPC handlers over Falq's pure-Blood `/api/v1/pull-requests/*` & `/api/v1/git/pr/*` routes. */
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
 import type {
   GitPreparePullRequestThreadResult,
   GitResolvePullRequestResult,
   GitResolvedPullRequest,
-} from "@t3tools/contracts/git";
+} from "@falq/contracts/git";
 import {
   type PullRequestActivity,
   type PullRequestChangeBreakdown,
@@ -18,12 +18,12 @@ import {
   type PullRequestReviewerCandidate,
   type PullRequestSummary,
   type PullRequestThreadCommentsResult,
-} from "@t3tools/contracts/pullRequest";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+} from "@falq/contracts/pullRequest";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import {
   type SourceControlDiscoveryResult,
   SourceControlProviderKind,
-} from "@t3tools/contracts/sourceControl";
+} from "@falq/contracts/sourceControl";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

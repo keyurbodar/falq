@@ -1,11 +1,11 @@
 import DOMPurify from "dompurify";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { renderFalqMermaid, resolveFalqEnvironmentTarget, resolveFalqHttpBaseUrl } from "~/state/falqClient";
 import type { DiagramType, MathResolver } from "pele/lazy";
 import { T, useGT, Var } from "gt-react";
 import { type ReactNode, use, useState } from "react";
 
-import { serializeCodeBlockToMarkdown } from "@t3tools/shared/markdownClipboard";
+import { serializeCodeBlockToMarkdown } from "@falq/shared/markdownClipboard";
 import { Button } from "../ui/button";
 
 const BLOOD_MERMAID_HEADER_RE = /^(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?|pie)\b/i;

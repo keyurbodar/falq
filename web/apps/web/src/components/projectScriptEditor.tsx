@@ -1,13 +1,13 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthOrchestrationOperateScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
-import type { ProjectScript, ProjectScriptIcon } from "@t3tools/contracts/project";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { AuthOrchestrationOperateScope, AuthSettingsWriteScope } from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { ResolvedKeybindingsConfig } from "@falq/contracts/keybindings";
+import type { ProjectScript, ProjectScriptIcon } from "@falq/contracts/project";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/runtime";
 import {
   BugIcon,
   FlaskConicalIcon,

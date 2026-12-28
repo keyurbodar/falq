@@ -1,4 +1,4 @@
-import { READ_ALOUD_SPEEDS, type ReadAloudSettings } from "@t3tools/contracts/readAloud";
+import { READ_ALOUD_SPEEDS, type ReadAloudSettings } from "@falq/contracts/readAloud";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useGT } from "gt-react";
 import { ArrowDownIcon, ArrowUpIcon, PauseIcon, PlayIcon, SquareIcon } from "lucide-react";

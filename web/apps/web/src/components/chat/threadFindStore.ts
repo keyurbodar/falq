@@ -1,7 +1,7 @@
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { OrchestrationV2SearchThreadResult } from "@t3tools/contracts/orchestrationV2";
-import type { OrchestrationThreadSearchMatch } from "@t3tools/contracts/threadSearch";
-import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { OrchestrationV2SearchThreadResult } from "@falq/contracts/orchestrationV2";
+import type { OrchestrationThreadSearchMatch } from "@falq/contracts/threadSearch";
+import { parseScopedThreadKey, scopedThreadKey } from "@falq/client-runtime/environment";
 import {
   findMessagePhrase,
   findSearchTokenRanges,
@@ -9,7 +9,7 @@ import {
   isMessageWordAt,
   isMessageWordStartAt,
   messageSearchTokens,
-} from "@t3tools/shared/paletteSearch";
+} from "@falq/shared/paletteSearch";
 import { create, useStore } from "zustand";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import type { ThemeAppearance } from "~/themePalette";

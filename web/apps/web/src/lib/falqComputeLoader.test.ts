@@ -2,12 +2,12 @@ import {
   rankFuzzyBatch,
   registerFuzzyBatchRanker,
   registerFuzzyBatchRankerLoader,
-} from "@t3tools/shared/searchRanking";
+} from "@falq/shared/searchRanking";
 import {
   GhosttyRuntime,
   registerBloodVtBackend,
   registerBloodVtBackendLoader,
-} from "@t3tools/terminal-ghostty/runtime";
+} from "@falq/terminal-ghostty/runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { registerFalqComputeLoaders } from "./falqComputeLoader";
 

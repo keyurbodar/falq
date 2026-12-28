@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind } from "@falq/contracts/providerInstance";
 import { defineProviderClient } from "./client.ts";
 
 export const cursorClient = defineProviderClient({

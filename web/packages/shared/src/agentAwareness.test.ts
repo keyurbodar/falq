@@ -4,10 +4,10 @@ import {
   type EnvironmentId,
   type ThreadId,
   RuntimeRequestId,
-} from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
-import type { Project } from "@t3tools/contracts/project";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+} from "@falq/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@falq/contracts/orchestrationV2";
+import type { Project } from "@falq/contracts/project";
+import { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
 import { projectThreadAwarenessV2, subagentUserWait } from "./agentAwareness.ts";

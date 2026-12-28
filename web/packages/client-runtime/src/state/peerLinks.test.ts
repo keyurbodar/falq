@@ -1,13 +1,13 @@
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
-} from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/orchestrationV2";
 import {
   PeerLinkThreadReadError,
   type PeerLinkSubscribeThreadInput,
-} from "@t3tools/contracts/peerLink";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+} from "@falq/contracts/peerLink";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import { expect, it } from "@effect/vitest";
 
 import * as Deferred from "effect/Deferred";

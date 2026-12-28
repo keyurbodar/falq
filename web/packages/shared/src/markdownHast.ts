@@ -1,4 +1,4 @@
-import { isLocalEditorFileUrl, LOCAL_FILE_LINK_SCHEMES } from "@t3tools/contracts/editor";
+import { isLocalEditorFileUrl, LOCAL_FILE_LINK_SCHEMES } from "@falq/contracts/editor";
 import type { Element, ElementContent, Properties, Root, RootContent, Text } from "hast";
 
 import { CODEX_ARTIFACT_TEMPLATE_HAST_PROPERTIES } from "./codexArtifactTemplates.ts";

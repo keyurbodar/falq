@@ -431,7 +431,7 @@ export interface EnvironmentSessionPrincipalShape {
 export class EnvironmentAuthenticatedPrincipal
   extends /* @__PURE__ */ (() =>
     Context.Service<EnvironmentAuthenticatedPrincipal, EnvironmentSessionPrincipalShape>()(
-      "@t3tools/contracts/environmentHttp/EnvironmentAuthenticatedPrincipal",
+      "@falq/contracts/environmentHttp/EnvironmentAuthenticatedPrincipal",
     ))() {}
 
 export class EnvironmentAuthenticatedAuth

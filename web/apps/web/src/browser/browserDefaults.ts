@@ -2,12 +2,12 @@ import {
   DEFAULT_BROWSER_PROFILE_ID,
   resolveBrowserProfiles,
   type BrowserProfile,
-} from "@t3tools/contracts/browserProfile";
+} from "@falq/contracts/browserProfile";
 import type {
   PreviewAppearancePreference,
   PreviewViewportSetting,
   PreviewZoomFactor,
-} from "@t3tools/contracts/preview";
+} from "@falq/contracts/preview";
 
 import {
   ensureClientSettingsHydrated,

@@ -1,0 +1,24 @@
+package sh.falq.core
+
+/**
+ * Direct Kotlin bridge to Blood's pure-Blood native core (`libfalq_core.so`).
+ * Powers VT100 terminal (`pkg/vt`), syntax highlighting (`pkg/syntax`), unified diff (`pkg/diff`),
+ * Markdown HTML (`pkg/md`), and protocol/Lua-UI/Theme validation (`pkg/protocol`).
+ */
+object FalqCoreBridge {
+  init {
+    System.loadLibrary("falq_core")
+    System.loadLibrary("FalqCore")
+  }
+
+  @JvmStatic external fun nativeAbiVersion(): Int
+  @JvmStatic external fun nativeParsePairUri(uri: String): String?
+  @JvmStatic external fun nativeValidateLuaUi(json: String): String?
+  @JvmStatic external fun nativeValidateTheme(id: String, json: String): String?
+  @JvmStatic external fun nativeWsResumeUrl(baseUrl: String, epoch: Long, seq: Long): String?
+  @JvmStatic external fun nativeVtRenderPlain(ansi: String, cols: Int, rows: Int): String?
+  @JvmStatic external fun nativeVtRenderHtml(ansi: String, cols: Int, rows: Int): String?
+  @JvmStatic external fun nativeHighlightJson(code: String, lang: String): String?
+  @JvmStatic external fun nativeDiffUnified(oldText: String, newText: String, contextLines: Int): String?
+  @JvmStatic external fun nativeMdRenderHtml(markdown: String): String?
+}

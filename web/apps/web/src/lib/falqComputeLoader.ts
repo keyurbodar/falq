@@ -1,5 +1,5 @@
-import { registerFuzzyBatchRankerLoader } from "@t3tools/shared/searchRanking";
-import { registerBloodVtBackendLoader } from "@t3tools/terminal-ghostty/runtime";
+import { registerFuzzyBatchRankerLoader } from "@falq/shared/searchRanking";
+import { registerBloodVtBackendLoader } from "@falq/terminal-ghostty/runtime";
 
 /**
  * Registers lazy loaders for `falq-compute.wasm` without eagerly fetching the WASM binary at boot.

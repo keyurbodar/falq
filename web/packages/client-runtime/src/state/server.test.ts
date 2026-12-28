@@ -1,7 +1,7 @@
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerConfig, ServerConfigStreamEvent } from "@t3tools/contracts/server";
-import { UsageDay, type UsageSummary } from "@t3tools/contracts/usage";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { ServerConfig, ServerConfigStreamEvent } from "@falq/contracts/server";
+import { UsageDay, type UsageSummary } from "@falq/contracts/usage";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";

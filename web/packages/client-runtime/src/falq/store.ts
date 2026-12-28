@@ -2,27 +2,27 @@
  * What this client knows of one Falq server: the bootstrap snapshot kept current by `app:events`.
  * It outlives connections, so a reconnect resumes from its cursors instead of loading again.
  */
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { EditorId } from "@t3tools/contracts/editor";
-import type { ThreadGuestShare } from "@t3tools/contracts/guestShare";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import { ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { ChatAttachment } from "@falq/contracts/chatAttachment";
+import type { EditorId } from "@falq/contracts/editor";
+import type { ThreadGuestShare } from "@falq/contracts/guestShare";
+import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment";
+import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
 import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
-import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
+} from "@falq/contracts/orchestrationV2";
+import type { ProviderRequestKind } from "@falq/contracts/providerPolicy";
 import type {
   ServerConfig,
   ServerConfigStreamEvent,
   ServerProviderWorkspaceSnapshot,
-} from "@t3tools/contracts/server";
+} from "@falq/contracts/server";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
-} from "@t3tools/contracts/threadPullRequest";
+} from "@falq/contracts/threadPullRequest";
 
 import type { FalqRequestCoalescer } from "./client.ts";
 import type { FalqClone } from "./clones.ts";

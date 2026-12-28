@@ -1,10 +1,10 @@
 import { RegistryContext } from "@effect/atom-react";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { scopeProject, scopeThreadShell } from "@t3tools/client-runtime/state/models";
-import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
+import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
+import { scopeProject, scopeThreadShell } from "@falq/client-runtime/state/models";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@falq/contracts/environment";
+import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { compileResolvedKeybindingsConfig } from "@falq/shared/keybindings";
 import {
   createMemoryHistory,
   createRootRoute,

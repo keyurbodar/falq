@@ -2,11 +2,11 @@ import {
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ClientSettings } from "@t3tools/contracts/settings";
+} from "@falq/client-runtime/environment";
+import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ClientSettings } from "@falq/contracts/settings";
 import { createBrowserHistory, createHashHistory } from "@tanstack/react-router";
-import { scratchProjectDefaultLabel } from "@t3tools/client-runtime/state/scratch-project-title";
+import { scratchProjectDefaultLabel } from "@falq/client-runtime/state/scratch-project-title";
 import { getMessages, msg, onLocaleChange } from "gt-react";
 
 import { applyAppearanceContrast } from "./appearanceContrast";

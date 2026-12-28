@@ -3,7 +3,7 @@
  * reached through the one server: a virtual environment has no connection, only a machine's id to
  * send along.
  */
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
 
 import type { FalqMachine } from "./wire.ts";
 

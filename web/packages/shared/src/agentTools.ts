@@ -1,5 +1,5 @@
-import type { ThreadToolOverrides } from "@t3tools/contracts/agentTools";
-import type { ServerSettings } from "@t3tools/contracts/settings";
+import type { ThreadToolOverrides } from "@falq/contracts/agentTools";
+import type { ServerSettings } from "@falq/contracts/settings";
 
 import { mergeProjectDisabledSkills } from "./projectSettings.ts";
 

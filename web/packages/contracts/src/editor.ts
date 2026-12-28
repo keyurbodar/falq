@@ -353,7 +353,7 @@ export class ExternalLauncherNoDesktopSessionError
     ))()
 {
   override get message(): string {
-    return "File Explorer cannot open because the T3 Code server runs outside the Windows desktop session";
+    return "File Explorer cannot open because the Falq server runs outside the Windows desktop session";
   }
 }
 

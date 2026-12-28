@@ -1,13 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { VcsStatusStreamEvent } from "@t3tools/contracts/git";
-import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { ThreadId } from "@falq/contracts/baseSchemas";
+import type { VcsStatusStreamEvent } from "@falq/contracts/git";
+import { ORCHESTRATION_V2_WS_METHODS } from "@falq/contracts/orchestrationV2";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import type {
   TerminalAttachStreamEvent,
   TerminalMetadataStreamEvent,
-} from "@t3tools/contracts/terminal";
-import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
+} from "@falq/contracts/terminal";
+import { fileContentRevision } from "@falq/shared/fileContentRevision";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";

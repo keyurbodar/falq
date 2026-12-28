@@ -4,12 +4,12 @@
  * Everything here is immutable: a part that did not change keeps its identity, so what to send a
  * subscriber falls out of comparing two versions of a turn.
  */
-import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
+import type { ChatAttachment } from "@falq/contracts/chatAttachment";
+import type { OrchestrationMessageContext } from "@falq/contracts/composerContext";
 import type {
   OrchestrationV2CheckpointFileSummary,
   OrchestrationV2RunStatus,
-} from "@t3tools/contracts/orchestrationV2";
+} from "@falq/contracts/orchestrationV2";
 
 import { falqUserMessageId, isOpenRun, normalizeIsoDateTime } from "./mapping.ts";
 import {

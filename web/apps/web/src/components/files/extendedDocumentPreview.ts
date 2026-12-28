@@ -1,5 +1,5 @@
-import { scriptNumber } from "@t3tools/shared/scriptNumber";
-import { IMAGE_DIMENSIONS_HEADER_BYTES } from "@t3tools/shared/imageDimensions";
+import { scriptNumber } from "@falq/shared/scriptNumber";
+import { IMAGE_DIMENSIONS_HEADER_BYTES } from "@falq/shared/imageDimensions";
 import {
   RTF_CHARACTERS,
   RTF_LIST_BULLETS,
@@ -15,14 +15,14 @@ import {
   type RtfCharacterStyle,
   type RtfDecoder,
   type RtfParagraph,
-} from "@t3tools/shared/rtf";
-import { rtfDropDownChoices } from "@t3tools/shared/rtfFormField";
+} from "@falq/shared/rtf";
+import { rtfDropDownChoices } from "@falq/shared/rtfFormField";
 import {
   notebookOutputGroups,
   notebookPlainText,
   notebookStreamText,
-} from "@t3tools/shared/notebookOutput";
-import { decodeHtmlAttribute as decodeHTMLAttribute } from "@t3tools/shared/htmlEntities";
+} from "@falq/shared/notebookOutput";
+import { decodeHtmlAttribute as decodeHTMLAttribute } from "@falq/shared/htmlEntities";
 
 import { base64Bytes } from "../../lib/base64";
 import { type OfficeWorkerResult, type NotebookCell } from "./officePreviewProtocol";

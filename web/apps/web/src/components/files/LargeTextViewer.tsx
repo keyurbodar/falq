@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import {
   useCallback,
@@ -9,14 +9,14 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { toastManager } from "~/components/ui/toast";
 import { fetchFalqWorkspaceFileLines, resolveFalqEnvironmentTarget } from "~/state/falqClient";
 
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { Spinner } from "~/components/ui/spinner";
-import { parseDelimitedPreview } from "@t3tools/shared/delimitedPreview";
-import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import { parseDelimitedPreview } from "@falq/shared/delimitedPreview";
+import { formatAttachmentSize } from "@falq/client-runtime/state/attachments";
 import { useClientSettings } from "~/hooks/useSettings";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { FileSurfaceFailure, FileSurfaceLoading, FileSurfaceNotice } from "./fileSurfaceChrome";

@@ -1,5 +1,5 @@
 /** What every group of Falq's RPC handlers is written with. */
-import type { WsRpcGroup } from "@t3tools/contracts/rpc";
+import type { WsRpcGroup } from "@falq/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";

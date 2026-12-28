@@ -1,6 +1,6 @@
 import { type Disposer, Slots } from "@falq/sdk";
 import { installHostBridge } from "@falq/sdk/host";
-import { isMacPlatform } from "@t3tools/shared/keybindings";
+import { isMacPlatform } from "@falq/shared/keybindings";
 import { type ReactNode, useEffect } from "react";
 
 import { CommandRunner, type RunCoreCommand } from "./commands";

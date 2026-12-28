@@ -1,26 +1,26 @@
 import { mSource, getMessages, msg, type Msg } from "gt-react";
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@falq/contracts/auth";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
   type ChatAttachment,
-} from "@t3tools/contracts/chatAttachment";
-import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
-import { translatableError, errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { FalqBlob, falqBlobHeaders } from "@t3tools/client-runtime/falq";
-import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+} from "@falq/contracts/chatAttachment";
+import { parseScopedThreadKey } from "@falq/client-runtime/environment";
+import { translatableError, errorDisplayMessage } from "@falq/client-runtime/errors";
+import { FalqBlob, falqBlobHeaders } from "@falq/client-runtime/falq";
+import { resolveAssetUrl } from "@falq/client-runtime/state/assets";
 import {
   ATTACHMENT_UPLOADS_PER_ENVIRONMENT,
   attachmentUploadError,
   createAttachmentUploadRegistry,
-} from "@t3tools/client-runtime/state/attachment-uploads";
+} from "@falq/client-runtime/state/attachment-uploads";
 import {
   deletePendingAttachmentUpload,
   runAttachmentUploadCycle,
   verifyPersistedAttachmentUpload,
   type PersistedAttachmentVerification,
-} from "@t3tools/client-runtime/state/attachments";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+} from "@falq/client-runtime/state/attachments";
+import { runAtomCommand } from "@falq/client-runtime/state/runtime";
 import { create } from "zustand";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

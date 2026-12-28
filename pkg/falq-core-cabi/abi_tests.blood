@@ -1,4 +1,4 @@
-/// Unit tests for `pkg/falq-core-cabi` exported C-ABI functions.
+/// Unit tests for `pkg/falq-core-cabi` exported C-ABI functions (`protocol`, `vt`, `syntax`, `diff`, `md`).
 namespace falq.core.cabi
 
 priv fn bytes_of(s: str) -> Vec<u8> {
@@ -6,7 +6,7 @@ priv fn bytes_of(s: str) -> Vec<u8> {
 }
 
 test "falq_core_abi_version and falq_parse_pair_uri roundtrip cleanly" {
-    assert c_abi_version() == 1u32
+    assert c_abi_version() == 2u32
     let uri = protocol.build_pair_uri("https://falq.example.com:4243", "fp_abc123")
     let buf = [0u8; 512u64].to_vec()
     let n = c_parse_pair_uri(bytes_of(uri).view_of(), mut buf.view_of_mut())
@@ -35,8 +35,8 @@ test "falq_validate_lua_ui accepts valid 15-primitive tree and rejects invalid k
     assert c_validate_lua_ui(bytes_of(bad_kind).view_of(), mut buf.view_of_mut()) == ERR_INVALID_INPUT
 }
 
-test "falq_ws_resume_url and falq_vt_render_plain strip ANSI escapes cleanly" {
-    let buf = [0u8; 1024u64].to_vec()
+test "falq_ws_resume_url and falq_vt_render_plain/html work cleanly" {
+    let buf = [0u8; 4096u64].to_vec()
     let n = c_ws_resume_url(bytes_of("https://falq.local:4243/").view_of(), 9u64, 128u64, mut buf.view_of_mut())
     assert n > 0i64
     let url = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
@@ -47,4 +47,32 @@ test "falq_ws_resume_url and falq_vt_render_plain strip ANSI escapes cleanly" {
     assert m > 0i64
     let plain = std.text.from_utf8_slice(buf.view_of()[0u64..(m.to_u64())]) ?? ""
     assert plain.contains("hello falq") && !plain.contains("[32m")
+
+    let h = c_vt_render_html(ansi.view_of(), 80u32, 4u32, mut buf.view_of_mut())
+    assert h > 0i64
+    let html_out = std.text.from_utf8_slice(buf.view_of()[0u64..(h.to_u64())]) ?? ""
+    assert html_out.contains("hello") && html_out.contains("falq")
+}
+
+test "falq_highlight_json, falq_diff_unified, and falq_md_render_html work cleanly" {
+    let buf = [0u8; 4096u64].to_vec()
+
+    let code = bytes_of("const x = 42;\n// comment\n")
+    let hl_n = c_highlight_json(code.view_of(), bytes_of("ts").view_of(), mut buf.view_of_mut())
+    assert hl_n > 0i64
+    let hl_json = std.text.from_utf8_slice(buf.view_of()[0u64..(hl_n.to_u64())]) ?? ""
+    assert hl_json.contains("\"keyword\"") && hl_json.contains("\"number\"") && hl_json.contains("\"comment\"")
+
+    let old_b = bytes_of("alpha\nbeta\ngamma\n")
+    let new_b = bytes_of("alpha\nBETA\ngamma\n")
+    let diff_n = c_diff_unified(old_b.view_of(), new_b.view_of(), 2u32, mut buf.view_of_mut())
+    assert diff_n > 0i64
+    let diff_txt = std.text.from_utf8_slice(buf.view_of()[0u64..(diff_n.to_u64())]) ?? ""
+    assert diff_txt.contains("-beta") && diff_txt.contains("+BETA")
+
+    let md_b = bytes_of("# Falq\n\n**fast** native `core`\n")
+    let md_n = c_md_render_html(md_b.view_of(), mut buf.view_of_mut())
+    assert md_n > 0i64
+    let md_html = std.text.from_utf8_slice(buf.view_of()[0u64..(md_n.to_u64())]) ?? ""
+    assert md_html.contains("<h1>Falq</h1>") && md_html.contains("<strong>fast</strong>") && md_html.contains("<code>core</code>")
 }

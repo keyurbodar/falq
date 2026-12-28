@@ -1,12 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, ThreadId } from "@falq/contracts/baseSchemas";
 import {
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { ServerConfig } from "@t3tools/contracts/server";
-import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
+} from "@falq/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { ServerConfig } from "@falq/contracts/server";
+import { sentMessageFromToolItem } from "@falq/shared/toolOutput";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -168,7 +168,7 @@ describe("WT-CHAT-PARITY-WEB: 100% In-Chat UI Parity", () => {
 
     it("enables Clear and Resume controls for Antigravity and Claude when allowNativeGoalControls is true while keeping defaults intact", () => {
       const pausedGoal = { objective: "Finish migration", status: "paused" as const };
-      // Upstream T3 Code defaults remain unchanged:
+      // Upstream Falq defaults remain unchanged:
       expect(
         providerGoalControls({
           goal: pausedGoal,

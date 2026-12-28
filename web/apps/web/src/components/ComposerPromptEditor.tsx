@@ -1,4 +1,4 @@
-import { collectInlineContextIds } from "@t3tools/client-runtime/composer-editor/inline-context-references";
+import { collectInlineContextIds } from "@falq/client-runtime/composer-editor/inline-context-references";
 import {
   type ComponentType,
   useEffect,

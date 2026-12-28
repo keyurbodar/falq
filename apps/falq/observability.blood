@@ -281,11 +281,11 @@ priv struct SpanState {
     pub tracer: otel.Tracer
     pub recent: std.VecDeque<otel.SpanData>
     /// Turn id -> the span that asked for the turn, until the turn starts.
-    pub parents: Map<str, otel.SpanContext>
+    pub parents: Map<str, otel.TraceContext>
     /// The turns in `parents`, oldest link first, to drop from when it is full. May still name some that started.
     pub parent_order: std.VecDeque<str>
     /// Thread id -> the span of the turn it is running.
-    pub active: Map<str, otel.SpanContext>
+    pub active: Map<str, otel.TraceContext>
 }
 
 /// Which signals `OTEL_EXPORTER_OTLP_*` asks to export, and what is wrong with the rest.
@@ -344,9 +344,9 @@ pub fn FalqTelemetry.close(move t: FalqTelemetry) {
     }
 }
 
-/// The W3C trace context a request carries; invalid when it has none.
-pub fn trace_parent(traceparent: Option<str>, tracestate: Option<str>) -> otel.SpanContext {
-    otel.extract_trace_context_from_str(traceparent ?? "", tracestate ?? "") ?? otel.SpanContext.invalid()
+/// The W3C trace context a request carries; `.None` when it has none.
+pub fn trace_parent(traceparent: Option<str>, tracestate: Option<str>) -> Option<otel.TraceContext> {
+    otel.extract_trace_context_from_str(traceparent ?? "", tracestate ?? "")
 }
 
 priv fn wall_u64() -> u64 needs { std.sys.Clock } {
@@ -355,15 +355,15 @@ priv fn wall_u64() -> u64 needs { std.sys.Clock } {
 
 /// Remembers which span asked for the queued turn `turn_id`: `parent`, or without one the turn now running on
 /// `from_thread`. A turn resumed after a restart starts a trace of its own.
-pub fn FalqTelemetry.link_turn(t: FalqTelemetry, turn_id: str, parent: otel.SpanContext, from_thread: str) {
+pub fn FalqTelemetry.link_turn(t: FalqTelemetry, turn_id: str, parent: Option<otel.TraceContext>, from_thread: str) {
     std.sync.Shared.with_mutex<SpanState, ()>(t.spans) { mut st =>
-        let asked_by = if parent.is_valid() { parent.clone() } else { st.active.get_cloned(from_thread) ?? return }
+        let asked_by = if parent is .Some(p) { p.clone() } else { st.active.get_cloned(from_thread) ?? return }
         st.remember_parent(turn_id, asked_by)
     }
 }
 
 /// Keeps `parent` for `turn_id`, at the cost of the oldest link once there are [[SPAN_RING_CAP]].
-priv fn SpanState.remember_parent(mut st: SpanState, turn_id: str, parent: otel.SpanContext) {
+priv fn SpanState.remember_parent(mut st: SpanState, turn_id: str, parent: otel.TraceContext) {
     if !st.parents.contains(turn_id) {
         if st.parent_order.len() >= SPAN_RING_CAP && st.parent_order.pop_front() is .Some(oldest) {
             let _ = st.parents.remove(oldest)
@@ -374,13 +374,13 @@ priv fn SpanState.remember_parent(mut st: SpanState, turn_id: str, parent: otel.
 }
 
 /// Takes the context [[FalqTelemetry.link_turn]] left for `turn_id`.
-priv fn SpanState.take_parent(mut st: SpanState, turn_id: str) -> otel.SpanContext {
-    let found = st.parents.remove(turn_id) ?? return otel.SpanContext.invalid()
+priv fn SpanState.take_parent(mut st: SpanState, turn_id: str) -> Option<otel.TraceContext> {
+    let found = st.parents.remove(turn_id) ?? return .None
     // Turns mostly start in the order they were linked, so this leaves few started ones in the queue.
     while st.parent_order.front() is .Some(id) && !st.parents.contains(id) {
         let _ = st.parent_order.pop_front()
     }
-    found
+    .Some(found)
 }
 
 /// Opens the span of a turn, which its tool calls and subagents then have as their parent.
@@ -412,7 +412,7 @@ pub fn FalqTelemetry.start_tool(t: FalqTelemetry, thread_id: str, tool: str) -> 
     t.metrics.tool_calls.inc()
     let now = wall_u64()
     let span = std.sync.Shared.with_mutex<SpanState, otel.Span>(t.spans) { mut st =>
-        let parent = st.active.get_cloned(thread_id) ?? otel.SpanContext.invalid()
+        let parent = st.active.get_cloned(thread_id)
         st.tracer.start_span("falq.tool.${tool}", .Internal, parent, now)
     }
     span.set_str(ATTR_THREAD, thread_id)
@@ -454,8 +454,8 @@ priv fn span_attr(s: otel.SpanData, key: str) -> str {
 
 priv fn span_row(s: otel.SpanData) -> store.TraceSpanRow {
     store.TraceSpanRow {
-        trace_id: s.context.trace_id.to_hex(),
-        span_id: s.context.span_id.to_hex(),
+        trace_id: s.context.span.trace_id.to_hex(),
+        span_id: s.context.span.span_id.to_hex(),
         name: s.name.clone(),
         thread_id: span_attr(s, ATTR_THREAD),
         status: span_attr(s, ATTR_PHASE),

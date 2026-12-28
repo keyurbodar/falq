@@ -192,7 +192,7 @@ pub fn apply_goal_command(existing: Option<ThreadGoal>, cmd: GoalSlashCommand) -
         .Pause => match existing {
             .Some(g) => {
                 let obj = g.objective.clone()
-                let next = ThreadGoal { status: "paused", ..g }
+                let next = ThreadGoal { status: "paused", ..g.clone() }
                 (.Some(next), "Goal paused: ${obj}", false)
             }
             .None => (.None, "No active goal to pause.", false)
@@ -200,7 +200,7 @@ pub fn apply_goal_command(existing: Option<ThreadGoal>, cmd: GoalSlashCommand) -
         .Resume => match existing {
             .Some(g) => {
                 let obj = g.objective.clone()
-                let next = ThreadGoal { status: "active", ..g }
+                let next = ThreadGoal { status: "active", ..g.clone() }
                 (.Some(next), "Resuming goal: ${obj}", true)
             }
             .None => (.None, "No goal set to resume. Use `/goal <objective>` first.", false)

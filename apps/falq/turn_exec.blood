@@ -429,7 +429,7 @@ pub fn thread_runtime_mode(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs }
 /// Persists a turn, then queues it. The row comes first, so an accepted turn survives a crash.
 /// Its span becomes a child of `parent`, else of the turn that delegated it. A turn that a person started runs in the
 /// runtime mode of its thread; one that an agent started must bring its own, which is never above the agent's.
-pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob, parent: otel.SpanContext = otel.SpanContext.invalid()) -> SubmitResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob, parent: Option<otel.TraceContext> = .None) -> SubmitResult needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     let queued = job.clone()
     queued.created_at = now_ms
@@ -482,7 +482,7 @@ pub fn steer_thread(
     text: str,
     options: agent.TurnOptions,
     op_id: str,
-    parent: otel.SpanContext = otel.SpanContext.invalid(),
+    parent: Option<otel.TraceContext> = .None,
 ) -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if fx.turns.active_turn(thread_id) is .Some(turn_id) {
         let now_ms = wall_ms()
@@ -516,7 +516,7 @@ pub fn steer_thread(
 
 /// Steering from a person, who carries no delegation chain. Preserves the thread's configured model. With an `op_id` the
 /// same message is taken only once, whether it went into a running turn or became one.
-pub fn steer_from_user(fx: FalqRuntime, thread_id: str, text: str, parent: otel.SpanContext = otel.SpanContext.invalid(), op_id: str = "") -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+pub fn steer_from_user(fx: FalqRuntime, thread_id: str, text: str, parent: Option<otel.TraceContext> = .None, op_id: str = "") -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let sent_as = "steer-op:${thread_id.len()}:${thread_id}:${op_id}"
     if !op_id.is_empty() {
         if turn_note(fx, sent_as, NOTE_STEERED) is .Some(turn_id) {

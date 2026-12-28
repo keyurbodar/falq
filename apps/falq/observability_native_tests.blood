@@ -45,30 +45,30 @@ test "a turn's span continues the request's trace, and its tools and subagents c
         defer { FalqTelemetry.close(move t) }
 
         let parent = trace_parent(.Some(REQUEST_PARENT), .Some("vendor=x"))
-        assert parent.is_valid() && parent.trace_id.to_hex() == REQUEST_TRACE
+        assert parent is .Some(p) && p.span.trace_id.to_hex() == REQUEST_TRACE
         for bad in ["", "junk", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"] {
-            assert !trace_parent(.Some(bad.clone()), .None).is_valid()
+            assert trace_parent(.Some(bad.clone()), .None) is .None
         }
-        assert !trace_parent(.None, .None).is_valid()
+        assert trace_parent(.None, .None) is .None
 
         t.link_turn("turn-1", parent, "")
         let turn = t.start_turn("turn-1", "thr-1")
-        assert turn.context.trace_id.to_hex() == REQUEST_TRACE && turn.parent_span_id.to_hex() == REQUEST_SPAN
+        assert turn.context.span.trace_id.to_hex() == REQUEST_TRACE && turn.parent_span_id is .Some(pid) && pid.to_hex() == REQUEST_SPAN
         let tool = t.start_tool("thr-1", "read_file")
-        assert tool.context.trace_id == turn.context.trace_id && tool.parent_span_id == turn.context.span_id
-        t.link_turn("turn-sub", otel.SpanContext.invalid(), "thr-1")
+        assert tool.context.span.trace_id == turn.context.span.trace_id && tool.parent_span_id == .Some(turn.context.span.span_id)
+        t.link_turn("turn-sub", .None, "thr-1")
         let child = t.start_turn("turn-sub", "thr-sub")
-        assert child.context.trace_id == turn.context.trace_id && child.parent_span_id == turn.context.span_id
+        assert child.context.span.trace_id == turn.context.span.trace_id && child.parent_span_id == .Some(turn.context.span.span_id)
         assert t.metrics.snapshot().active_turns == 2i64
         t.finish_span(db, move tool, "failed", "no such file", 5_000u64)
         t.end_turn("thr-sub")
         t.end_turn("thr-1")
-        let turn_trace = turn.context.trace_id
+        let turn_trace = turn.context.span.trace_id
         t.finish_span(db, move turn, "done", "", 9_000u64)
 
         // The link was used up, and nothing runs on the thread any more: a new trace.
         let later = t.start_turn("turn-1", "thr-1")
-        assert later.context.trace_id != turn_trace && !later.parent_span_id.is_valid()
+        assert later.context.span.trace_id != turn_trace && later.parent_span_id is .None
         t.end_turn("thr-1")
 
         // A caller that does not sample still sees its turn here.
@@ -265,7 +265,7 @@ test "one check of a token says whose limit it is, what it opens and when it end
 
 /// Starts `turn_id` and says whether it had a parent.
 priv fn take_link(t: FalqTelemetry, turn_id: str) -> bool needs { std.sys.Clock } {
-    t.start_turn(turn_id, "thr").parent_span_id.is_valid()
+    t.start_turn(turn_id, "thr").parent_span_id is .Some(_)
 }
 
 test "a turn's parent is kept until the turn starts, and only the oldest go when there are too many" {

@@ -31,7 +31,7 @@ priv fn attachment_ids_of(raw: str) -> Option<Vec<str>> {
 
 /// Sends `item`, already off the queue, to its thread: into the running turn, or as a new one. Turns take their runtime
 /// mode from the thread, so a new one leaves the thread in the mode of `item`.
-priv fn deliver_followup(fx: FalqRuntime, item: store.QueuedMessageRow, parent: otel.SpanContext = otel.SpanContext.invalid()) -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn deliver_followup(fx: FalqRuntime, item: store.QueuedMessageRow, parent: Option<otel.TraceContext> = .None) -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = item.thread_id.clone()
     let attachments = attachment_ids_of(item.attachments_json) ?? []
     let busy = fx.turns.active_turn(id) is .Some(_)

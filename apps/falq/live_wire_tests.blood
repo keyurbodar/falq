@@ -11,7 +11,7 @@ priv layer PutTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agent.T
         } else if call.name == "steer_twice" {
             let fx = FalqRuntime.from_cell(cell)
             defer FalqRuntime.close(move fx)
-            for _ in 0u64..2u64 { let _ = steer_from_user(fx, call.args_json, "look left", otel.SpanContext.invalid(), "s1") }
+            for _ in 0u64..2u64 { let _ = steer_from_user(fx, call.args_json, "look left", .None, "s1") }
         }
         "ran:${call.id}"
     }
@@ -248,12 +248,12 @@ test "steering twice under one name counts once, into a running turn and as a tu
         add_thread(fx, "t")
         assert queue_live(fx, "t", "one", "call steer_twice t") && drain_live(fx) == 1u64
         assert texts(fx, "t").split("user=look left").len() == 2u64
-        let first = steer_from_user(fx, "t", "go", otel.SpanContext.invalid(), "s2")
-        let again = steer_from_user(fx, "t", "go", otel.SpanContext.invalid(), "s2")
+        let first = steer_from_user(fx, "t", "go", .None, "s2")
+        let again = steer_from_user(fx, "t", "go", .None, "s2")
         assert first.ok && again.ok && first.turn_id == again.turn_id && drain_live(fx) == 1u64
         // The same name on another thread is another message.
         add_thread(fx, "u")
-        assert steer_from_user(fx, "u", "go", otel.SpanContext.invalid(), "s2").turn_id != first.turn_id && drain_live(fx) == 1u64
+        assert steer_from_user(fx, "u", "go", .None, "s2").turn_id != first.turn_id && drain_live(fx) == 1u64
     }
 }
 

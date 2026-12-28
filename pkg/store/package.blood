@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process, .Scheduler]
     test_caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process, .Scheduler]
     deps: [
+        Dep { name: "protocol" }
         Dep { name: "durable" }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "toml", source: .Blood }

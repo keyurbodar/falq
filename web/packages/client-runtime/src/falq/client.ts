@@ -2053,6 +2053,66 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         method: "POST",
         json: payload,
       }),
+    markThreadRead: (id: string, lastReadSeq: number) =>
+      accepted(Wire.parseFalqThreadReadEvent, thread(id, "/read"), {
+        method: "POST",
+        json: { last_read_seq: lastReadSeq },
+      }),
+    updatePresence: (payload: {
+      readonly device_id: string;
+      readonly platform?: string;
+      readonly active_thread_id?: string;
+      readonly focused?: boolean;
+    }) =>
+      accepted(Wire.parseFalqPresenceReply, "/api/v1/presence", {
+        method: "POST",
+        json: payload,
+      }),
+    listPresence: () => accepted(Wire.parseFalqPresenceReply, "/api/v1/presence"),
+    createPairingToken: (payload?: {
+      readonly label?: string;
+      readonly server_url?: string;
+      readonly ttl_sec?: number;
+    }) =>
+      accepted(Wire.parseFalqPairingTokenReply, "/api/v1/pairing", {
+        method: "POST",
+        json: payload ?? {},
+      }),
+    registerPushDevice: (payload: {
+      readonly device_id: string;
+      readonly platform?: string;
+      readonly kind?: string;
+      readonly endpoint: string;
+      readonly label?: string;
+    }) =>
+      accepted(Wire.parseFalqPushDevice, "/api/v1/push/register", {
+        method: "POST",
+        json: payload,
+      }),
+    listPushDevices: () => accepted(Wire.parseFalqPushDevicesReply, "/api/v1/push/devices"),
+    deletePushDevice: (deviceId: string) =>
+      accepted(Wire.parseFalqOk, `/api/v1/push/${segment(deviceId)}`, { method: "DELETE" }),
+    getExtensionLuaUi: (
+      extId: string,
+      query?: { readonly surface?: string; readonly thread_id?: string },
+    ) =>
+      accepted(
+        Wire.parseFalqLuaUiTree,
+        falqHttpUrl(undefined, `/api/v1/extensions/${segment(extId)}/ui`, query),
+      ),
+    invokeExtensionLuaUiAction: (
+      extId: string,
+      payload: {
+        readonly surface?: string;
+        readonly action_id: string;
+        readonly payload_json?: string;
+        readonly thread_id?: string;
+      },
+    ) =>
+      accepted(Wire.parseFalqLuaUiActionReply, `/api/v1/extensions/${segment(extId)}/ui/action`, {
+        method: "POST",
+        json: payload,
+      }),
   };
 }
 

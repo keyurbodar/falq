@@ -1,0 +1,226 @@
+/// Shared pure-Blood wire protocol for all Falq clients (Web, Android, future native).
+/// Zero I/O, zero `unsafe`, `caps: []`.
+namespace protocol
+
+pub const PROTOCOL_VERSION: u32 = 1u32
+pub const DEFAULT_PAIRING_TTL_SEC: i64 = 300i64
+pub const MAX_PAIRING_TTL_SEC: i64 = 900i64
+pub const PRESENCE_TTL_MS: i64 = 30_000i64
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct SyncCursor {
+    pub epoch: u64 = 0u64
+    pub seq: u64 = 0u64
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct ThreadReadReq {
+    pub last_read_seq: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadReadEvent {
+    pub thread_id: str
+    pub last_read_seq: i64
+    pub updated_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PresenceUpdateReq {
+    pub device_id: str
+    pub platform: str = "web"
+    pub active_thread_id: str = ""
+    pub focused: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DevicePresence {
+    pub device_id: str
+    pub platform: str
+    pub active_thread_id: str
+    pub focused: bool
+    pub last_seen_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PresenceReply {
+    pub ok: bool = true
+    pub devices: Vec<DevicePresence> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PairingCreateReq {
+    pub label: str = ""
+    pub server_url: str = ""
+    pub ttl_sec: i64 = DEFAULT_PAIRING_TTL_SEC
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PairingTokenReply {
+    pub ok: bool = true
+    pub token: str
+    pub pair_uri: str
+    pub expires_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PairingRedeemReq {
+    pub token: str
+    pub device_id: str = ""
+    pub platform: str = "android"
+    pub label: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PairingRedeemReply {
+    pub ok: bool = true
+    pub access_key: str
+    pub environment_id: str
+    pub server_url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PushRegisterReq {
+    pub device_id: str
+    pub platform: str = "android"
+    pub kind: str = "unifiedpush"
+    pub endpoint: str
+    pub label: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PushDevice {
+    pub device_id: str
+    pub platform: str
+    pub kind: str
+    pub endpoint: str
+    pub label: str
+    pub created_at_ms: i64
+    pub last_seen_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PushDevicesReply {
+    pub ok: bool = true
+    pub devices: Vec<PushDevice> = []
+}
+
+/// Blind wake-up payload dispatched to push endpoints (UnifiedPush / webhook / FCM relay).
+/// Never carries prompt text, tool output, or secret values.
+@derive(std.Json, Eq, Show)
+pub struct PushAlert {
+    pub thread_id: str
+    pub kind: str
+    pub call_id: str = ""
+    pub title: str = ""
+    pub seq: i64 = 0i64
+    pub created_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct ParsedPairUri {
+    pub server_url: str
+    pub token: str
+}
+
+pub fn normalize_platform(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "android" || lower == "ios" || lower == "web" || lower == "desktop" {
+        return lower
+    }
+    "web"
+}
+
+pub fn valid_push_kind(raw: str) -> bool {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    lower == "unifiedpush" || lower == "fcm" || lower == "webhook"
+}
+
+pub fn valid_push_endpoint(endpoint: str) -> bool {
+    let trimmed = std.text.trim(endpoint)
+    if trimmed.is_empty() || trimmed.len() > 2048u64 { return false }
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
+pub fn clamp_pairing_ttl_sec(ttl_sec: i64) -> i64 {
+    if ttl_sec <= 0i64 { return DEFAULT_PAIRING_TTL_SEC }
+    if ttl_sec > MAX_PAIRING_TTL_SEC { return MAX_PAIRING_TTL_SEC }
+    ttl_sec
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+pub fn url_encode_component(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let unreserved = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_digit((b >> 4u8) & 15u8))
+            out.push_byte(hex_digit(b & 15u8))
+        }
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_slice(vec.view_of()) ?? ""
+}
+
+pub fn url_decode_component(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < raw.len() {
+            if hex_val(raw.byte(i + 1u64)) is .Some(hi) && hex_val(raw.byte(i + 2u64)) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        if b == 43u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_slice(vec.view_of()) ?? ""
+}
+
+pub fn build_pair_uri(server_url: str, token: str) -> str {
+    let enc_url = url_encode_component(std.text.trim(server_url))
+    let enc_tok = url_encode_component(std.text.trim(token))
+    "falq://pair?url=${enc_url}&token=${enc_tok}"
+}
+
+pub fn parse_pair_uri(uri: str) -> Option<ParsedPairUri> {
+    let trimmed = std.text.trim(uri)
+    if !trimmed.starts_with("falq://pair?") { return .None }
+    let query = trimmed[12u64..trimmed.len()].clone()
+    let server_url = ""
+    let token = ""
+    for part in std.text.split(query, "&") {
+        if part.starts_with("url=") {
+            server_url = url_decode_component(part[4u64..part.len()])
+        } else if part.starts_with("token=") {
+            token = url_decode_component(part[6u64..part.len()])
+        }
+    }
+    if token.is_empty() { return .None }
+    .Some(ParsedPairUri { server_url, token })
+}

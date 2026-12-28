@@ -466,6 +466,11 @@ priv fn is_guest_share_call(req: http.Request) -> bool {
     false
 }
 
+/// Whether this is `POST /api/v1/pairing/redeem`, which authenticates a single-use QR/link pairing token.
+priv fn is_pairing_redeem_call(req: http.Request) -> bool {
+    req.method() == .Post && std.bytes.eq(req.path(), "/api/v1/pairing/redeem")
+}
+
 /// Counts a request that carries no credentials and spends the limit of its address; the refusal when that is used up.
 pub fn admit_anonymous(req: http.Request, limiter: ClientLimiter, m: FalqMetrics) -> Option<http.Response> needs { std.sys.Clock } {
     m.requests.inc()
@@ -503,7 +508,7 @@ priv fn admit(
         m.auth_rejected.inc()
         return .Err(orchestrator_refusal())
     }
-    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_guest_share_call(req) || auth.authorized {
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_guest_share_call(req) || is_pairing_redeem_call(req) || auth.authorized {
         return .Ok(auth)
     }
     m.auth_rejected.inc()

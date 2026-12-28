@@ -1,0 +1,96 @@
+/// Option C: Cross-platform declarative Lua UI tree shared by Web, Android, and native clients.
+/// Bounded by depth, node count, and text size so untrusted plugins cannot DoS any client.
+namespace protocol
+
+pub const LUA_UI_VERSION: u32 = 1u32
+pub const LUA_UI_MAX_DEPTH: u64 = 12u64
+pub const LUA_UI_MAX_NODES: u64 = 256u64
+pub const LUA_UI_MAX_TEXT_BYTES: u64 = 16_384u64
+
+@derive(std.Json, Eq, Show)
+pub struct LuaUiNode {
+    pub kind: str
+    pub id: str = ""
+    pub text: str = ""
+    pub label: str = ""
+    pub value: str = ""
+    pub tone: str = "neutral"
+    pub lang: str = ""
+    pub action_id: str = ""
+    pub action_payload: str = ""
+    pub checked: bool = false
+    pub progress: f64 = 0.0
+    pub headers: Vec<str> = []
+    pub rows: Vec<Vec<str>> = []
+    pub children: Vec<LuaUiNode> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LuaUiTree {
+    pub version: u32 = LUA_UI_VERSION
+    pub ext_id: str = ""
+    pub surface: str = ""
+    pub title: str = ""
+    pub nodes: Vec<LuaUiNode> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LuaUiActionReq {
+    pub surface: str = ""
+    pub action_id: str
+    pub payload_json: str = "{}"
+    pub thread_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LuaUiActionReply {
+    pub ok: bool = true
+    pub tree: LuaUiTree
+    pub toast: str = ""
+}
+
+pub fn valid_lua_ui_kind(kind: str) -> bool {
+    kind == "col"
+        || kind == "row"
+        || kind == "text"
+        || kind == "markdown"
+        || kind == "code"
+        || kind == "badge"
+        || kind == "button"
+        || kind == "input"
+        || kind == "toggle"
+        || kind == "list"
+        || kind == "card"
+        || kind == "progress"
+        || kind == "table"
+        || kind == "divider"
+        || kind == "empty"
+}
+
+priv fn validate_lua_ui_node(node: LuaUiNode, depth: u64, mut count: u64) -> Result<(), str> {
+    if depth > LUA_UI_MAX_DEPTH {
+        return .Err("lua_ui tree exceeds max depth (${LUA_UI_MAX_DEPTH})")
+    }
+    count += 1u64
+    if count > LUA_UI_MAX_NODES {
+        return .Err("lua_ui tree exceeds max nodes (${LUA_UI_MAX_NODES})")
+    }
+    if !valid_lua_ui_kind(node.kind) {
+        return .Err("unknown lua_ui node kind '${node.kind}'")
+    }
+    if node.text.len() > LUA_UI_MAX_TEXT_BYTES || node.value.len() > LUA_UI_MAX_TEXT_BYTES {
+        return .Err("lua_ui node text exceeds ${LUA_UI_MAX_TEXT_BYTES} bytes")
+    }
+    for child in node.children {
+        validate_lua_ui_node(child, depth + 1u64, mut count)?
+    }
+    .Ok(())
+}
+
+pub fn validate_lua_ui_tree(tree: LuaUiTree) -> Result<(), str> {
+    let count = 0u64
+    for node in tree.nodes {
+        validate_lua_ui_node(node, 1u64, mut count)?
+    }
+    .Ok(())
+}

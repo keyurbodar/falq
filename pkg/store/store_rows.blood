@@ -81,6 +81,8 @@ pub struct ThreadRow {
     pub model_options_json: str = "{}"
     /// Persisted active/paused/completed thread goal as JSON (`ThreadGoal`), or `""` when none.
     pub goal_json: str = ""
+    /// Monotonic last-read timeline sequence watermark synced across Web and mobile devices.
+    pub last_read_seq: i64 = 0i64
 }
 
 /// The fields of a thread to change; `.None` leaves one as it is.

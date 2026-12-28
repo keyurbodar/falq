@@ -1,0 +1,380 @@
+/// Multi-device sync, QR/link pairing, smart push suppression, and Option C declarative `ui.lua` runtime.
+namespace falq
+
+priv const MAX_TRACKED_DEVICES: u64 = 64u64
+
+@derive(std.Json)
+priv struct ExtUiUpdatedEvent {
+    pub ext_id: str
+    pub surface: str
+    pub thread_id: str = ""
+    pub tree: protocol.LuaUiTree
+}
+
+priv fn sha256_hex_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+priv fn random_pairing_token() -> Option<str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32u64) ?? return .None
+    .Some("fp_${std.enc.hex_str(raw.view_of())}")
+}
+
+/// Prunes stale presence records (`> PRESENCE_TTL_MS`) and returns the live devices.
+priv fn prune_and_list_presences(
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    now_ms: i64,
+) -> Vec<protocol.DevicePresence> {
+    std.sync.Shared.with_mutex<ExtHostState, Vec<protocol.DevicePresence>>(ext_host) { mut st =>
+        let stale: Vec<str> = []
+        let active: Vec<protocol.DevicePresence> = []
+        for k in st.presences.keys() {
+            if (try st.presences.get(k)) is .Ok(p) {
+                if now_ms - p.last_seen_ms > protocol.PRESENCE_TTL_MS {
+                    stale.push(k.clone())
+                } else {
+                    active.push(p.clone())
+                }
+            }
+        }
+        for k in stale {
+            let _ = st.presences.remove(k)
+        }
+        active
+    }
+}
+
+/// Returns `true` when any connected device is actively focused on `thread_id` within `PRESENCE_TTL_MS`,
+/// allowing the server to suppress redundant background push alerts to other devices.
+priv fn should_suppress_push(
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    thread_id: str,
+    now_ms: i64,
+) -> bool {
+    if thread_id.is_empty() { return false }
+    let live = prune_and_list_presences(ext_host, now_ms)
+    for d in live {
+        if d.focused && d.active_thread_id == thread_id {
+            return true
+        }
+    }
+    false
+}
+
+/// `POST /api/v1/threads/{id}/read`: advances monotonic `last_read_seq` and broadcasts `thread_read`
+/// to every connected Web and mobile device.
+priv fn handle_thread_read(
+    fx: FalqRuntime,
+    thread_id: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if thread_id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "thread_id is required")
+    }
+    let body: protocol.ThreadReadReq = if req.body_bytes().is_empty() {
+        protocol.ThreadReadReq { last_read_seq: 0i64 }
+    } else {
+        std.json.decode_bytes<protocol.ThreadReadReq>(req.body_bytes()) catch {
+            std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+        }
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let updated: Result<Option<i64>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<i64>, bsqlite.Error>>(fx.db) { mut s =>
+        try s.mark_thread_read(thread_id, body.last_read_seq, now_ms)
+    }
+    match updated {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(.None) => http.Response.error_json(404u16, "not_found", "thread '${thread_id}' not found")
+        .Ok(.Some(seq)) => {
+            let ev = protocol.ThreadReadEvent {
+                thread_id: thread_id.clone(),
+                last_read_seq: seq,
+                updated_at_ms: now_ms,
+            }
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_read", std.json.encode(ev))
+            http.Response.json(200u16, ev)
+        }
+    }
+}
+
+/// `POST /api/v1/presence`: updates a device's active thread & focus state for smart push suppression.
+priv fn handle_presence_update(
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    let body = std.json.decode_bytes<protocol.PresenceUpdateReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let dev_id = std.text.trim(body.device_id)
+    if dev_id.is_empty() || dev_id.len() > 128u64 {
+        return http.Response.error_json(400u16, "bad_request", "device_id must be 1..128 chars")
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let rec = protocol.DevicePresence {
+        device_id: dev_id.clone(),
+        platform: protocol.normalize_platform(body.platform),
+        active_thread_id: body.active_thread_id.clone(),
+        focused: body.focused,
+        last_seen_ms: now_ms,
+    }
+    let _ = prune_and_list_presences(ext_host, now_ms)
+    std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st =>
+        if st.presences.len() < MAX_TRACKED_DEVICES || st.presences.contains_str(dev_id) {
+            st.presences.insert(dev_id.clone(), rec)
+        }
+    }
+    let devices = prune_and_list_presences(ext_host, now_ms)
+    let _ = should_suppress_push(ext_host, body.active_thread_id, now_ms)
+    http.Response.json(200u16, protocol.PresenceReply { ok: true, devices })
+}
+
+/// `GET /api/v1/presence`: returns currently active devices.
+priv fn handle_presence_list(
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+) -> http.Response needs { std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let devices = prune_and_list_presences(ext_host, now_ms)
+    http.Response.json(200u16, protocol.PresenceReply { ok: true, devices })
+}
+
+/// `POST /api/v1/pairing`: mints a single-use 5-minute QR/link pairing token.
+priv fn handle_pairing_create(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let body: protocol.PairingCreateReq = if req.body_bytes().is_empty() {
+        protocol.PairingCreateReq {}
+    } else {
+        std.json.decode_bytes<protocol.PairingCreateReq>(req.body_bytes()) catch {
+            std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+        }
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let ttl_sec = protocol.clamp_pairing_ttl_sec(body.ttl_sec)
+    let expires_at_ms = now_ms + ttl_sec * 1000i64
+    let server_url = if !std.text.trim(body.server_url).is_empty() {
+        std.text.trim(body.server_url).clone()
+    } else if req.header("Host") is .Some(host) && !host.is_empty() {
+        let proto = req.header("X-Forwarded-Proto") ?? "http"
+        "${proto}://${host}"
+    } else {
+        ""
+    }
+    let .Some(token) = random_pairing_token() else {
+        return http.Response.error_json(500u16, "entropy_error", "failed to generate pairing token")
+    }
+    let token_hash = sha256_hex_str(token)
+    let res: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        try s.create_pairing_token(token_hash, body.label, server_url, now_ms, expires_at_ms)
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(()) => {
+            let pair_uri = protocol.build_pair_uri(server_url, token)
+            http.Response.json(200u16, protocol.PairingTokenReply {
+                ok: true,
+                token,
+                pair_uri,
+                expires_at_ms,
+            })
+        }
+    }
+}
+
+/// `POST /api/v1/pairing/redeem`: unauthenticated (rate-limited) single-use token exchange.
+priv fn handle_pairing_redeem(
+    fx: FalqRuntime,
+    req: http.Request,
+    access_key: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body = std.json.decode_bytes<protocol.PairingRedeemReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let token = std.text.trim(body.token)
+    if token.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "token is required")
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let token_hash = sha256_hex_str(token)
+    let redeemed: Result<Option<str>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<str>, bsqlite.Error>>(fx.db) { mut s =>
+        try s.redeem_pairing_token(token_hash, now_ms)
+    }
+    match redeemed {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(.None) => http.Response.error_json(401u16, "invalid_pairing_token", "pairing token is invalid, expired, or already used")
+        .Ok(.Some(server_url)) => http.Response.json(200u16, protocol.PairingRedeemReply {
+            ok: true,
+            access_key: access_key.clone(),
+            environment_id: fx.environment_id.clone(),
+            server_url,
+        })
+    }
+}
+
+/// `POST /api/v1/push/register`: registers a mobile/web push endpoint (UnifiedPush / FCM / webhook).
+priv fn handle_push_register(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body = std.json.decode_bytes<protocol.PushRegisterReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let dev_id = std.text.trim(body.device_id)
+    if dev_id.is_empty() || dev_id.len() > 128u64 {
+        return http.Response.error_json(400u16, "bad_request", "device_id must be 1..128 chars")
+    }
+    if !protocol.valid_push_kind(body.kind) {
+        return http.Response.error_json(400u16, "bad_request", "kind must be unifiedpush, fcm, or webhook")
+    }
+    if !protocol.valid_push_endpoint(body.endpoint) {
+        return http.Response.error_json(400u16, "bad_request", "endpoint must be an http(s) URL")
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let dev = protocol.PushDevice {
+        device_id: dev_id.clone(),
+        platform: protocol.normalize_platform(body.platform),
+        kind: std.text.ascii_lower_str(std.text.trim(body.kind)),
+        endpoint: std.text.trim(body.endpoint).clone(),
+        label: body.label.clone(),
+        created_at_ms: now_ms,
+        last_seen_ms: now_ms,
+    }
+    let saved: Result<protocol.PushDevice, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<protocol.PushDevice, bsqlite.Error>>(fx.db) { mut s =>
+        try s.upsert_push_device(dev)
+    }
+    match saved {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(d) => http.Response.json(200u16, d)
+    }
+}
+
+/// `GET /api/v1/push/devices`: lists registered push devices.
+priv fn handle_push_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let listed: Result<Vec<protocol.PushDevice>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<protocol.PushDevice>, bsqlite.Error>>(fx.db) { mut s =>
+        try s.list_push_devices()
+    }
+    match listed {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(devices) => http.Response.json(200u16, protocol.PushDevicesReply { ok: true, devices })
+    }
+}
+
+/// `DELETE /api/v1/push/{device_id}`: unregisters a push device.
+priv fn handle_push_delete(fx: FalqRuntime, device_id: str) -> http.Response needs { std.sys.Fs } {
+    if device_id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "device_id is required")
+    }
+    let deleted: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+        try s.delete_push_device(device_id)
+    }
+    match deleted {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(removed) => json_raw_response(200u16, "{\"ok\":true,\"deleted\":${removed}}")
+    }
+}
+
+priv struct LuaUiCall {
+    pub ext_id: str
+    pub method: str
+    pub params_json: str
+    pub surface: str
+}
+
+/// Runs a Lua UI RPC (`on_ui` or `on_ui_action`) and decodes + validates the returned [[protocol.LuaUiTree]].
+priv fn invoke_ext_lua_ui(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    fx: FalqRuntime,
+    call: LuaUiCall,
+) -> Result<protocol.LuaUiTree, http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let id = call.ext_id
+    let installed = installed_extensions(fx, "")
+    let grants = user_trust_grants(fx, installed.view_of())
+    let target: Option<agent.ExtensionManifest> = .None
+    for e in installed {
+        if e.id == id {
+            target = .Some(e.clone())
+            break
+        }
+    }
+    let .Some(ext) = target else {
+        return .Err(http.Response.error_json(404u16, "not_found", "extension '${id}' not found"))
+    }
+    let caller_caps = ext.allowed_caps(grants.view_of())
+    let plugins = [e.to_plugin_manifest() for e in installed]
+    let vault_env = if caller_caps.vault { plugin_manifest_vault_env(fx, ext.to_plugin_manifest()) } else { [] }
+    let idle_job = agent.TurnJob { turn_id: "", thread_id: "", op_id: "", prompt: "" }
+    let ran: Result<str, agent.PluginCallError> = provide { StorePluginKv(fx.db), FalqExtensionHost(cell, idle_job, "") } {
+        try fx.lua_plugins.dispatch_rpc(plugins.view_of(), id, call.method, call.params_json, caller_caps, vault_env)
+    }
+    let result_json = match ran {
+        .Ok(raw) => raw
+        .Err(err) => return .Err(plugin_call_error_response(err))
+    }
+    let decoded_json = if (try std.json.decode<str>(result_json)) is .Ok(unwrapped) {
+        unwrapped
+    } else {
+        result_json
+    }
+    let tree = std.json.decode<protocol.LuaUiTree>(decoded_json) catch {
+        std.json.Bad { .. } => return .Err(http.Response.error_json(502u16, "invalid_lua_ui", "extension '${id}' returned invalid LuaUiTree JSON"))
+    }
+    let normalized = protocol.LuaUiTree {
+        version: protocol.LUA_UI_VERSION,
+        ext_id: id.clone(),
+        surface: if tree.surface.is_empty() { call.surface.clone() } else { tree.surface.clone() },
+        title: tree.title.clone(),
+        nodes: tree.nodes,
+    }
+    if protocol.validate_lua_ui_tree(normalized) is .Err(msg) {
+        return .Err(http.Response.error_json(422u16, "invalid_lua_ui", msg))
+    }
+    .Ok(normalized)
+}
+
+/// `GET /api/v1/extensions/{id}/ui?surface=&thread_id=`: renders an Option C declarative Lua UI tree.
+priv fn handle_ext_lua_ui_get(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    fx: FalqRuntime,
+    req: http.Request,
+    id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let surface = query_value(req, "surface")
+    let thread_id = query_value(req, "thread_id")
+    let params_json = "{\"surface\":${std.json.encode(surface)},\"thread_id\":${std.json.encode(thread_id)}}"
+    let call = LuaUiCall { ext_id: id.clone(), method: "on_ui", params_json, surface }
+    match invoke_ext_lua_ui(cell, fx, call) {
+        .Err(res) => res
+        .Ok(tree) => http.Response.json(200u16, tree)
+    }
+}
+
+/// `POST /api/v1/extensions/{id}/ui/action`: runs `on_ui_action`, validates the updated tree, and broadcasts
+/// `ext_ui_updated` over `/ws` so both Web and Android update simultaneously.
+priv fn handle_ext_lua_ui_action(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    fx: FalqRuntime,
+    req: http.Request,
+    id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let body = std.json.decode_bytes<protocol.LuaUiActionReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    if std.text.trim(body.action_id).is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "action_id is required")
+    }
+    let params_json = std.json.encode(body)
+    let call = LuaUiCall { ext_id: id.clone(), method: "on_ui_action", params_json, surface: body.surface.clone() }
+    match invoke_ext_lua_ui(cell, fx, call) {
+        .Err(res) => res
+        .Ok(tree) => {
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "ext_ui_updated", std.json.encode(ExtUiUpdatedEvent {
+                ext_id: id.clone(),
+                surface: tree.surface.clone(),
+                thread_id: body.thread_id.clone(),
+                tree: tree.clone(),
+            }))
+            http.Response.json(200u16, protocol.LuaUiActionReply { ok: true, tree, toast: "" })
+        }
+    }
+}

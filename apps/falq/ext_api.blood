@@ -40,6 +40,16 @@ priv const ROUTE_EXT_ERRORS_REPORT: u32 = 9976u32
 priv const ROUTE_EXT_ERRORS_LIST: u32 = 9977u32
 priv const ROUTE_EXT_ERRORS_CLEAR: u32 = 9978u32
 priv const ROUTE_EXT_DOCS: u32 = 9979u32
+priv const ROUTE_SYNC_THREAD_READ: u32 = 9980u32
+priv const ROUTE_SYNC_PRESENCE_POST: u32 = 9981u32
+priv const ROUTE_SYNC_PRESENCE_GET: u32 = 9982u32
+priv const ROUTE_SYNC_PAIRING_CREATE: u32 = 9983u32
+priv const ROUTE_SYNC_PAIRING_REDEEM: u32 = 9984u32
+priv const ROUTE_SYNC_PUSH_REGISTER: u32 = 9985u32
+priv const ROUTE_SYNC_PUSH_LIST: u32 = 9986u32
+priv const ROUTE_SYNC_PUSH_DELETE: u32 = 9987u32
+priv const ROUTE_EXT_LUA_UI_GET: u32 = 9988u32
+priv const ROUTE_EXT_LUA_UI_ACTION: u32 = 9989u32
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
@@ -65,6 +75,8 @@ pub struct ExtHostState {
     pub assets_bytes: u64 = 0u64
     /// Set while [[apply_extensions_live]] runs, which only one caller at a time may.
     pub is_applying: bool = false
+    /// Active multi-device presence map keyed by `device_id` (30s TTL, max 64 devices).
+    pub presences: Map<str, protocol.DevicePresence> = Map.new()
 }
 
 pub fn ExtHostState.new(data_dir: str, secure_cookie: bool = false, bun_override: str = "") -> ExtHostState {
@@ -1186,6 +1198,16 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     b.add(.Get, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_LIST, policy)?
     b.add(.Delete, "/api/v1/extensions/{id}/errors", ROUTE_EXT_ERRORS_CLEAR, policy)?
     b.add(.Get, "/api/v1/extensions/docs", ROUTE_EXT_DOCS, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/read", ROUTE_SYNC_THREAD_READ, policy)?
+    b.add(.Post, "/api/v1/presence", ROUTE_SYNC_PRESENCE_POST, policy)?
+    b.add(.Get, "/api/v1/presence", ROUTE_SYNC_PRESENCE_GET, policy)?
+    b.add(.Post, "/api/v1/pairing", ROUTE_SYNC_PAIRING_CREATE, policy)?
+    b.add(.Post, "/api/v1/pairing/redeem", ROUTE_SYNC_PAIRING_REDEEM, policy)?
+    b.add(.Post, "/api/v1/push/register", ROUTE_SYNC_PUSH_REGISTER, policy)?
+    b.add(.Get, "/api/v1/push/devices", ROUTE_SYNC_PUSH_LIST, policy)?
+    b.add(.Delete, "/api/v1/push/{device_id}", ROUTE_SYNC_PUSH_DELETE, policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/ui", ROUTE_EXT_LUA_UI_GET, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/ui/action", ROUTE_EXT_LUA_UI_ACTION, policy)?
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
@@ -1336,6 +1358,48 @@ pub layer FalqExtApi(
                 handle_ext_errors_list(fx, req)
             }
             ROUTE_EXT_DOCS => handle_ext_docs(req)
+            ROUTE_SYNC_THREAD_READ => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_thread_read(fx, decode_path_segment(req.param(0u64) ?? ""), req)
+            }
+            ROUTE_SYNC_PRESENCE_POST => handle_presence_update(ext_host, req)
+            ROUTE_SYNC_PRESENCE_GET => handle_presence_list(ext_host)
+            ROUTE_SYNC_PAIRING_CREATE => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_pairing_create(fx, req)
+            }
+            ROUTE_SYNC_PAIRING_REDEEM => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_pairing_redeem(fx, req, access_key)
+            }
+            ROUTE_SYNC_PUSH_REGISTER => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_push_register(fx, req)
+            }
+            ROUTE_SYNC_PUSH_LIST => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_push_list(fx)
+            }
+            ROUTE_SYNC_PUSH_DELETE => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_push_delete(fx, decode_path_segment(req.param(0u64) ?? ""))
+            }
+            ROUTE_EXT_LUA_UI_GET => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_ext_lua_ui_get(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""))
+            }
+            ROUTE_EXT_LUA_UI_ACTION => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_ext_lua_ui_action(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""))
+            }
             ROUTE_EXT_ERRORS_CLEAR => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)

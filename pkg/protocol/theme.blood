@@ -1,0 +1,64 @@
+/// Shared theme specification (`theme.json`) for Web and native clients.
+namespace protocol
+
+@derive(std.Json, Eq, Show)
+pub struct ThemeSpec {
+    pub id: str
+    pub name: str
+    pub appearance: str = "both"
+    pub light: Map<str, str> = Map.new()
+    pub dark: Map<str, str> = Map.new()
+}
+
+priv fn extract_string_map(v: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if values[i].as_str() is .Some(s) {
+                out.insert(keys[i].clone(), s)
+            }
+        }
+    }
+    out
+}
+
+/// Parses either `{ name, appearance, light: {...}, dark: {...} }` or legacy `{ name, appearance, tokens: {...} }`.
+pub fn parse_theme_spec(id: str, raw_json: str) -> Option<ThemeSpec> {
+    let parsed = std.json.Value.parse(raw_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let name = if parsed.get_view("name") is .Some(n) && n.as_str() is .Some(s) && !s.is_empty() {
+        s
+    } else {
+        id.clone()
+    }
+    let appearance = if parsed.get_view("appearance") is .Some(a) && a.as_str() is .Some(s) {
+        s
+    } else {
+        "both"
+    }
+    let light: Map<str, str> = if parsed.get_view("light") is .Some(l) {
+        extract_string_map(l)
+    } else {
+        Map.new()
+    }
+    let dark: Map<str, str> = if parsed.get_view("dark") is .Some(d) {
+        extract_string_map(d)
+    } else {
+        Map.new()
+    }
+    if light.is_empty() && dark.is_empty() {
+        if parsed.get_view("tokens") is .Some(tok) {
+            let m = extract_string_map(tok)
+            if appearance == "light" {
+                light = m
+            } else if appearance == "dark" {
+                dark = m
+            } else {
+                light = m.clone()
+                dark = m
+            }
+        }
+    }
+    .Some(ThemeSpec { id: id.clone(), name, appearance, light, dark })
+}

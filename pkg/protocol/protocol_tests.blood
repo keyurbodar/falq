@@ -1,0 +1,79 @@
+namespace protocol
+
+test "pair uri round-trip preserves url and token" {
+    let uri = build_pair_uri("https://falq.example.com:4243/sub?x=1", "tok_abc-123_XYZ")
+    assert uri.starts_with("falq://pair?url=")
+    let .Some(parsed) = parse_pair_uri(uri) else {
+        assert false
+        return
+    }
+    assert parsed.server_url == "https://falq.example.com:4243/sub?x=1"
+    assert parsed.token == "tok_abc-123_XYZ"
+}
+
+test "parse_pair_uri rejects malformed input" {
+    assert parse_pair_uri("https://example.com") is .None
+    assert parse_pair_uri("falq://pair?url=https://x") is .None
+}
+
+test "push kind and endpoint validation" {
+    assert valid_push_kind("unifiedpush")
+    assert valid_push_kind("FCM")
+    assert valid_push_kind("webhook")
+    assert !valid_push_kind("sms")
+    assert valid_push_endpoint("https://ntfy.sh/falq-abc")
+    assert !valid_push_endpoint("ftp://bad")
+    assert !valid_push_endpoint("")
+}
+
+test "lua ui tree validation accepts valid tree and rejects unknown kind or excessive depth" {
+    let ok_tree = LuaUiTree {
+        ext_id: "board",
+        surface: "chat.tool_card",
+        title: "Deploy Status",
+        nodes: [
+            LuaUiNode {
+                kind: "card",
+                label: "Release",
+                children: [
+                    LuaUiNode { kind: "text", text: "v1.2.3 live" },
+                    LuaUiNode { kind: "button", label: "Rollback", action_id: "rollback" },
+                ],
+            },
+        ],
+    }
+    assert validate_lua_ui_tree(ok_tree).is_ok()
+
+    let bad_kind = LuaUiTree {
+        ext_id: "bad",
+        nodes: [LuaUiNode { kind: "script", text: "alert(1)" }],
+    }
+    assert validate_lua_ui_tree(bad_kind).is_err()
+
+    // Exceed depth 12
+    let deep = LuaUiNode { kind: "text", text: "leaf" }
+    for _ in 0u64..13u64 {
+        deep = LuaUiNode { kind: "col", children: [deep] }
+    }
+    let too_deep = LuaUiTree { ext_id: "deep", nodes: [deep] }
+    assert validate_lua_ui_tree(too_deep).is_err()
+}
+
+test "parse_theme_spec handles dual-mode and legacy tokens" {
+    let raw = r##"{"name":"Ocean","appearance":"both","light":{"accent":"#0ea5e9"},"dark":{"accent":"oklch(0.7 0.15 240)"}}"##
+    let .Some(spec) = parse_theme_spec("ocean", raw) else {
+        assert false
+        return
+    }
+    assert spec.name == "Ocean"
+    assert spec.light.get("accent")? == "#0ea5e9"
+    assert spec.dark.get("accent")? == "oklch(0.7 0.15 240)"
+
+    let legacy = r##"{"name":"Legacy","appearance":"dark","tokens":{"bg":"#111"}}"##
+    let .Some(l) = parse_theme_spec("leg", legacy) else {
+        assert false
+        return
+    }
+    assert l.dark.get("bg")? == "#111"
+    assert l.light.is_empty()
+}

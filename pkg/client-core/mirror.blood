@@ -1,0 +1,297 @@
+/// Pure-Blood headless client sync engine & offline SQLite mirror (`pkg/client-core`).
+/// Shared by Android and future native clients — zero UI dependencies, 100% deterministically testable.
+namespace client_core
+
+@derive(std.Json, Eq, Show)
+pub struct MirrorThread {
+    pub id: str
+    pub title: str
+    pub harness: str = "adk"
+    pub model: str = ""
+    pub status: str = "idle"
+    pub unread: bool = false
+    pub last_read_seq: i64 = 0i64
+    pub updated_at: i64 = 0i64
+    pub goal_json: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MirrorCard {
+    pub call_id: str
+    pub thread_id: str
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub created_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OutboxPrompt {
+    pub op_id: str
+    pub thread_id: str
+    pub prompt: str
+    pub created_at_ms: i64 = 0i64
+    pub attempts: i64 = 0i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum SyncApplyOutcome {
+    Applied
+    Ignored
+    NeedsResync
+}
+
+pub struct LocalMirror {
+    priv db: bsqlite.Database
+}
+
+priv fn sql_text(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+priv fn val_text(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bs) => std.text.from_utf8_slice(bs.view_of()) ?? ""
+        _ => ""
+    }
+}
+
+priv fn val_int(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        _ => 0i64
+    }
+}
+
+priv fn init_mirror_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS mirror_threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT 'adk', model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', unread INTEGER NOT NULL DEFAULT 0, last_read_seq INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, goal_json TEXT NOT NULL DEFAULT '')")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_mirror_threads_updated ON mirror_threads(updated_at DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS mirror_pending_cards (call_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS offline_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, op_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, prompt TEXT NOT NULL, created_at_ms INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS mirror_themes (id TEXT PRIMARY KEY, spec_json TEXT NOT NULL)")?
+}
+
+pub fn LocalMirror.open_memory() -> LocalMirror needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    init_mirror_schema(mut db)?
+    LocalMirror { db: move db }
+}
+
+pub fn LocalMirror.open(path: str) -> LocalMirror needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    init_mirror_schema(mut db)?
+    LocalMirror { db: move db }
+}
+
+pub fn LocalMirror.close(move m: LocalMirror) needs { std.sys.Fs } {
+    let LocalMirror { db } = move m
+    bsqlite.Database.close(move db)
+}
+
+priv fn LocalMirror.get_meta(mut m: LocalMirror, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(key)]
+    let rs = m.db.query_params("SELECT value FROM sync_meta WHERE key = ?", p.view_of())?
+    if rs.rows.is_empty() { return "" }
+    val_text(rs.rows[0].vals[0])
+}
+
+priv fn LocalMirror.set_meta(mut m: LocalMirror, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(key), sql_text(value)]
+    let _ = m.db.exec_params("INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", p.view_of())?
+}
+
+pub fn LocalMirror.cursor(mut m: LocalMirror) -> protocol.SyncCursor needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ep_str = m.get_meta("epoch")?
+    let sq_str = m.get_meta("seq")?
+    let epoch = if ep_str.is_empty() { 0u64 } else {
+        try { std.num.parse_u64(ep_str)? } catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+    }
+    let seq = if sq_str.is_empty() { 0u64 } else {
+        try { std.num.parse_u64(sq_str)? } catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+    }
+    protocol.SyncCursor { epoch, seq }
+}
+
+pub fn LocalMirror.set_cursor(mut m: LocalMirror, cursor: protocol.SyncCursor) needs { std.sys.Fs } fails { bsqlite.Error } {
+    m.set_meta("epoch", std.text.show(cursor.epoch))?
+    m.set_meta("seq", std.text.show(cursor.seq))?
+}
+
+pub fn LocalMirror.upsert_thread(mut m: LocalMirror, t: MirrorThread) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(t.id),
+        sql_text(t.title),
+        sql_text(t.harness),
+        sql_text(t.model),
+        sql_text(t.status),
+        .Int(if t.unread { 1i64 } else { 0i64 }),
+        .Int(t.last_read_seq),
+        .Int(t.updated_at),
+        sql_text(t.goal_json),
+    ]
+    let _ = m.db.exec_params(
+        "INSERT INTO mirror_threads (id, title, harness, model, status, unread, last_read_seq, updated_at, goal_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, harness = excluded.harness, model = excluded.model, status = excluded.status, unread = excluded.unread, last_read_seq = MAX(mirror_threads.last_read_seq, excluded.last_read_seq), updated_at = excluded.updated_at, goal_json = excluded.goal_json",
+        p.view_of(),
+    )?
+}
+
+pub fn LocalMirror.list_threads(mut m: LocalMirror) -> Vec<MirrorThread> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = m.db.query("SELECT id, title, harness, model, status, unread, last_read_seq, updated_at, goal_json FROM mirror_threads ORDER BY updated_at DESC")?
+    let out: Vec<MirrorThread> = []
+    for r in rs.rows {
+        let v = r.vals.view_of()
+        out.push(MirrorThread {
+            id: val_text(v[0]),
+            title: val_text(v[1]),
+            harness: val_text(v[2]),
+            model: val_text(v[3]),
+            status: val_text(v[4]),
+            unread: val_int(v[5]) != 0i64,
+            last_read_seq: val_int(v[6]),
+            updated_at: val_int(v[7]),
+            goal_json: val_text(v[8]),
+        })
+    }
+    out
+}
+
+pub fn LocalMirror.upsert_pending_card(mut m: LocalMirror, card: MirrorCard) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(card.call_id),
+        sql_text(card.thread_id),
+        sql_text(card.kind),
+        sql_text(card.payload_json),
+        .Int(card.created_at_ms),
+    ]
+    let _ = m.db.exec_params(
+        "INSERT INTO mirror_pending_cards (call_id, thread_id, kind, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(call_id) DO UPDATE SET payload_json = excluded.payload_json",
+        p.view_of(),
+    )?
+}
+
+pub fn LocalMirror.resolve_pending_card(mut m: LocalMirror, call_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(call_id)]
+    let n = m.db.exec_params("DELETE FROM mirror_pending_cards WHERE call_id = ?", p.view_of())?
+    n > 0i64
+}
+
+pub fn LocalMirror.list_pending_cards(mut m: LocalMirror) -> Vec<MirrorCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = m.db.query("SELECT call_id, thread_id, kind, payload_json, created_at_ms FROM mirror_pending_cards ORDER BY created_at_ms ASC")?
+    let out: Vec<MirrorCard> = []
+    for r in rs.rows {
+        let v = r.vals.view_of()
+        out.push(MirrorCard {
+            call_id: val_text(v[0]),
+            thread_id: val_text(v[1]),
+            kind: val_text(v[2]),
+            payload_json: val_text(v[3]),
+            created_at_ms: val_int(v[4]),
+        })
+    }
+    out
+}
+
+/// Applies an incoming `(epoch, seq)` live event into the local mirror.
+/// Enforces gapless resume: returns `.NeedsResync` on epoch change or sequence gap,
+/// `.Ignored` on already-applied sequences, and `.Applied` when state advances cleanly.
+pub fn LocalMirror.apply_event(
+    mut m: LocalMirror,
+    epoch: u64,
+    seq: u64,
+    event_type: str,
+    payload_json: str,
+) -> SyncApplyOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = m.cursor()?
+    if cur.epoch != 0u64 && epoch != cur.epoch {
+        return .NeedsResync
+    }
+    if cur.epoch == epoch && seq <= cur.seq {
+        return .Ignored
+    }
+    if cur.epoch == epoch && cur.seq > 0u64 && seq > cur.seq + 1u64 {
+        return .NeedsResync
+    }
+
+    if event_type == "thread_read" {
+        if (try std.json.decode<protocol.ThreadReadEvent>(payload_json)) is .Ok(ev) {
+            let p: Vec<bsqlite.OwnedVal> = [.Int(ev.last_read_seq), sql_text(ev.thread_id)]
+            let _ = m.db.exec_params("UPDATE mirror_threads SET last_read_seq = MAX(last_read_seq, ?), unread = 0 WHERE id = ?", p.view_of())?
+        }
+    } else if event_type == "card_resolved" {
+        if (try std.json.Value.parse(payload_json)) is .Ok(v) {
+            if v.get_view("call_id") is .Some(cid) && cid.as_str() is .Some(s) {
+                let _ = m.resolve_pending_card(s)?
+            }
+        }
+    } else if event_type == "thread_updated" {
+        if (try std.json.decode<MirrorThread>(payload_json)) is .Ok(t) {
+            m.upsert_thread(t)?
+        }
+    }
+
+    m.set_cursor(protocol.SyncCursor { epoch, seq })?
+    .Applied
+}
+
+/// Queues a user prompt while offline (idempotent on `op_id`) so reconnect drains cleanly.
+pub fn LocalMirror.enqueue_offline_prompt(
+    mut m: LocalMirror,
+    thread_id: str,
+    op_id: str,
+    prompt: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(op_id), sql_text(thread_id), sql_text(prompt), .Int(now_ms)]
+    let _ = m.db.exec_params(
+        "INSERT OR IGNORE INTO offline_outbox (op_id, thread_id, prompt, created_at_ms, attempts) VALUES (?, ?, ?, ?, 0)",
+        p.view_of(),
+    )?
+}
+
+pub fn LocalMirror.pending_outbox(mut m: LocalMirror) -> Vec<OutboxPrompt> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = m.db.query("SELECT op_id, thread_id, prompt, created_at_ms, attempts FROM offline_outbox ORDER BY id ASC")?
+    let out: Vec<OutboxPrompt> = []
+    for r in rs.rows {
+        let v = r.vals.view_of()
+        out.push(OutboxPrompt {
+            op_id: val_text(v[0]),
+            thread_id: val_text(v[1]),
+            prompt: val_text(v[2]),
+            created_at_ms: val_int(v[3]),
+            attempts: val_int(v[4]),
+        })
+    }
+    out
+}
+
+pub fn LocalMirror.ack_outbox(mut m: LocalMirror, op_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(op_id)]
+    let n = m.db.exec_params("DELETE FROM offline_outbox WHERE op_id = ?", p.view_of())?
+    n > 0i64
+}
+
+pub fn LocalMirror.upsert_theme(mut m: LocalMirror, spec: protocol.ThemeSpec) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(spec.id), sql_text(std.json.encode(spec))]
+    let _ = m.db.exec_params(
+        "INSERT INTO mirror_themes (id, spec_json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET spec_json = excluded.spec_json",
+        p.view_of(),
+    )?
+}
+
+pub fn LocalMirror.get_theme(mut m: LocalMirror, id: str) -> Option<protocol.ThemeSpec> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = m.db.query_params("SELECT spec_json FROM mirror_themes WHERE id = ?", p.view_of())?
+    if rs.rows.is_empty() { return .None }
+    let raw = val_text(rs.rows[0].vals[0])
+    try { .Some(std.json.decode<protocol.ThemeSpec>(raw)?) } catch { std.json.Bad { .. } => .None }
+}

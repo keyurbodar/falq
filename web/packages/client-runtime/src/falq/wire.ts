@@ -4469,6 +4469,16 @@ const eventParsers = {
     const o = obj(raw);
     return { ext_id: str(o, "ext_id"), key: str(o, "key"), deleted: flag(o, "deleted") };
   },
+  thread_read: (raw: unknown) => parseFalqThreadReadEvent(raw),
+  ext_ui_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      ext_id: str(o, "ext_id"),
+      surface: str(o, "surface"),
+      thread_id: str(o, "thread_id"),
+      tree: parseFalqLuaUiTree(o.tree),
+    };
+  },
 } as const;
 
 type EventParsers = typeof eventParsers;
@@ -4479,9 +4489,185 @@ export type FalqEvent = {
   };
 }[keyof EventParsers];
 
+export interface FalqThreadReadEvent {
+  readonly thread_id: string;
+  readonly last_read_seq: number;
+  readonly updated_at_ms: number;
+}
+
+export interface FalqDevicePresence {
+  readonly device_id: string;
+  readonly platform: string;
+  readonly active_thread_id: string;
+  readonly focused: boolean;
+  readonly last_seen_ms: number;
+}
+
+export interface FalqPresenceReply {
+  readonly ok: boolean;
+  readonly devices: ReadonlyArray<FalqDevicePresence>;
+}
+
+export interface FalqPairingTokenReply {
+  readonly ok: boolean;
+  readonly token: string;
+  readonly pair_uri: string;
+  readonly expires_at_ms: number;
+}
+
+export interface FalqPushDevice {
+  readonly device_id: string;
+  readonly platform: string;
+  readonly kind: string;
+  readonly endpoint: string;
+  readonly label: string;
+  readonly created_at_ms: number;
+  readonly last_seen_ms: number;
+}
+
+export interface FalqPushDevicesReply {
+  readonly ok: boolean;
+  readonly devices: ReadonlyArray<FalqPushDevice>;
+}
+
+export interface FalqLuaUiNode {
+  readonly kind: string;
+  readonly id: string;
+  readonly text: string;
+  readonly label: string;
+  readonly value: string;
+  readonly tone: string;
+  readonly lang: string;
+  readonly action_id: string;
+  readonly action_payload: string;
+  readonly checked: boolean;
+  readonly progress: number;
+  readonly headers: ReadonlyArray<string>;
+  readonly rows: ReadonlyArray<ReadonlyArray<string>>;
+  readonly children: ReadonlyArray<FalqLuaUiNode>;
+}
+
+export interface FalqLuaUiTree {
+  readonly version: number;
+  readonly ext_id: string;
+  readonly surface: string;
+  readonly title: string;
+  readonly nodes: ReadonlyArray<FalqLuaUiNode>;
+}
+
+export interface FalqLuaUiActionReply {
+  readonly ok: boolean;
+  readonly tree: FalqLuaUiTree;
+  readonly toast: string;
+}
+
+export function parseFalqThreadReadEvent(raw: unknown): FalqThreadReadEvent {
+  const o = obj(raw);
+  return {
+    thread_id: str(o, "thread_id"),
+    last_read_seq: num(o, "last_read_seq"),
+    updated_at_ms: num(o, "updated_at_ms"),
+  };
+}
+
+export function parseFalqDevicePresence(raw: unknown): FalqDevicePresence {
+  const o = obj(raw);
+  return {
+    device_id: str(o, "device_id"),
+    platform: str(o, "platform", "web"),
+    active_thread_id: str(o, "active_thread_id"),
+    focused: flag(o, "focused"),
+    last_seen_ms: num(o, "last_seen_ms"),
+  };
+}
+
+export function parseFalqPresenceReply(raw: unknown): FalqPresenceReply {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    devices: arr(o, "devices", parseFalqDevicePresence),
+  };
+}
+
+export function parseFalqPairingTokenReply(raw: unknown): FalqPairingTokenReply {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    token: str(o, "token"),
+    pair_uri: str(o, "pair_uri"),
+    expires_at_ms: num(o, "expires_at_ms"),
+  };
+}
+
+export function parseFalqPushDevice(raw: unknown): FalqPushDevice {
+  const o = obj(raw);
+  return {
+    device_id: str(o, "device_id"),
+    platform: str(o, "platform", "android"),
+    kind: str(o, "kind", "unifiedpush"),
+    endpoint: str(o, "endpoint"),
+    label: str(o, "label"),
+    created_at_ms: num(o, "created_at_ms"),
+    last_seen_ms: num(o, "last_seen_ms"),
+  };
+}
+
+export function parseFalqPushDevicesReply(raw: unknown): FalqPushDevicesReply {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    devices: arr(o, "devices", parseFalqPushDevice),
+  };
+}
+
+export function parseFalqLuaUiNode(raw: unknown, depth = 0): FalqLuaUiNode {
+  const o = obj(raw);
+  const rawRows = Array.isArray(o.rows) ? o.rows : [];
+  const rows: Array<ReadonlyArray<string>> = rawRows.map((row) =>
+    Array.isArray(row) ? row.map((cell) => (typeof cell === "string" ? cell : String(cell ?? ""))) : [],
+  );
+  const children = depth < 12 ? arr(o, "children", (c) => parseFalqLuaUiNode(c, depth + 1)) : [];
+  return {
+    kind: str(o, "kind", "empty"),
+    id: str(o, "id"),
+    text: str(o, "text"),
+    label: str(o, "label"),
+    value: str(o, "value"),
+    tone: str(o, "tone", "neutral"),
+    lang: str(o, "lang"),
+    action_id: str(o, "action_id"),
+    action_payload: str(o, "action_payload"),
+    checked: flag(o, "checked"),
+    progress: num(o, "progress"),
+    headers: strArr(o, "headers"),
+    rows,
+    children,
+  };
+}
+
+export function parseFalqLuaUiTree(raw: unknown): FalqLuaUiTree {
+  const o = obj(raw);
+  return {
+    version: num(o, "version", 1),
+    ext_id: str(o, "ext_id"),
+    surface: str(o, "surface"),
+    title: str(o, "title"),
+    nodes: arr(o, "nodes", (n) => parseFalqLuaUiNode(n, 0)),
+  };
+}
+
+export function parseFalqLuaUiActionReply(raw: unknown): FalqLuaUiActionReply {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    tree: parseFalqLuaUiTree(o.tree),
+    toast: str(o, "toast"),
+  };
+}
+
 export type FalqExtensionEvent = Extract<
   FalqEvent,
-  { readonly event: "extensions_reloaded" | "marks_updated" | "ext_kv_updated" }
+  { readonly event: "extensions_reloaded" | "marks_updated" | "ext_kv_updated" | "ext_ui_updated" }
 >;
 
 export interface FalqHotSnapshotV1 {

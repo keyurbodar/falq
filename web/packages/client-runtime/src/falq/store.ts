@@ -934,8 +934,25 @@ export class FalqStore {
       case "extensions_reloaded":
       case "marks_updated":
       case "ext_kv_updated":
+      case "ext_ui_updated":
         for (const listener of this.#extensionEventListeners) listener(event);
         return;
+      case "thread_read": {
+        const { thread_id: threadId, updated_at_ms: updatedAtMs } = event.data;
+        const existing = this.#threads.get(threadId);
+        if (existing !== undefined) {
+          const nextVisited = Math.max(existing.last_visited_at_ms ?? 0, updatedAtMs);
+          if (existing.unread || nextVisited !== (existing.last_visited_at_ms ?? 0)) {
+            this.#threads.set(threadId, {
+              ...existing,
+              unread: false,
+              last_visited_at_ms: nextVisited,
+            });
+            this.#emitThread(threadId);
+          }
+        }
+        return;
+      }
       case "worktree_setup": {
         const { data } = event;
         const { thread_id: threadId, worktree_path: worktreePath, status, chunk } = data;

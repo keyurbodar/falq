@@ -54,6 +54,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     apply_schema(mut db)?
     converge_web_schema(mut db)?
     converge_v25_schema(mut db)?
+    converge_sync_schema(mut db)?
     converge_orch_schema(mut db)?
     converge_timeline_schema(mut db)?
     converge_ext_schema(mut db)?
@@ -70,6 +71,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     apply_schema(mut db)?
     converge_web_schema(mut db)?
     converge_v25_schema(mut db)?
+    converge_sync_schema(mut db)?
     converge_orch_schema(mut db)?
     converge_timeline_schema(mut db)?
     converge_ext_schema(mut db)?
@@ -108,7 +110,7 @@ pub fn Store.maybe_checkpoint_wal(mut s: Store, max_wal_bytes: i64 = 16_777_216i
 
 /// Adds the columns and indexes the web client needs to a database an older release made. Safe to repeat.
 priv fn converge_web_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for column in ["pinned", "archived", "settled", "snoozed_until_ms", "unread", "last_visited_at_ms", "last_run_requested_at_ms", "last_run_completed_at_ms", "has_proposed_plan"] {
+    for column in ["pinned", "archived", "settled", "snoozed_until_ms", "unread", "last_visited_at_ms", "last_run_requested_at_ms", "last_run_completed_at_ms", "has_proposed_plan", "last_read_seq"] {
         ensure_int_column(mut db, "threads", column, 0i64)?
     }
     ensure_text_column(mut db, "threads", "interaction_mode", "default")?
@@ -228,7 +230,7 @@ pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { std.
     db_get_thread(mut s.db, id)?
 }
 
-priv const THREAD_SELECT_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json"
+priv const THREAD_SELECT_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json, last_read_seq"
 
 priv fn db_get_thread(mut db: bsqlite.Database, id: str) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
@@ -247,7 +249,7 @@ pub fn Store.list_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { st
 }
 
 /// Without the hint `bsqlite` scans and sorts the whole table, because the query has no `WHERE`.
-priv const LIST_THREADS_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
+priv const LIST_THREADS_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json, last_read_seq FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
 
 priv fn db_list_threads(mut db: bsqlite.Database, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 50i64 } else { limit }
@@ -904,6 +906,7 @@ priv fn decode_thread_row(vals: [bsqlite.OwnedVal]) -> ThreadRow {
         has_proposed_plan: if vals.len() > 25u64 { val_int(vals[25]) != 0i64 } else { false },
         model_options_json: if vals.len() > 26u64 { let m = val_text(vals[26]); if m.is_empty() { "{}" } else { m } } else { "{}" },
         goal_json: if vals.len() > 27u64 { val_text(vals[27]) } else { "" },
+        last_read_seq: if vals.len() > 28u64 { val_int(vals[28]) } else { 0i64 },
     }
 }
 

@@ -3,6 +3,7 @@ Package {
     entry: "falq.main"
     ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
+        Dep { name: "protocol" }
         Dep { name: "durable" }
         Dep { name: "title" }
         Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process, .Scheduler], allow_ffi: true }

@@ -1,0 +1,135 @@
+/// Multi-device sync persistence: monotonic read watermarks, push device registry,
+/// and atomic single-use QR/link pairing tokens.
+namespace store
+
+pub fn converge_sync_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS push_devices (device_id TEXT PRIMARY KEY, platform TEXT NOT NULL DEFAULT 'android', kind TEXT NOT NULL DEFAULT 'unifiedpush', endpoint TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS pairing_tokens (token_hash TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '', server_url TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, redeemed_at_ms INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pairing_expires ON pairing_tokens(expires_at_ms)")?
+}
+
+/// Advances `threads.last_read_seq` monotonically (never regresses across out-of-order devices),
+/// clears `unread`, and updates `last_visited_at_ms` without disturbing `updated_at`.
+/// Returns the persisted `last_read_seq`, or `.None` when the thread does not exist.
+pub fn Store.mark_thread_read(
+    mut s: Store,
+    thread_id: str,
+    seq: i64,
+    now_ms: i64,
+) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let safe_seq = if seq < 0i64 { 0i64 } else { seq }
+    let params: Vec<bsqlite.OwnedVal> = [.Int(safe_seq), .Int(now_ms), sql_text(thread_id)]
+    let n = s.db.exec_params(
+        "UPDATE threads SET last_read_seq = MAX(last_read_seq, ?), unread = 0, last_visited_at_ms = MAX(last_visited_at_ms, ?) WHERE id = ?",
+        params.view_of(),
+    )?
+    if n == 0i64 { return .None }
+    let q: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = s.db.query_params("SELECT last_read_seq FROM threads WHERE id = ?", q.view_of())?
+    if rs.rows.is_empty() { return .None }
+    .Some(val_int(rs.rows[0].vals[0]))
+}
+
+pub fn Store.upsert_push_device(
+    mut s: Store,
+    device: protocol.PushDevice,
+) -> protocol.PushDevice needs { std.sys.Fs } fails { bsqlite.Error } {
+    let platform = protocol.normalize_platform(device.platform)
+    let kind = std.text.ascii_lower_str(std.text.trim(device.kind))
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(device.device_id),
+        sql_text(platform),
+        sql_text(kind),
+        sql_text(device.endpoint),
+        sql_text(device.label),
+        .Int(device.created_at_ms),
+        .Int(device.last_seen_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO push_devices (device_id, platform, kind, endpoint, label, created_at_ms, last_seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET platform = excluded.platform, kind = excluded.kind, endpoint = excluded.endpoint, label = excluded.label, last_seen_ms = excluded.last_seen_ms",
+        params.view_of(),
+    )?
+    protocol.PushDevice {
+        device_id: device.device_id.clone(),
+        platform,
+        kind,
+        endpoint: device.endpoint.clone(),
+        label: device.label.clone(),
+        created_at_ms: device.created_at_ms,
+        last_seen_ms: device.last_seen_ms,
+    }
+}
+
+pub fn Store.delete_push_device(mut s: Store, device_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(device_id)]
+    let n = s.db.exec_params("DELETE FROM push_devices WHERE device_id = ?", params.view_of())?
+    n > 0i64
+}
+
+pub fn Store.list_push_devices(mut s: Store) -> Vec<protocol.PushDevice> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query("SELECT device_id, platform, kind, endpoint, label, created_at_ms, last_seen_ms FROM push_devices ORDER BY last_seen_ms DESC")?
+    let out: Vec<protocol.PushDevice> = []
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(protocol.PushDevice {
+            device_id: val_text(vals[0]),
+            platform: val_text(vals[1]),
+            kind: val_text(vals[2]),
+            endpoint: val_text(vals[3]),
+            label: val_text(vals[4]),
+            created_at_ms: val_int(vals[5]),
+            last_seen_ms: val_int(vals[6]),
+        })
+    }
+    out
+}
+
+/// Stores a hashed single-use pairing token (`token_hash` is hex BLAKE3 of the raw secret token).
+/// Prunes already-expired tokens opportunistically.
+pub fn Store.create_pairing_token(
+    mut s: Store,
+    token_hash: str,
+    label: str,
+    server_url: str,
+    now_ms: i64,
+    expires_at_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prune: Vec<bsqlite.OwnedVal> = [.Int(now_ms)]
+    let _ = s.db.exec_params("DELETE FROM pairing_tokens WHERE expires_at_ms <= ? AND redeemed_at_ms = 0", prune.view_of())?
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(token_hash),
+        sql_text(label),
+        sql_text(server_url),
+        .Int(now_ms),
+        .Int(expires_at_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO pairing_tokens (token_hash, label, server_url, created_at_ms, expires_at_ms, redeemed_at_ms) VALUES (?, ?, ?, ?, ?, 0)",
+        params.view_of(),
+    )?
+}
+
+/// Atomically redeems a single-use pairing token. Returns its `server_url` on the first valid
+/// redemption before expiry; returns `.None` if unknown, expired, or already redeemed.
+pub fn Store.redeem_pairing_token(
+    mut s: Store,
+    token_hash: str,
+    now_ms: i64,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let claimed_url: Option<str> = .None
+    s.db.transaction_immediate { mut tx =>
+        let upd: Vec<bsqlite.OwnedVal> = [.Int(now_ms), sql_text(token_hash), .Int(now_ms)]
+        let n = tx.exec_params(
+            "UPDATE pairing_tokens SET redeemed_at_ms = ? WHERE token_hash = ? AND redeemed_at_ms = 0 AND expires_at_ms > ?",
+            upd.view_of(),
+        )?
+        if n > 0i64 {
+            let q: Vec<bsqlite.OwnedVal> = [sql_text(token_hash)]
+            let rs = tx.query_params("SELECT server_url FROM pairing_tokens WHERE token_hash = ?", q.view_of())?
+            if !rs.rows.is_empty() {
+                claimed_url = .Some(val_text(rs.rows[0].vals[0]))
+            }
+        }
+    }?
+    claimed_url
+}

@@ -1,0 +1,151 @@
+namespace falq
+
+test "multi-device sync: thread read watermark, presence suppression, pairing single-use, push CRUD, and Lua UI" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-sync")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-sync")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new("${td.path()}/data"))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        let limiter = ClientLimiter.new(200u64, 400u64)?
+        defer { ClientLimiter.close(move limiter) }
+        let m = FalqMetrics.new()
+        defer { FalqMetrics.close(move m) }
+
+        // Seed a thread
+        let t = store.ThreadRow {
+            id: "t-sync-1",
+            title: "Multi-Device",
+            cwd: td.path().clone(),
+            model: "m",
+            harness: "adk",
+            machine_id: "local",
+            interaction_mode: "default",
+            runtime_mode: "auto",
+            status: "idle",
+            brief: "",
+            provider_session_ids_json: "{}",
+            created_at: 1000i64,
+            updated_at: 1000i64,
+            unread: true,
+        }
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = try s.upsert_thread(t) }
+
+        // Seed an Option C Lua UI extension
+        let ext_dir = "${agent.extensions_dir(home)}/status-card"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        std.sys.write_text("${ext_dir}/extension.toml", """
+id = "status-card"
+name = "Status Card"
+version = "0.1.0"
+api = "1.0"
+kind = "lua"
+entrypoint = "backend.lua"
+
+[caps]
+kv = true
+ui_slots = true
+""")?
+        std.sys.write_text("${ext_dir}/backend.lua", """
+function on_rpc(method, params, ctx)
+    if method == "on_ui" then
+        return {
+            version = 1,
+            ext_id = "status-card",
+            surface = "chat.tool_card",
+            title = "Deploy",
+            nodes = {
+                { kind = "text", text = "v1 ready" },
+                { kind = "button", label = "Ship", action_id = "ship" },
+            },
+        }
+    elseif method == "on_ui_action" then
+        return {
+            version = 1,
+            ext_id = "status-card",
+            surface = "chat.tool_card",
+            title = "Deploy",
+            nodes = {
+                { kind = "badge", text = "shipped", tone = "success" },
+            },
+        }
+    end
+    return { ok = false }
+end
+""")?
+
+        provide {
+            EmptyBaseApp,
+            FalqExtApi(cell, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+            http.Exchange.FromApp,
+            FalqExchange(EXT_TEST_KEY, EXT_TEST_JWT, limiter, hub, m, fx.sessions),
+        } {
+            let srv = http.TestServer.new()?
+
+            // 1. Thread read watermark (monotonic)
+            let r1 = srv.call(http.TestReq.post("/api/v1/threads/t-sync-1/read").bearer(EXT_TEST_KEY).body_text("{\"last_read_seq\":15}"))
+            assert r1.status == 200u16
+            let ev1 = r1.json<protocol.ThreadReadEvent>()?
+            assert ev1.thread_id == "t-sync-1" && ev1.last_read_seq == 15i64
+
+            let r2 = srv.call(http.TestReq.post("/api/v1/threads/t-sync-1/read").bearer(EXT_TEST_KEY).body_text("{\"last_read_seq\":4}"))
+            assert r2.status == 200u16
+            assert r2.json<protocol.ThreadReadEvent>()?.last_read_seq == 15i64
+
+            // 2. Presence & smart push suppression
+            let p1 = srv.call(http.TestReq.post("/api/v1/presence").bearer(EXT_TEST_KEY).body_text("{\"device_id\":\"laptop-web\",\"platform\":\"web\",\"active_thread_id\":\"t-sync-1\",\"focused\":true}"))
+            assert p1.status == 200u16
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            assert should_suppress_push(ext_host, "t-sync-1", now_ms)
+            assert !should_suppress_push(ext_host, "t-other", now_ms)
+
+            // 3. Pairing token: authenticated create -> unauthenticated single-use redeem -> replay rejected
+            let pair_res = srv.call(http.TestReq.post("/api/v1/pairing").bearer(EXT_TEST_KEY).body_text("{\"label\":\"Pixel 9\",\"server_url\":\"https://falq.local:4243\"}"))
+            assert pair_res.status == 200u16
+            let pair = pair_res.json<protocol.PairingTokenReply>()?
+            assert pair.ok && pair.token.starts_with("fp_") && pair.pair_uri.starts_with("falq://pair?")
+
+            let redeem_body = "{\"token\":${std.json.encode(pair.token)},\"device_id\":\"pixel-9\",\"platform\":\"android\"}"
+            let red1 = srv.call(http.TestReq.post("/api/v1/pairing/redeem").body_text(redeem_body))
+            assert red1.status == 200u16
+            let red_reply = red1.json<protocol.PairingRedeemReply>()?
+            assert red_reply.ok && red_reply.access_key == EXT_TEST_KEY && red_reply.server_url == "https://falq.local:4243"
+
+            // Replay must fail with 401
+            let red2 = srv.call(http.TestReq.post("/api/v1/pairing/redeem").body_text(redeem_body))
+            assert red2.status == 401u16
+
+            // 4. Push device registration CRUD
+            let reg = srv.call(http.TestReq.post("/api/v1/push/register").bearer(EXT_TEST_KEY).body_text("{\"device_id\":\"pixel-9\",\"platform\":\"android\",\"kind\":\"unifiedpush\",\"endpoint\":\"https://ntfy.sh/falq-1\",\"label\":\"Pixel 9\"}"))
+            assert reg.status == 200u16
+            let list = srv.call(http.TestReq.get("/api/v1/push/devices").bearer(EXT_TEST_KEY))
+            assert list.status == 200u16 && list.json<protocol.PushDevicesReply>()?.devices.len() == 1u64
+            let del = srv.call(http.TestReq.delete("/api/v1/push/pixel-9").bearer(EXT_TEST_KEY))
+            assert del.status == 200u16
+            assert srv.call(http.TestReq.get("/api/v1/push/devices").bearer(EXT_TEST_KEY)).json<protocol.PushDevicesReply>()?.devices.is_empty()
+
+            // 5. Option C Lua UI render + action
+            let ui_get = srv.call(http.TestReq.get("/api/v1/extensions/status-card/ui?surface=chat.tool_card&thread_id=t-sync-1").bearer(EXT_TEST_KEY))
+            assert ui_get.status == 200u16
+            let tree1 = ui_get.json<protocol.LuaUiTree>()?
+            assert tree1.ext_id == "status-card" && tree1.nodes.len() == 2u64
+
+            let ui_act = srv.call(http.TestReq.post("/api/v1/extensions/status-card/ui/action").bearer(EXT_TEST_KEY).body_text("{\"surface\":\"chat.tool_card\",\"action_id\":\"ship\",\"thread_id\":\"t-sync-1\"}"))
+            assert ui_act.status == 200u16
+            let act_reply = ui_act.json<protocol.LuaUiActionReply>()?
+            assert act_reply.ok && act_reply.tree.nodes.len() == 1u64 && act_reply.tree.nodes[0].text == "shipped"
+        }
+    }
+}

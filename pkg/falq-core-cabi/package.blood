@@ -1,0 +1,12 @@
+/// Pure-Blood, zero-`unsafe` C-ABI (`cdylib`) exporting Falq's shared protocol, Lua UI validator,
+/// ThemeSpec validator, WS resume URL builder, and VT100 terminal renderer for Android/iOS/native shells.
+Package {
+    name: "falq.core.cabi"
+    src: "."
+    caps: [.Env]
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "vt", source: .Blood, caps: [.Env] }
+    ]
+    ffi: Ffi { symbols: ["falq_*"] }
+}

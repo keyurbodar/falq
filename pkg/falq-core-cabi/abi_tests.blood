@@ -1,0 +1,50 @@
+/// Unit tests for `pkg/falq-core-cabi` exported C-ABI functions.
+namespace falq.core.cabi
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "falq_core_abi_version and falq_parse_pair_uri roundtrip cleanly" {
+    assert c_abi_version() == 1u32
+    let uri = protocol.build_pair_uri("https://falq.example.com:4243", "fp_abc123")
+    let buf = [0u8; 512u64].to_vec()
+    let n = c_parse_pair_uri(bytes_of(uri).view_of(), mut buf.view_of_mut())
+    assert n > 0i64
+    let out = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
+    assert out.contains("https://falq.example.com:4243") && out.contains("fp_abc123")
+
+    // Invalid URI returns ERR_INVALID_INPUT
+    let bad = c_parse_pair_uri(bytes_of("https://not-a-pair-uri").view_of(), mut buf.view_of_mut())
+    assert bad == ERR_INVALID_INPUT
+
+    // Small buffer returns ERR_BUFFER_TOO_SMALL
+    let tiny = [0u8; 4u64].to_vec()
+    assert c_parse_pair_uri(bytes_of(uri).view_of(), mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL
+}
+
+test "falq_validate_lua_ui accepts valid 15-primitive tree and rejects invalid kind" {
+    let valid_json = r#"{"version":1,"ext_id":"demo","surface":"sidebar.panel","title":"Hi","nodes":[{"kind":"text","text":"ok"},{"kind":"button","label":"Run","action_id":"run"}]}"#
+    let buf = [0u8; 1024u64].to_vec()
+    let n = c_validate_lua_ui(bytes_of(valid_json).view_of(), mut buf.view_of_mut())
+    assert n > 0i64
+    let out = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
+    assert out.contains("\"ext_id\":\"demo\"")
+
+    let bad_kind = r#"{"version":1,"ext_id":"demo","surface":"sidebar.panel","nodes":[{"kind":"script_evil","text":"x"}]}"#
+    assert c_validate_lua_ui(bytes_of(bad_kind).view_of(), mut buf.view_of_mut()) == ERR_INVALID_INPUT
+}
+
+test "falq_ws_resume_url and falq_vt_render_plain strip ANSI escapes cleanly" {
+    let buf = [0u8; 1024u64].to_vec()
+    let n = c_ws_resume_url(bytes_of("https://falq.local:4243/").view_of(), 9u64, 128u64, mut buf.view_of_mut())
+    assert n > 0i64
+    let url = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
+    assert url == "wss://falq.local:4243/ws?epoch=9&after_seq=128"
+
+    let ansi = bytes_of("\x1b[32mhello\x1b[0m \x1b[1mfalq\x1b[0m\r\n")
+    let m = c_vt_render_plain(ansi.view_of(), 80u32, 4u32, mut buf.view_of_mut())
+    assert m > 0i64
+    let plain = std.text.from_utf8_slice(buf.view_of()[0u64..(m.to_u64())]) ?? ""
+    assert plain.contains("hello falq") && !plain.contains("[32m")
+}

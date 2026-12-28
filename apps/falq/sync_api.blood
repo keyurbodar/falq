@@ -378,3 +378,8 @@ priv fn handle_ext_lua_ui_action(
         }
     }
 }
+
+/// `GET /api/v1/system/pressure`: returns Linux PSI (`/proc/pressure/*`) + `/proc/meminfo` backpressure telemetry.
+priv fn handle_system_pressure() -> http.Response needs { std.sys.Fs } {
+    http.Response.json(200u16, sample_system_pressure())
+}

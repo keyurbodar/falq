@@ -2054,7 +2054,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         json: payload,
       }),
     markThreadRead: (id: string, lastReadSeq: number) =>
-      accepted(Wire.parseFalqThreadReadEvent, thread(id, "/read"), {
+      request(Wire.parseFalqThreadReadEvent, thread(id, "/read"), {
         method: "POST",
         json: { last_read_seq: lastReadSeq },
       }),
@@ -2064,17 +2064,17 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       readonly active_thread_id?: string;
       readonly focused?: boolean;
     }) =>
-      accepted(Wire.parseFalqPresenceReply, "/api/v1/presence", {
+      request(Wire.parseFalqPresenceReply, "/api/v1/presence", {
         method: "POST",
         json: payload,
       }),
-    listPresence: () => accepted(Wire.parseFalqPresenceReply, "/api/v1/presence"),
+    listPresence: () => request(Wire.parseFalqPresenceReply, "/api/v1/presence"),
     createPairingToken: (payload?: {
       readonly label?: string;
       readonly server_url?: string;
       readonly ttl_sec?: number;
     }) =>
-      accepted(Wire.parseFalqPairingTokenReply, "/api/v1/pairing", {
+      request(Wire.parseFalqPairingTokenReply, "/api/v1/pairing", {
         method: "POST",
         json: payload ?? {},
       }),
@@ -2085,18 +2085,18 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       readonly endpoint: string;
       readonly label?: string;
     }) =>
-      accepted(Wire.parseFalqPushDevice, "/api/v1/push/register", {
+      request(Wire.parseFalqPushDevice, "/api/v1/push/register", {
         method: "POST",
         json: payload,
       }),
-    listPushDevices: () => accepted(Wire.parseFalqPushDevicesReply, "/api/v1/push/devices"),
+    listPushDevices: () => request(Wire.parseFalqPushDevicesReply, "/api/v1/push/devices"),
     deletePushDevice: (deviceId: string) =>
       accepted(Wire.parseFalqOk, `/api/v1/push/${segment(deviceId)}`, { method: "DELETE" }),
     getExtensionLuaUi: (
       extId: string,
       query?: { readonly surface?: string; readonly thread_id?: string },
     ) =>
-      accepted(
+      request(
         Wire.parseFalqLuaUiTree,
         falqHttpUrl(undefined, `/api/v1/extensions/${segment(extId)}/ui`, query),
       ),
@@ -2109,7 +2109,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly thread_id?: string;
       },
     ) =>
-      accepted(Wire.parseFalqLuaUiActionReply, `/api/v1/extensions/${segment(extId)}/ui/action`, {
+      request(Wire.parseFalqLuaUiActionReply, `/api/v1/extensions/${segment(extId)}/ui/action`, {
         method: "POST",
         json: payload,
       }),

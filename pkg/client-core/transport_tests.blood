@@ -1,0 +1,272 @@
+namespace client_core
+
+priv const TEST_KEY: str = "falq-client-test-key"
+
+priv struct MockFalqState {
+    pub redeemed_tokens: Vec<str> = []
+    pub sent_ops: Vec<str> = []
+    pub fail_op_id: str = ""
+    pub last_auth: str = ""
+    pub last_ui_query: str = ""
+}
+
+priv layer MockFalqApp(state: std.sync.Shared<std.sync.Mutex<MockFalqState>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/v1/pairing/redeem", 1u32)?
+        b.add(.Post, "/api/v1/threads/{id}/read", 2u32)?
+        b.add(.Post, "/api/v1/presence", 3u32)?
+        b.add(.Post, "/api/v1/push/register", 4u32)?
+        b.add(.Get, "/api/v1/extensions/{id}/ui", 5u32)?
+        b.add(.Post, "/api/v1/extensions/{id}/ui/action", 6u32)?
+        b.add(.Post, "/api/v1/threads/{id}/send", 7u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let auth = req.header("Authorization") ?? ""
+        std.sync.Shared.with_mutex<MockFalqState, ()>(state) { mut st =>
+            st.last_auth = auth.clone()
+        }
+        match req.route_id {
+            1u32 => {
+                // Unauthenticated single-use pairing redeem
+                let body = std.json.decode_bytes<protocol.PairingRedeemReq>(req.body_bytes()) catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid json")
+                }
+                let ok = std.sync.Shared.with_mutex<MockFalqState, bool>(state) { mut st =>
+                    for used in st.redeemed_tokens {
+                        if used == body.token { return false }
+                    }
+                    if body.token != "fp_valid_once" { return false }
+                    st.redeemed_tokens.push(body.token.clone())
+                    true
+                }
+                if !ok {
+                    return http.Response.error_json(401u16, "invalid_pairing_token", "invalid or already used")
+                }
+                http.Response.json(200u16, protocol.PairingRedeemReply {
+                    ok: true,
+                    access_key: TEST_KEY,
+                    environment_id: "env-42",
+                    server_url: "https://falq.local:4243",
+                })
+            }
+            2u32 => {
+                if auth != "Bearer ${TEST_KEY}" {
+                    return http.Response.error_json(401u16, "unauthorized", "missing bearer")
+                }
+                let tid = req.param(0u64) ?? ""
+                let body = std.json.decode_bytes<protocol.ThreadReadReq>(req.body_bytes()) catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid json")
+                }
+                http.Response.json(200u16, protocol.ThreadReadEvent {
+                    thread_id: tid.clone(),
+                    last_read_seq: body.last_read_seq,
+                    updated_at_ms: 1700000000i64,
+                })
+            }
+            3u32 => {
+                if auth != "Bearer ${TEST_KEY}" {
+                    return http.Response.error_json(401u16, "unauthorized", "missing bearer")
+                }
+                let body = std.json.decode_bytes<protocol.PresenceUpdateReq>(req.body_bytes()) catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid json")
+                }
+                http.Response.json(200u16, protocol.PresenceReply {
+                    ok: true,
+                    devices: [protocol.DevicePresence {
+                        device_id: body.device_id,
+                        platform: body.platform,
+                        active_thread_id: body.active_thread_id,
+                        focused: body.focused,
+                        last_seen_ms: 1700000100i64,
+                    }],
+                })
+            }
+            4u32 => {
+                if auth != "Bearer ${TEST_KEY}" {
+                    return http.Response.error_json(401u16, "unauthorized", "missing bearer")
+                }
+                let body = std.json.decode_bytes<protocol.PushRegisterReq>(req.body_bytes()) catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid json")
+                }
+                http.Response.json(200u16, protocol.PushDevice {
+                    device_id: body.device_id,
+                    platform: body.platform,
+                    kind: body.kind,
+                    endpoint: body.endpoint,
+                    label: body.label,
+                    created_at_ms: 1700000200i64,
+                    last_seen_ms: 1700000200i64,
+                })
+            }
+            5u32 => {
+                if auth != "Bearer ${TEST_KEY}" {
+                    return http.Response.error_json(401u16, "unauthorized", "missing bearer")
+                }
+                let ext_id = req.param(0u64) ?? ""
+                let q = std.text.from_utf8_slice(req.query()) ?? ""
+                std.sync.Shared.with_mutex<MockFalqState, ()>(state) { mut st =>
+                    st.last_ui_query = q.clone()
+                }
+                http.Response.json(200u16, protocol.LuaUiTree {
+                    version: protocol.LUA_UI_VERSION,
+                    ext_id: ext_id.clone(),
+                    surface: "chat.tool_card",
+                    title: "Deploy",
+                    nodes: [
+                        protocol.LuaUiNode { kind: "text", text: "v1 ready" },
+                        protocol.LuaUiNode { kind: "button", label: "Ship", action_id: "ship" },
+                    ],
+                })
+            }
+            6u32 => {
+                if auth != "Bearer ${TEST_KEY}" {
+                    return http.Response.error_json(401u16, "unauthorized", "missing bearer")
+                }
+                let ext_id = req.param(0u64) ?? ""
+                let body = std.json.decode_bytes<protocol.LuaUiActionReq>(req.body_bytes()) catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid json")
+                }
+                http.Response.json(200u16, protocol.LuaUiActionReply {
+                    ok: true,
+                    tree: protocol.LuaUiTree {
+                        version: protocol.LUA_UI_VERSION,
+                        ext_id: ext_id.clone(),
+                        surface: body.surface,
+                        title: "Deploy",
+                        nodes: [protocol.LuaUiNode { kind: "badge", text: "shipped:${body.action_id}", tone: "success" }],
+                    },
+                    toast: "Shipped",
+                })
+            }
+            7u32 => {
+                if auth != "Bearer ${TEST_KEY}" {
+                    return http.Response.error_json(401u16, "unauthorized", "missing bearer")
+                }
+                let body = std.json.decode_bytes<SendPromptReq>(req.body_bytes()) catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid json")
+                }
+                let should_fail = std.sync.Shared.with_mutex<MockFalqState, bool>(state) { mut st =>
+                    if !st.fail_op_id.is_empty() && st.fail_op_id == body.op_id {
+                        return true
+                    }
+                    st.sent_ops.push(body.op_id.clone())
+                    false
+                }
+                if should_fail {
+                    return http.Response.error_json(503u16, "unavailable", "retry later")
+                }
+                http.Response.json(200u16, "{\"ok\":true}")
+            }
+            _ => http.unmatched_response(req) ?? http.Response.error_json(404u16, "not_found", "not found")
+        }
+    }
+}
+
+test "ws_resume_url converts http/https/ws/wss and formats epoch + after_seq cleanly" {
+    let cur = protocol.SyncCursor { epoch: 7u64, seq: 42u64 }
+    assert ws_resume_url(ClientConfig { base_url: "https://falq.local:4243/" }, cur)
+        == "wss://falq.local:4243/ws?epoch=7&after_seq=42"
+    assert ws_resume_url(ClientConfig { base_url: "http://127.0.0.1:4243" }, cur)
+        == "ws://127.0.0.1:4243/ws?epoch=7&after_seq=42"
+    assert ws_resume_url(ClientConfig { base_url: "wss://edge.example.com/app/" }, cur)
+        == "wss://edge.example.com/app/ws?epoch=7&after_seq=42"
+    assert ws_resume_url(ClientConfig { base_url: "ws://127.0.0.1:4243/ws" }, protocol.SyncCursor { epoch: 0u64, seq: 0u64 })
+        == "ws://127.0.0.1:4243/ws?epoch=0&after_seq=0"
+}
+
+test "redeem_pairing, mark_thread_read, update_presence, register_push_device, and Lua UI over loopback" {
+    provide { std.sys.Host } {
+        let st = std.sync.Shared.new_mutex<MockFalqState>(MockFalqState {})
+        defer { std.sync.Shared.release_mutex<MockFalqState>(move st) }
+
+        provide { MockFalqApp(st), http.Call.Loopback } {
+            // 1. Unauthenticated pairing redeem succeeds once, replay returns 401
+            let redeemed = redeem_pairing("http://local/", protocol.PairingRedeemReq {
+                token: "fp_valid_once",
+                device_id: "pixel-9",
+                platform: "Android",
+                label: "Pixel 9",
+            })?
+            assert redeemed.ok && redeemed.access_key == TEST_KEY && redeemed.environment_id == "env-42"
+            let replay = try redeem_pairing("http://local", protocol.PairingRedeemReq {
+                token: "fp_valid_once",
+                device_id: "pixel-9",
+                platform: "android",
+                label: "Pixel 9",
+            })
+            assert replay is .Err(e) && e.status == 401u16
+
+            let cfg = ClientConfig {
+                base_url: "http://local/",
+                access_key: redeemed.access_key,
+                device_id: "pixel-9",
+                platform: "android",
+            }
+
+            // 2. mark_thread_read
+            let read_ev = mark_thread_read(cfg, "t-1", 19i64)?
+            assert read_ev.thread_id == "t-1" && read_ev.last_read_seq == 19i64
+
+            // 3. update_presence
+            let pres = update_presence(cfg, "t-1", true)?
+            assert pres.ok && pres.devices.len() == 1u64
+            assert pres.devices[0].device_id == "pixel-9" && pres.devices[0].focused && pres.devices[0].active_thread_id == "t-1"
+
+            // 4. register_push_device
+            let dev = register_push_device(cfg, "unifiedpush", "https://ntfy.sh/falq-pixel9", "Pixel 9")?
+            assert dev.device_id == "pixel-9" && dev.kind == "unifiedpush" && dev.endpoint == "https://ntfy.sh/falq-pixel9"
+
+            // 5. get_extension_lua_ui + invoke_extension_lua_ui_action
+            let tree = get_extension_lua_ui(cfg, "status-card", "chat.tool_card", "t-1")?
+            assert tree.ext_id == "status-card" && tree.nodes.len() == 2u64
+            let seen_query = std.sync.Shared.with_mutex<MockFalqState, str>(st) { mut s => s.last_ui_query.clone() }
+            assert seen_query == "surface=chat.tool_card&thread_id=t-1"
+
+            let act = invoke_extension_lua_ui_action(cfg, "status-card", protocol.LuaUiActionReq {
+                surface: "chat.tool_card",
+                action_id: "ship",
+                payload_json: "{}",
+                thread_id: "t-1",
+            })?
+            assert act.ok && act.toast == "Shipped" && act.tree.nodes.len() == 1u64 && act.tree.nodes[0].text == "shipped:ship"
+        }
+    }
+}
+
+test "drain_offline_outbox sends pending prompts, acks 2xx only, and preserves failed items" {
+    provide { std.sys.Host } {
+        let st = std.sync.Shared.new_mutex<MockFalqState>(MockFalqState { fail_op_id: "op-2" })
+        defer { std.sync.Shared.release_mutex<MockFalqState>(move st) }
+        let m = LocalMirror.open_memory()?
+        defer LocalMirror.close(move m)
+
+        m.enqueue_offline_prompt("t-1", "op-1", "first prompt", 1000i64)?
+        m.enqueue_offline_prompt("t-1", "op-2", "flaky prompt", 1001i64)?
+        m.enqueue_offline_prompt("t-2", "op-3", "third prompt", 1002i64)?
+
+        let cfg = ClientConfig {
+            base_url: "http://local",
+            access_key: TEST_KEY,
+            device_id: "pixel-9",
+            platform: "android",
+        }
+
+        provide { MockFalqApp(st), http.Call.Loopback } {
+            // op-1 and op-3 succeed (200), op-2 fails (503) and stays queued
+            let drained1 = drain_offline_outbox(mut m, cfg)?
+            assert drained1 == 2u64
+            let rem1 = m.pending_outbox()?
+            assert rem1.len() == 1u64 && rem1[0].op_id == "op-2"
+
+            // Clear transient failure and drain again
+            std.sync.Shared.with_mutex<MockFalqState, ()>(st) { mut s => s.fail_op_id = "" }
+            let drained2 = drain_offline_outbox(mut m, cfg)?
+            assert drained2 == 1u64
+            assert m.pending_outbox()?.is_empty()
+
+            let ops = std.sync.Shared.with_mutex<MockFalqState, Vec<str>>(st) { mut s => s.sent_ops.clone() }
+            assert ops.len() == 3u64 && ops[0] == "op-1" && ops[1] == "op-3" && ops[2] == "op-2"
+        }
+    }
+}

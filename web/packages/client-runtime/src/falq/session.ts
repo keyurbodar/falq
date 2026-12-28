@@ -782,11 +782,92 @@ const connectFalq = Effect.fnUntraced(function* (
     onActiveThreadLoaded: scheduleHotSnapshotSave,
   });
   store.hooks = threads.hooks;
+
+  // Multi-device presence heartbeat (20s TTL refresh + focus/visibility) & monotonic read watermark sync.
+  const presenceStorage = typeof globalThis.window !== "undefined" ? browserStorage() : null;
+  const presenceDeviceId = (() => {
+    const key = "falq:device-id";
+    const existing = presenceStorage?.getItem(key)?.trim();
+    if (existing) return existing;
+    const generated =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? `web-${globalThis.crypto.randomUUID()}`
+        : `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    try {
+      presenceStorage?.setItem(key, generated);
+    } catch {
+      // Best-effort persistence only.
+    }
+    return generated;
+  })();
+  let activePresenceThreadId = "";
+  let presenceFocused =
+    typeof document === "undefined" ? true : document.visibilityState === "visible";
+  const lastReadSentByThread = new Map<string, number>();
+  const pushPresence = (force = false) => {
+    if (!force && !activePresenceThreadId) return;
+    run(
+      client
+        .updatePresence({
+          device_id: presenceDeviceId,
+          platform: "web",
+          active_thread_id: activePresenceThreadId,
+          focused: presenceFocused,
+        })
+        .pipe(Effect.ignore),
+    );
+  };
+  const syncThreadRead = (threadId: string) => {
+    const seq = Math.max(store.sequence, store.thread(threadId)?.last_read_seq ?? 0);
+    if (seq <= 0) return;
+    if ((lastReadSentByThread.get(threadId) ?? 0) >= seq) return;
+    lastReadSentByThread.set(threadId, seq);
+    run(client.markThreadRead(threadId, seq).pipe(Effect.ignore));
+  };
+  let presenceTimer: ReturnType<typeof setInterval> | null = null;
+  const presenceCleanups: Array<() => void> = [];
+  if (typeof globalThis.window !== "undefined" && typeof document !== "undefined") {
+    const onVisibility = () => {
+      presenceFocused = document.visibilityState === "visible";
+      pushPresence(true);
+    };
+    const onFocus = () => {
+      presenceFocused = true;
+      pushPresence(true);
+    };
+    const onBlur = () => {
+      presenceFocused = false;
+      pushPresence(true);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    globalThis.window.addEventListener("focus", onFocus);
+    globalThis.window.addEventListener("blur", onBlur);
+    presenceCleanups.push(() => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      globalThis.window.removeEventListener("focus", onFocus);
+      globalThis.window.removeEventListener("blur", onBlur);
+    });
+    presenceTimer = setInterval(() => {
+      if (presenceFocused && activePresenceThreadId) pushPresence(false);
+    }, 20_000);
+  }
+
   const eventStops: Array<() => void> = [];
   const closed = Deferred.await(failed);
   const ready = Effect.raceFirst(Deferred.await(synchronized), closed);
   const openThread = (threadId: string) =>
-    ready.pipe(Effect.andThen(threads.open(threadId)), Effect.raceFirst(closed));
+    ready.pipe(
+      Effect.andThen(threads.open(threadId)),
+      Effect.tap((opened) =>
+        Effect.sync(() => {
+          if (!opened) return;
+          activePresenceThreadId = threadId;
+          pushPresence(true);
+          syncThreadRead(threadId);
+        }),
+      ),
+      Effect.raceFirst(closed),
+    );
   environment.openThread = openThread;
   environment.loadEarlier = threads.loadEarlier;
   yield* Effect.addFinalizer(() =>
@@ -799,6 +880,11 @@ const connectFalq = Effect.fnUntraced(function* (
         clearTimeout(hotSnapshotTimer);
         hotSnapshotTimer = null;
       }
+      if (presenceTimer !== null) {
+        clearInterval(presenceTimer);
+        presenceTimer = null;
+      }
+      for (const cleanup of presenceCleanups) cleanup();
       terminals.dispose();
       for (const stop of eventStops) stop();
     }),

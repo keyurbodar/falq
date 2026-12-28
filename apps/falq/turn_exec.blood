@@ -1245,6 +1245,14 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         start_next_queued(fx, job.thread_id)
     }
     // Last, when nobody waits for this turn any more.
+    if job.options.parent_thread_id.is_empty() && (end.phase == "done" || end.phase == "failed") {
+        provide { http.Call.FromClient } {
+            let now_push_ms = wall_ms()
+            if build_blind_push_alert(job.thread_id, "turn_settled", 0i64, now_push_ms) is .Some(alert) {
+                let _ = dispatch_push_alert(fx, fx.ext_host, alert, now_push_ms, false)
+            }
+        }
+    }
     refresh_vector_index(fx.vec_cache, fx.indexed_vectors)
 }
 

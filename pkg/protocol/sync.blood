@@ -117,7 +117,7 @@ pub struct PushAlert {
     pub created_at_ms: i64 = 0i64
 }
 
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct ParsedPairUri {
     pub server_url: str
     pub token: str

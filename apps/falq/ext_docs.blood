@@ -4,13 +4,13 @@ namespace falq
 
 pub const EXT_DOCS_TOOL: str = "ext_docs"
 /// In reading order.
-pub const EXT_DOCS_TOPICS: [str; 7] = ["overview", "tokens", "slots", "sdk", "theme", "lua", "recipes"]
+pub const EXT_DOCS_TOPICS: [str; 8] = ["overview", "tokens", "slots", "sdk", "theme", "lua", "ui_lua", "recipes"]
 
 priv fn ext_docs_spec() -> agent.ToolSpec {
     agent.ToolSpec {
         name: EXT_DOCS_TOOL,
-        description: "Read how to write a Falq extension or theme: overview (files, manifest, capabilities), tokens (replaceable surfaces), slots (places to add to), sdk, theme (colors and CSS), lua (backend.lua and hooks), recipes (complete examples). Read overview first, and recipes before writing code.",
-        params_json: r#"{"type":"object","properties":{"topic":{"type":"string","enum":["overview","tokens","slots","sdk","theme","lua","recipes"]}}}"#,
+        description: "Read how to write a Falq extension or theme: overview (files, manifest, capabilities), tokens (replaceable surfaces), slots (places to add to), sdk, theme (colors and CSS), lua (backend.lua and hooks), ui_lua (cross-platform declarative 15-primitive Lua UI for Web and Android), recipes (complete examples). Read overview first, and recipes before writing code.",
+        params_json: r#"{"type":"object","properties":{"topic":{"type":"string","enum":["overview","tokens","slots","sdk","theme","lua","ui_lua","recipes"]}}}"#,
     }
 }
 
@@ -23,6 +23,7 @@ pub fn ext_docs_page(topic: str) -> Option<str> {
         "sdk" => .Some(EXT_DOCS_SDK)
         "theme" => .Some(EXT_DOCS_THEME)
         "lua" => .Some(EXT_DOCS_LUA)
+        "ui_lua" => .Some(EXT_DOCS_UI_LUA)
         "recipes" => .Some(EXT_DOCS_RECIPES)
         _ => .None
     }
@@ -355,6 +356,52 @@ function on_after_turn(p) end
 `kv` holds text here: use `json.encode`. An empty table is a JSON object unless it goes through `json.array`.
 
 One call may take 500,000 steps, 8 MiB and 64 calls to the server. After 5 failures in a row the hooks are skipped until the file changes.
+"##
+
+priv const EXT_DOCS_UI_LUA: str = r##"# Declarative Cross-Platform Lua UI (`on_ui` / `on_ui_action`)
+
+Write once in `backend.lua`, run natively on **both Web (React) and Android (Jetpack Compose)** with zero bundler, zero TypeScript, and automatic live sync (`ext_ui_updated` over `/ws`).
+
+## Endpoints
+- `GET /api/v1/extensions/{id}/ui?surface=&thread_id=` -> calls `on_ui(ctx, req)`
+- `POST /api/v1/extensions/{id}/ui/action` `{ surface, action_id, payload_json, thread_id }` -> calls `on_ui_action(ctx, req)` and broadcasts `ext_ui_updated`
+
+## The 15 Primitives (`kind`)
+`col`, `row`, `text`, `markdown`, `code`, `badge`, `button`, `input`, `toggle`, `list`, `card`, `progress`, `table`, `divider`, `action`
+
+## Bounds (enforced server-side & on-device)
+- Max depth: `12`
+- Max total nodes: `256`
+- Max text per node: `16 KiB`
+
+## Complete 25-line Example (`backend.lua`)
+```lua
+function on_ui(ctx, req)
+  local count = tonumber(ctx.kv.get("count") or "0")
+  return {
+    version = 1,
+    surface = req.surface or "sidebar.panel",
+    title = "Release Counter",
+    nodes = {
+      { kind = "card", title = "Deploys", children = {
+        { kind = "row", children = {
+          { kind = "badge", text = "count=" .. tostring(count), tone = "accent" },
+          { kind = "button", label = "+1 Deploy", action_id = "inc" },
+        }},
+        { kind = "progress", value = math.min(count / 10, 1.0) },
+      }},
+    },
+  }
+end
+
+function on_ui_action(ctx, req)
+  if req.action_id == "inc" then
+    local n = tonumber(ctx.kv.get("count") or "0") + 1
+    ctx.kv.set("count", tostring(n))
+  end
+  return on_ui(ctx, req)
+end
+```
 "##
 
 priv const EXT_DOCS_RECIPES: str = r##"# Recipes

@@ -286,6 +286,7 @@ export interface FalqThread {
   readonly has_proposed_plan?: boolean;
   readonly model_options_json?: string;
   readonly goal_json?: string;
+  readonly last_read_seq?: number;
 }
 
 export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
@@ -331,6 +332,7 @@ export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
     ...(o.goal_json !== undefined
       ? { goal_json: o.goal_json === null ? "" : str(o, "goal_json") }
       : {}),
+    ...(o.last_read_seq !== undefined ? { last_read_seq: num(o, "last_read_seq") } : {}),
   };
 };
 

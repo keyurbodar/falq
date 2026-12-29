@@ -1,0 +1,8 @@
+{
+  "name": "@falq/secret-provider-definitions",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./registry": "./src/registry.ts"
+  }
+}

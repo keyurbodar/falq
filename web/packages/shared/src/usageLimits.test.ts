@@ -7,9 +7,12 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   type LimitAccount,
+  collectExternalUsageLinks,
+  collectLimitNotices,
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
+  collectHttpQuotaSources,
   collectLimitAccounts,
   collectLimitPools,
   elapsedShare,
@@ -141,6 +144,15 @@ describe("new thread model fallback", () => {
         : { selection: fallback, fallback: null },
     );
     expect(exhaustedUsageWindow(claude, now)).toEqual(expectedWindow);
+  });
+  it("keeps a full allowance usable when it can go over", () => {
+    const windows = [{ ...window, usedPercent: 100, overageAllowed: true }];
+    expect(
+      exhaustedUsageWindow(
+        provider({ usageLimits: { checkedAt: limited.checkedAt, windows } }),
+        now,
+      ),
+    ).toBeUndefined();
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(
@@ -623,6 +635,41 @@ describe("pools", () => {
       expect(accounts[0]?.displayName).toBe("claude-team-seat");
     },
   );
+
+  it.each([
+    ["an anonymous remote quota source once", "http://100.64.0.1:8320/quota", ["Gateway"]],
+    [
+      "a loopback quota source per environment",
+      "http://localhost:8320/quota",
+      ["Laptop · Gateway", "Desktop · Gateway"],
+    ],
+  ] as const)("shows %s", (_, endpoint, labels) => {
+    const quota = (at: string) => ({
+      ...source,
+      kind: "http" as const,
+      label: "Gateway",
+      endpoint,
+      checkedAt: at,
+      accounts: [],
+      quotaAccounts: [{ id: "a", label: at, windows: [window] }],
+    });
+    const input = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        { ...laptop, serverConfig: { providers: [], usageLimitSources: [quota(checkedAt)] } },
+      ],
+      [
+        EnvironmentId.make("env-b"),
+        {
+          entry: { target: { label: "Desktop" } },
+          serverConfig: { providers: [], usageLimitSources: [quota("2026-09-03T11:30:00.000Z")] },
+        },
+      ],
+    ]);
+    const sources = collectHttpQuotaSources(input);
+    expect(sources.map((quotaSource) => quotaSource.label)).toEqual(labels);
+    expect(sources.at(-1)?.quotaAccounts?.[0]?.label).toBe("2026-09-03T11:30:00.000Z");
+  });
 
   it("names a failed account of a hub shared by two environments once", () => {
     const hub = {
@@ -1281,5 +1328,40 @@ describe("sameUsageLimitCommandCoverage", () => {
     ];
     expect(sameUsageLimitCommandCoverage(withCodex, withCodexLater)).toBe(true);
     expect(sameUsageLimitCommandCoverage(withCodex, [{ ...base, accounts: [] }])).toBe(false);
+  });
+});
+
+describe("external usage links", () => {
+  const managed = (auth: ServerProvider["auth"]) =>
+    new Map([
+      [
+        EnvironmentId.make("env-a"),
+        {
+          entry: { target: { label: "Laptop" } },
+          serverConfig: {
+            providers: [
+              provider({
+                auth,
+                usageLimits: {
+                  checkedAt: "2026-09-03T11:00:00.000Z",
+                  windows: [],
+                  unavailable: { reason: "unsupported", message: "Ask your administrator." },
+                  externalUsage: { label: "Quota", url: "https://example.com/quota" },
+                },
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+
+  it.each([
+    ["authenticated", 1, 0],
+    ["unknown", 1, 0],
+    ["unauthenticated", 0, 1],
+  ] as const)("shows a %s account's guidance exactly once", (status, links, notices) => {
+    const presentations = managed({ status });
+    expect(collectExternalUsageLinks(presentations)).toHaveLength(links);
+    expect(collectLimitNotices(presentations)).toHaveLength(notices);
   });
 });

@@ -1,7 +1,8 @@
+import * as Function from "effect/Function";
 import { mSource, msg } from "gt-i18n";
 import type { M, Msg } from "gt-i18n";
-
-import { parseCssColorToOklch } from "./colorMath.ts";
+import "culori/css";
+import { converter, parse } from "culori/fn";
 
 import {
   T3_CHAT_THEME,
@@ -11,6 +12,8 @@ import {
   type ThemeAppearance,
   type ThemeColorRole,
   type ThemeColors,
+  type ThemeDefinition,
+  type ThemeVariants,
 } from "./themePalettes.ts";
 
 export function isThemeColor(value: unknown): value is string {
@@ -44,17 +47,25 @@ const THEME_DARK_FOREGROUND: ThemeRgbColor = { r: 36, g: 21, b: 35 };
 export const THEME_WHITE_FOREGROUND: ThemeRgbColor = { r: 255, g: 255, b: 255 };
 export const THEME_BLACK_FOREGROUND: ThemeRgbColor = { r: 0, g: 0, b: 0 };
 
+const convertToOklch = converter("oklch");
+
 export function parseThemeColor(value: unknown): ParsedThemeColor | null {
   if (typeof value !== "string") return null;
-  const parsed = parseCssColorToOklch(value);
+  const input = value.trim();
+  const parsed = parse(input);
   if (!parsed) return null;
-  const { L, C, h, alpha } = parsed;
-  if (![L, C, h, alpha].every(Number.isFinite)) return null;
+  const color = convertToOklch(parsed);
+  const lightness = color.l ?? 0;
+  const chroma = color.c ?? 0;
+  const hue = color.h ?? 0;
+  // Missing CSS components are zero; Culori omits none alpha, so distinguish it from absent alpha.
+  const alpha = /\/\s*none\s*\)$/i.test(input) ? 0 : (color.alpha ?? 1);
+  if (![lightness, chroma, hue, alpha].every(Number.isFinite)) return null;
   return {
     color: {
-      L: Math.min(1, Math.max(0, L)),
-      C: Math.max(0, C),
-      h,
+      L: Math.min(1, Math.max(0, lightness)),
+      C: Math.max(0, chroma),
+      h: hue,
     },
     alpha: Math.min(1, Math.max(0, alpha)),
   };
@@ -129,6 +140,26 @@ function decodeThemeColors(colors: ThemeColors, resolve: M = mSource): ThemeColo
       return [role, color];
     }),
   ) as Record<ThemeColorRole, string>;
+}
+
+export function canonicalizeThemeDefinition(
+  theme: ThemeDefinition,
+  resolve: M = mSource,
+): ThemeDefinition {
+  return {
+    ...theme,
+    colors: decodeThemeColors(theme.colors, resolve),
+    ...(theme.variants
+      ? {
+          variants: Object.fromEntries(
+            Object.entries(theme.variants).map(([appearance, colors]) => [
+              appearance,
+              decodeThemeColors(colors, resolve),
+            ]),
+          ) as ThemeVariants,
+        }
+      : {}),
+  };
 }
 
 export function mixThemeRgbColors(
@@ -253,6 +284,25 @@ export function solveOklchLightness(
   return { ...base, L: direction === "lighter" ? high : low };
 }
 
+/**
+ * Moves only the lightness, so a color that is too dim on `surface` keeps its
+ * hue instead of collapsing to black or white.
+ */
+export function readableThemeColorOn(color: string, surface: string, minContrast: number): string {
+  const parsedColor = parseThemeColor(color);
+  const parsedSurface = parseThemeColor(surface);
+  if (!parsedColor || !parsedSurface) return color;
+  const surfaceRgb = themeOklchToRgb(parsedSurface.color);
+  if (themeContrastRatio(themeOklchToRgb(parsedColor.color), surfaceRgb) >= minContrast) {
+    return color;
+  }
+  const direction = themeRelativeLuminance(surfaceRgb) < 0.179 ? "lighter" : "darker";
+  const solved = solveOklchLightness(parsedColor.color, [surfaceRgb], minContrast, direction);
+  // Return the 8-bit color the solver measured: the unrounded OKLCH can round
+  // to a neighbor just under the target once it is stored and read back.
+  return themeRgbToHexColor(themeOklchToRgb(solved));
+}
+
 const STANDARD_STATUS_COLORS = {
   light: {
     error: "#fb2c36",
@@ -282,13 +332,12 @@ function standardStatusColors(canvas: ThemeRgbColor): {
   const surfaceOf = (value: string) =>
     mixThemeRgbColors(canvas, parseThemeRgbColor(value, canvas), surfaceMix);
   const readableOn = (foreground: string, surface: ThemeRgbColor) =>
-    themeOklchToThemeColor(
-      solveOklchLightness(
-        themeRgbToOklch(parseThemeRgbColor(foreground, canvas)),
-        [surface],
-        4.6,
-        appearance === "dark" ? "lighter" : "darker",
-      ),
+    Function.pipe(
+      parseThemeRgbColor(foreground, canvas),
+      themeRgbToOklch,
+      (color) =>
+        solveOklchLightness(color, [surface], 4.6, appearance === "dark" ? "lighter" : "darker"),
+      themeOklchToThemeColor,
     );
   const errorSurface = surfaceOf(standard.error);
   const warningSurface = surfaceOf(standard.warning);

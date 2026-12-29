@@ -1,0 +1,8 @@
+{
+  "name": "@falq/issue-tracker-linear",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./shared/issueUrl": "./src/shared/issueUrl.ts"
+  }
+}

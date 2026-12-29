@@ -90,7 +90,14 @@
     "./vcs": "./src/vcs.ts",
     "./workflow": "./src/workflow.ts",
     "./workspaceFolders": "./src/workspaceFolders.ts",
-    "./worktreeSetup": "./src/worktreeSetup.ts"
+    "./worktreeSetup": "./src/worktreeSetup.ts",
+    "./applicationEvent": "./src/applicationEvent.ts",
+    "./desktopBootstrap": "./src/desktopBootstrap.ts",
+    "./desktopBrowser": "./src/desktopBrowser.ts",
+    "./guestStream": "./src/guestStream.ts",
+    "./milestones": "./src/milestones.ts",
+    "./worktreeMcp": "./src/worktreeMcp.ts",
+    "./wrapped": "./src/wrapped.ts"
   },
   "dependencies": {
     "effect": "catalog:"

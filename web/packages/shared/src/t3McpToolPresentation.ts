@@ -1,3 +1,10 @@
+export type T3McpToolLogo = "t3-code";
+
+export interface T3McpToolPresentation {
+  readonly displayName: string;
+  readonly logo: T3McpToolLogo;
+}
+
 export type T3McpToolSummaryAction =
   | "capabilities"
   | "delegate"
@@ -115,9 +122,6 @@ const T3_MCP_SERVER_ALIASES = new Set([
   "t3code",
   "t3-code-direct",
   "t3_code_direct",
-  "falq-orchestrator",
-  "falq_orchestrator",
-  "falq",
 ]);
 
 // `server: null` removes the server, so that call reads as a removal.
@@ -491,6 +495,8 @@ export type T3McpToolId = keyof typeof T3_MCP_TOOL_DEFINITIONS;
 
 const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = T3_MCP_TOOL_DEFINITIONS;
 
+export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));
+
 function normalizeT3McpToolLabel(value: string): string {
   return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
 }
@@ -514,12 +520,6 @@ function resolveT3McpToolName(value: string): string | null {
 // ACP tool prefixes vary; match loosely but require a known display-name entry.
 function parseT3McpToolName(value: string): string | null {
   const label = normalizeT3McpToolLabel(value);
-  const acpMcpToolMatch = /^mcp\s+tool\s+(?<tool>[^\s]+)$/i.exec(label);
-  if (acpMcpToolMatch?.groups?.tool !== undefined) {
-    const inner = parseT3McpToolName(acpMcpToolMatch.groups.tool);
-    if (inner !== null) return inner;
-  }
-
   const mcpMatch = /^mcp__(?<server>.+?)__(?<tool>.+)$/i.exec(label);
   if (mcpMatch?.groups) {
     const { server, tool } = mcpMatch.groups;
@@ -531,17 +531,14 @@ function parseT3McpToolName(value: string): string | null {
   }
 
   const namespaceMatch =
-    /^(?<server>t3[-_]code[-_]direct|t3-code|t3_code|t3code|falq[-_]orchestrator|falq)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
+    /^(?<server>t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
       label,
     );
   if (namespaceMatch?.groups) {
     return namespaceMatch.groups.tool ?? null;
   }
 
-  const prefixed =
-    /^(?:mcp[-_]{1,2})?(?:t3[-_ ]?code|falq(?:[-_ ]?orchestrator)?)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(
-      label,
-    );
+  const prefixed = /^(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(label);
   const candidate = prefixed?.groups?.tool ?? label;
   if (Object.hasOwn(T3_MCP_TOOLS, candidate)) return candidate;
   // OpenCode 2 thread prefixes can contain underscores; choose the longest known tool-name suffix.
@@ -551,6 +548,10 @@ function parseT3McpToolName(value: string): string | null {
     if (label.endsWith(`_${tool}`) && tool.length > (longest?.length ?? 0)) longest = tool;
   }
   return longest;
+}
+
+export function isT3McpServerName(server: string): boolean {
+  return T3_MCP_SERVER_ALIASES.has(server.toLowerCase());
 }
 
 export function resolveT3McpToolId(toolName: string | null | undefined): string | null {
@@ -594,6 +595,12 @@ export function resolveT3McpToolDefinition(
   ) {
     return T3_MCP_TOOLS.t3_thread_configuration!;
   }
+  if (
+    name === "schedule_task" &&
+    (fields?.scheduledTaskId ?? asSummaryInput(fields?.args)?.scheduledTaskId) != null
+  ) {
+    return T3_MCP_TOOLS.update_scheduled_task!;
+  }
   const action = fields?.action;
   const actionTool = typeof action === "string" ? ACTION_TOOLS[name]?.(action) : undefined;
   return actionTool !== undefined && Object.hasOwn(T3_MCP_TOOLS, actionTool)
@@ -601,21 +608,17 @@ export function resolveT3McpToolDefinition(
     : T3_MCP_TOOLS[name]!;
 }
 
-/** Tools whose summary depends on which fields a call sets. */
-const ACTION_SUMMARIES: Readonly<
-  Record<string, (input: SummaryInput) => T3McpToolSummaryAction | undefined>
-> = {
-  schedule_task: ({ scheduledTaskId }) =>
-    scheduledTaskId === undefined ? "schedule-create" : "schedule-update",
-};
-
 export function resolveT3McpSummaryAction(
   toolName: string | null | undefined,
   input: unknown,
 ): T3McpToolSummaryAction | null {
+  return resolveT3McpToolDefinition(toolName, input)?.summaryAction ?? null;
+}
+
+export function resolveT3McpToolPresentation(
+  toolName: string | null | undefined,
+  input?: unknown,
+): T3McpToolPresentation | null {
   const definition = resolveT3McpToolDefinition(toolName, input);
-  if (definition === null) return null;
-  const summarize = ACTION_SUMMARIES[resolveT3McpToolName(toolName!) ?? ""];
-  const fields = asSummaryInput(input);
-  return (fields && summarize?.(fields)) ?? definition.summaryAction;
+  return definition === null ? null : { displayName: definition.displayName, logo: "t3-code" };
 }

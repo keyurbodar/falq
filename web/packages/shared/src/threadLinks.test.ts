@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";
 import { mSource } from "gt-i18n";
-import { parseMarkdownLite, type LiteNode as Nodes } from "./markdownLiteAst.ts";
+import type { Nodes } from "mdast";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import type { M } from "gt-i18n";
 
 import {
@@ -15,6 +17,7 @@ import {
   threadLinkLabelText,
   threadLinkRefs,
 } from "./threadLinks.ts";
+import { parseMarkdownWithMath } from "./markdownMath.ts";
 import { relabelThreadLinks } from "./threadLinksCopy.ts";
 
 const ref = (environmentId: string, threadId = "chat-1") => ({
@@ -111,7 +114,7 @@ describe("thread links", () => {
       if (node.type === "link") links.push(text(node));
       else if ("children" in node) node.children.forEach(visit);
     };
-    visit(parseMarkdownLite(relabeled));
+    visit(unified().use(remarkParse).parse(relabeled));
     expect(links).toEqual(["[Project] Set up API key"]);
   });
 
@@ -244,9 +247,7 @@ describe("thread links", () => {
   it("keeps a title's pipes and dollar signs literal in a table cell with math on", () => {
     const title = "Audit | Fix $x + 1$ bug";
     const link = formatThreadLink(ref("there", "t1"), title);
-    const table = parseMarkdownLite(`| Thread | Status |\n| --- | --- |\n| ${link} | done |`, {
-      math: true,
-    });
+    const table = parseMarkdownWithMath(`| Thread | Status |\n| --- | --- |\n| ${link} | done |`);
     expect(table.children[0]).toMatchObject({
       type: "table",
       children: [
@@ -318,7 +319,7 @@ describe("hosted thread links", () => {
 
   it("escapes every id character a sentence or path could claim, and reads it back", () => {
     const thread = ref("env.1", "thread:delegated/mcp%3A1.");
-    const link = hostedThreadLink(thread, "https://app.t3.codes");
+    const link = hostedThreadLink(thread);
     expect(link).toBe("https://app.t3.codes/threads/env%2E1/thread%3Adelegated%2Fmcp%253A1%2E");
     expect(parseThreadLinkHref(link)).toEqual({ ...thread, hosted: true });
     expect(hostedThreadLink(thread, "https://preview.t3.codes/")).toMatch(
@@ -326,7 +327,7 @@ describe("hosted thread links", () => {
     );
 
     const literal = ref("local", "task%3A1");
-    const literalUrl = hostedThreadLink(literal, "https://app.t3.codes");
+    const literalUrl = hostedThreadLink(literal);
     expect(literalUrl).toBe("https://app.t3.codes/threads/local/task%253A1");
     expect(threadLinkCandidates(parseThreadLinkHref(literalUrl)!, local)).toEqual([literal]);
     expect(threadLinkRefs(literalUrl, local)).toEqual([literal]);

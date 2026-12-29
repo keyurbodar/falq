@@ -10,8 +10,40 @@ import { fileDisplayName } from "@falq/shared/path";
 import { graphemeCutIndex, trimCutPrefix } from "@falq/shared/String";
 import { resolveModelShortName } from "../providerClients.ts";
 import { isTerminalSubagentStatus } from "./subagentRuntime.ts";
-import { mSource, msg, part } from "gt-i18n";
+import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
+
+export function subagentGroupSummary(
+  members: ReadonlyArray<{ readonly status: OrchestrationV2TurnItemStatus }>,
+  resolve: M = mSource,
+) {
+  const active = members.some(
+    ({ status }) => status === "pending" || status === "running" || status === "waiting",
+  );
+  return {
+    label: active
+      ? resolve(
+          msg`${plural(
+            { count: members.length },
+            {
+              one: part`Kicked off ${{ count: members.length }} subagent`,
+              other: part`Kicked off ${{ count: members.length }} subagents`,
+            },
+          )}`,
+        )
+      : resolve(
+          msg`${plural(
+            { count: members.length },
+            {
+              one: part`Ran ${{ count: members.length }} subagent`,
+              other: part`Ran ${{ count: members.length }} subagents`,
+            },
+          )}`,
+        ),
+    active,
+    failed: members.some(({ status }) => status === "failed"),
+  };
+}
 
 const SUBAGENT_STATUS_COUNTS = {
   working: ({ count }: { count: number }) => msg`${{ count }} working`,

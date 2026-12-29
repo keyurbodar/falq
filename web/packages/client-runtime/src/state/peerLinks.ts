@@ -5,9 +5,11 @@ import {
   linkOriginIsFenced,
   type OrchestrationV2ThreadShell,
 } from "@falq/contracts/orchestrationV2";
-import type { PeerLinkThreadInput } from "@falq/contracts/peerLink";
+import type { PeerLinkSummary, PeerLinkThreadInput } from "@falq/contracts/peerLink";
 import { WS_METHODS } from "@falq/contracts/rpc";
 import type { ServerConfig } from "@falq/contracts/server";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -351,10 +353,69 @@ export const threadHandoffClosesComposer = (
 ): handoff is Extract<ThreadHandoff, { state: "departing" | "departed" }> =>
   handoff?.state === "departing" || handoff?.state === "departed";
 
+const EXPIRY_WARNING_DAYS = 5;
+
+export type PeerLinkHealth =
+  | { readonly kind: "reachable"; readonly expiresInDays: number | null }
+  | { readonly kind: "unreachable"; readonly detail: string | null }
+  | { readonly kind: "failing"; readonly detail: string }
+  | { readonly kind: "expired" };
+
+/**
+ * Listing only checks that the peer answers, so a link whose last call failed
+ * (the peer revoked it, say) is `failing` with the recorded reason; the next
+ * successful call clears it.
+ */
+export function peerLinkHealth(link: PeerLinkSummary, now: DateTime.Utc): PeerLinkHealth {
+  if (link.status === "expired" || DateTime.isLessThanOrEqualTo(link.expiresAt, now)) {
+    return { kind: "expired" };
+  }
+  if (link.status === "unreachable") return { kind: "unreachable", detail: link.lastError };
+  if (link.lastError !== null) return { kind: "failing", detail: link.lastError };
+  const days = Math.ceil(Duration.toDays(DateTime.distance(now, link.expiresAt)));
+  return { kind: "reachable", expiresInDays: days <= EXPIRY_WARNING_DAYS ? days : null };
+}
+
 /** A linked machine, and the environment that can get a pairing code from it. */
 export interface LinkThroughRoute {
   readonly viaEnvironmentId: EnvironmentId;
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly urls: ReadonlyArray<string>;
+}
+
+/**
+ * The machines `sourceEnvironmentId` can link to without a pasted code: those another of the
+ * client's environments reaches over a full-access link that answers. `hosts` are environments
+ * the client is connected to and manages access on, the only ones it may ask.
+ */
+export function linkThroughRoutes(input: {
+  readonly sourceEnvironmentId: EnvironmentId;
+  readonly hosts: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly links: ReadonlyArray<PeerLinkSummary>;
+  }>;
+  readonly now: DateTime.Utc;
+}): ReadonlyMap<EnvironmentId, LinkThroughRoute> {
+  const routes = new Map<EnvironmentId, LinkThroughRoute>();
+  for (const host of input.hosts) {
+    if (host.environmentId === input.sourceEnvironmentId) continue;
+    for (const link of host.links) {
+      if (
+        link.environmentId === input.sourceEnvironmentId ||
+        link.access !== "full-access" ||
+        routes.has(link.environmentId) ||
+        peerLinkHealth(link, input.now).kind !== "reachable"
+      ) {
+        continue;
+      }
+      routes.set(link.environmentId, {
+        viaEnvironmentId: host.environmentId,
+        environmentId: link.environmentId,
+        label: link.label,
+        urls: link.urls,
+      });
+    }
+  }
+  return routes;
 }

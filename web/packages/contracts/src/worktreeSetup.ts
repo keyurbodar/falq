@@ -13,7 +13,7 @@ export const WORKTREE_SETUP_DETAIL_MAX_LENGTH = 200;
 export const WORKTREE_SETUP_TAIL_LINE_MAX_LENGTH = 400;
 export const WORKTREE_SETUP_ERROR_MAX_LENGTH = 1000;
 
-export const WorktreeSetupStageId = /* @__PURE__ */ Schema.Literals([
+export const WorktreeSetupStageId = Schema.Literals([
   "check-project",
   "fetch",
   "checkout",
@@ -23,7 +23,7 @@ export const WorktreeSetupStageId = /* @__PURE__ */ Schema.Literals([
 ]);
 export type WorktreeSetupStageId = typeof WorktreeSetupStageId.Type;
 
-export const WorktreeSetupStageStatus = /* @__PURE__ */ Schema.Literals([
+export const WorktreeSetupStageStatus = Schema.Literals([
   "pending",
   "running",
   "done",
@@ -33,71 +33,59 @@ export const WorktreeSetupStageStatus = /* @__PURE__ */ Schema.Literals([
 ]);
 export type WorktreeSetupStageStatus = typeof WorktreeSetupStageStatus.Type;
 
-export const WorktreeSetupStage = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    id: WorktreeSetupStageId,
-    status: WorktreeSetupStageStatus,
-    startedAt: Schema.NullOr(IsoDateTime),
-    endedAt: Schema.NullOr(IsoDateTime),
-    percent: Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 }))),
-    detail: Schema.NullOr(
-      Schema.String.check(Schema.isMaxLength(WORKTREE_SETUP_DETAIL_MAX_LENGTH)),
-    ),
-    tail: Schema.Array(
-      Schema.String.check(Schema.isMaxLength(WORKTREE_SETUP_TAIL_LINE_MAX_LENGTH)),
-    ),
-  }))();
+export const WorktreeSetupStage = Schema.Struct({
+  id: WorktreeSetupStageId,
+  status: WorktreeSetupStageStatus,
+  startedAt: Schema.NullOr(IsoDateTime),
+  endedAt: Schema.NullOr(IsoDateTime),
+  percent: Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 }))),
+  detail: Schema.NullOr(Schema.String.check(Schema.isMaxLength(WORKTREE_SETUP_DETAIL_MAX_LENGTH))),
+  tail: Schema.Array(Schema.String.check(Schema.isMaxLength(WORKTREE_SETUP_TAIL_LINE_MAX_LENGTH))),
+});
 export type WorktreeSetupStage = typeof WorktreeSetupStage.Type;
 
-export const WorktreeSetupPhase = /* @__PURE__ */ Schema.Literals([
-  "running",
-  "done",
-  "failed",
-  "cancelled",
-]);
+export const WorktreeSetupPhase = Schema.Literals(["running", "done", "failed", "cancelled"]);
 export type WorktreeSetupPhase = typeof WorktreeSetupPhase.Type;
 
-export const WorktreeSetupSnapshot = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    threadId: ThreadId,
-    phase: WorktreeSetupPhase,
-    startedAt: IsoDateTime,
-    endedAt: Schema.NullOr(IsoDateTime),
-    branch: Schema.NullOr(GitRefName),
-    baseRef: Schema.NullOr(GitRefName),
-    worktreePath: Schema.NullOr(TrimmedNonEmptyString),
-    setupScript: Schema.NullOr(
-      Schema.Struct({
-        name: TrimmedNonEmptyString,
-        command: TrimmedNonEmptyString,
-        terminalId: TrimmedNonEmptyString,
-      }),
-    ),
-    stages: Schema.Array(WorktreeSetupStage),
-    error: Schema.NullOr(Schema.String.check(Schema.isMaxLength(WORKTREE_SETUP_ERROR_MAX_LENGTH))),
-    sequence: NonNegativeInt,
-    // Orders snapshots only within one attempt; sequences can restart across attempts.
-    attemptId: Schema.optionalKey(TrimmedNonEmptyString),
-  }))();
+export const WorktreeSetupSnapshot = Schema.Struct({
+  threadId: ThreadId,
+  phase: WorktreeSetupPhase,
+  startedAt: IsoDateTime,
+  endedAt: Schema.NullOr(IsoDateTime),
+  branch: Schema.NullOr(GitRefName),
+  baseRef: Schema.NullOr(GitRefName),
+  worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  setupScript: Schema.NullOr(
+    Schema.Struct({
+      name: TrimmedNonEmptyString,
+      command: TrimmedNonEmptyString,
+      terminalId: TrimmedNonEmptyString,
+    }),
+  ),
+  stages: Schema.Array(WorktreeSetupStage),
+  error: Schema.NullOr(Schema.String.check(Schema.isMaxLength(WORKTREE_SETUP_ERROR_MAX_LENGTH))),
+  sequence: NonNegativeInt,
+  // Orders snapshots only within one attempt; sequences can restart across attempts.
+  attemptId: Schema.optionalKey(TrimmedNonEmptyString),
+});
 export type WorktreeSetupSnapshot = typeof WorktreeSetupSnapshot.Type;
 
-export const WorktreeSetupSubscribeInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    threadId: ThreadId,
-    // Older subscribers reject the entire snapshot if it contains an unknown stage.
-    includeProjectCheck: Schema.optionalKey(Schema.Boolean),
-  }))();
+export const WorktreeSetupSubscribeInput = Schema.Struct({
+  threadId: ThreadId,
+  // Older subscribers reject the entire snapshot if it contains an unknown stage.
+  includeProjectCheck: Schema.optionalKey(Schema.Boolean),
+});
 export type WorktreeSetupSubscribeInput = typeof WorktreeSetupSubscribeInput.Type;
 
-export const WorktreeSetupStreamEvent = /* @__PURE__ */ Schema.NullOr(WorktreeSetupSnapshot);
+export const WorktreeSetupStreamEvent = Schema.NullOr(WorktreeSetupSnapshot);
 export type WorktreeSetupStreamEvent = typeof WorktreeSetupStreamEvent.Type;
 
-export const WorktreeSetupCancelInput = /* @__PURE__ */ Schema.Struct({
+export const WorktreeSetupCancelInput = Schema.Struct({
   threadId: ThreadId,
 });
 export type WorktreeSetupCancelInput = typeof WorktreeSetupCancelInput.Type;
 
-export const WorktreeSetupCancelResult = /* @__PURE__ */ Schema.Struct({
+export const WorktreeSetupCancelResult = Schema.Struct({
   cancelled: Schema.Boolean,
 });
 export type WorktreeSetupCancelResult = typeof WorktreeSetupCancelResult.Type;

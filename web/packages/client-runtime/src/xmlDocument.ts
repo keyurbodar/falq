@@ -1,4 +1,4 @@
-import { decodeHtmlStrict as decodeEntities } from "@falq/shared/htmlEntities";
+import { decodeHTMLStrict as decodeEntities } from "entities";
 
 // `text` and `attrs` hold decoded values: escaped text is decoded once, CDATA stays literal.
 export type XmlNode = {

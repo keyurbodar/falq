@@ -1,16 +1,25 @@
+import { Android, type HybridObject } from "nitro-core";
+
+export * from "#nitro/FalqCore";
+
 /**
- * Typed Nitro specification for Blood's on-device native core (`libfalq_core.so` / `.xcframework`).
- * Wraps Blood `pkg/protocol`, `pkg/vt`, `pkg/syntax`, `pkg/diff`, and `pkg/md` with zero JS/WASM overhead.
+ * Pure-Blood on-device native core (`libfalq_core.so` — `pkg/vt`, `pkg/syntax`, `pkg/diff`, `pkg/md`, `pkg/protocol`).
  */
-export interface FalqCoreNative {
-  readonly abiVersion: () => number;
-  readonly parsePairUri: (uri: string) => string | null;
-  readonly validateLuaUi: (json: string) => string | null;
-  readonly validateTheme: (id: string, json: string) => string | null;
-  readonly wsResumeUrl: (baseUrl: string, epoch: number, seq: number) => string | null;
-  readonly vtRenderPlain: (ansiBytes: string, cols: number, rows: number) => string;
-  readonly vtRenderHtml: (ansiBytes: string, cols: number, rows: number) => string;
-  readonly highlightJson: (code: string, lang: string) => string;
-  readonly diffUnified: (oldText: string, newText: string, contextLines: number) => string;
-  readonly mdRenderHtml: (markdown: string) => string;
+@Android({
+  language: "kotlin",
+  implementation: { className: "HybridFalqCore" },
+})
+export declare class FalqCore extends HybridObject {
+  public constructor();
+
+  abiVersion(): number;
+  parsePairUri(uri: string): string | undefined;
+  validateLuaUi(json: string): string | undefined;
+  validateTheme(id: string, json: string): string | undefined;
+  wsResumeUrl(baseUrl: string, epoch: number, seq: number): string | undefined;
+  vtRenderPlain(ansiBytes: string, cols: number, rows: number): string;
+  vtRenderHtml(ansiBytes: string, cols: number, rows: number): string;
+  highlightJson(code: string, lang: string): string;
+  diffUnified(oldText: string, newText: string, contextLines: number): string;
+  mdRenderHtml(markdown: string): string;
 }

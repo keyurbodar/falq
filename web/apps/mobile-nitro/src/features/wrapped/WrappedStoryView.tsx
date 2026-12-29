@@ -31,7 +31,7 @@ const PNG_COPY_PATH = "wrapped/share-card-copy.png";
 
 // Large and only needed here, so it stays out of the launch path.
 const loadBundle = () =>
-  import("../../../../mobile/src/features/wrapped/wrappedWebBundle.generated.json", {
+  import("./wrappedWebBundle.generated.json", {
     with: { type: "json" },
   });
 

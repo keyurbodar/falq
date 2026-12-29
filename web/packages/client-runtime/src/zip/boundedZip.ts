@@ -1,6 +1,12 @@
-// oxlint-disable effecttsgo/global-timers, effecttsgo/global-date -- Plain promise code driving ZIP decompression, outside an Effect runtime.
+// oxlint-disable effecttsgo/global-timers, effecttsgo/global-date -- Plain promise code driving JSZip, outside an Effect runtime.
+import type JSZipType from "jszip";
+// Use JSZip's browser bundle so neutral-platform bundlers (Nitro/Rolldown) skip Node readable-stream.
+// @ts-expect-error -- jszip does not ship declaration files for its dist subpath
+import JSZipBrowser from "jszip/dist/jszip.min.js";
 import { checkZipDirectory, type ZipDirectoryEntry } from "./zipDirectory.ts";
 import { ZipError } from "./zipError.ts";
+
+const JSZip = JSZipBrowser as typeof JSZipType;
 
 const CP437_HIGH_BYTES =
   "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒ" +
@@ -28,6 +34,7 @@ export const ARCHIVE_MAX_BYTES = 50 * 1024 * 1024;
 export const ARCHIVE_ENTRY_MAX_BYTES = 10 * 1024 * 1024;
 export const ARCHIVE_MAX_ENTRIES = 2048;
 export const ARCHIVE_MAX_RATIO = 200;
+const ABORT_CHECK_INTERVAL_MS = 50;
 const INFLATE_CHUNK_BYTES = 16_384;
 const LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
 const UTF8_FLAG = 0x0800;
@@ -235,18 +242,9 @@ async function inflateRawBounded(
     let result: ReadableStreamReadResult<Uint8Array<ArrayBuffer>>;
     try {
       result = await reader.read();
-    } catch (cause) {
+    } catch {
       signal?.throwIfAborted();
-      // Some ZIP writers append trailing bytes after the deflate end-of-block marker; once the
-      // stream has already emitted the exact expected uncompressed size, accept the inflated data.
-      if (
-        length === expectedSize &&
-        ((cause as { code?: unknown } | null)?.code === "ERR_TRAILING_JUNK_AFTER_STREAM_END" ||
-          (cause instanceof Error && /trailing junk/i.test(cause.message)))
-      ) {
-        break;
-      }
-      // Damaged deflate data: fall back to zip.js.
+      // Damaged or trailing deflate data: let JSZip report it as before.
       return null;
     }
     if (result.done) break;
@@ -286,7 +284,7 @@ async function tryNativeBoundedZip(
     signal?.throwIfAborted();
     if (item.name.length > 1024) throw new ZipError({ code: "archive-path-too-long" });
     const date = dosDateInUtc(item.entry.dosTime);
-    if (item.directory || (item.entry.uncompSize === 0 && item.entry.compSize === 0)) {
+    if (item.directory || item.entry.uncompSize === 0) {
       files.set(item.name, { bytes: new Uint8Array(0), date, directory: item.directory });
       continue;
     }
@@ -314,6 +312,22 @@ async function tryNativeBoundedZip(
   return files;
 }
 
+function splitBackslashPaths(files: ZipFilesMap): ZipFilesMap {
+  const split: ZipFilesMap = new Map(
+    [...files].map(([path, file]) => {
+      // JSZip and zip.js add `/` to a folder that already ends in `\`. The mobile apps skip empty
+      // path parts, so `/a` would hide `a`. A name with content is a file.
+      const name = path.replace(/\\\/$/, "/").replaceAll("\\", "/").replace(/^\/+/, "");
+      return isSafeLocalName(name) && !(name.endsWith("/") && file.bytes.length > 0)
+        ? [name, { ...file, directory: file.directory || name.endsWith("/") }]
+        : [path, file];
+    }),
+  );
+  // These names come from the local headers and can differ from the checked directory, so two of
+  // them can become the same path.
+  return split.size === files.size ? split : files;
+}
+
 export async function boundedZip(
   bytes: ArrayBuffer,
   entryLimit = ARCHIVE_MAX_BYTES,
@@ -322,11 +336,15 @@ export async function boundedZip(
   if (bytes.byteLength > (limits.maxFileBytes ?? ARCHIVE_MAX_BYTES))
     throw new ZipError({ code: "file-too-large" });
   const maxEntries = limits.maxEntries ?? ARCHIVE_MAX_ENTRIES;
-  const { encrypted, entries: directoryEntries } = checkZipDirectory(bytes, maxEntries);
+  const {
+    encrypted,
+    entries: directoryEntries,
+    backslashPaths,
+  } = checkZipDirectory(bytes, maxEntries);
   if (encrypted) {
     if (limits.password === undefined) throw new ZipError({ code: "password-required" });
     const { readEncryptedZip } = await import("./encryptedZip.ts");
-    return readEncryptedZip(bytes, limits.password, {
+    const encryptedFiles = await readEncryptedZip(bytes, limits.password, {
       entryLimit,
       totalLimit: Math.min(
         limits.totalLimit ?? ARCHIVE_MAX_BYTES,
@@ -337,78 +355,77 @@ export async function boundedZip(
       signal: limits.signal,
       decodeFileName,
     });
+    return backslashPaths ? splitBackslashPaths(encryptedFiles) : encryptedFiles;
   }
   const { signal } = limits;
   signal?.throwIfAborted();
   if (directoryEntries !== null) {
     const nativeFiles = await tryNativeBoundedZip(bytes, directoryEntries, entryLimit, limits);
-    if (nativeFiles !== null) return nativeFiles;
+    if (nativeFiles !== null)
+      return backslashPaths ? splitBackslashPaths(nativeFiles) : nativeFiles;
     signal?.throwIfAborted();
   }
-  const { configure, Uint8ArrayReader, ZipReader } = await import("@zip.js/zip.js/index-native.cjs");
-  configure({ chunkSize: 16 * 1024, useWebWorkers: false });
-  const reader = new ZipReader(new Uint8ArrayReader(new Uint8Array(bytes)), {
-    useWebWorkers: false,
-    decodeText: (name, encoding, type) =>
-      type === "filename" && encoding !== "utf-8" ? decodeFileName(name) : undefined,
-  });
-  try {
-    const entries = await reader.getEntries();
-    signal?.throwIfAborted();
-    if (entries.length > maxEntries) throw new ZipError({ code: "archive-too-many-entries" });
-    const files: ZipFilesMap = new Map();
-    const budget = createZipBudget(bytes.byteLength, entryLimit, limits);
-    for (const entry of entries) {
-      signal?.throwIfAborted();
-      if (entry.filename.length > 1024) throw new ZipError({ code: "archive-path-too-long" });
-      const normalized = entry.filename
-        .replace(/\\/g, "/")
-        .split("/")
-        .reduce<string[]>((parts, part) => {
-          if (part === "..") parts.pop();
-          else if (part && part !== ".") parts.push(part);
-          return parts;
-        }, [])
-        .join("/");
-      if (!normalized) continue;
-      const key = entry.directory ? `${normalized}/` : normalized;
-      const date = dosDateInUtc(Number(entry.rawLastModDate));
-      if (entry.directory) {
-        files.set(key, { bytes: new Uint8Array(0), date, directory: true });
-        continue;
-      }
-      const isXmlEntry = normalized.toLowerCase().endsWith(".xml");
-      if (
-        entry.uncompressedSize > entryLimit ||
-        (isXmlEntry && entry.uncompressedSize > budget.xmlLimit) ||
-        budget.total + entry.uncompressedSize > budget.totalLimit
-      ) {
-        throw new ZipError({ code: "archive-expanded-too-large" });
-      }
-      const chunks: Uint8Array<ArrayBuffer>[] = [];
-      let length = 0;
-      await entry.getData(
-        new WritableStream<Uint8Array>({
-          write(chunk) {
-            signal?.throwIfAborted();
+  const zip = await JSZip.loadAsync(bytes, { decodeFileName });
+  signal?.throwIfAborted();
+  const entries = Object.values(zip.files);
+  if (entries.length > maxEntries) throw new ZipError({ code: "archive-too-many-entries" });
+  const files: ZipFilesMap = new Map();
+  const budget = createZipBudget(bytes.byteLength, entryLimit, limits);
+  let lastYield = Date.now();
+  for (const entry of entries) {
+    if (entry.name.length > 1024) throw new ZipError({ code: "archive-path-too-long" });
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    const isXmlEntry = entry.name.toLowerCase().endsWith(".xml");
+    let length = 0;
+    let yielding = false;
+    await new Promise<void>((resolve, reject) => {
+      const stream = (
+        entry as JSZipType.JSZipObject & {
+          internalStream(type: "uint8array"): JSZipType.JSZipStreamHelper<Uint8Array<ArrayBuffer>>;
+        }
+      ).internalStream("uint8array");
+      let stopped = false;
+      const stop = (cause: unknown) => {
+        stopped = true;
+        stream.pause();
+        reject(cause);
+      };
+      stream
+        .on("data", (chunk) => {
+          if (stopped) return;
+          // JSZip defers resume(), so a pause from an abort listener could be undone; check per chunk.
+          if (signal?.aborted) return stop(signal.reason);
+          try {
             length = chargeChunk(budget, chunk, length, isXmlEntry);
-            chunks.push(new Uint8Array(chunk));
-          },
-        }),
-        {
-          checkCrc32: false,
-          ...(signal ? { signal } : {}),
-        },
-      );
-      signal?.throwIfAborted();
-      files.set(key, {
-        bytes: concatChunks(chunks, length),
-        date,
-        directory: false,
-      });
-    }
-    return files;
-  } finally {
-    await reader.close();
+          } catch (cause) {
+            stop(cause);
+            return;
+          }
+          chunks.push(chunk);
+          // React Native runs setImmediate as a microtask, so JSZip never yields and the UI
+          // event that aborts could not run until every entry was inflated.
+          if (signal && !yielding && Date.now() - lastYield > ABORT_CHECK_INTERVAL_MS) {
+            yielding = true;
+            stream.pause();
+            setTimeout(() => {
+              yielding = false;
+              lastYield = Date.now();
+              if (stopped) return;
+              if (signal.aborted) stop(signal.reason);
+              else stream.resume();
+            }, 0);
+          }
+        })
+        .on("error", reject)
+        .on("end", resolve)
+        .resume();
+    });
+    signal?.throwIfAborted();
+    files.set(entry.name, {
+      bytes: concatChunks(chunks, length),
+      date: entry.date,
+      directory: entry.dir,
+    });
   }
+  return backslashPaths ? splitBackslashPaths(files) : files;
 }

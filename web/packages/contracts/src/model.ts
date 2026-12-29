@@ -4,88 +4,76 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { ForwardCompatibleArray, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderDriverKind } from "./providerInstance.ts";
 
-export const ProviderOptionDescriptorType = /* @__PURE__ */ Schema.Literals(["select", "boolean"]);
+export const ProviderOptionDescriptorType = Schema.Literals(["select", "boolean"]);
 export type ProviderOptionDescriptorType = typeof ProviderOptionDescriptorType.Type;
 
-export const ProviderOptionChoice = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    id: TrimmedNonEmptyString,
-    label: TrimmedNonEmptyString,
-    description: Schema.optional(TrimmedNonEmptyString),
-    isDefault: Schema.optional(Schema.Boolean),
-  }))();
+export const ProviderOptionChoice = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  label: TrimmedNonEmptyString,
+  description: Schema.optional(TrimmedNonEmptyString),
+  isDefault: Schema.optional(Schema.Boolean),
+});
 export type ProviderOptionChoice = typeof ProviderOptionChoice.Type;
 
-const ProviderOptionDescriptorBase = /* @__PURE__ */ (() =>
-  ({
-    id: TrimmedNonEmptyString,
-    label: TrimmedNonEmptyString,
-    description: Schema.optional(TrimmedNonEmptyString),
-  }) as const)();
+const ProviderOptionDescriptorBase = {
+  id: TrimmedNonEmptyString,
+  label: TrimmedNonEmptyString,
+  description: Schema.optional(TrimmedNonEmptyString),
+} as const;
 
-export const SelectProviderOptionDescriptor = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    ...ProviderOptionDescriptorBase,
-    type: Schema.Literal("select"),
-    options: Schema.Array(ProviderOptionChoice),
-    currentValue: Schema.optional(TrimmedNonEmptyString),
-    promptInjectedValues: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
-    /**
-     * `reasoning` marks the reasoning control when its id is an agent's own, such as an ACP
-     * `thought_level`. `mode` marks the agent's own session mode, which can skip approvals.
-     */
-    role: Schema.optional(Schema.Literals(["reasoning", "mode"])),
-  }))();
+export const SelectProviderOptionDescriptor = Schema.Struct({
+  ...ProviderOptionDescriptorBase,
+  type: Schema.Literal("select"),
+  options: Schema.Array(ProviderOptionChoice),
+  currentValue: Schema.optional(TrimmedNonEmptyString),
+  promptInjectedValues: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  /**
+   * `reasoning` marks the reasoning control when its id is an agent's own, such as an ACP
+   * `thought_level`. `mode` marks the agent's own session mode, which can skip approvals.
+   */
+  role: Schema.optional(Schema.Literals(["reasoning", "mode"])),
+});
 export type SelectProviderOptionDescriptor = typeof SelectProviderOptionDescriptor.Type;
 
-export const BooleanProviderOptionDescriptor = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    ...ProviderOptionDescriptorBase,
-    type: Schema.Literal("boolean"),
-    currentValue: Schema.optional(Schema.Boolean),
-    role: Schema.optional(Schema.Literal("mode")),
-  }))();
+export const BooleanProviderOptionDescriptor = Schema.Struct({
+  ...ProviderOptionDescriptorBase,
+  type: Schema.Literal("boolean"),
+  currentValue: Schema.optional(Schema.Boolean),
+  role: Schema.optional(Schema.Literal("mode")),
+});
 export type BooleanProviderOptionDescriptor = typeof BooleanProviderOptionDescriptor.Type;
 
-export const ProviderOptionDescriptor = /* @__PURE__ */ Schema.Union([
+export const ProviderOptionDescriptor = Schema.Union([
   SelectProviderOptionDescriptor,
   BooleanProviderOptionDescriptor,
 ]);
 export type ProviderOptionDescriptor = typeof ProviderOptionDescriptor.Type;
 
-export const ProviderOptionSelectionValue = /* @__PURE__ */ Schema.Union([
-  TrimmedNonEmptyString,
-  Schema.Boolean,
-]);
+export const ProviderOptionSelectionValue = Schema.Union([TrimmedNonEmptyString, Schema.Boolean]);
 export type ProviderOptionSelectionValue = typeof ProviderOptionSelectionValue.Type;
 
-export const ProviderOptionSelection = /* @__PURE__ */ Schema.Struct({
+export const ProviderOptionSelection = Schema.Struct({
   id: TrimmedNonEmptyString,
   value: ProviderOptionSelectionValue,
 });
 export type ProviderOptionSelection = typeof ProviderOptionSelection.Type;
 
-const LegacyProviderOptionSelectionsObject = /* @__PURE__ */ Schema.Record(
-  Schema.String,
-  Schema.Unknown,
+const LegacyProviderOptionSelectionsObject = Schema.Record(Schema.String, Schema.Unknown);
+
+const ProviderOptionSelectionsFromLegacyObject = LegacyProviderOptionSelectionsObject.pipe(
+  Schema.decodeTo(
+    Schema.Array(ProviderOptionSelection),
+    SchemaTransformation.transformEffect({
+      decode: (record) => Effect.succeed(coerceLegacyOptionsObjectToArray(record)),
+      encode: (selections) => Effect.succeed(canonicalSelectionsToLegacyObject(selections)),
+    }),
+  ),
 );
 
-const ProviderOptionSelectionsFromLegacyObject = /* @__PURE__ */ (() =>
-  LegacyProviderOptionSelectionsObject.pipe(
-    Schema.decodeTo(
-      Schema.Array(ProviderOptionSelection),
-      SchemaTransformation.transformEffect({
-        decode: (record) => Effect.succeed(coerceLegacyOptionsObjectToArray(record)),
-        encode: (selections) => Effect.succeed(canonicalSelectionsToLegacyObject(selections)),
-      }),
-    ),
-  ))();
-
-export const ProviderOptionSelections = /* @__PURE__ */ (() =>
-  Schema.Union([
-    Schema.Array(ProviderOptionSelection),
-    ProviderOptionSelectionsFromLegacyObject,
-  ]))();
+export const ProviderOptionSelections = Schema.Union([
+  Schema.Array(ProviderOptionSelection),
+  ProviderOptionSelectionsFromLegacyObject,
+]);
 export type ProviderOptionSelections = typeof ProviderOptionSelections.Type;
 
 function coerceLegacyOptionsObjectToArray(
@@ -115,39 +103,40 @@ function canonicalSelectionsToLegacyObject(
   return out;
 }
 
-export const ModelCapabilities = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
-    /** Sent in place of `optionDescriptors` to clients that ask for `modelCapabilityProfiles`. */
-    optionProfileId: Schema.optionalKey(TrimmedNonEmptyString),
-  }))();
+export const ModelCapabilities = Schema.Struct({
+  optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
+  /** Sent in place of `optionDescriptors` to clients that ask for `modelCapabilityProfiles`. */
+  optionProfileId: Schema.optionalKey(TrimmedNonEmptyString),
+});
 export type ModelCapabilities = typeof ModelCapabilities.Type;
 
-export const ModelCapabilityProfiles = /* @__PURE__ */ (() =>
-  Schema.Record(TrimmedNonEmptyString, ForwardCompatibleArray(ProviderOptionDescriptor)))();
+export const ModelCapabilityProfiles = Schema.Record(
+  TrimmedNonEmptyString,
+  ForwardCompatibleArray(ProviderOptionDescriptor),
+);
 export type ModelCapabilityProfiles = typeof ModelCapabilityProfiles.Type;
 
-export const CustomModelEntry = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    slug: TrimmedNonEmptyString,
-    name: Schema.optional(TrimmedNonEmptyString),
-    capabilities: Schema.optional(ModelCapabilities),
-  }))();
+export const CustomModelEntry = Schema.Struct({
+  slug: TrimmedNonEmptyString,
+  name: Schema.optional(TrimmedNonEmptyString),
+  capabilities: Schema.optional(ModelCapabilities),
+});
 export type CustomModelEntry = typeof CustomModelEntry.Type;
 
-export const CustomModelSetting = /* @__PURE__ */ Schema.Union([Schema.String, CustomModelEntry]);
+export const CustomModelSetting = Schema.Union([Schema.String, CustomModelEntry]);
 export type CustomModelSetting = typeof CustomModelSetting.Type;
 
-const CODEX_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("codex"))();
-const CLAUDE_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("claudeAgent"))();
-const CURSOR_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("cursor"))();
-const GROK_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("grok"))();
-const FX_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("fx"))();
-const KIRO_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("kiro"))();
-const MUSE_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("muse"))();
-const PI_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("pi"))();
-const ACP_REGISTRY_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("acpRegistry"))();
-const OPENCODE_DRIVER_KIND = /* @__PURE__ */ (() => ProviderDriverKind.make("opencode"))();
+const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
+const CLAUDE_DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
+const COPILOT_DRIVER_KIND = ProviderDriverKind.make("githubCopilot");
+const CURSOR_DRIVER_KIND = ProviderDriverKind.make("cursor");
+const GROK_DRIVER_KIND = ProviderDriverKind.make("grok");
+const FX_DRIVER_KIND = ProviderDriverKind.make("fx");
+const KIRO_DRIVER_KIND = ProviderDriverKind.make("kiro");
+const MUSE_DRIVER_KIND = ProviderDriverKind.make("muse");
+const PI_DRIVER_KIND = ProviderDriverKind.make("pi");
+const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
+const OPENCODE_DRIVER_KIND = ProviderDriverKind.make("opencode");
 
 export const DEFAULT_MODEL = "gpt-6.3-astra";
 
@@ -166,31 +155,31 @@ export const DEFAULT_TEXT_GENERATION_REASONING_EFFORT = "low";
 /** Let Muse pick the account's default model. Never send this ID to Muse. */
 export const MUSE_DEFAULT_MODEL = "default";
 
-export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, string>> =
-  /* @__PURE__ */ (() => ({
-    [CODEX_DRIVER_KIND]: DEFAULT_MODEL,
-    [CLAUDE_DRIVER_KIND]: "claude-opus-5-6",
-    [CURSOR_DRIVER_KIND]: "auto",
-    [FX_DRIVER_KIND]: "default",
-    // Keeps the Kiro session's current model; real models come from its `model` config option.
-    [KIRO_DRIVER_KIND]: "default",
-    [MUSE_DRIVER_KIND]: MUSE_DEFAULT_MODEL,
-    [ACP_REGISTRY_DRIVER_KIND]: "default",
-    // "default" defers to the user's own Pi settings.json model selection.
-    [PI_DRIVER_KIND]: "default",
-    [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
-    [ProviderDriverKind.make("antigravity")]: ANTIGRAVITY_DEFAULT_MODEL,
-  }))();
+export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, string>> = {
+  [CODEX_DRIVER_KIND]: DEFAULT_MODEL,
+  [CLAUDE_DRIVER_KIND]: "claude-opus-5-6",
+  [CURSOR_DRIVER_KIND]: "auto",
+  [COPILOT_DRIVER_KIND]: "auto",
+  [FX_DRIVER_KIND]: "default",
+  // Keeps the Kiro session's current model; real models come from its `model` config option.
+  [KIRO_DRIVER_KIND]: "default",
+  [MUSE_DRIVER_KIND]: MUSE_DEFAULT_MODEL,
+  [ACP_REGISTRY_DRIVER_KIND]: "default",
+  // "default" defers to the user's own Pi settings.json model selection.
+  [PI_DRIVER_KIND]: "default",
+  [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
+  [ProviderDriverKind.make("antigravity")]: ANTIGRAVITY_DEFAULT_MODEL,
+};
 
 export const DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER: Partial<
   Record<ProviderDriverKind, string>
-> = /* @__PURE__ */ (() => ({
+> = {
   [CODEX_DRIVER_KIND]: DEFAULT_TEXT_GENERATION_MODEL,
   [ProviderDriverKind.make("antigravity")]: ANTIGRAVITY_DEFAULT_MODEL,
   [CLAUDE_DRIVER_KIND]: "claude-haiku-5-5",
   [CURSOR_DRIVER_KIND]: "composer-2.5",
   [OPENCODE_DRIVER_KIND]: "opencode/big-pickle",
-}))();
+};
 
 export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
   Record<ProviderDriverKind, Record<string, string>>
@@ -218,17 +207,17 @@ export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
   [OPENCODE_DRIVER_KIND]: {},
 };
 
-export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>> =
-  /* @__PURE__ */ (() => ({
-    [ProviderDriverKind.make("antigravity")]: "Antigravity",
-    [CODEX_DRIVER_KIND]: "Codex",
-    [CLAUDE_DRIVER_KIND]: "Claude",
-    [CURSOR_DRIVER_KIND]: "Grok Build",
-    [GROK_DRIVER_KIND]: "Grok Build (legacy ACP)",
-    [FX_DRIVER_KIND]: "fx",
-    [KIRO_DRIVER_KIND]: "Kiro",
-    [MUSE_DRIVER_KIND]: "Muse Code",
-    [ACP_REGISTRY_DRIVER_KIND]: "ACP Registry",
-    [PI_DRIVER_KIND]: "Pi",
-    [OPENCODE_DRIVER_KIND]: "OpenCode",
-  }))();
+export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>> = {
+  [ProviderDriverKind.make("antigravity")]: "Antigravity",
+  [CODEX_DRIVER_KIND]: "Codex",
+  [CLAUDE_DRIVER_KIND]: "Claude",
+  [CURSOR_DRIVER_KIND]: "Grok Build",
+  [COPILOT_DRIVER_KIND]: "GitHub Copilot",
+  [GROK_DRIVER_KIND]: "Grok Build (legacy ACP)",
+  [FX_DRIVER_KIND]: "fx",
+  [KIRO_DRIVER_KIND]: "Kiro",
+  [MUSE_DRIVER_KIND]: "Muse Code",
+  [ACP_REGISTRY_DRIVER_KIND]: "ACP Registry",
+  [PI_DRIVER_KIND]: "Pi",
+  [OPENCODE_DRIVER_KIND]: "OpenCode",
+};

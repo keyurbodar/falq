@@ -17,10 +17,10 @@
   },
   "dependencies": {
     "@effect/atom-react": "catalog:",
-    "@formatjs/intl-displaynames": "catalog:",
-    "@formatjs/intl-getcanonicallocales": "catalog:",
-    "@formatjs/intl-locale": "catalog:",
-    "@formatjs/intl-pluralrules": "catalog:",
+    "@formatjs/intl-displaynames": "^7.0.5",
+    "@formatjs/intl-getcanonicallocales": "^2.5.4",
+    "@formatjs/intl-locale": "^4.0.5",
+    "@formatjs/intl-pluralrules": "^5.3.5",
     "@pierre/diffs": "catalog:",
     "@falq/client-runtime": "workspace:*",
     "@falq/contracts": "workspace:*",
@@ -47,7 +47,7 @@
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
-    "@pierre/icons": "catalog:",
+    "@pierre/icons": "latest",
     "@types/react": "catalog:",
     "vite-plus": "catalog:"
   }

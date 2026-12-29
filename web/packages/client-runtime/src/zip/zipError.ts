@@ -1,3 +1,5 @@
+import * as Schema from "effect/Schema";
+
 // No GT import: preview workers load this, and their errors cross `postMessage` as a code.
 // `zipErrorMessages.ts` holds the translatable text for each code.
 const CODES = [
@@ -32,21 +34,12 @@ const ENGLISH: Record<ZipErrorCode, string> = {
 };
 
 /** A ZIP the preview limits reject; `message` stays English for logs. */
-export class ZipError extends Error {
-  readonly _tag = "ZipError" as const;
-  readonly code: ZipErrorCode;
-
-  constructor(props: { readonly code: ZipErrorCode }) {
-    super(ENGLISH[props.code]);
-    this.name = "ZipError";
-    this.code = props.code;
-  }
-
+export class ZipError extends Schema.TaggedError<ZipError>()("ZipError", {
+  code: Schema.Literals(CODES),
+}) {
   override get message(): string {
     return ENGLISH[this.code];
   }
 }
 
-export function isZipError(cause: unknown): cause is ZipError {
-  return cause instanceof ZipError;
-}
+export const isZipError = Schema.is(ZipError);

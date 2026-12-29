@@ -10,14 +10,17 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 
 import { presentConnectionDiagnosis } from "./diagnosis.ts";
-import { mapRemoteDpopEnvironmentError, mapRemoteEnvironmentError } from "./errors.ts";
+import {
+  mapManagedRelayError,
+  mapRemoteDpopEnvironmentError,
+  mapRemoteEnvironmentError,
+} from "./errors.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   type ConnectionAttemptError,
   type SupervisorConnectionState,
 } from "./model.ts";
-import { ManagedRelayRequestFailedError } from "../relay/managedRelayClient.ts";
-import { mapManagedRelayError } from "../relay/relayConnectionErrors.ts";
+import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
 
 const backoff = (lastFailure: ConnectionAttemptError): SupervisorConnectionState => ({
   ...AVAILABLE_CONNECTION_STATE,

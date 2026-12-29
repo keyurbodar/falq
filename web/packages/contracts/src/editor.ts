@@ -1,11 +1,7 @@
 import * as Schema from "effect/Schema";
 import { PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
-export const EditorLaunchStyle = /* @__PURE__ */ Schema.Literals([
-  "direct-path",
-  "goto",
-  "line-column",
-]);
+export const EditorLaunchStyle = Schema.Literals(["direct-path", "goto", "line-column"]);
 export type EditorLaunchStyle = typeof EditorLaunchStyle.Type;
 
 type EditorDefinition = {
@@ -153,40 +149,36 @@ export const EDITORS = [
   { id: "devin", label: "Devin", commands: ["devin-desktop"], launchStyle: "goto" },
 ] as const satisfies ReadonlyArray<EditorDefinition>;
 
-export const EditorId = /* @__PURE__ */ (() => Schema.Literals(EDITORS.map((e) => e.id)))();
+export const EditorId = Schema.Literals(EDITORS.map((e) => e.id));
 export type EditorId = typeof EditorId.Type;
 
-export const FileManagerRevealKind = /* @__PURE__ */ Schema.Literals([
-  "finder",
-  "file-explorer",
-  "files",
-]);
+export const FileManagerRevealKind = Schema.Literals(["finder", "file-explorer", "files"]);
 export type FileManagerRevealKind = typeof FileManagerRevealKind.Type;
 
-export const LaunchEditorInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    /** Untrimmed: file names may start or end with spaces. */
-    cwd: Schema.NonEmptyString,
-    editor: EditorId,
-    /** When present, cwd is an exact path; {} opens it without a position. Omit for diagnostic suffix parsing. */
-    position: Schema.optional(
-      Schema.Struct({
-        line: Schema.optional(PositiveInt),
-        column: Schema.optional(PositiveInt),
-      }),
-    ),
-    /** Workspace the target belongs to; JetBrains IDEs open positioned files in this project. */
-    projectRoot: Schema.optional(TrimmedNonEmptyString),
-    /** Only for file-manager; requires the server's shellRevealInFileManager capability. */
-    reveal: Schema.optional(Schema.Boolean),
-  }))();
+export const LaunchEditorInput = Schema.Struct({
+  /** Untrimmed: file names may start or end with spaces. */
+  cwd: Schema.NonEmptyString,
+  editor: EditorId,
+  /** When present, cwd is an exact path; {} opens it without a position. Omit for diagnostic suffix parsing. */
+  position: Schema.optional(
+    Schema.Struct({
+      line: Schema.optional(PositiveInt),
+      column: Schema.optional(PositiveInt),
+    }),
+  ),
+  /** Workspace the target belongs to; JetBrains IDEs open positioned files in this project. */
+  projectRoot: Schema.optional(TrimmedNonEmptyString),
+  /** Only for file-manager; requires the server's shellRevealInFileManager capability. */
+  reveal: Schema.optional(Schema.Boolean),
+});
 export type LaunchEditorInput = typeof LaunchEditorInput.Type;
 
 const remoteSchemeOf = (editor: EditorDefinition): string | undefined =>
   editor.remoteScheme ?? (editor.jetbrainsProductCode === undefined ? undefined : "jetbrains");
 
-export const REMOTE_CAPABLE_EDITOR_IDS: ReadonlyArray<EditorId> = /* @__PURE__ */ (() =>
-  EDITORS.flatMap((editor) => (remoteSchemeOf(editor) !== undefined ? [editor.id] : [])))();
+export const REMOTE_CAPABLE_EDITOR_IDS: ReadonlyArray<EditorId> = EDITORS.flatMap((editor) =>
+  remoteSchemeOf(editor) !== undefined ? [editor.id] : [],
+);
 
 export const remoteSchemeForEditor = (id: EditorId): string | undefined => {
   const editor = EDITORS.find((candidate) => candidate.id === id);
@@ -195,10 +187,9 @@ export const remoteSchemeForEditor = (id: EditorId): string | undefined => {
 
 // `goto` editors share VS Code's `file:line:col` addressing, so their remote schemes also open
 // a local file as `<scheme>://file/<absolute path>[:line[:col]]`. Zed and JetBrains differ.
-export const LOCAL_FILE_LINK_SCHEMES: ReadonlyArray<string> = /* @__PURE__ */ (() =>
-  EDITORS.flatMap((editor) =>
-    editor.launchStyle === "goto" && "remoteScheme" in editor ? [editor.remoteScheme] : [],
-  ))();
+export const LOCAL_FILE_LINK_SCHEMES: ReadonlyArray<string> = EDITORS.flatMap((editor) =>
+  editor.launchStyle === "goto" && "remoteScheme" in editor ? [editor.remoteScheme] : [],
+);
 
 export const isLocalEditorFileUrl = (url: URL): boolean =>
   LOCAL_FILE_LINK_SCHEMES.includes(url.protocol.slice(0, -1)) &&
@@ -262,133 +253,117 @@ export const buildRemoteOpenUrl = (input: {
   return `${scheme}://vscode-remote/ssh-remote+${encodeURIComponent(destination)}${encodedPath}${input.isFile ? ":1:1" : "?windowId=_blank"}`;
 };
 
-export const RemoteOpenTargetKind = /* @__PURE__ */ Schema.Literals(["tailscale", "mdns"]);
+export const RemoteOpenTargetKind = Schema.Literals(["tailscale", "mdns"]);
 export type RemoteOpenTargetKind = typeof RemoteOpenTargetKind.Type;
 
-export const RemoteOpenTarget = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    kind: RemoteOpenTargetKind,
-    host: TrimmedNonEmptyString,
-    username: Schema.optionalKey(TrimmedNonEmptyString),
-  }))();
+export const RemoteOpenTarget = Schema.Struct({
+  kind: RemoteOpenTargetKind,
+  host: TrimmedNonEmptyString,
+  username: Schema.optionalKey(TrimmedNonEmptyString),
+});
 export type RemoteOpenTarget = typeof RemoteOpenTarget.Type;
 
-export class ExternalLauncherUnknownEditorError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<ExternalLauncherUnknownEditorError>()("ExternalLauncherUnknownEditorError", {
-      editor: Schema.String,
-    }))()
-{
+export class ExternalLauncherUnknownEditorError extends Schema.TaggedError<ExternalLauncherUnknownEditorError>()(
+  "ExternalLauncherUnknownEditorError",
+  {
+    editor: Schema.String,
+  },
+) {
   override get message(): string {
     return `Unknown editor: ${this.editor}`;
   }
 }
 
-export class ExternalLauncherUnsupportedEditorError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<ExternalLauncherUnsupportedEditorError>()(
-      "ExternalLauncherUnsupportedEditorError",
-      {
-        editor: EditorId,
-      },
-    ))()
-{
+export class ExternalLauncherUnsupportedEditorError extends Schema.TaggedError<ExternalLauncherUnsupportedEditorError>()(
+  "ExternalLauncherUnsupportedEditorError",
+  {
+    editor: EditorId,
+  },
+) {
   override get message(): string {
     return `Unsupported editor: ${this.editor}`;
   }
 }
 
-export class ExternalLauncherCommandNotFoundError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<ExternalLauncherCommandNotFoundError>()(
-      "ExternalLauncherCommandNotFoundError",
-      {
-        editor: EditorId,
-        command: Schema.String,
-      },
-    ))()
-{
+export class ExternalLauncherCommandNotFoundError extends Schema.TaggedError<ExternalLauncherCommandNotFoundError>()(
+  "ExternalLauncherCommandNotFoundError",
+  {
+    editor: EditorId,
+    command: Schema.String,
+  },
+) {
   override get message(): string {
     return `Editor command not found: ${this.command}`;
   }
 }
 
-export class ExternalLauncherUnsupportedTargetError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<ExternalLauncherUnsupportedTargetError>()(
-      "ExternalLauncherUnsupportedTargetError",
-      {
-        editor: EditorId,
-      },
-    ))()
-{
+export class ExternalLauncherUnsupportedTargetError extends Schema.TaggedError<ExternalLauncherUnsupportedTargetError>()(
+  "ExternalLauncherUnsupportedTargetError",
+  {
+    editor: EditorId,
+  },
+) {
   override get message(): string {
     return `${this.editor} cannot open a path containing line breaks or double quotes`;
   }
 }
 
-export class ExternalLauncherRevealTargetMissingError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<ExternalLauncherRevealTargetMissingError>()(
-      "ExternalLauncherRevealTargetMissingError",
-      {
-        editor: EditorId,
-        target: Schema.String,
-      },
-    ))()
-{
+export class ExternalLauncherRevealTargetMissingError extends Schema.TaggedError<ExternalLauncherRevealTargetMissingError>()(
+  "ExternalLauncherRevealTargetMissingError",
+  {
+    editor: EditorId,
+    target: Schema.String,
+  },
+) {
   override get message(): string {
     return `No file or folder exists at ${this.target}`;
   }
 }
 
-export class ExternalLauncherNoDesktopSessionError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<ExternalLauncherNoDesktopSessionError>()(
-      "ExternalLauncherNoDesktopSessionError",
-      {
-        editor: EditorId,
-        target: Schema.String,
-      },
-    ))()
-{
+export class ExternalLauncherNoDesktopSessionError extends Schema.TaggedError<ExternalLauncherNoDesktopSessionError>()(
+  "ExternalLauncherNoDesktopSessionError",
+  {
+    editor: EditorId,
+    target: Schema.String,
+  },
+) {
   override get message(): string {
     return "File Explorer cannot open because the Falq server runs outside the Windows desktop session";
   }
 }
 
-const ExternalLauncherSpawnFields = /* @__PURE__ */ (() => ({
+const ExternalLauncherSpawnFields = {
   command: Schema.String,
   args: Schema.Array(Schema.String),
   cause: Schema.Defect(),
-}))();
+};
 
-export class ExternalLauncherBrowserSpawnError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<ExternalLauncherBrowserSpawnError>()("ExternalLauncherBrowserSpawnError", {
-      ...ExternalLauncherSpawnFields,
-      target: Schema.String,
-    }))()
-{
+export class ExternalLauncherBrowserSpawnError extends Schema.TaggedError<ExternalLauncherBrowserSpawnError>()(
+  "ExternalLauncherBrowserSpawnError",
+  {
+    ...ExternalLauncherSpawnFields,
+    target: Schema.String,
+  },
+) {
   override get message(): string {
     return `Failed to launch browser target '${this.target}' with '${[this.command, ...this.args].join(" ")}'`;
   }
 }
 
-export class ExternalLauncherEditorSpawnError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<ExternalLauncherEditorSpawnError>()("ExternalLauncherEditorSpawnError", {
-      ...ExternalLauncherSpawnFields,
-      editor: EditorId,
-      target: Schema.String,
-    }))()
-{
+export class ExternalLauncherEditorSpawnError extends Schema.TaggedError<ExternalLauncherEditorSpawnError>()(
+  "ExternalLauncherEditorSpawnError",
+  {
+    ...ExternalLauncherSpawnFields,
+    editor: EditorId,
+    target: Schema.String,
+  },
+) {
   override get message(): string {
     return `Failed to launch '${this.target}' in ${this.editor} with '${[this.command, ...this.args].join(" ")}'`;
   }
 }
 
-export const ExternalLauncherError = /* @__PURE__ */ Schema.Union([
+export const ExternalLauncherError = Schema.Union([
   ExternalLauncherUnknownEditorError,
   ExternalLauncherUnsupportedEditorError,
   ExternalLauncherCommandNotFoundError,

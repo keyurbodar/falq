@@ -1,4 +1,7 @@
-import { isObject } from "./isObject.ts";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import { compareSemverVersions } from "./semver.ts";
 
 const CLI_RELEASE_REPOSITORY = "pingdotgg/t3code";
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
@@ -23,6 +26,16 @@ export function cliArchivePlatformKey(
 ): CliArchivePlatformKey | undefined {
   const key = `${platform}-${arch}`;
   return CLI_ARCHIVE_PLATFORM_KEYS.find((candidate) => candidate === key);
+}
+
+/** Use System32 bsdtar on Windows; Git-for-Windows GNU tar cannot open zip archives. */
+export function cliArchiveTarCommand(
+  platform: NodeJS.Platform,
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  if (platform !== "win32") return "tar";
+  const systemRoot = env["SystemRoot"] ?? env["windir"] ?? "C:\\Windows";
+  return `${systemRoot}\\System32\\tar.exe`;
 }
 
 export function cliArchiveFileName(version: string, platformKey: CliArchivePlatformKey): string {
@@ -111,6 +124,19 @@ export function updateFeedFileName(
   return `${channel}.yml`;
 }
 
+/** Whether a track switch may install `found` after its database check cleared `checked`: any build
+ * on the switch's track at least as new, since later releases only add migrations. */
+export function acceptsTrackSwitchRelease(
+  found: string,
+  channel: "latest" | "nightly",
+  checked: string,
+): boolean {
+  return (
+    cliReleaseChannelOf(found) === (channel === "nightly" ? "nightly" : "stable") &&
+    compareSemverVersions(found, checked) >= 0
+  );
+}
+
 /** Page until the channel matches; nightlies can push preview/stable releases past the first page. */
 export function cliReleaseIndexPageUrl(page: number, pageSize = 100): string {
   return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=${pageSize}&page=${page}`;
@@ -134,9 +160,13 @@ export function newestCliReleaseVersion(
   return undefined;
 }
 
+const NpmReleaseMigrationManifest = Schema.Struct({
+  t3code: Schema.Struct({ databaseMigration: Schema.Int }),
+});
+const decodeNpmReleaseMigrationManifest = Schema.decodeUnknownOption(NpmReleaseMigrationManifest);
+
 /** Highest database migration a release's server knows, from its npm `t3` manifest. */
 export function npmReleaseDatabaseMigration(manifest: unknown): number | undefined {
-  const t3code = isObject(manifest) ? manifest.t3code : undefined;
-  const migration = isObject(t3code) ? t3code.databaseMigration : undefined;
-  return Number.isSafeInteger(migration) ? (migration as number) : undefined;
+  return Option.getOrUndefined(decodeNpmReleaseMigrationManifest(manifest))?.t3code
+    .databaseMigration;
 }

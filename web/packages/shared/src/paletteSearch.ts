@@ -2727,6 +2727,8 @@ export function isWholeNameMatch(quality: number): boolean {
   return quality >= WHOLE_NAME;
 }
 
+export const isNamePhraseMatch = isWholeNameMatch;
+
 // Whole words and prefixes share a class so "Compact" does not lift settings over "Compaction".
 function matchClass(quality: number): number {
   return isWholeNameMatch(quality) ? 3 : quality >= 0.7 ? 2 : quality >= 0.4 ? 1 : 0;

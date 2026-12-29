@@ -10,7 +10,7 @@ import {
 export const PROJECT_CLONE_DETAIL_MAX_LENGTH = 200;
 export const PROJECT_CLONE_ERROR_MAX_LENGTH = 1000;
 
-export const ProjectCloneStage = /* @__PURE__ */ Schema.Literals([
+export const ProjectCloneStage = Schema.Literals([
   "connecting",
   "counting",
   "receiving",
@@ -19,69 +19,61 @@ export const ProjectCloneStage = /* @__PURE__ */ Schema.Literals([
 ]);
 export type ProjectCloneStage = typeof ProjectCloneStage.Type;
 
-export const ProjectClonePhase = /* @__PURE__ */ Schema.Literals([
-  "running",
-  "done",
-  "failed",
-  "cancelled",
-]);
+export const ProjectClonePhase = Schema.Literals(["running", "done", "failed", "cancelled"]);
 export type ProjectClonePhase = typeof ProjectClonePhase.Type;
 
-export const ProjectCloneSnapshot = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    projectId: ProjectId,
-    remoteUrl: TrimmedNonEmptyString,
-    destinationPath: TrimmedNonEmptyString,
-    repository: Schema.NullOr(SourceControlRepositoryInfo),
-    phase: ProjectClonePhase,
-    stage: ProjectCloneStage,
-    percent: Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 }))),
-    detail: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PROJECT_CLONE_DETAIL_MAX_LENGTH))),
-    /** Git has printed nothing for a while; `detail` is no longer current. Older servers omit it. */
-    stalled: Schema.optionalKey(Schema.Boolean),
-    error: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PROJECT_CLONE_ERROR_MAX_LENGTH))),
-    startedAt: IsoDateTime,
-    endedAt: Schema.NullOr(IsoDateTime),
-    sequence: NonNegativeInt,
-  }))();
+export const ProjectCloneSnapshot = Schema.Struct({
+  projectId: ProjectId,
+  remoteUrl: TrimmedNonEmptyString,
+  destinationPath: TrimmedNonEmptyString,
+  repository: Schema.NullOr(SourceControlRepositoryInfo),
+  phase: ProjectClonePhase,
+  stage: ProjectCloneStage,
+  percent: Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 }))),
+  detail: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PROJECT_CLONE_DETAIL_MAX_LENGTH))),
+  /** Git has printed nothing for a while; `detail` is no longer current. Older servers omit it. */
+  stalled: Schema.optionalKey(Schema.Boolean),
+  error: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PROJECT_CLONE_ERROR_MAX_LENGTH))),
+  startedAt: IsoDateTime,
+  endedAt: Schema.NullOr(IsoDateTime),
+  sequence: NonNegativeInt,
+});
 export type ProjectCloneSnapshot = typeof ProjectCloneSnapshot.Type;
 
-export const ProjectCloneSubscribeInput = /* @__PURE__ */ Schema.Struct({});
+export const ProjectCloneSubscribeInput = Schema.Struct({});
 export type ProjectCloneSubscribeInput = typeof ProjectCloneSubscribeInput.Type;
 
-export const ProjectCloneListEvent = /* @__PURE__ */ Schema.Array(ProjectCloneSnapshot);
+export const ProjectCloneListEvent = Schema.Array(ProjectCloneSnapshot);
 export type ProjectCloneListEvent = typeof ProjectCloneListEvent.Type;
 
-export const ProjectCloneStartInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    projectId: ProjectId,
-    title: TrimmedNonEmptyString,
-    createdAt: IsoDateTime,
-    provider: Schema.optional(SourceControlProviderKind),
-    repository: Schema.optional(TrimmedNonEmptyString),
-    remoteUrl: Schema.optional(TrimmedNonEmptyString),
-    destinationPath: TrimmedNonEmptyString,
-    protocol: Schema.optional(SourceControlCloneProtocol),
-    /** `/`-separated folder below the repository root that the project opens at once cloned. */
-    subdirectory: Schema.optional(TrimmedNonEmptyString),
-  }))();
+export const ProjectCloneStartInput = Schema.Struct({
+  projectId: ProjectId,
+  title: TrimmedNonEmptyString,
+  createdAt: IsoDateTime,
+  provider: Schema.optional(SourceControlProviderKind),
+  repository: Schema.optional(TrimmedNonEmptyString),
+  remoteUrl: Schema.optional(TrimmedNonEmptyString),
+  destinationPath: TrimmedNonEmptyString,
+  protocol: Schema.optional(SourceControlCloneProtocol),
+  /** `/`-separated folder below the repository root that the project opens at once cloned. */
+  subdirectory: Schema.optional(TrimmedNonEmptyString),
+});
 export type ProjectCloneStartInput = typeof ProjectCloneStartInput.Type;
 
-export const ProjectCloneStartResult = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    projectId: ProjectId,
-    cwd: TrimmedNonEmptyString,
-    remoteUrl: TrimmedNonEmptyString,
-    repository: Schema.NullOr(SourceControlRepositoryInfo),
-  }))();
+export const ProjectCloneStartResult = Schema.Struct({
+  projectId: ProjectId,
+  cwd: TrimmedNonEmptyString,
+  remoteUrl: TrimmedNonEmptyString,
+  repository: Schema.NullOr(SourceControlRepositoryInfo),
+});
 export type ProjectCloneStartResult = typeof ProjectCloneStartResult.Type;
 
-export const ProjectCloneActionInput = /* @__PURE__ */ Schema.Struct({
+export const ProjectCloneActionInput = Schema.Struct({
   projectId: ProjectId,
 });
 export type ProjectCloneActionInput = typeof ProjectCloneActionInput.Type;
 
-export const ProjectCloneActionResult = /* @__PURE__ */ Schema.Struct({
+export const ProjectCloneActionResult = Schema.Struct({
   applied: Schema.Boolean,
 });
 export type ProjectCloneActionResult = typeof ProjectCloneActionResult.Type;

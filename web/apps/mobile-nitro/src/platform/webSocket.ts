@@ -31,7 +31,7 @@ function openHeaderSocket(url: string, headers: Readonly<Record<string, string>>
   };
 }
 
-const openSocket = makeConstructor((url, headers) =>
+export const openSocket = makeConstructor((url, headers) =>
   headers !== undefined && Object.keys(headers).length > 0
     ? openHeaderSocket(url, headers)
     : new NitroWebSocket(url),

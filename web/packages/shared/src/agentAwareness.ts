@@ -5,13 +5,13 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@falq/contracts/orchestrationV2";
 import type { Project } from "@falq/contracts/project";
+import * as DateTime from "effect/DateTime";
 
 import {
   backgroundWorkHoldsCompletion,
   backgroundWorkNeedsUserAction,
   monitorHoldsWakeCompletion,
 } from "./orchestrationV2PendingBackgroundWork.ts";
-import { type Instant, instantIso } from "./instant.ts";
 
 export type AgentAwarenessPhase =
   | "starting"
@@ -26,7 +26,7 @@ export interface SubagentRequestAwareness {
   /** Stable for one wait, so each wait alerts once. */
   readonly requestId: string;
   /** The child's own update time, which moves whenever its request changes. */
-  readonly updatedAt: Instant;
+  readonly updatedAt: DateTime.Utc;
   /** A card only the user can answer, rather than an approval. */
   readonly waitsForInput?: boolean;
 }
@@ -197,11 +197,10 @@ export function projectThreadAwarenessV2(
     modelTitle: thread.modelSelection.model,
     // A child's request leaves the parent's own timestamp alone. Alerts are
     // keyed by phase and time, so a second wait needs the child's time.
-    updatedAt: instantIso(
-      subagentRequest !== null &&
-        subagentRequest.updatedAt.epochMilliseconds > thread.updatedAt.epochMilliseconds
-        ? subagentRequest.updatedAt
-        : thread.updatedAt,
+    updatedAt: DateTime.formatIso(
+      subagentRequest === null
+        ? thread.updatedAt
+        : DateTime.max(thread.updatedAt, subagentRequest.updatedAt),
     ),
     deepLink: buildAgentAwarenessDeepLink({ environmentId, threadId: thread.id }),
   };

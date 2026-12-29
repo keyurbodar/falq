@@ -19,6 +19,8 @@ const Delivery = Schema.Struct({
   callbackUrl: Schema.String.check(Schema.isMaxLength(16_384)),
   returnHash: Schema.String.check(Schema.isMaxLength(128)),
 });
+
+const encodeHandoff = Schema.encodeSync(Schema.fromJsonString(CodexAuthHandoff));
 const decodeHandoff = Schema.decodeUnknownSync(Schema.fromJsonString(CodexAuthHandoff));
 const encodeDelivery = Schema.encodeSync(Schema.fromJsonString(Delivery));
 const decodeDelivery = Schema.decodeUnknownSync(Schema.fromJsonString(Delivery));
@@ -61,6 +63,12 @@ export function codexCallbackUrl(value: string, redirectUri: string, state: stri
   if (clients.length > 1 || (clients.length === 1 && !/^oaiapp_[\w-]+$/u.test(clients[0]!)))
     throw new Error("This redirect URL does not belong to the current sign-in.");
   return callback;
+}
+
+export function codexAuthHandoffUrl(input: CodexAuthHandoff, development = false) {
+  const url = new URL(`${development ? "t3code-dev" : "t3code"}://auth/codex`);
+  url.searchParams.set("request", encodeHandoff(input));
+  return url.toString();
 }
 
 export function readCodexAuthHandoff(value: string, development: boolean) {

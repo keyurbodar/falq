@@ -1,27 +1,26 @@
 import * as Schema from "effect/Schema";
 
-export const RelayClientStatusSchema = /* @__PURE__ */ (() =>
-  Schema.Union([
-    Schema.Struct({
-      status: Schema.Literal("available"),
-      executablePath: Schema.String,
-      source: Schema.Literals(["override", "managed", "path"]),
-      version: Schema.String,
-    }),
-    Schema.Struct({
-      status: Schema.Literal("missing"),
-      version: Schema.String,
-    }),
-    Schema.Struct({
-      status: Schema.Literal("unsupported"),
-      platform: Schema.String,
-      arch: Schema.String,
-      version: Schema.String,
-    }),
-  ]))();
+export const RelayClientStatusSchema = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("available"),
+    executablePath: Schema.String,
+    source: Schema.Literals(["override", "managed", "path"]),
+    version: Schema.String,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("missing"),
+    version: Schema.String,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("unsupported"),
+    platform: Schema.String,
+    arch: Schema.String,
+    version: Schema.String,
+  }),
+]);
 export type RelayClientStatus = typeof RelayClientStatusSchema.Type;
 
-export const RelayClientInstallProgressStageSchema = /* @__PURE__ */ Schema.Literals([
+export const RelayClientInstallProgressStageSchema = Schema.Literals([
   "checking",
   "waiting_for_lock",
   "downloading",
@@ -32,20 +31,19 @@ export const RelayClientInstallProgressStageSchema = /* @__PURE__ */ Schema.Lite
 ]);
 export type RelayClientInstallProgressStage = typeof RelayClientInstallProgressStageSchema.Type;
 
-export const RelayClientInstallProgressEventSchema = /* @__PURE__ */ (() =>
-  Schema.Union([
-    Schema.Struct({
-      type: Schema.Literal("progress"),
-      stage: RelayClientInstallProgressStageSchema,
-    }),
-    Schema.Struct({
-      type: Schema.Literal("complete"),
-      status: RelayClientStatusSchema,
-    }),
-  ]))();
+export const RelayClientInstallProgressEventSchema = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("progress"),
+    stage: RelayClientInstallProgressStageSchema,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("complete"),
+    status: RelayClientStatusSchema,
+  }),
+]);
 export type RelayClientInstallProgressEvent = typeof RelayClientInstallProgressEventSchema.Type;
 
-export const RelayClientInstallFailureReasonSchema = /* @__PURE__ */ Schema.Literals([
+export const RelayClientInstallFailureReasonSchema = Schema.Literals([
   "download_failed",
   "invalid_checksum",
   "install_locked",
@@ -57,9 +55,10 @@ export const RelayClientInstallFailureReasonSchema = /* @__PURE__ */ Schema.Lite
 ]);
 export type RelayClientInstallFailureReason = typeof RelayClientInstallFailureReasonSchema.Type;
 
-export class RelayClientInstallFailedError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<RelayClientInstallFailedError>()("RelayClientInstallFailedError", {
-      reason: RelayClientInstallFailureReasonSchema,
-      message: Schema.String,
-    }))() {}
+export class RelayClientInstallFailedError extends Schema.TaggedError<RelayClientInstallFailedError>()(
+  "RelayClientInstallFailedError",
+  {
+    reason: RelayClientInstallFailureReasonSchema,
+    message: Schema.String,
+  },
+) {}

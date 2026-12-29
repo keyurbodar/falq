@@ -14,8 +14,8 @@ import org.json.JSONObject
 
 class MainActivity : NitroActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
-    // Preload libghostty-vt.so before NitroUIRuntime loads so Android's linker satisfies its SONAME.
-    System.loadLibrary("ghostty-vt")
+    // Preload Blood's libfalq_core.so before NitroUIRuntime loads so Android's linker satisfies its SONAME.
+    System.loadLibrary("falq_core")
     HybridT3Platform.startStartupPrefetch(applicationContext)
     val launchedFromHistory = isLaunchedFromHistory(intent)
     if (savedInstanceState != null || launchedFromHistory) {
@@ -80,11 +80,7 @@ class MainActivity : NitroActivity() {
     if (url != null) {
       if (
         url.startsWith("falq://") ||
-        url.startsWith("falq-dev://") ||
-        url.startsWith("t3code://") ||
-        url.startsWith("t3code-dev://") ||
-        url.startsWith("t3code-preview://") ||
-        url.startsWith("https://app.t3.codes")
+        url.startsWith("falq-dev://")
       ) {
         HybridT3Platform.handleOpenURL(url)
         consumed = true

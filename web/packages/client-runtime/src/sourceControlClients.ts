@@ -1,12 +1,17 @@
-import { builtInSourceControlDefinitions } from "@falq/shared/sourceControl/registry";
+import { builtInSourceControlDefinitions } from "@falq/source-control-definitions/registry";
 import {
   HostCredentialSettings,
+  readSourceControlHostSettings,
   type SourceControlAppSignIn,
   type SourceControlDefinition,
-} from "@falq/shared/sourceControl/definition";
+} from "@falq/source-control-core/shared/definition";
+import type { RepositoryIdentity } from "@falq/contracts/environment";
+import { PullRequestUnavailableError } from "@falq/contracts/pullRequest";
+import type { ServerSettings } from "@falq/contracts/settings";
 import type {
   SourceControlAppAccessInput,
   SourceControlProviderDiscoveryItem,
+  SourceControlProviderKind,
 } from "@falq/contracts/sourceControl";
 import { parseGitRemoteRepository } from "@falq/shared/git";
 import * as Option from "effect/Option";
@@ -29,9 +34,76 @@ export {
   type SourceControlDefinition,
   type SourceControlHostCredentials,
   type SourceControlIcon,
-} from "@falq/shared/sourceControl/definition";
+} from "@falq/source-control-core/shared/definition";
 
 export const sourceControlClients = builtInSourceControlDefinitions;
+
+/** A project's `owner/name` on its forge host, for a project on that forge. */
+export function projectRepositoryOn(
+  kind: SourceControlProviderKind,
+  identity: RepositoryIdentity | null | undefined,
+): { readonly host: string; readonly owner: string; readonly repository: string } | null {
+  const owner = identity?.owner?.trim();
+  const name = identity?.name?.trim();
+  if (!identity || identity.provider !== kind || !owner || !name) return null;
+  return {
+    host: sourceControlClients.changeRequestHost(identity, kind),
+    owner,
+    repository: `${owner}/${name}`,
+  };
+}
+
+/** Display spellings by account rule key, which is lower-case. */
+export interface AccountRuleLabels {
+  readonly owners: ReadonlyMap<string, string>;
+  readonly repositories: ReadonlyMap<string, string>;
+}
+
+/** How the projects on `host` spell their owners and repositories. */
+export function accountRuleLabels(
+  kind: SourceControlProviderKind,
+  host: string,
+  identities: ReadonlyArray<RepositoryIdentity | null | undefined>,
+): AccountRuleLabels {
+  const owners = new Map<string, string>();
+  const repositories = new Map<string, string>();
+  // Remotes can differ only by case; the lowest spelling wins so project order cannot change it.
+  const add = (labels: Map<string, string>, name: string) => {
+    const key = name.toLowerCase();
+    const current = labels.get(key);
+    if (current === undefined || name < current) labels.set(key, name);
+  };
+  for (const identity of identities) {
+    const project = projectRepositoryOn(kind, identity);
+    if (project?.host !== host) continue;
+    add(owners, project.owner);
+    add(repositories, project.repository);
+  }
+  return { owners, repositories };
+}
+
+const isPullRequestUnavailable = Schema.is(PullRequestUnavailableError);
+
+export function pullRequestAuthenticationSettingsProvider(
+  failure: unknown,
+): SourceControlProviderKind | undefined {
+  if (
+    !isPullRequestUnavailable(failure) ||
+    failure.reason !== "cli-unauthenticated" ||
+    (failure.provider !== "bitbucket" && failure.provider !== "bitbucket-data-center")
+  ) {
+    return undefined;
+  }
+  return failure.provider;
+}
+
+/** The saved per-hostname accounts and tokens of a host whose definition has `credentials`. */
+export function readHostCredentialSettings(
+  settings: Pick<ServerSettings, "sourceControlHosts">,
+  kind: string,
+): HostCredentialSettings {
+  return readSourceControlHostSettings(HostCredentialSettings, settings.sourceControlHosts[kind]);
+}
 
 /** A host's change request term where it opens a sentence: "Merge request merged". */
 export function capitalizeTerm(term: string): string {

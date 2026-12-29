@@ -19,3 +19,7 @@ docs/
 *.log
 *.tmp
 .DS_Store
+
+# Mobile-Nitro build caches & compiled .so
+web/apps/mobile-nitro/.nitro/
+web/apps/mobile-nitro/Modules/**/jniLibs/**/*.so

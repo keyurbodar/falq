@@ -11,30 +11,27 @@ const trim = (value: string) => {
   return trimmed.length === value.length ? value : trimmed;
 };
 
-export const TrimmedString = /* @__PURE__ */ (() =>
-  Schema.String.pipe(
-    Schema.decodeTo(
-      Schema.String,
-      SchemaTransformation.transformEffect({
-        decode: (value) => Effect.succeed(trim(value)),
-        encode: (value) => Effect.succeed(trim(value)),
-      }),
-    ),
-  ))();
-// `make` and encode see untrimmed values; `isNonEmpty` would accept whitespace that encodes to an invalid empty string.
-export const isNonBlank = /* @__PURE__ */ Schema.makeFilter(
-  (value: string) => value.trim().length > 0,
-  {
-    expected: "a non-blank string",
-    toJsonSchema: () => [{ minLength: 1 }, true],
-    arbitraryConstraint: { minLength: 1 },
-  },
+export const TrimmedString = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transformEffect({
+      decode: (value) => Effect.succeed(trim(value)),
+      encode: (value) => Effect.succeed(trim(value)),
+    }),
+  ),
 );
-export const TrimmedNonEmptyString = /* @__PURE__ */ (() => TrimmedString.check(isNonBlank))();
+// `make` and encode see untrimmed values; `isNonEmpty` would accept whitespace that encodes to an invalid empty string.
+export const isNonBlank = Schema.makeFilter((value: string) => value.trim().length > 0, {
+  expected: "a non-blank string",
+  toJsonSchema: () => [{ minLength: 1 }, true],
+  arbitraryConstraint: { minLength: 1 },
+});
+export const TrimmedNonEmptyString = TrimmedString.check(isNonBlank);
 // Keeps edge whitespace. Decoding from plain `String` leaves the check out of JSON Schema, so MCP
 // tool lists stay the size they were with `TrimmedNonEmptyString`.
-export const NonBlankString = /* @__PURE__ */ (() =>
-  Schema.String.pipe(Schema.decodeTo(Schema.toType(TrimmedNonEmptyString))))();
+export const NonBlankString = Schema.String.pipe(
+  Schema.decodeTo(Schema.toType(TrimmedNonEmptyString)),
+);
 
 // The CLI tokenizer splits on ASCII whitespace only, so pasted padding such as U+00A0 would
 // become a token. A trailing backslash-escaped space stays part of the last argument.
@@ -47,16 +44,15 @@ export function trimUnescapedCliArgEdges(launchArgs: string): string {
 }
 
 /** A CLI argument string trimmed at its edges, keeping a trailing escaped space. */
-export const CliArgsString = /* @__PURE__ */ (() =>
-  Schema.String.pipe(
-    Schema.decodeTo(
-      Schema.String,
-      SchemaTransformation.transformEffect({
-        decode: (value) => Effect.succeed(trimUnescapedCliArgEdges(value)),
-        encode: (value) => Effect.succeed(trimUnescapedCliArgEdges(value)),
-      }),
-    ),
-  ))();
+export const CliArgsString = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transformEffect({
+      decode: (value) => Effect.succeed(trimUnescapedCliArgEdges(value)),
+      encode: (value) => Effect.succeed(trimUnescapedCliArgEdges(value)),
+    }),
+  ),
+);
 
 // Git forbids ASCII space and control characters in ref names but allows Unicode whitespace such
 // as U+00A0 and U+3000, which `String.prototype.trim` would strip from a name's edges.
@@ -72,7 +68,7 @@ function isAsciiWhitespace(code: number): boolean {
   return code === 0x20 || (code >= 0x09 && code <= 0x0d);
 }
 
-const isNonBlankGitRefName = /* @__PURE__ */ Schema.makeFilter(
+const isNonBlankGitRefName = Schema.makeFilter(
   (value: string) => trimAsciiWhitespace(value).length > 0,
   {
     expected: "a non-blank string",
@@ -81,25 +77,21 @@ const isNonBlankGitRefName = /* @__PURE__ */ Schema.makeFilter(
   },
 );
 /** A branch, ref or remote name. Unlike `TrimmedNonEmptyString`, it keeps Unicode whitespace. */
-export const GitRefName = /* @__PURE__ */ (() =>
-  Schema.String.pipe(
-    Schema.decodeTo(
-      Schema.String,
-      SchemaTransformation.transformEffect({
-        decode: (value) => Effect.succeed(trimAsciiWhitespace(value)),
-        encode: (value) => Effect.succeed(trimAsciiWhitespace(value)),
-      }),
-    ),
-  ).check(isNonBlankGitRefName))();
+export const GitRefName = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transformEffect({
+      decode: (value) => Effect.succeed(trimAsciiWhitespace(value)),
+      encode: (value) => Effect.succeed(trimAsciiWhitespace(value)),
+    }),
+  ),
+).check(isNonBlankGitRefName);
 
-export const NonNegativeInt = /* @__PURE__ */ (() =>
-  Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)))();
-export const PositiveInt = /* @__PURE__ */ (() =>
-  Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)))();
-export const PortSchema = /* @__PURE__ */ (() =>
-  Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })))();
+export const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+export const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+export const PortSchema = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }));
 
-export const DpopFailureReason = /* @__PURE__ */ Schema.Literals([
+export const DpopFailureReason = Schema.Literals([
   "time_window",
   "key_mismatch",
   "request_mismatch",
@@ -162,13 +154,12 @@ export const OmittedWhenNull = <Value extends Schema.Top>(value: Value) => {
   );
 };
 
-const UnknownArrayElement = /* @__PURE__ */ (() =>
-  Schema.Unknown.pipe(
-    Schema.decodeTo(Schema.Undefined, {
-      decode: SchemaGetter.succeed(undefined),
-      encode: SchemaGetter.passthrough(),
-    }),
-  ))();
+const UnknownArrayElement = Schema.Unknown.pipe(
+  Schema.decodeTo(Schema.Undefined, {
+    decode: SchemaGetter.succeed(undefined),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
 
 /** Prefer {@link ForwardCompatibleUnion} for tagged unions so malformed known members still fail. */
 export const ForwardCompatibleArray = <Element extends Schema.Top>(element: Element) =>
@@ -323,40 +314,39 @@ const makeEntityId = <Brand extends string>(brand: Parameters<typeof Schema.bran
   return TrimmedNonEmptyString.pipe(Schema.brand<Brand>(brand));
 };
 
-export const ThreadId = /* @__PURE__ */ makeEntityId("ThreadId");
+export const ThreadId = makeEntityId("ThreadId");
 export type ThreadId = typeof ThreadId.Type;
-export const ProjectId = /* @__PURE__ */ makeEntityId("ProjectId");
+export const ProjectId = makeEntityId("ProjectId");
 export type ProjectId = typeof ProjectId.Type;
-export const EnvironmentId = /* @__PURE__ */ makeEntityId("EnvironmentId");
+export const EnvironmentId = makeEntityId("EnvironmentId");
 export type EnvironmentId = typeof EnvironmentId.Type;
-export const CommandId = /* @__PURE__ */ makeEntityId("CommandId");
+export const CommandId = makeEntityId("CommandId");
 export type CommandId = typeof CommandId.Type;
-export const EventId = /* @__PURE__ */ makeEntityId("EventId");
+export const EventId = makeEntityId("EventId");
 export type EventId = typeof EventId.Type;
-export const MessageId = /* @__PURE__ */ makeEntityId("MessageId");
+export const MessageId = makeEntityId("MessageId");
 export type MessageId = typeof MessageId.Type;
-export const TurnId = /* @__PURE__ */ makeEntityId("TurnId");
+export const TurnId = makeEntityId("TurnId");
 export type TurnId = typeof TurnId.Type;
-export const RunId = /* @__PURE__ */ makeEntityId("RunId");
+export const RunId = makeEntityId("RunId");
 export type RunId = typeof RunId.Type;
-export const RunAttemptId = /* @__PURE__ */ makeEntityId("RunAttemptId");
+export const RunAttemptId = makeEntityId("RunAttemptId");
 export type RunAttemptId = typeof RunAttemptId.Type;
-export const NodeId = /* @__PURE__ */ makeEntityId("NodeId");
+export const NodeId = makeEntityId("NodeId");
 export type NodeId = typeof NodeId.Type;
-export const GuestShareId = /* @__PURE__ */ makeEntityId("GuestShareId");
+export const GuestShareId = makeEntityId("GuestShareId");
 export type GuestShareId = typeof GuestShareId.Type;
-export const GuestMessageId = /* @__PURE__ */ makeEntityId("GuestMessageId");
+export const GuestMessageId = makeEntityId("GuestMessageId");
 export type GuestMessageId = typeof GuestMessageId.Type;
-export const AuthSessionId = /* @__PURE__ */ makeEntityId("AuthSessionId");
+export const AuthSessionId = makeEntityId("AuthSessionId");
 export type AuthSessionId = typeof AuthSessionId.Type;
-export const RpcClientId = /* @__PURE__ */ (() =>
-  NonNegativeInt.pipe(Schema.brand("RpcClientId")))();
+export const RpcClientId = NonNegativeInt.pipe(Schema.brand("RpcClientId"));
 export type RpcClientId = typeof RpcClientId.Type;
 
-export const ClientSurface = /* @__PURE__ */ Schema.Literals(["web", "desktop", "mobile", "cli"]);
+export const ClientSurface = Schema.Literals(["web", "desktop", "mobile", "cli"]);
 export type ClientSurface = typeof ClientSurface.Type;
 
-export const ClientOs = /* @__PURE__ */ Schema.Literals([
+export const ClientOs = Schema.Literals([
   "macOS",
   "Windows",
   "Linux",
@@ -368,57 +358,47 @@ export const ClientOs = /* @__PURE__ */ Schema.Literals([
 ]);
 export type ClientOs = typeof ClientOs.Type;
 
-export const ClientDeviceType = /* @__PURE__ */ Schema.Literals([
-  "desktop",
-  "phone",
-  "tablet",
-  "unknown",
-]);
+export const ClientDeviceType = Schema.Literals(["desktop", "phone", "tablet", "unknown"]);
 export type ClientDeviceType = typeof ClientDeviceType.Type;
 
-export const ClientWebDeployment = /* @__PURE__ */ Schema.Literals(["hosted", "server"]);
+export const ClientWebDeployment = Schema.Literals(["hosted", "server"]);
 export type ClientWebDeployment = typeof ClientWebDeployment.Type;
 
-export const ClientConnectionMethod = /* @__PURE__ */ Schema.Literals([
-  "direct",
-  "ssh",
-  "relay",
-  "unknown",
-]);
+export const ClientConnectionMethod = Schema.Literals(["direct", "ssh", "relay", "unknown"]);
 export type ClientConnectionMethod = typeof ClientConnectionMethod.Type;
 
-export const ProviderItemId = /* @__PURE__ */ makeEntityId("ProviderItemId");
+export const ProviderItemId = makeEntityId("ProviderItemId");
 export type ProviderItemId = typeof ProviderItemId.Type;
-export const ProviderSessionId = /* @__PURE__ */ makeEntityId("ProviderSessionId");
+export const ProviderSessionId = makeEntityId("ProviderSessionId");
 export type ProviderSessionId = typeof ProviderSessionId.Type;
-export const ProviderThreadId = /* @__PURE__ */ makeEntityId("ProviderThreadId");
+export const ProviderThreadId = makeEntityId("ProviderThreadId");
 export type ProviderThreadId = typeof ProviderThreadId.Type;
-export const ProviderTurnId = /* @__PURE__ */ makeEntityId("ProviderTurnId");
+export const ProviderTurnId = makeEntityId("ProviderTurnId");
 export type ProviderTurnId = typeof ProviderTurnId.Type;
-export const TurnItemId = /* @__PURE__ */ makeEntityId("TurnItemId");
+export const TurnItemId = makeEntityId("TurnItemId");
 export type TurnItemId = typeof TurnItemId.Type;
-export const RuntimeRequestId = /* @__PURE__ */ makeEntityId("RuntimeRequestId");
+export const RuntimeRequestId = makeEntityId("RuntimeRequestId");
 export type RuntimeRequestId = typeof RuntimeRequestId.Type;
-export const ScheduledTaskId = /* @__PURE__ */ makeEntityId("ScheduledTaskId");
-export const HomeWidgetId = /* @__PURE__ */ makeEntityId("HomeWidgetId");
+export const ScheduledTaskId = makeEntityId("ScheduledTaskId");
+export const HomeWidgetId = makeEntityId("HomeWidgetId");
 export type HomeWidgetId = typeof HomeWidgetId.Type;
 /** A one-use handle to a secret the user entered for an agent; the agent never sees the value. */
-export const SecretRef = /* @__PURE__ */ makeEntityId("SecretRef");
+export const SecretRef = makeEntityId("SecretRef");
 export type SecretRef = typeof SecretRef.Type;
 export type ScheduledTaskId = typeof ScheduledTaskId.Type;
-export const ApprovalRequestId = /* @__PURE__ */ makeEntityId("ApprovalRequestId");
+export const ApprovalRequestId = makeEntityId("ApprovalRequestId");
 export type ApprovalRequestId = typeof ApprovalRequestId.Type;
-export const CheckpointRef = /* @__PURE__ */ makeEntityId("CheckpointRef");
+export const CheckpointRef = makeEntityId("CheckpointRef");
 export type CheckpointRef = typeof CheckpointRef.Type;
-export const CheckpointId = /* @__PURE__ */ makeEntityId("CheckpointId");
+export const CheckpointId = makeEntityId("CheckpointId");
 export type CheckpointId = typeof CheckpointId.Type;
-export const CheckpointScopeId = /* @__PURE__ */ makeEntityId("CheckpointScopeId");
+export const CheckpointScopeId = makeEntityId("CheckpointScopeId");
 export type CheckpointScopeId = typeof CheckpointScopeId.Type;
-export const ContextHandoffId = /* @__PURE__ */ makeEntityId("ContextHandoffId");
+export const ContextHandoffId = makeEntityId("ContextHandoffId");
 export type ContextHandoffId = typeof ContextHandoffId.Type;
-export const ContextTransferId = /* @__PURE__ */ makeEntityId("ContextTransferId");
+export const ContextTransferId = makeEntityId("ContextTransferId");
 export type ContextTransferId = typeof ContextTransferId.Type;
-export const RawEventId = /* @__PURE__ */ makeEntityId("RawEventId");
+export const RawEventId = makeEntityId("RawEventId");
 export type RawEventId = typeof RawEventId.Type;
-export const PlanId = /* @__PURE__ */ makeEntityId("PlanId");
+export const PlanId = makeEntityId("PlanId");
 export type PlanId = typeof PlanId.Type;

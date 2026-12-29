@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { codexFileCitationMarkdown, resolveCodexFileCitationLink } from "./codexFileCitations.ts";
-
-import { parseMarkdownLite } from "./markdownLiteAst.ts";
+import { renderCodexInlineDirectivesAsMarkdown } from "./codexMarkdownDirectives.ts";
+import { parseMarkdownWithMath } from "./markdownMath.ts";
 import { resolveMarkdownFileLink } from "./markdownLinks.ts";
 
 describe("resolveCodexFileCitationLink", () => {
@@ -104,8 +104,30 @@ describe("codexFileCitationMarkdown", () => {
     ["https://example.com/?a=1&copy;", "https://example.com/?a=1%26copy;#L7"],
   ])("keeps web URL query separators when copied: %s", (path, url) => {
     const citation = resolveCodexFileCitationLink({ path, line_range_start: "7" });
-    const tree = parseMarkdownLite(citation ? codexFileCitationMarkdown(citation) : "", { math: true });
+    const tree = parseMarkdownWithMath(citation ? codexFileCitationMarkdown(citation) : "");
     const link = tree.children[0]?.type === "paragraph" ? tree.children[0].children[0] : undefined;
     expect(link?.type === "link" ? link.url : undefined).toBe(url);
   });
+
+  it.each(["/project/config", "file:///project/config", "/project/a b#1"])(
+    "opens extensionless absolute citations outside known roots: %s",
+    (path) => {
+      const source = `:codex-file-citation{path="${path}" line_range_start="7"}`;
+      const citation = resolveCodexFileCitationLink({ path, line_range_start: "7" });
+      const filePath = path.replace(/^file:\/\//, "");
+      for (const markdown of [
+        renderCodexInlineDirectivesAsMarkdown(source),
+        citation ? codexFileCitationMarkdown(citation) : "",
+      ]) {
+        const tree = parseMarkdownWithMath(markdown);
+        const link =
+          tree.children[0]?.type === "paragraph" ? tree.children[0].children[0] : undefined;
+        const url = link?.type === "link" ? link.url : undefined;
+        expect(resolveMarkdownFileLink(url, "/project")).toMatchObject({
+          targetPath: `${filePath}:7`,
+          position: { path: filePath, line: 7 },
+        });
+      }
+    },
+  );
 });

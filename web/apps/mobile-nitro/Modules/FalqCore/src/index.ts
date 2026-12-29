@@ -1,6 +1,6 @@
-import type { FalqCoreNative } from "./FalqCore.nitro.ts";
+import { FalqCore } from "./FalqCore.nitro";
 
-export type { FalqCoreNative };
+export { FalqCore };
 
 export interface FalqHighlightSpan {
   readonly s: number;
@@ -8,21 +8,18 @@ export interface FalqHighlightSpan {
   readonly t: string;
 }
 
-declare global {
-  var __falqCoreNative: FalqCoreNative | undefined;
+let cachedCore: FalqCore | null | undefined;
+
+export function getFalqCoreNative(): FalqCore | null {
+  if (cachedCore !== undefined) return cachedCore;
+  try {
+    cachedCore = new FalqCore();
+  } catch {
+    cachedCore = null;
+  }
+  return cachedCore;
 }
 
-/**
- * Returns the bound Blood `libfalq_core` native module when running on Android/iOS,
- * or `null` in non-native JS test environments.
- */
-export function getFalqCoreNative(): FalqCoreNative | null {
-  return globalThis.__falqCoreNative ?? null;
-}
-
-/**
- * Highlights source code using Blood's zero-C `pkg/syntax` lexer inside `libfalq_core.so`.
- */
 export function highlightWithBlood(
   code: string,
   lang: string,
@@ -38,18 +35,12 @@ export function highlightWithBlood(
   }
 }
 
-/**
- * Computes a unified diff using Blood's `pkg/diff` inside `libfalq_core.so`.
- */
 export function diffWithBlood(oldText: string, newText: string, contextLines = 3): string | null {
   const native = getFalqCoreNative();
   if (!native) return null;
   return native.diffUnified(oldText, newText, contextLines);
 }
 
-/**
- * Renders raw VT100/ANSI terminal output using Blood's `pkg/vt` inside `libfalq_core.so`.
- */
 export function renderVtWithBlood(
   ansiText: string,
   cols: number,

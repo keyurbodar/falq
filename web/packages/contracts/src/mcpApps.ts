@@ -8,63 +8,56 @@ const McpAppTarget = {
   itemId: TurnItemId,
 };
 
-export const McpAppCallToolInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    ...McpAppTarget,
-    name: TrimmedNonEmptyString,
-    arguments: Schema.Record(Schema.String, Schema.Unknown),
-  }))();
+export const McpAppCallToolInput = Schema.Struct({
+  ...McpAppTarget,
+  name: TrimmedNonEmptyString,
+  arguments: Schema.Record(Schema.String, Schema.Unknown),
+});
 export type McpAppCallToolInput = typeof McpAppCallToolInput.Type;
 
-export const McpAppCallToolResult = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    content: Schema.Array(Schema.Unknown),
-    structuredContent: Schema.optional(Schema.Unknown),
-    isError: Schema.optional(Schema.Boolean),
-    _meta: Schema.optional(Schema.Unknown),
-  }))();
+export const McpAppCallToolResult = Schema.Struct({
+  content: Schema.Array(Schema.Unknown),
+  structuredContent: Schema.optional(Schema.Unknown),
+  isError: Schema.optional(Schema.Boolean),
+  _meta: Schema.optional(Schema.Unknown),
+});
 export type McpAppCallToolResult = typeof McpAppCallToolResult.Type;
 
-export const McpAppToolInfoInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    ...McpAppTarget,
-    name: TrimmedNonEmptyString,
-  }))();
+export const McpAppToolInfoInput = Schema.Struct({
+  ...McpAppTarget,
+  name: TrimmedNonEmptyString,
+});
 export type McpAppToolInfoInput = typeof McpAppToolInfoInput.Type;
 
-export const McpAppToolInfo = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    callable: Schema.Boolean,
-    readOnly: Schema.Boolean,
-    title: Schema.optional(Schema.String),
-    tool: Schema.optional(Schema.Unknown),
-  }))();
+export const McpAppToolInfo = Schema.Struct({
+  callable: Schema.Boolean,
+  readOnly: Schema.Boolean,
+  title: Schema.optional(Schema.String),
+  tool: Schema.optional(Schema.Unknown),
+});
 export type McpAppToolInfo = typeof McpAppToolInfo.Type;
 
-export const McpAppReadResourceInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    ...McpAppTarget,
-    uri: TrimmedNonEmptyString,
-  }))();
+export const McpAppReadResourceInput = Schema.Struct({
+  ...McpAppTarget,
+  uri: TrimmedNonEmptyString,
+});
 export type McpAppReadResourceInput = typeof McpAppReadResourceInput.Type;
 
-export const McpAppReadResourceResult = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    contents: Schema.Array(Schema.Unknown),
-  }))();
+export const McpAppReadResourceResult = Schema.Struct({
+  contents: Schema.Array(Schema.Unknown),
+});
 export type McpAppReadResourceResult = typeof McpAppReadResourceResult.Type;
 
 /** Replaces prior context; no content clears it. */
-export const McpAppUpdateModelContextInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    ...McpAppTarget,
-    conversationThreadId: ThreadId,
-    content: Schema.optional(Schema.Array(Schema.Unknown)),
-    structuredContent: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-  }))();
+export const McpAppUpdateModelContextInput = Schema.Struct({
+  ...McpAppTarget,
+  conversationThreadId: ThreadId,
+  content: Schema.optional(Schema.Array(Schema.Unknown)),
+  structuredContent: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+});
 export type McpAppUpdateModelContextInput = typeof McpAppUpdateModelContextInput.Type;
 
-export const McpAppRequestErrorReason = /* @__PURE__ */ Schema.Literals([
+export const McpAppRequestErrorReason = Schema.Literals([
   "not-an-app",
   "provider-unsupported",
   "session-stopped",
@@ -74,14 +67,14 @@ export const McpAppRequestErrorReason = /* @__PURE__ */ Schema.Literals([
 ]);
 export type McpAppRequestErrorReason = typeof McpAppRequestErrorReason.Type;
 
-export class McpAppRequestError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<McpAppRequestError>()("McpAppRequestError", {
-      threadId: ThreadId,
-      reason: McpAppRequestErrorReason,
-      cause: Schema.optional(Schema.Defect()),
-    }))()
-{
+export class McpAppRequestError extends Schema.TaggedError<McpAppRequestError>()(
+  "McpAppRequestError",
+  {
+    threadId: ThreadId,
+    reason: McpAppRequestErrorReason,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
   override get message(): string {
     switch (this.reason) {
       case "not-an-app":

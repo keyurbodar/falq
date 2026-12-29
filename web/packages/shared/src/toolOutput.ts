@@ -1,4 +1,8 @@
-import { isProviderSendTurnSupportedImageMimeType } from "@falq/contracts/chatAttachment";
+import {
+  isProviderSendTurnSupportedImageMimeType,
+  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+} from "@falq/contracts/chatAttachment";
+import * as Predicate from "effect/Predicate";
 
 import {
   HTML_RENDER_TOOL_NAME,
@@ -12,7 +16,6 @@ import {
   type McpAppReference,
 } from "./mcpApp.ts";
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
-import { isObject } from "./isObject.ts";
 
 export const SEND_TO_USER_TOOL_NAME = "send_to_user";
 const HOME_WIDGET_SET_TOOL_NAME = "t3_widget_set";
@@ -60,6 +63,7 @@ interface CompactToolOutput {
   linkedCount?: number;
   unlinkedCount?: number;
   created?: boolean;
+  watching?: boolean;
   state?: "open" | "closed" | "merged";
   guides?: Array<{ outcome: "started" | "running" | "failed" }>;
   checks?: Array<{ rerun: boolean }>;
@@ -98,15 +102,19 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
     let data: ResultEnvelope["data"];
     let failed = false;
     for (const block of value) {
-      const text = isObject(block) ? block.text : undefined;
-      const result = readResult(isObject(text) ? (text.text ?? text) : text, budget, depth + 1);
+      const text = Predicate.isObject(block) ? block.text : undefined;
+      const result = readResult(
+        Predicate.isObject(text) ? (text.text ?? text) : text,
+        budget,
+        depth + 1,
+      );
       data ??= result.data;
       failed ||= result.failed;
       if (budget.exceeded) break;
     }
     return { ...(data === undefined ? {} : { data }), failed };
   }
-  if (!isObject(value)) return { failed: false };
+  if (!Predicate.isObject(value)) return { failed: false };
   const failed =
     value.isError === true ||
     value.is_error === true ||
@@ -140,7 +148,7 @@ function readEntries<T>(
   if (!Array.isArray(value) || value.length > MAX_PULL_REQUEST_ITEMS) return undefined;
   const entries: T[] = [];
   for (const entry of value) {
-    const compact = isObject(entry) ? read(entry) : undefined;
+    const compact = Predicate.isObject(entry) ? read(entry) : undefined;
     if (compact === undefined) return undefined;
     entries.push(compact);
   }
@@ -187,6 +195,7 @@ export function compactDynamicToolOutput(
       if (typeof count === "number" && Number.isSafeInteger(count)) output[key] = count;
     }
     if (typeof data.created === "boolean") output.created = data.created;
+    if (typeof data.watching === "boolean") output.watching = data.watching;
     if (data.state === "open" || data.state === "closed" || data.state === "merged") {
       output.state = data.state;
     }
@@ -208,13 +217,15 @@ export function compactDynamicToolOutput(
       output.sentMessage = data.sentMessage;
     }
     // The wire carries this compact form, which clients compact again.
-    const homeWidgetId = boundedId(isObject(data.widget) ? data.widget.id : data.homeWidgetId);
+    const homeWidgetId = boundedId(
+      Predicate.isObject(data.widget) ? data.widget.id : data.homeWidgetId,
+    );
     if (homeWidgetId !== undefined) output.homeWidgetId = homeWidgetId;
     const htmlRender = readHtmlRenderReference(data.htmlRender);
     if (htmlRender !== undefined) output.htmlRender = htmlRender;
     const mcpApp = readMcpAppReference(data[MCP_APP_OUTPUT_KEY]);
     if (mcpApp !== undefined) output[MCP_APP_OUTPUT_KEY] = mcpApp;
-    const thread = isObject(data.thread) ? data.thread : undefined;
+    const thread = Predicate.isObject(data.thread) ? data.thread : undefined;
     const nestedThreadId = boundedId(thread?.threadId);
     if (nestedThreadId !== undefined) {
       output.thread = { threadId: nestedThreadId };
@@ -232,7 +243,7 @@ export function compactDynamicToolOutput(
       const threads: NonNullable<CompactToolOutput["threads"]> = [];
       if (complete) {
         for (const entry of data.threads) {
-          if (!isObject(entry)) {
+          if (!Predicate.isObject(entry)) {
             complete = false;
             break;
           }
@@ -326,6 +337,26 @@ export function previewRecordingIdFromToolItem(item: {
   return result.failed || budget.exceeded ? undefined : boundedId(result.data?.id);
 }
 
+/**
+ * Compact structured result a T3 MCP tool carries on its turn item.
+ * Preserves every metadata field clients, summaries, and attachment retention read.
+ */
+export function compactT3McpToolOutput(
+  toolName: string | null | undefined,
+  value: unknown,
+): Record<string, unknown> | undefined {
+  const resolved = resolveT3McpToolId(toolName);
+  if (resolved === null) return undefined;
+  const compact = compactDynamicToolOutput(value, resolved);
+  if (resolved === "preview_recording_stop" && !compact?.isError) {
+    const recordingId = previewRecordingIdFromToolItem({ toolName: resolved, output: value });
+    if (recordingId !== undefined) {
+      return { ...compact, id: recordingId };
+    }
+  }
+  return compact === undefined ? undefined : { ...compact };
+}
+
 /** Accept app references only when server and tool match the item, so tools cannot impersonate another app source. */
 export function mcpAppFromToolItem(item: {
   readonly toolName: string | null | undefined;
@@ -392,8 +423,8 @@ export interface ToolOutputImage {
 
 /** Raster types only, so agent SVG/HTML cannot be served inline. */
 export function readToolOutputImage(block: unknown): ToolOutputImage | null {
-  if (!isObject(block) || block.type !== "image") return null;
-  const source = isObject(block.source) ? block.source : undefined;
+  if (!Predicate.isObject(block) || block.type !== "image") return null;
+  const source = Predicate.isObject(block.source) ? block.source : undefined;
   if (source !== undefined && source.type !== "base64") return null;
   const mimeType = source === undefined ? block.mimeType : source.media_type;
   const data = source === undefined ? block.data : source.data;
@@ -406,11 +437,14 @@ export function readToolOutputImage(block: unknown): ToolOutputImage | null {
 
 function outputBlocks(value: unknown): ReadonlyArray<unknown> {
   if (Array.isArray(value)) return value;
-  if (isObject(value) && Array.isArray(value.content)) return value.content;
+  if (Predicate.isObject(value) && Array.isArray(value.content)) return value.content;
   return [value];
 }
 
 export const MAX_TOOL_OUTPUT_IMAGES = 8;
+
+export const MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH =
+  Math.ceil(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / 3) * 4;
 
 export function toolOutputImageBlocks(value: unknown): ReadonlyArray<unknown> {
   const blocks: unknown[] = [];
@@ -432,7 +466,7 @@ export function mcpToolResultOutput(result: {
   readonly structuredContent?: unknown;
 }): unknown {
   const structuredContent =
-    (Array.isArray(result.structuredContent) || isObject(result.structuredContent)) &&
+    (Array.isArray(result.structuredContent) || Predicate.isObject(result.structuredContent)) &&
     Object.keys(result.structuredContent).length === 0
       ? undefined
       : result.structuredContent;
@@ -440,6 +474,18 @@ export function mcpToolResultOutput(result: {
     return { content: result.content, structuredContent };
   }
   return structuredContent ?? result.content;
+}
+
+export function omitToolOutputImageData(value: unknown): unknown {
+  const omit = (block: unknown) => {
+    const image = readToolOutputImage(block);
+    return image?.data === undefined ? block : { type: "image", mimeType: image.mimeType };
+  };
+  if (Array.isArray(value)) return value.map(omit);
+  if (Predicate.isObject(value) && Array.isArray(value.content)) {
+    return { ...value, content: value.content.map(omit) };
+  }
+  return omit(value);
 }
 
 /** The widget `t3_widget_set` saved, which clients show as a card the user can place. */

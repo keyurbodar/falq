@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import {
   audioMimeTypeFromExtension,
   isWorkspaceImagePreviewPath,
@@ -13,8 +14,7 @@ import { GENERIC_MIME_TYPES } from "./image.ts";
 import { createLegacyTextEncodingDetector } from "./legacyTextEncoding.ts";
 export { createLegacyTextEncodingDetector, type LegacyTextEncoding } from "./legacyTextEncoding.ts";
 import { parseUrl } from "./url.ts";
-import { videoMimeType } from "./video.ts";
-import { TaggedError } from "./taggedError.ts";
+import { isAsxPlaylistName, isGoModuleFile, videoMimeType } from "./video.ts";
 
 const EPUB_PREVIEW_PATH = "/epub-preview.html";
 
@@ -51,6 +51,10 @@ export type FilePreviewKind =
   | "mermaid"
   | "font"
   | "archive"
+  | "sqlite"
+  | "docx"
+  | "xlsx"
+  | "pptx"
   | "odt"
   | "ods"
   | "odp"
@@ -69,17 +73,19 @@ export function filePreviewKind(
   const extension = name.slice(name.lastIndexOf("."));
   const generic = !mime || GENERIC_MIME_TYPES.has(mime) || mime === "text/plain";
   const richDocuments = options?.richDocuments !== false;
-  if (isUnpreviewableDocument(file)) return "unsupported";
   const office = officePreviewKind(file);
   if (office) {
     if (richDocuments) return office;
-    return office === "ipynb" || mime.startsWith("text/") ? "text" : "unsupported";
+    return office === "ipynb" || mime.startsWith("text/") || mime === "application/msword"
+      ? "text"
+      : "unsupported";
   }
   const binary = binaryPreviewKind(file);
   if (binary) return binary;
   if (mime === "application/pdf") return "pdf";
   if (mime === "text/html") return "html";
-  if (mime === "text/markdown" || mime === "text/x-markdown") return "markdown";
+  if (mime === "text/markdown" || mime === "text/x-markdown" || mime === "text/mdx")
+    return "markdown";
   // Linux's MIME database assigns .mdx to Sega 32X ROMs; text decoding still rejects binary bytes.
   if (extension === ".mdx" && mime === "application/x-genesis-32x-rom") return "markdown";
   if (richDocuments && mime === "text/vnd.mermaid") return "mermaid";
@@ -91,11 +97,14 @@ export function filePreviewKind(
   if (extension === ".otf" && mime === "application/vnd.oasis.opendocument.formula-template")
     return richDocuments ? "font" : "unsupported";
   if (mime.startsWith("image/")) return "image";
+  // PLS and ASX playlists are text that no browser plays; Chromium still labels them audio/* or video/*.
+  if (mime === "audio/x-scpls" || mime === "audio/x-ms-asx" || isAsxPlaylistName(name))
+    return "text";
+  // HLS streams (.m3u8) can carry the same MIME type as a text playlist.
+  if (extension === ".m3u" && (mime === "audio/x-mpegurl" || mime === "audio/mpegurl"))
+    return "text";
+  if (isGoModuleFile(name, mime)) return "text";
   if (mime.startsWith("video/") && !generic) return "video";
-  // Linux also labels go.mod as a tracker-module song.
-  if (mime === "audio/x-mod" && /(?:^|[\\/])go\.mod$/.test(name)) return "text";
-  // PLS and ASX playlists are text that no browser plays; Chromium still labels them audio/*.
-  if (mime === "audio/x-scpls" || mime === "audio/x-ms-asx") return "text";
   if (mime.startsWith("audio/")) return "audio";
   if (generic) {
     if (extension === ".pdf") return "pdf";
@@ -112,8 +121,6 @@ export function filePreviewKind(
   return "text";
 }
 
-const SQLITE_MIME_TYPE = "application/vnd.sqlite3";
-
 const BINARY_MIME_TYPES = new Map([
   [".zip", "application/zip"],
   [".jar", "application/java-archive"],
@@ -121,16 +128,18 @@ const BINARY_MIME_TYPES = new Map([
   [".gz", "application/gzip"],
   [".tgz", "application/gzip"],
   [".dmg", "application/x-apple-diskimage"],
-  [".sqlite", SQLITE_MIME_TYPE],
-  [".sqlite3", SQLITE_MIME_TYPE],
-  [".db", SQLITE_MIME_TYPE],
+  [".sqlite", "application/vnd.sqlite3"],
+  [".sqlite3", "application/vnd.sqlite3"],
+  [".db", "application/vnd.sqlite3"],
 ]);
 
 export function binaryPreviewKind(file: {
   readonly name: string;
   readonly mimeType?: string;
-}): "archive" | null {
+}): "archive" | "sqlite" | null {
   const mime = file.mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (["application/vnd.sqlite3", "application/x-sqlite3", "application/x-sqlite"].includes(mime))
+    return "sqlite";
   if (
     [
       "application/zip",
@@ -148,41 +157,15 @@ export function binaryPreviewKind(file: {
   if (mime && !GENERIC_MIME_TYPES.has(mime) && mime !== "text/plain") return null;
   const extension = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
   const inferred = BINARY_MIME_TYPES.get(extension);
-  return inferred && inferred !== SQLITE_MIME_TYPE ? "archive" : null;
-}
-
-const SQLITE_MIME_TYPES = new Set([
-  SQLITE_MIME_TYPE,
-  "application/x-sqlite3",
-  "application/x-sqlite",
-]);
-
-/** Office Open XML files and SQLite databases: known binary formats without a viewer. */
-function isUnpreviewableDocument(file: {
-  readonly name: string;
-  readonly mimeType?: string;
-}): boolean {
-  const mime = file.mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  if (SQLITE_MIME_TYPES.has(mime)) return true;
-  if (Object.values(OPEN_XML_MIME_TYPES).some((type) => type === mime)) return true;
-  const ole = mime === "application/x-ole-storage" || mime === "application/cdfv2";
-  if (mime && !GENERIC_MIME_TYPES.has(mime) && mime !== "text/plain" && !ole) return false;
-  const extension = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
-  return (
-    Object.hasOwn(OPEN_XML_MIME_TYPES, extension.slice(1)) ||
-    (!ole && BINARY_MIME_TYPES.get(extension) === SQLITE_MIME_TYPE)
-  );
+  return inferred === "application/vnd.sqlite3" ? "sqlite" : inferred ? "archive" : null;
 }
 
 export const FILE_TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 
-const OPEN_XML_MIME_TYPES = {
+const OFFICE_MIME_TYPES = {
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-} as const;
-
-const OFFICE_MIME_TYPES = {
   odt: "application/vnd.oasis.opendocument.text",
   ods: "application/vnd.oasis.opendocument.spreadsheet",
   odp: "application/vnd.oasis.opendocument.presentation",
@@ -205,6 +188,10 @@ export function officePreviewKind(file: {
       (!mime ||
         GENERIC_MIME_TYPES.has(mime) ||
         mime === "text/plain" ||
+        ((kind === "docx" || kind === "xlsx" || kind === "pptx") &&
+          (mime === "application/x-ole-storage" || mime === "application/cdfv2")) ||
+        // Windows labels .rtf files as Word documents when Word is installed.
+        (kind === "rtf" && mime === "application/msword") ||
         (kind === "ipynb" && mime === "application/json")) &&
       file.name.toLowerCase().endsWith(`.${kind}`)
     )
@@ -213,16 +200,12 @@ export function officePreviewKind(file: {
   return null;
 }
 
-export class FilePreviewDecodeError extends TaggedError<"FilePreviewDecodeError"> {
-  readonly code: "text-binary" | "text-not-utf8";
+export class FilePreviewDecodeError extends Schema.TaggedError<FilePreviewDecodeError>()(
+  "FilePreviewDecodeError",
+  { code: Schema.Literals(["text-binary", "text-not-utf8"]) },
+) {}
 
-  constructor(fields: { readonly code: "text-binary" | "text-not-utf8" }) {
-    super("FilePreviewDecodeError");
-    this.code = fields.code;
-  }
-}
-export const isFilePreviewDecodeError = (error: unknown): error is FilePreviewDecodeError =>
-  error instanceof FilePreviewDecodeError;
+export const isFilePreviewDecodeError = Schema.is(FilePreviewDecodeError);
 
 export const FILE_TEXT_SAMPLE_BYTES = 512;
 
@@ -313,9 +296,9 @@ export function hostPreviewMimeTypeFromExtension(extension: string): string | nu
     BROWSER_MIME_TYPE_BY_EXTENSION.get(extension.toLowerCase()) ??
     FONT_MIME_TYPE_BY_EXTENSION.get(extension.toLowerCase()) ??
     BINARY_MIME_TYPES.get(extension.toLowerCase()) ??
-    new Map<string, string>(Object.entries({ ...OPEN_XML_MIME_TYPES, ...OFFICE_MIME_TYPES })).get(
-      extension.toLowerCase().slice(1),
-    ) ??
+    (Object.hasOwn(OFFICE_MIME_TYPES, extension.toLowerCase().slice(1))
+      ? OFFICE_MIME_TYPES[extension.toLowerCase().slice(1) as OfficePreviewKind]
+      : null) ??
     null
   );
 }

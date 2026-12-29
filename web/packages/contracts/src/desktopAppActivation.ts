@@ -4,24 +4,19 @@ import { ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION = 1 as const;
 
-export const DesktopAppActivationPlatform = /* @__PURE__ */ Schema.Literals([
-  "darwin",
-  "linux",
-  "win32",
-]);
+export const DesktopAppActivationPlatform = Schema.Literals(["darwin", "linux", "win32"]);
 export type DesktopAppActivationPlatform = typeof DesktopAppActivationPlatform.Type;
 
-export const DesktopAppActivationRequest = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
-    requestId: TrimmedNonEmptyString,
-    type: Schema.Literal("open-workspace"),
-    workspaceRoot: TrimmedNonEmptyString,
-    platform: DesktopAppActivationPlatform,
-  }))();
+export const DesktopAppActivationRequest = Schema.Struct({
+  version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
+  requestId: TrimmedNonEmptyString,
+  type: Schema.Literal("open-workspace"),
+  workspaceRoot: TrimmedNonEmptyString,
+  platform: DesktopAppActivationPlatform,
+});
 export type DesktopAppActivationRequest = typeof DesktopAppActivationRequest.Type;
 
-export const DesktopAppActivationErrorCode = /* @__PURE__ */ Schema.Literals([
+export const DesktopAppActivationErrorCode = Schema.Literals([
   "invalid-request",
   "renderer-unavailable",
   "environment-unavailable",
@@ -33,27 +28,25 @@ export const DesktopAppActivationErrorCode = /* @__PURE__ */ Schema.Literals([
 ]);
 export type DesktopAppActivationErrorCode = typeof DesktopAppActivationErrorCode.Type;
 
-export const DesktopAppActivationSuccess = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
-    requestId: TrimmedNonEmptyString,
-    ok: Schema.Literal(true),
-    projectId: ProjectId,
-    threadId: ThreadId,
-  }))();
+export const DesktopAppActivationSuccess = Schema.Struct({
+  version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
+  requestId: TrimmedNonEmptyString,
+  ok: Schema.Literal(true),
+  projectId: ProjectId,
+  threadId: ThreadId,
+});
 export type DesktopAppActivationSuccess = typeof DesktopAppActivationSuccess.Type;
 
-export const DesktopAppActivationFailure = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
-    requestId: TrimmedNonEmptyString,
-    ok: Schema.Literal(false),
-    code: DesktopAppActivationErrorCode,
-    message: TrimmedNonEmptyString,
-  }))();
+export const DesktopAppActivationFailure = Schema.Struct({
+  version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
+  requestId: TrimmedNonEmptyString,
+  ok: Schema.Literal(false),
+  code: DesktopAppActivationErrorCode,
+  message: TrimmedNonEmptyString,
+});
 export type DesktopAppActivationFailure = typeof DesktopAppActivationFailure.Type;
 
-export const DesktopAppActivationResponse = /* @__PURE__ */ Schema.Union([
+export const DesktopAppActivationResponse = Schema.Union([
   DesktopAppActivationSuccess,
   DesktopAppActivationFailure,
 ]);

@@ -1,12 +1,13 @@
+import type { FootnoteDefinition, Node, RootContent, Root } from "mdast";
+import { unified } from "unified";
+import remarkParse from "remark-parse";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import { remarkCodexDirectives } from "./codexMarkdownDirectives.ts";
 import { blankCodexQuestionFences } from "./codexQuestionBlocks.ts";
-import {
-  parseMarkdownLite,
-  type LiteContent as RootContent,
-  type LiteFootnoteDefinition as FootnoteDefinition,
-  type LiteNode as Node,
-  type LiteRoot as Root,
-} from "./markdownLiteAst.ts";
-import { markdownMathRanges, mayContainMath } from "./markdownMath.ts";
+import { remarkGithubAlerts } from "./markdownGithubAlerts.ts";
+import { mayContainMath } from "./markdownDisplayMath.ts";
+import { markdownMathRanges, parseMarkdownWithMath } from "./markdownMath.ts";
 import {
   absoluteFilePathMatches,
   inlineCodeFilePathCandidate,
@@ -15,21 +16,37 @@ import {
   safeDecodeURIComponent,
 } from "./markdownLinks.ts";
 import { scanRawHtmlAnchors } from "./markdownRawHtmlAnchors.ts";
+import { remarkEndAutolinksAtScriptPunctuation } from "./markdownScriptPunctuationAutolinks.ts";
+import { remarkKeepWindowsPaths } from "./markdownWindowsPaths.ts";
 import { fileBasename } from "./path.ts";
 import { parseThreadLinkHref } from "./threadLinks.ts";
+
+// Codex citations and follow-ups are read as the chip or label the reply shows, not as syntax.
+// Drive paths keep their backslashes as the reply's renderers do, so the same paths are files.
+const parser = unified()
+  .use(remarkParse)
+  .use(remarkGfm)
+  .use(remarkEndAutolinksAtScriptPunctuation)
+  .use(remarkKeepWindowsPaths)
+  .use(remarkCodexDirectives)
+  .freeze();
+const mathParser = parser().use(remarkMath, { singleDollarTextMath: true }).freeze();
 
 // Playback, seeks, and highlights read the same reply again and again, so the last one is kept.
 // A tree can hold hundreds of bytes per character until the next reply, so long ones are not.
 const MAX_CACHED_CHARS = 100_000;
-const lastParsed = new Map<boolean, { markdown: string; tree: Root }>();
+const lastParsed = new Map<typeof parser | typeof mathParser, { markdown: string; tree: Root }>();
 
 /** The reply's tree, shared between calls: callers must not change it. */
-function parsedReply(markdown: string, math: boolean): Root {
-  const cached = lastParsed.get(math);
+function parsedReply(markdown: string, used: typeof parser | typeof mathParser): Root {
+  const cached = lastParsed.get(used);
   if (cached?.markdown === markdown) return cached.tree;
   const source = blankCodexQuestionFences(markdown);
-  const tree = parseMarkdownLite(source, { math });
-  if (markdown.length <= MAX_CACHED_CHARS) lastParsed.set(math, { markdown, tree });
+  const tree =
+    used === mathParser ? parseMarkdownWithMath(source, mathParser) : parser.parse(source);
+  used.runSync(tree, { value: source });
+  remarkGithubAlerts()(tree, source);
+  if (markdown.length <= MAX_CACHED_CHARS) lastParsed.set(used, { markdown, tree });
   return tree;
 }
 
@@ -171,6 +188,30 @@ export interface KatexRenderer {
     tex: string,
     options: { output: "mathml"; displayMode: boolean; throwOnError: boolean },
   ) => string;
+}
+
+/**
+ * Words for a TeX formula, as Speech Rule Engine's `toSpeech` says the MathML KaTeX renders for
+ * it, or undefined when KaTeX cannot parse it.
+ */
+export function speakTex(
+  katex: KatexRenderer,
+  toSpeech: (mathml: string) => string,
+  tex: string,
+  display: boolean,
+) {
+  try {
+    const markup = katex.renderToString(tex, {
+      output: "mathml",
+      displayMode: display,
+      throwOnError: true,
+    });
+    const math = /<math[\s\S]*<\/math>/.exec(markup)?.[0];
+    // The annotation repeats the TeX source, which would be read too.
+    return math ? toSpeech(math.replace(/<annotation[\s\S]*?<\/annotation>/, "")) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Words for an emoji, or undefined to leave it to the voice. */
@@ -614,12 +655,13 @@ function speechOf(
       speak(spread(formula(node.value, node), node), node);
     else if (node.type === "code") {
       // A diagram's source says nothing a listener can follow.
-      if (!skipCodeBlocks && node.lang !== "mermaid")
+      if (!skipCodeBlocks && node.lang?.toLowerCase() !== "mermaid")
         speak(located(markdown, node.value, node), node);
     } else if (node.type !== "html" && node.type !== "definition" && "children" in node)
       for (const child of node.children) block(child);
   };
-  const tree = parsedReply(markdown, Boolean(speakMath && mayContainMath(markdown)));
+  const used = speakMath && mayContainMath(markdown) ? mathParser : parser;
+  const tree = parsedReply(markdown, used);
   const footnotes = markdown.includes("[^") ? visibleFootnotes(tree) : undefined;
   const definitions = markdown.includes("]:") ? linkDefinitions(tree) : undefined;
   // Text in a raw `<a>` is a link's label too, though no link node holds it.
@@ -671,6 +713,16 @@ export function readAloudSentenceStart(text: string, at: number) {
   let start = 0;
   while (RESTART_END.test(prefix)) start = RESTART_END.lastIndex;
   return at - start > MAX_LEAD_IN ? at : start;
+}
+
+/** Where each sentence of `text` ends, after the space that follows it; the last is its length. */
+export function readAloudSentenceEnds(text: string) {
+  const ends: number[] = [];
+  for (const match of text.matchAll(RESTART_END)) {
+    const end = match.index + match[0].length;
+    if (end < text.length && text.slice(ends.at(-1) ?? 0, end).trim()) ends.push(end);
+  }
+  return [...ends, text.length];
 }
 
 export function splitReadAloudText(text: string, limit = 3500) {

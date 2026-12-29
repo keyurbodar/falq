@@ -1,5 +1,7 @@
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { describe, expect, it } from "vite-plus/test";
-import { parseMarkdownLite } from "./markdownLiteAst.ts";
 
 import {
   detectComposerTrigger,
@@ -16,7 +18,7 @@ interface MarkdownNode {
 function parsedLinkLabel(markdown: string): string | undefined {
   const find = (node: MarkdownNode): MarkdownNode | undefined =>
     node.type === "link" ? node : node.children?.map(find).find(Boolean);
-  const link = find(parseMarkdownLite(markdown) as MarkdownNode);
+  const link = find(unified().use(remarkParse).use(remarkGfm).parse(markdown) as MarkdownNode);
   const children = link?.children ?? [];
   return children.length === 1 && children[0]?.type === "text" ? children[0].value : undefined;
 }
@@ -193,6 +195,9 @@ describe("detectComposerTrigger", () => {
 
   it.each([
     "budget $9.99",
+    "予算 ￥１００",
+    "₹२०/माह",
+    "price $١٬٢٣٤٫٥٠",
     "[budget $50]",
     "*about $20/month*",
     "**Total: $5**",
@@ -206,7 +211,11 @@ describe("detectComposerTrigger", () => {
     "about $40mn",
     "worth $3tn.",
     "only $5+tax",
+    "¥5+税",
     "£20+VAT/month",
+    "costs $3/$15",
+    "costs $3/$",
+    "£1,200/$1,500",
     "at 12:30",
     "smile :)",
     "pause :...",

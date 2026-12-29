@@ -56,13 +56,8 @@ const TEXT_EXTS = new Set([
 ]);
 
 const REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
-  // Workspace package scopes
-  [/@t3tools\/client-runtime/g, "@falq/client-runtime"],
-  [/@t3tools\/contracts/g, "@falq/contracts"],
-  [/@t3tools\/shared/g, "@falq/shared"],
-  [/@t3tools\/terminal-ghostty/g, "@falq/terminal-ghostty"],
-  [/@t3tools\/web/g, "@falq/web"],
-  [/@t3tools\/mobile-nitro/g, "@falq/mobile-nitro"],
+  // Workspace package scopes (all @t3tools/* -> @falq/*)
+  [/@t3tools\//g, "@falq/"],
   // App bundle / package identifiers & URL schemes
   [/com\.t3tools\.nitrotrial/g, "sh.falq.mobile"],
   [/com\.t3tools\./g, "sh.falq."],

@@ -21,10 +21,7 @@ import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
-import * as UrlParams from "effect/http/UrlParams";
-import type * as HttpApiClient from "effect/http-api/HttpApiClient";
-
-import { loadRemoteRuntime } from "../connection/loadRemoteRuntime.ts";
+import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
 
@@ -133,85 +130,57 @@ const remoteApiBaseUrl = (httpBaseUrl: string): string => {
   return url.toString();
 };
 
+export const makeEnvironmentHttpApiClient = (httpBaseUrl: string) =>
+  HttpApiClient.make(EnvironmentHttpApi, {
+    baseUrl: remoteApiBaseUrl(httpBaseUrl),
+  });
+
 type EnvironmentHttpApiGroup = keyof typeof EnvironmentHttpApi.groups;
 
-/** A client for one API group. Its codecs, and the code that builds them, load on first use. */
+const buildGroupClient = <Group extends EnvironmentHttpApiGroup>(
+  httpClient: HttpClient.HttpClient,
+  group: Group,
+  baseUrl: string,
+) => HttpApiClient.group(EnvironmentHttpApi, { httpClient, group, baseUrl });
+
+// Building either compiles a codec per endpoint, which on a phone costs more than the request.
+// Both are reused per origin: the API registers no client middleware, so the context a group
+// client captures when built is never read.
+const groupClients = new WeakMap<HttpClient.HttpClient, Map<string, unknown>>();
+const urlBuilders = new Map<string, HttpApiClient.UrlBuilder<typeof EnvironmentHttpApi>>();
+
 export const makeEnvironmentHttpApiGroupClient = <Group extends EnvironmentHttpApiGroup>(
   httpBaseUrl: string,
   group: Group,
 ) =>
-  loadRemoteRuntime.pipe(
-    Effect.mapError(
-      (error) =>
-        new RemoteEnvironmentAuthFetchError({
-          message: error.message,
-          ...(error.i18nMessage === undefined ? {} : { i18nMessage: error.i18nMessage }),
-          cause: error,
-        }),
-    ),
-    Effect.flatMap(({ RemoteHttpApi }) =>
-      RemoteHttpApi.groupClient(remoteApiBaseUrl(httpBaseUrl), group),
-    ),
-  );
-
-interface UrlEndpoint {
-  readonly path: string;
-  readonly params: Schema.ConstraintEncoder<unknown> | undefined;
-  readonly query: Schema.ConstraintEncoder<unknown> | undefined;
-}
-
-const makeEndpointUrl = (baseUrl: string, endpoint: UrlEndpoint) => {
-  const encodeParams =
-    endpoint.params === undefined ? undefined : Schema.encodeSync(endpoint.params);
-  const encodeQuery = endpoint.query === undefined ? undefined : Schema.encodeSync(endpoint.query);
-  return (request?: { readonly params?: unknown; readonly query?: unknown }): string => {
-    let path = endpoint.path;
-    if (encodeParams !== undefined && request?.params !== undefined) {
-      const params = encodeParams(request.params) as Record<string, string | undefined>;
-      path = path.replace(/:(\w+)/g, (_, key: string) => {
-        const value = params[key];
-        if (value === undefined) throw new Error(`Missing path parameter: ${key}`);
-        // Dot segments survive encoding, and the URL parser would resolve them.
-        if (value === "." || value === "..") throw new Error(`Invalid path parameter: ${key}`);
-        return encodeURIComponent(value);
-      });
+  Effect.flatMap(HttpClient.HttpClient, (httpClient) => {
+    const baseUrl = remoteApiBaseUrl(httpBaseUrl);
+    const key = `${group} ${baseUrl}`;
+    let clients = groupClients.get(httpClient);
+    if (clients === undefined) {
+      clients = new Map();
+      groupClients.set(httpClient, clients);
     }
-    const url = new URL(baseUrl.replace(/\/$/, "") + path);
-    if (request?.query !== undefined) {
-      const encoded = encodeQuery === undefined ? request.query : encodeQuery(request.query);
-      const query = UrlParams.fromInput(encoded as UrlParams.Input);
-      for (const [key, value] of query.params) url.searchParams.append(key, String(value));
-    }
-    return url.toString();
-  };
-};
+    const cached = clients.get(key) as
+      | Effect.Success<ReturnType<typeof buildGroupClient<Group>>>
+      | undefined;
+    if (cached !== undefined) return Effect.succeed(cached);
+    return buildGroupClient(httpClient, group, baseUrl).pipe(
+      Effect.map((client) => {
+        clients.set(key, client);
+        return client;
+      }),
+    );
+  });
 
-type EnvironmentUrlBuilder = HttpApiClient.UrlBuilder<typeof EnvironmentHttpApi>;
-const urlBuilders = new Map<string, EnvironmentUrlBuilder>();
-
-/**
- * `HttpApiClient.urlBuilder` for this API, without the HTTP API client that comes with it. An
- * encoder is compiled per endpoint on its first URL, and reused per origin.
- */
-export const makeEnvironmentHttpApiUrlBuilder = (httpBaseUrl: string): EnvironmentUrlBuilder => {
+export const makeEnvironmentHttpApiUrlBuilder = (httpBaseUrl: string) => {
   const baseUrl = remoteApiBaseUrl(httpBaseUrl);
-  const existing = urlBuilders.get(baseUrl);
-  if (existing !== undefined) return existing;
-  const builder: Record<string, Record<string, unknown>> = {};
-  for (const group of Object.values(EnvironmentHttpApi.groups)) {
-    const urls: Record<string, unknown> = {};
-    for (const [name, endpoint] of Object.entries(group.endpoints)) {
-      let build: ReturnType<typeof makeEndpointUrl> | undefined;
-      urls[name] = (request?: Parameters<ReturnType<typeof makeEndpointUrl>>[0]) => {
-        build ??= makeEndpointUrl(baseUrl, endpoint as UrlEndpoint);
-        return build(request);
-      };
-    }
-    builder[group.identifier] = urls;
+  let builder = urlBuilders.get(baseUrl);
+  if (builder === undefined) {
+    builder = HttpApiClient.urlBuilder(EnvironmentHttpApi, { baseUrl });
+    urlBuilders.set(baseUrl, builder);
   }
-  const built = builder as unknown as EnvironmentUrlBuilder;
-  urlBuilders.set(baseUrl, built);
-  return built;
+  return builder;
 };
 
 const failRemoteRequest = (

@@ -4,7 +4,10 @@ import { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import {
   codexAuthorizationRequest,
   codexAuthDeliveryUrl,
+  codexAuthHandoffUrl,
   codexCallbackUrl,
+  readCodexAuthDelivery,
+  readCodexAuthHandoff,
 } from "./codexAuthHandoff.ts";
 
 const authorizationUrl = () => {
@@ -29,6 +32,39 @@ const input = {
 const callbackUrl = `http://127.0.0.1:54213/auth/callback?state=${"a".repeat(43)}&code=one-time-code&client_id=oaiapp_test`;
 
 describe("Codex desktop handoff", () => {
+  it("keeps the hosted return route, account, and environment with the code in a fragment", () => {
+    expect(readCodexAuthHandoff(codexAuthHandoffUrl(input), false)).toEqual(input);
+    const delivery = codexAuthDeliveryUrl(input, callbackUrl);
+    expect(new URL(delivery).search).toBe("");
+    expect(readCodexAuthDelivery(delivery)).toEqual({
+      callbackUrl,
+      environmentId: input.environmentId,
+      instanceId: input.instanceId,
+      flowId: input.flowId,
+      returnHash: "#agents:remote-environment",
+      returnUrl: input.returnUrl,
+    });
+  });
+  it("rejects other handlers, schemes, arbitrary return sites, and non-OpenAI authorization", () => {
+    const link = codexAuthHandoffUrl(input);
+    expect(readCodexAuthHandoff(link, true)).toBeUndefined();
+    expect(readCodexAuthHandoff(link.replace("auth/codex", "auth/other"), false)).toBeUndefined();
+    expect(
+      readCodexAuthHandoff(
+        codexAuthHandoffUrl({ ...input, returnUrl: "https://attacker.example/welcome" }),
+        false,
+      ),
+    ).toBeUndefined();
+    expect(
+      readCodexAuthHandoff(
+        codexAuthHandoffUrl({
+          ...input,
+          authorizationUrl: input.authorizationUrl.replace("auth.openai.com", "attacker.example"),
+        }),
+        false,
+      ),
+    ).toBeUndefined();
+  });
   it("rejects duplicated authorization parameters and non-loopback callback addresses", () => {
     expect(() =>
       codexAuthorizationRequest(

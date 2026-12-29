@@ -2,8 +2,11 @@ import {
   ConnectionBlockedError,
   ConnectionTransientError,
   Connectivity,
+  PrimaryConnectionRegistration,
+  PrimaryConnectionTarget,
   Wakeups,
 } from "@falq/client-runtime/connection";
+import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { ClientCapabilities, PlatformConnectionSource } from "@falq/client-runtime/platform";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@falq/client-runtime/relay";
 import * as Clock from "effect/Clock";
@@ -208,9 +211,23 @@ const layerCapabilities = Layer.succeedContext(
   ),
 );
 
+const FALQ_LOCAL_HTTP = "http://127.0.0.1:4243";
+const FALQ_LOCAL_WS = "ws://127.0.0.1:4243";
+
 const layerPlatformConnectionSource = Layer.succeed(
   PlatformConnectionSource.PlatformConnectionSource,
-  PlatformConnectionSource.PlatformConnectionSource.of({ registrations: Stream.empty }),
+  PlatformConnectionSource.PlatformConnectionSource.of({
+    registrations: Stream.make([
+      new PrimaryConnectionRegistration({
+        target: new PrimaryConnectionTarget({
+          environmentId: EnvironmentId.make("69e90c5e-e76b-43b1-af91-7342515eaaa8"),
+          label: "Falq Local",
+          httpBaseUrl: FALQ_LOCAL_HTTP,
+          wsBaseUrl: FALQ_LOCAL_WS,
+        }),
+      }),
+    ]),
+  }),
 );
 
 export const layer = Layer.mergeAll(

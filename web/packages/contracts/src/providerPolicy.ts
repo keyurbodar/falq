@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
-export const ProviderApprovalPolicy = /* @__PURE__ */ Schema.Literals([
+export const ProviderApprovalPolicy = Schema.Literals([
   "untrusted",
   "on-failure",
   "on-request",
@@ -15,14 +15,14 @@ export const ProviderApprovalPolicy = /* @__PURE__ */ Schema.Literals([
 ]);
 export type ProviderApprovalPolicy = typeof ProviderApprovalPolicy.Type;
 
-export const ProviderSandboxMode = /* @__PURE__ */ Schema.Literals([
+export const ProviderSandboxMode = Schema.Literals([
   "read-only",
   "workspace-write",
   "danger-full-access",
 ]);
 export type ProviderSandboxMode = typeof ProviderSandboxMode.Type;
 
-export const RuntimeMode = /* @__PURE__ */ Schema.Literals([
+export const RuntimeMode = Schema.Literals([
   "approval-required",
   "auto-accept-edits",
   "auto",
@@ -42,11 +42,11 @@ const RUNTIME_MODE_RANK: Record<RuntimeMode, number> = {
 export const isRuntimeModeAbove = (mode: RuntimeMode, ceiling: RuntimeMode | undefined): boolean =>
   ceiling !== undefined && RUNTIME_MODE_RANK[mode] > RUNTIME_MODE_RANK[ceiling];
 
-export const ProviderInteractionMode = /* @__PURE__ */ Schema.Literals(["default", "plan"]);
+export const ProviderInteractionMode = Schema.Literals(["default", "plan"]);
 export type ProviderInteractionMode = typeof ProviderInteractionMode.Type;
 export const DEFAULT_PROVIDER_INTERACTION_MODE: ProviderInteractionMode = "default";
 
-export const ProviderRequestKind = /* @__PURE__ */ Schema.Literals([
+export const ProviderRequestKind = Schema.Literals([
   "command",
   "file-read",
   "file-change",
@@ -55,7 +55,7 @@ export const ProviderRequestKind = /* @__PURE__ */ Schema.Literals([
 ]);
 export type ProviderRequestKind = typeof ProviderRequestKind.Type;
 
-export const ProviderApprovalDecision = /* @__PURE__ */ Schema.Literals([
+export const ProviderApprovalDecision = Schema.Literals([
   "accept",
   "acceptForSession",
   "acceptAlways",
@@ -66,55 +66,45 @@ export type ProviderApprovalDecision = typeof ProviderApprovalDecision.Type;
 
 // Why an approval reached the user although the thread runs with full access:
 // the user's own ask rule, or a check the provider enforces even when bypassed.
-export const ProviderApprovalFullAccessOverride = /* @__PURE__ */ Schema.Literals([
-  "ask_rule",
-  "provider_check",
-]);
+export const ProviderApprovalFullAccessOverride = Schema.Literals(["ask_rule", "provider_check"]);
 export type ProviderApprovalFullAccessOverride = typeof ProviderApprovalFullAccessOverride.Type;
 
-export const ProviderApprovalOption = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    decision: ProviderApprovalDecision,
-    label: TrimmedNonEmptyString,
-    warning: Schema.optional(TrimmedNonEmptyString),
-    scope: Schema.optionalKey(Schema.Literal("project")),
-  }))();
+export const ProviderApprovalOption = Schema.Struct({
+  decision: ProviderApprovalDecision,
+  label: TrimmedNonEmptyString,
+  warning: Schema.optional(TrimmedNonEmptyString),
+  scope: Schema.optionalKey(Schema.Literal("project")),
+});
 export type ProviderApprovalOption = typeof ProviderApprovalOption.Type;
 
 /**
  * What an approval to run a repository's push hooks names. Clients show it as the request's
  * details; the item's `prompt` stays the whole question in one sentence.
  */
-export const ProviderApprovalPushHooks = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    branch: Schema.String,
-    /** Hook files, relative to the checkout when they are in it. */
-    files: Schema.Array(Schema.String),
-    /** Hooks Git's configuration defines. */
-    commands: Schema.Array(Schema.Struct({ name: Schema.String, command: Schema.String })),
-  }))();
+export const ProviderApprovalPushHooks = Schema.Struct({
+  branch: Schema.String,
+  /** Hook files, relative to the checkout when they are in it. */
+  files: Schema.Array(Schema.String),
+  /** Hooks Git's configuration defines. */
+  commands: Schema.Array(Schema.Struct({ name: Schema.String, command: Schema.String })),
+});
 export type ProviderApprovalPushHooks = typeof ProviderApprovalPushHooks.Type;
 
-export const ProviderUserInputAnswers = /* @__PURE__ */ Schema.Record(
-  Schema.String,
-  Schema.Unknown,
-);
+export const ProviderUserInputAnswers = Schema.Record(Schema.String, Schema.Unknown);
 export type ProviderUserInputAnswers = typeof ProviderUserInputAnswers.Type;
 
-export const UserInputAttachments = /* @__PURE__ */ (() =>
-  Schema.Record(
-    Schema.String,
-    Schema.Array(Schema.Union([ChatImageAttachment, ChatFileAttachment])).pipe(
-      Schema.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
-    ),
-  ))();
+export const UserInputAttachments = Schema.Record(
+  Schema.String,
+  Schema.Array(Schema.Union([ChatImageAttachment, ChatFileAttachment])).pipe(
+    Schema.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
+  ),
+);
 export type UserInputAttachments = typeof UserInputAttachments.Type;
 
-export const UserInputAttachmentAnswerPayload = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    requestId: TrimmedNonEmptyString,
-    questionTextById: Schema.optional(Schema.Record(Schema.String, Schema.String)),
-    answers: ProviderUserInputAnswers,
-    attachmentsByQuestionId: UserInputAttachments,
-  }))();
+export const UserInputAttachmentAnswerPayload = Schema.Struct({
+  requestId: TrimmedNonEmptyString,
+  questionTextById: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  answers: ProviderUserInputAnswers,
+  attachmentsByQuestionId: UserInputAttachments,
+});
 export type UserInputAttachmentAnswerPayload = typeof UserInputAttachmentAnswerPayload.Type;

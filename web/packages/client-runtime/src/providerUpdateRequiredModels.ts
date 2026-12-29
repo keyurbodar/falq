@@ -53,6 +53,17 @@ function channelLatestVersionBelow(
     : null;
 }
 
+/** True when the provider's own update cannot reach the version its update-required models need. */
+export function providerUpdateChannelLags(
+  provider: UpdateRequiredProvider,
+  searchQuery = "",
+): boolean {
+  const models = matchingUpdateRequiredModels(provider, searchQuery);
+  return (
+    models.length > 0 && channelLatestVersionBelow(provider, highestMinVersion(models)) !== null
+  );
+}
+
 export function formatProviderUpdateRequiredNotice(
   provider: UpdateRequiredProvider,
   searchQuery = "",

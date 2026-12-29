@@ -2,12 +2,14 @@
  * Translatable copies of the English labels in `@falq/contracts` helpers. Same ids, same
  * English; apps call these instead of the contracts helpers so the text follows the UI language.
  */
+import type { BrowserImportFailureReason } from "@falq/contracts/browserImport";
 import {
   managedCapabilityDenial as contractsManagedCapabilityDenial,
   managedUpdatesDenial as contractsManagedUpdatesDenial,
   type ManagedPolicySummary,
 } from "@falq/contracts/managedPolicy";
 import {
+  CHECKPOINT_TOO_LARGE_NOTICE,
   RUN_STOPPED_BY_PROVIDER_REASON,
   RUN_STOPPED_BY_USER_REASON,
 } from "@falq/contracts/orchestrationV2";
@@ -18,6 +20,7 @@ import {
   type WorktreeSetupStageId,
   worktreeSetupStageLabel as contractsWorktreeSetupStageLabel,
 } from "@falq/contracts/worktreeSetup";
+import type { IdleCompactionMode } from "@falq/contracts/settings";
 import { mSource, msg, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -46,6 +49,17 @@ const RUN_STOP_REASON_LABELS: Readonly<Record<string, string>> = {
 export function runStopReasonLabel(reason: string, resolve: M = mSource): string {
   const label = RUN_STOP_REASON_LABELS[reason];
   return label === undefined ? reason : resolve(label);
+}
+
+/** Other notices are the server's or an agent's own words and show as written. */
+export function systemNoticeLabel(message: string, resolve: M = mSource): string {
+  return message === CHECKPOINT_TOO_LARGE_NOTICE
+    ? resolve(
+        msg(
+          "Checkpoint skipped: over 256 MB of new data in a project folder. Its changes in this turn can't be shown as a diff, and a rewind may not restore it. To save checkpoints again, add large build or cache folders to .gitignore.",
+        ),
+      )
+    : message;
 }
 
 const PROJECT_CLONE_STAGE_LABELS: Record<ProjectCloneStage, string | Msg> = {
@@ -194,6 +208,57 @@ export function managedCapabilityDenial(
     : undefined;
 }
 
+export const backgroundCompactionDescription = msg`Prepare context while the agent works with ${{ providers: "Codex, Claude, Pi, OpenCode 1.x" }}. For ${{ openCode: "OpenCode 2.3.1+" }}, changes apply the next time Falq starts the server. In Codex tests, pauses fell from 7–8 seconds to about 20 ms. Codex requires remote compaction v2 and applies changes on the next turn.`;
+
+const IDLE_COMPACTION_MODE_LABELS: Record<IdleCompactionMode | "default", string | Msg> = {
+  default: msg("Use default"),
+  onReturn: msg("When you return"),
+  beforeCacheExpires: msg("Before the cache expires (beta)"),
+  off: msg({ context: "idle compaction mode" })`Never`,
+};
+
+/** @public Labels for `IDLE_COMPACTION_MODES` values, plus the per-instance "default". */
+export function idleCompactionModeLabel(
+  mode: IdleCompactionMode | "default",
+  resolve: M = mSource,
+): string {
+  return resolve(IDLE_COMPACTION_MODE_LABELS[mode]);
+}
+
+const BROWSER_IMPORT_FAILURE_MESSAGES: Record<BrowserImportFailureReason, string> = {
+  notInstalled: msg("Not installed on this machine."),
+  needsKeychainApproval: msg("Needs Keychain access to read its cookies."),
+  keychainItemMissing: msg(
+    "No encryption key in your Keychain. Sign in to that browser once, then retry.",
+  ),
+  needsFullDiskAccess: msg(
+    "Give Falq Full Disk Access in System Settings → Privacy & Security, then retry.",
+  ),
+  browserRunning: msg("Quit the browser first so its cookie database can be read."),
+  unsupportedPlatform: msg("Importing from this browser isn't possible on this platform."),
+  keychainUnavailable: msg(
+    "The system keyring could not be accessed. Make sure your desktop keyring is running and unlocked, then retry.",
+  ),
+  unknownSource: msg("That browser is no longer available to import from."),
+  unknownSourceProfile: msg("That browser profile no longer exists."),
+  sessionUnavailable: msg("The target profile could not be opened."),
+  profileNotSaved: msg(
+    "The cookies were imported, but the new profile couldn't be saved. Try again.",
+  ),
+  profileLimitReached: msg(
+    "You've reached the profile limit. Delete a profile or import into an existing one.",
+  ),
+  readFailed: msg("The browser's cookie database could not be read."),
+};
+
+/** @public `BROWSER_IMPORT_FAILURE_COPY[reason]`, translated. */
+export function browserImportFailureMessage(
+  reason: BrowserImportFailureReason,
+  resolve: M = mSource,
+): string {
+  return resolve(BROWSER_IMPORT_FAILURE_MESSAGES[reason]);
+}
+
 // The server's source-control discovery hints, in the same English; commands and URLs stay as is.
 const INSTALL_HINTS = [
   msg`Install Git from ${{ url: "https://git-scm.com/downloads" }} or with your package manager.`,
@@ -202,6 +267,9 @@ const INSTALL_HINTS = [
   msg`Install the GitLab command-line tool (${{ cli: "`glab`" }}) from ${{ url: "https://gitlab.com/gitlab-org/cli" }} or your package manager (for example ${{ command: "`brew install glab`" }}).`,
   msg`Install the Azure command-line tools (${{ cli: "`az`" }}), then enable Azure DevOps support with ${{ command: "`az extension add --name azure-devops`" }}.`,
   msg("Add a Bitbucket token in Settings → Source control & issues."),
+  msg(
+    "Add your Bitbucket server URL and an HTTP access token in Settings → Source control & issues.",
+  ),
   msg`Install the Origin CLI with ${{ install: "`curl -fsSL https://downloads.cursor.com/origin/install.sh | sh`" }}, then run ${{ login: "`origin auth login`" }}.`,
   msg`Install ${{ fj: "`fj`" }} 0.6 or later from ${{ fjUrl: "https://codeberg.org/forgejo-contrib/forgejo-cli" }} and run ${{ fjLogin: "`fj --host <server-url> auth add-token`" }}, or install ${{ gt: "`gt`" }} 2.0 or later from ${{ gtUrl: "https://gitea.com/gitea/cli" }} and run ${{ gtLogin: "`gt auth login --host <server-url>`" }} for each Forgejo or Gitea server.`,
   msg`Install the GitCafe CLI with ${{ install: "`bun install -g @gitcafe/cli`" }}, then run ${{ login: "`cafe auth login --host https://git.cafe/api`" }}, save a token in Settings, or set ${{ variable: "CAFE_TOKEN" }} on the server.`,

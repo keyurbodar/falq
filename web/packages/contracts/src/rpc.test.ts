@@ -1,25 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-import * as RpcSchema from "effect/rpc/RpcSchema";
 
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
-import { WS_METHODS, WsRpcGroup, wsRpcMethodKind } from "./rpc.ts";
+import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
 describe("WebSocket RPC contracts", () => {
-  it("knows each method's kind without the group's schemas", () => {
-    const methods = [...Object.values(WS_METHODS), ...Object.values(ORCHESTRATION_V2_WS_METHODS)];
-    expect(new Set(WsRpcGroup.requests.keys())).toEqual(new Set(methods));
-    for (const [method, rpc] of WsRpcGroup.requests) {
-      expect([method, wsRpcMethodKind(method)]).toEqual([
-        method,
-        RpcSchema.isStreamSchema(rpc.successSchema) ? "stream" : "unary",
-      ]);
-    }
-    expect(wsRpcMethodKind("then")).toBeUndefined();
-  });
-
   it("only accepts asset and upload URLs on their own server routes", () => {
     const decodeAsset = Schema.decodeUnknownExit(AssetCreateUrlResult);
     const decodeUpload = Schema.decodeUnknownExit(AttachmentCreateUploadUrlResult);

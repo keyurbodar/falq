@@ -2859,3 +2859,9 @@ export function findFootnoteRefChunkIndex(
   }
   return null;
 }
+
+export function markdownFlowLineLookup(
+  _text: string,
+): (lineNumber: number) => FlowLineKind | undefined {
+  return () => undefined;
+}

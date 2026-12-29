@@ -32,6 +32,7 @@ import {
   withIdleCompaction,
 } from "@falq/contracts/settings";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
 import { fromLenientJson } from "./schemaJson.ts";
@@ -42,7 +43,6 @@ import {
   normalizeServerBackgroundActivitySettings,
   resolveBackgroundActivitySettings,
 } from "./backgroundActivitySettings.ts";
-import { isObject } from "./isObject.ts";
 
 // Only observability: a value the server migrates on load elsewhere in the file must not drop it.
 const ServerObservabilitySettingsJson = fromLenientJson(
@@ -66,6 +66,7 @@ const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "muse",
   "pi",
   "opencode",
+  "githubCopilot",
   "antigravity",
 ].map((driver) => ProviderDriverKind.make(driver));
 
@@ -264,7 +265,7 @@ function mergeSettingsEntries<Value>(
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.
 const byHost = (tokens: unknown) =>
   Object.fromEntries(
-    Object.entries(isObject(tokens) ? tokens : {}).map(([host, token]) => [
+    Object.entries(Predicate.isObject(tokens) ? tokens : {}).map(([host, token]) => [
       host.trim().toLowerCase(),
       token,
     ]),
@@ -652,7 +653,7 @@ export function applyServerSettingsPatch(
                     ...fields,
                     // Older clients send the whole token map; a host missing from it keeps its saved
                     // token. An empty map still clears them all.
-                    ...(isObject(fields.tokens) && Object.keys(fields.tokens).length > 0
+                    ...(Predicate.isObject(fields.tokens) && Object.keys(fields.tokens).length > 0
                       ? {
                           tokens: {
                             ...byHost(saved?.tokens),

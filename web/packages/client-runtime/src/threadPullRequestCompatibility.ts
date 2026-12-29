@@ -1,6 +1,7 @@
 import type { ThreadId } from "@falq/contracts/baseSchemas";
 import type { ExecutionEnvironmentCapabilities } from "@falq/contracts/environment";
 import type { ThreadPullRequestKey } from "@falq/contracts/threadPullRequest";
+import type { EnvironmentThreadShell } from "./state/models.ts";
 import { normalizeThreadPullRequestKey } from "./threadPullRequests.ts";
 
 /** "unsupported" until the environment's server config has loaded. */
@@ -8,6 +9,18 @@ export function threadPullRequestLinkMode(
   capabilities: ExecutionEnvironmentCapabilities | null | undefined,
 ) {
   return capabilities ? ("multiple" as const) : ("unsupported" as const);
+}
+
+/** The server refuses new watches on settled, archived, and subagent threads. */
+export function canStartThreadPullRequestWatch(
+  thread: Pick<EnvironmentThreadShell, "archivedAt" | "settledAt" | "settledOverride" | "lineage">,
+): boolean {
+  return (
+    thread.archivedAt === null &&
+    thread.settledAt === null &&
+    thread.settledOverride !== "settled" &&
+    thread.lineage.relationshipToParent !== "subagent"
+  );
 }
 
 export function planThreadPullRequestMutation({

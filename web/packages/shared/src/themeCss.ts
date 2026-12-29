@@ -138,6 +138,7 @@ export const THEME_CSS_HOOKS = [
   { selector: ".composer-tiptap", styles: "composer text" },
   { selector: "[data-thread-details-card]", styles: "thread details card" },
   { selector: "[data-thread-terminal-drawer]", styles: "terminal drawer" },
+  { selector: "[data-settings-page-scroll]", styles: "settings page" },
   { selector: '[data-slot="button"]', styles: "button" },
   { selector: '[data-slot="input"]', styles: "text input" },
   { selector: '[data-slot="switch"]', styles: "switch" },

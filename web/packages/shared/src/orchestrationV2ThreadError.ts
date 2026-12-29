@@ -4,8 +4,7 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
 } from "@falq/contracts/orchestrationV2";
-
-import type { Instant } from "./instant.ts";
+import * as DateTime from "effect/DateTime";
 
 type ErrorTurnItem = Extract<OrchestrationV2TurnItem, { type: "error" }>;
 /** Only error items are read, so callers may pass items stripped of other fields. */
@@ -36,8 +35,8 @@ export function latestRootProviderFailureItem(
       continue;
     if (
       latest === null ||
-      item.updatedAt.epochMilliseconds > latest.updatedAt.epochMilliseconds ||
-      (item.updatedAt.epochMilliseconds === latest.updatedAt.epochMilliseconds &&
+      DateTime.toEpochMillis(item.updatedAt) > DateTime.toEpochMillis(latest.updatedAt) ||
+      (DateTime.toEpochMillis(item.updatedAt) === DateTime.toEpochMillis(latest.updatedAt) &&
         (item.ordinal > latest.ordinal || (item.ordinal === latest.ordinal && item.id > latest.id)))
     ) {
       latest = item;
@@ -99,7 +98,9 @@ export function runRanAfter(
   other: Pick<OrchestrationV2Run, "ordinal" | "completedAt">,
 ): boolean {
   const end = (candidate: typeof run) =>
-    !candidate.completedAt ? Number.POSITIVE_INFINITY : candidate.completedAt.epochMilliseconds;
+    !candidate.completedAt
+      ? Number.POSITIVE_INFINITY
+      : DateTime.toEpochMillis(candidate.completedAt);
   return end(run) === end(other) ? run.ordinal > other.ordinal : end(run) > end(other);
 }
 
@@ -123,7 +124,7 @@ function laterUsageLimitReset(
 ): { readonly resetAt: string | null } | null {
   const failure = latestRootProviderFailure(run, turnItems);
   if (failure?.class !== "usage_limit") return null;
-  const endedMs = (run.completedAt ?? run.requestedAt).epochMilliseconds;
+  const endedMs = DateTime.toEpochMillis(run.completedAt ?? run.requestedAt);
   return {
     resetAt: failure.resetAt && Date.parse(failure.resetAt) > endedMs ? failure.resetAt : null,
   };
@@ -153,11 +154,9 @@ export function usageLimitRecoveryResetAt(
 }
 
 /** When recovery retries a continuation refused `refusals` times in a row; null once it gives up. */
-export function refusedContinuationRetryAt(endedAt: Instant, refusals: number): string | null {
+export function refusedContinuationRetryAt(endedAt: DateTime.Utc, refusals: number): string | null {
   const minutes = REFUSED_CONTINUATION_BACKOFF_MINUTES[refusals - 1];
-  return minutes === undefined
-    ? null
-    : new Date(endedAt.epochMilliseconds + minutes * 60_000).toISOString();
+  return minutes === undefined ? null : DateTime.formatIso(DateTime.add(endedAt, { minutes }));
 }
 
 /**
@@ -218,13 +217,15 @@ export function usageLimitRunPresentedAsLatest(
 export function latestUnheldRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): OrchestrationV2Run | null {
-  let latest: OrchestrationV2Run | null = null;
-  for (const run of runs) {
-    if (run.status === "queued" && run.queueHeld === true) continue;
-    if (outlivedBeforeStart(run, runs)) continue;
-    if (latest === null || run.ordinal > latest.ordinal) latest = run;
-  }
-  return latest;
+  // Newest first, since each skipped run is checked against every other run.
+  return (
+    [...runs]
+      .sort((left, right) => right.ordinal - left.ordinal)
+      .find(
+        (run) =>
+          !(run.status === "queued" && run.queueHeld === true) && !outlivedBeforeStart(run, runs),
+      ) ?? null
+  );
 }
 
 // Steering a queued message cancels its run before it starts and hands the message to the
@@ -234,11 +235,11 @@ function outlivedBeforeStart(
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): boolean {
   if (run.status !== "cancelled" || run.startedAt !== null || !run.completedAt) return false;
-  const cancelledAt = run.completedAt.epochMilliseconds;
+  const cancelledAt = DateTime.toEpochMillis(run.completedAt);
   return runs.some(
     (earlier) =>
       earlier.ordinal < run.ordinal &&
       earlier.status !== "queued" &&
-      (!earlier.completedAt || earlier.completedAt.epochMilliseconds >= cancelledAt),
+      (!earlier.completedAt || DateTime.toEpochMillis(earlier.completedAt) >= cancelledAt),
   );
 }

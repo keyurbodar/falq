@@ -34,139 +34,143 @@ export const MODEL_PICKER_JUMP_KEYBINDING_COMMANDS = [
 export type ModelPickerJumpKeybindingCommand =
   (typeof MODEL_PICKER_JUMP_KEYBINDING_COMMANDS)[number];
 
-const THREAD_KEYBINDING_COMMANDS = /* @__PURE__ */ (() =>
-  [
-    "thread.stop",
-    "thread.steerQueuedMessage",
-    "thread.editQueuedMessage",
-    "thread.previous",
-    "thread.next",
-    "thread.previousTurn",
-    "thread.nextTurn",
-    "thread.recent.next",
-    "thread.recent.previous",
-    "thread.copyReference",
-    "thread.toggleRead",
-    "thread.settle",
-    "thread.pin",
-    "thread.popout",
-    "thread.regenerateTitle",
-    "thread.undo",
-    ...THREAD_JUMP_KEYBINDING_COMMANDS,
-  ] as const)();
+const THREAD_KEYBINDING_COMMANDS = [
+  "thread.stop",
+  "thread.steerQueuedMessage",
+  "thread.editQueuedMessage",
+  "thread.previous",
+  "thread.next",
+  "thread.previousTurn",
+  "thread.nextTurn",
+  "thread.recent.next",
+  "thread.recent.previous",
+  "thread.copyReference",
+  "thread.toggleRead",
+  "thread.settle",
+  "thread.pin",
+  "thread.popout",
+  "thread.regenerateTitle",
+  "thread.undo",
+  ...THREAD_JUMP_KEYBINDING_COMMANDS,
+] as const;
 
-const MODEL_PICKER_KEYBINDING_COMMANDS = /* @__PURE__ */ (() =>
-  [
-    "modelPicker.toggle",
-    "modelPicker.previousProvider",
-    "modelPicker.nextProvider",
-    ...MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
-  ] as const)();
+const MODEL_PICKER_KEYBINDING_COMMANDS = [
+  "modelPicker.toggle",
+  "modelPicker.previousProvider",
+  "modelPicker.nextProvider",
+  ...MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
+] as const;
 
-export const STATIC_KEYBINDING_COMMANDS = /* @__PURE__ */ (() =>
-  [
-    "workspace.focusNext",
-    "workspace.focusPrevious",
-    "sidebar.toggle",
-    "navigation.back",
-    "navigation.forward",
-    "terminal.toggle",
-    "terminal.split",
-    "terminal.splitVertical",
-    "terminal.new",
-    "terminal.close",
-    "terminal.previous",
-    "terminal.next",
-    "rightPanel.toggle",
-    "rightPanel.new",
-    "threadPanel.toggle",
-    "rightPanel.toggleMaximized",
-    "rightPanel.close",
-    "view.reopenClosed",
-    "pullRequest.copyNumber",
-    "diff.toggle",
-    "preview.toggle",
-    "preview.refresh",
-    "preview.focusUrl",
-    "preview.zoomIn",
-    "preview.zoomOut",
-    "preview.resetZoom",
-    "preview.find",
-    "commandPalette.toggle",
-    "filePicker.toggle",
-    "projectSearch.toggle",
-    "usage.open",
-    "theme.select",
-    "appearance.cycle",
-    "themeEditor.toggle",
-    "composer.stash",
-    "composer.sendAlternate",
-    "composer.sendBackground",
-    "composer.sendAndNewThread",
-    "composer.sendAndNextThread",
-    "composer.dictation",
-    "composer.host",
-    "composer.cycleHost",
-    "composer.effort",
-    "composer.increaseEffort",
-    "composer.decreaseEffort",
-    "composer.mode",
-    "composer.workspace",
-    "composer.previousWorktree",
-    "composer.branch",
-    "chat.new",
-    "chat.newLocal",
-    "chat.newWithoutProject",
-    "chat.find",
-    "chat.citeSelection",
-    "editor.openFavorite",
-    "usage.cost",
-    "usage.tokens",
-    "usage.limits",
-    "usage.period.day",
-    "usage.period.week",
-    "usage.period.month",
-    "usage.period.quarter",
-    ...MODEL_PICKER_KEYBINDING_COMMANDS,
-    ...THREAD_KEYBINDING_COMMANDS,
-  ] as const)();
+export const STATIC_KEYBINDING_COMMANDS = [
+  "workspace.focusNext",
+  "workspace.focusPrevious",
+  "sidebar.toggle",
+  "navigation.back",
+  "navigation.forward",
+  "terminal.toggle",
+  "terminal.split",
+  "terminal.splitVertical",
+  "terminal.new",
+  "terminal.close",
+  "terminal.previous",
+  "terminal.next",
+  "rightPanel.toggle",
+  "rightPanel.new",
+  "threadPanel.toggle",
+  "rightPanel.toggleMaximized",
+  "rightPanel.close",
+  "view.reopenClosed",
+  "pullRequest.copyNumber",
+  "diff.toggle",
+  "preview.toggle",
+  "preview.refresh",
+  "preview.focusUrl",
+  "preview.zoomIn",
+  "preview.zoomOut",
+  "preview.resetZoom",
+  "preview.find",
+  "commandPalette.toggle",
+  "filePicker.toggle",
+  "projectSearch.toggle",
+  "usage.open",
+  "theme.select",
+  "appearance.cycle",
+  "themeEditor.toggle",
+  "composer.stash",
+  "composer.sendAlternate",
+  "composer.sendBackground",
+  "composer.sendAndNewThread",
+  "composer.sendAndNextThread",
+  "composer.dictation",
+  "composer.host",
+  "composer.cycleHost",
+  "composer.effort",
+  "composer.increaseEffort",
+  "composer.decreaseEffort",
+  "composer.mode",
+  "composer.workspace",
+  "composer.previousWorktree",
+  "composer.branch",
+  "chat.new",
+  "chat.newLocal",
+  "chat.newWithoutProject",
+  "chat.find",
+  "chat.citeSelection",
+  "editor.openFavorite",
+  "usage.cost",
+  "usage.tokens",
+  "usage.limits",
+  "usage.period.day",
+  "usage.period.week",
+  "usage.period.month",
+  "usage.period.quarter",
+  ...MODEL_PICKER_KEYBINDING_COMMANDS,
+  ...THREAD_KEYBINDING_COMMANDS,
+] as const;
 
-export const SCRIPT_RUN_COMMAND_PATTERN = /* @__PURE__ */ (() =>
-  Schema.TemplateLiteral([
-    Schema.Literal("script."),
-    Schema.NonEmptyString.check(
-      Schema.isMaxLength(MAX_SCRIPT_ID_LENGTH),
-      Schema.isPattern(/^[a-z0-9][a-z0-9-]*$/),
-    ),
-    Schema.Literal(".run"),
-  ]))();
+export const SCRIPT_RUN_COMMAND_PATTERN = Schema.TemplateLiteral([
+  Schema.Literal("script."),
+  Schema.NonEmptyString.check(
+    Schema.isMaxLength(MAX_SCRIPT_ID_LENGTH),
+    Schema.isPattern(/^[a-z0-9][a-z0-9-]*$/),
+  ),
+  Schema.Literal(".run"),
+]);
 
-export const KeybindingCommand = /* @__PURE__ */ (() =>
-  Schema.Union([Schema.Literals(STATIC_KEYBINDING_COMMANDS), SCRIPT_RUN_COMMAND_PATTERN]))();
+export const KeybindingCommand = Schema.Union([
+  Schema.Literals(STATIC_KEYBINDING_COMMANDS),
+  SCRIPT_RUN_COMMAND_PATTERN,
+]);
 export type KeybindingCommand = typeof KeybindingCommand.Type;
 
-export const KeybindingValue = /* @__PURE__ */ (() =>
-  TrimmedString.check(Schema.isMinLength(1), Schema.isMaxLength(MAX_KEYBINDING_VALUE_LENGTH)))();
+export const KeybindingValue = TrimmedString.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(MAX_KEYBINDING_VALUE_LENGTH),
+);
 
-export const KeybindingWhen = /* @__PURE__ */ (() =>
-  TrimmedString.check(Schema.isMinLength(1), Schema.isMaxLength(MAX_KEYBINDING_WHEN_LENGTH)))();
-export const KeybindingRule = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    key: KeybindingValue,
-    command: KeybindingCommand,
-    when: Schema.optional(KeybindingWhen),
-  }))();
+export const KeybindingWhen = TrimmedString.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(MAX_KEYBINDING_WHEN_LENGTH),
+);
+export const KeybindingRule = Schema.Struct({
+  key: KeybindingValue,
+  command: KeybindingCommand,
+  when: Schema.optional(KeybindingWhen),
+});
 export type KeybindingRule = typeof KeybindingRule.Type;
 
-export const KeybindingsConfig = /* @__PURE__ */ (() =>
-  Schema.Array(KeybindingRule).check(Schema.isMaxLength(MAX_KEYBINDINGS_COUNT)))();
+export const KeybindingsConfig = Schema.Array(KeybindingRule).check(
+  Schema.isMaxLength(MAX_KEYBINDINGS_COUNT),
+);
 export type KeybindingsConfig = typeof KeybindingsConfig.Type;
 
 // Untrimmed: the `space` token resolves to the key " ".
-const KeybindingShortcutKey = /* @__PURE__ */ (() =>
-  Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(MAX_KEYBINDING_VALUE_LENGTH)))();
+const KeybindingShortcutKey = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(MAX_KEYBINDING_VALUE_LENGTH),
+);
 
-export const KeybindingShortcut = /* @__PURE__ */ Schema.Struct({
+export const KeybindingShortcut = Schema.Struct({
   key: KeybindingShortcutKey,
   metaKey: Schema.Boolean,
   ctrlKey: Schema.Boolean,
@@ -176,65 +180,62 @@ export const KeybindingShortcut = /* @__PURE__ */ Schema.Struct({
 });
 export type KeybindingShortcut = typeof KeybindingShortcut.Type;
 
-export const PreviewForwardedShortcut = /* @__PURE__ */ Schema.Struct({
+export const PreviewForwardedShortcut = Schema.Struct({
   command: KeybindingCommand,
   shortcut: KeybindingShortcut,
 });
 export type PreviewForwardedShortcut = typeof PreviewForwardedShortcut.Type;
 
-const KeybindingWhenNodeRef = /* @__PURE__ */ Schema.suspend(
+const KeybindingWhenNodeRef = Schema.suspend(
   (): Schema.Codec<KeybindingWhenNode> => KeybindingWhenNode,
 );
-export const KeybindingWhenNode = /* @__PURE__ */ (() =>
-  Schema.Union([
-    Schema.Struct({
-      type: Schema.Literal("identifier"),
-      name: Schema.NonEmptyString,
-    }),
-    Schema.Struct({
-      type: Schema.Literal("not"),
-      node: KeybindingWhenNodeRef,
-    }),
-    Schema.Struct({
-      type: Schema.Literal("and"),
-      left: KeybindingWhenNodeRef,
-      right: KeybindingWhenNodeRef,
-    }),
-    Schema.Struct({
-      type: Schema.Literal("or"),
-      left: KeybindingWhenNodeRef,
-      right: KeybindingWhenNodeRef,
-    }),
-  ]))();
+export const KeybindingWhenNode = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("identifier"),
+    name: Schema.NonEmptyString,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("not"),
+    node: KeybindingWhenNodeRef,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("and"),
+    left: KeybindingWhenNodeRef,
+    right: KeybindingWhenNodeRef,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("or"),
+    left: KeybindingWhenNodeRef,
+    right: KeybindingWhenNodeRef,
+  }),
+]);
 export type KeybindingWhenNode =
   | { type: "identifier"; name: string }
   | { type: "not"; node: KeybindingWhenNode }
   | { type: "and"; left: KeybindingWhenNode; right: KeybindingWhenNode }
   | { type: "or"; left: KeybindingWhenNode; right: KeybindingWhenNode };
 
-export const ResolvedKeybindingRule = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    command: KeybindingCommand,
-    shortcut: KeybindingShortcut,
-    whenAst: Schema.optional(KeybindingWhenNode),
-  }).annotate({ parseOptions: { onExcessProperty: "ignore" } }))();
+export const ResolvedKeybindingRule = Schema.Struct({
+  command: KeybindingCommand,
+  shortcut: KeybindingShortcut,
+  whenAst: Schema.optional(KeybindingWhenNode),
+}).annotate({ parseOptions: { onExcessProperty: "ignore" } });
 export type ResolvedKeybindingRule = typeof ResolvedKeybindingRule.Type;
 
 /** Drops undecodable rules without failing the connection. */
-export const ResolvedKeybindingsConfig = /* @__PURE__ */ (() =>
-  ForwardCompatibleArray(ResolvedKeybindingRule).check(
-    Schema.isMaxLength(MAX_KEYBINDINGS_COUNT),
-  ))();
+export const ResolvedKeybindingsConfig = ForwardCompatibleArray(ResolvedKeybindingRule).check(
+  Schema.isMaxLength(MAX_KEYBINDINGS_COUNT),
+);
 export type ResolvedKeybindingsConfig = typeof ResolvedKeybindingsConfig.Type;
 
-export class KeybindingsConfigError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<KeybindingsConfigError>()("KeybindingsConfigParseError", {
-      configPath: Schema.String,
-      detail: Schema.String,
-      cause: Schema.optional(Schema.Defect()),
-    }))()
-{
+export class KeybindingsConfigError extends Schema.TaggedError<KeybindingsConfigError>()(
+  "KeybindingsConfigParseError",
+  {
+    configPath: Schema.String,
+    detail: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
   override get message(): string {
     return `Unable to parse keybindings config at ${this.configPath}: ${this.detail}`;
   }

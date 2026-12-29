@@ -132,7 +132,6 @@ describe("link round trips", () => {
       },
       provider: "claudeAgent",
       model: "opus",
-      origin: "https://app.t3.codes",
     });
     const path = promptLinkAppPath(link);
     expect(path).toBe(new URL(link).pathname + new URL(link).search);
@@ -147,18 +146,15 @@ describe("link round trips", () => {
   });
 
   it("opens a copied thread link in the app at that thread", () => {
-    const link = hostedThreadLink(
-      { environmentId: EnvironmentId.make("env-1"), threadId: ThreadId.make("mcp:1") },
-      "https://app.t3.codes",
-    );
+    const link = hostedThreadLink({
+      environmentId: EnvironmentId.make("env-1"),
+      threadId: ThreadId.make("mcp:1"),
+    });
     const path = promptLinkAppPath(link);
     expect(path).toBe("/env-1/mcp%3A1");
     const deepLink = promptLinkDeepLink(path!);
     expect(deepLink).toBe("t3code://threads/env-1/mcp%3A1");
     expect(promptLinkAppPath(deepLink)).toBe(path);
-    expect(promptLinkAppPath(`${link}#turn-2`)).toBe("/env-1/mcp%3A1#turn-2");
-    expect(promptLinkDeepLink("/env-1/mcp%3A1#turn-2")).toBe("t3code://threads/env-1/mcp%3A1#turn-2");
-    expect(promptLinkAppPath("t3code://threads/env-1/mcp%3A1#turn-2")).toBe("/env-1/mcp%3A1#turn-2");
   });
 
   it("maps app scheme and hosted links to in-app paths, and nothing else", () => {

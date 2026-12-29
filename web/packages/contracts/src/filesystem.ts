@@ -6,53 +6,46 @@ export const FILESYSTEM_METADATA_PATH_MAX_LENGTH = 4096;
 
 export const FILESYSTEM_METADATA_BATCH_LIMIT = 64;
 
-export const FilesystemGetMetadataInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    // Absolute host paths, including ~/; clients must anchor relative paths.
-    paths: Schema.Array(
-      NonBlankString.check(Schema.isMaxLength(FILESYSTEM_METADATA_PATH_MAX_LENGTH)),
-    ).check(Schema.isMinLength(1), Schema.isMaxLength(FILESYSTEM_METADATA_BATCH_LIMIT)),
-  }))();
+export const FilesystemGetMetadataInput = Schema.Struct({
+  // Absolute host paths, including ~/; clients must anchor relative paths.
+  paths: Schema.Array(
+    NonBlankString.check(Schema.isMaxLength(FILESYSTEM_METADATA_PATH_MAX_LENGTH)),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(FILESYSTEM_METADATA_BATCH_LIMIT)),
+});
 export type FilesystemGetMetadataInput = typeof FilesystemGetMetadataInput.Type;
 
-export const FilesystemEntryMetadata = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    kind: Schema.Literals(["file", "directory", "other"]),
-    byteLength: Schema.optionalKey(NonNegativeInt),
-    mimeType: Schema.optionalKey(TrimmedNonEmptyString),
-  }))();
+export const FilesystemEntryMetadata = Schema.Struct({
+  kind: Schema.Literals(["file", "directory", "other"]),
+  byteLength: Schema.optionalKey(NonNegativeInt),
+  mimeType: Schema.optionalKey(TrimmedNonEmptyString),
+});
 export type FilesystemEntryMetadata = typeof FilesystemEntryMetadata.Type;
 
 // Entries follow request order; null means missing, unreadable, or unsupported.
-export const FilesystemGetMetadataResult = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    entries: Schema.Array(Schema.NullOr(FilesystemEntryMetadata)),
-  }))();
+export const FilesystemGetMetadataResult = Schema.Struct({
+  entries: Schema.Array(Schema.NullOr(FilesystemEntryMetadata)),
+});
 export type FilesystemGetMetadataResult = typeof FilesystemGetMetadataResult.Type;
 
-export const FilesystemBrowseInput = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    partialPath: TrimmedNonEmptyString.check(Schema.isMaxLength(FILESYSTEM_BROWSE_PATH_MAX_LENGTH)),
-    cwd: Schema.optional(
-      NonBlankString.check(Schema.isMaxLength(FILESYSTEM_BROWSE_PATH_MAX_LENGTH)),
-    ),
-  }))();
+export const FilesystemBrowseInput = Schema.Struct({
+  partialPath: TrimmedNonEmptyString.check(Schema.isMaxLength(FILESYSTEM_BROWSE_PATH_MAX_LENGTH)),
+  cwd: Schema.optional(NonBlankString.check(Schema.isMaxLength(FILESYSTEM_BROWSE_PATH_MAX_LENGTH))),
+});
 export type FilesystemBrowseInput = typeof FilesystemBrowseInput.Type;
 
-export const FilesystemBrowseEntry = /* @__PURE__ */ Schema.Struct({
+export const FilesystemBrowseEntry = Schema.Struct({
   name: Schema.NonEmptyString,
   fullPath: Schema.NonEmptyString,
 });
 export type FilesystemBrowseEntry = typeof FilesystemBrowseEntry.Type;
 
-export const FilesystemBrowseResult = /* @__PURE__ */ (() =>
-  Schema.Struct({
-    parentPath: NonBlankString,
-    entries: Schema.Array(FilesystemBrowseEntry),
-  }))();
+export const FilesystemBrowseResult = Schema.Struct({
+  parentPath: NonBlankString,
+  entries: Schema.Array(FilesystemBrowseEntry),
+});
 export type FilesystemBrowseResult = typeof FilesystemBrowseResult.Type;
 
-export const FilesystemBrowseFailure = /* @__PURE__ */ Schema.Literals([
+export const FilesystemBrowseFailure = Schema.Literals([
   "windows_path_unsupported",
   "current_project_required",
   "read_directory_failed",
@@ -64,20 +57,20 @@ function decodedFilesystemBrowseErrorMessage(props: object): string | undefined 
   return typeof props.message === "string" ? props.message : undefined;
 }
 
-export class FilesystemBrowseError
-  extends /* @__PURE__ */ (() =>
-    Schema.TaggedError<FilesystemBrowseError>()("FilesystemBrowseError", {
-      partialPath: Schema.optional(TrimmedNonEmptyString),
-      cwd: Schema.optional(NonBlankString),
-      failure: Schema.optional(FilesystemBrowseFailure),
-      parentPath: Schema.optional(NonBlankString),
-      platform: Schema.optional(TrimmedNonEmptyString),
-      /** Set when the directory does not exist; older clients ignore it. */
-      pathMissing: Schema.optional(Schema.Boolean),
-      message: TrimmedNonEmptyString,
-      cause: Schema.optional(Schema.Defect()),
-    }))()
-{
+export class FilesystemBrowseError extends Schema.TaggedError<FilesystemBrowseError>()(
+  "FilesystemBrowseError",
+  {
+    partialPath: Schema.optional(TrimmedNonEmptyString),
+    cwd: Schema.optional(NonBlankString),
+    failure: Schema.optional(FilesystemBrowseFailure),
+    parentPath: Schema.optional(NonBlankString),
+    platform: Schema.optional(TrimmedNonEmptyString),
+    /** Set when the directory does not exist; older clients ignore it. */
+    pathMissing: Schema.optional(Schema.Boolean),
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
   // oxlint-disable-next-line effecttsgo/overridden-schema-constructor -- derives `message` from the other fields so callers do not pass it
   constructor(props: {
     readonly partialPath: string;

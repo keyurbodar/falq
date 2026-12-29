@@ -7,19 +7,19 @@ import {
   maxLoadWait,
   motion,
 } from "@falq/client-runtime/welcome-motion";
-import horizon from "../../../../mobile/assets/welcome-motion/horizon.jpg";
-import orbits from "../../../../mobile/assets/welcome-motion/orbits.png";
-import mark from "../../../../mobile/assets/welcome-motion/mark.png";
-import light from "../../../../mobile/assets/welcome-motion/light.png";
-import trail from "../../../../mobile/assets/welcome-motion/trail.png";
-import spark from "../../../../mobile/assets/welcome-motion/spark.png";
-import lightHorizon from "../../../../mobile/assets/welcome-motion/light/horizon.jpg";
-import lightOrbits from "../../../../mobile/assets/welcome-motion/light/orbits.png";
-import lightMark from "../../../../mobile/assets/welcome-motion/light/mark.png";
-import lightLight from "../../../../mobile/assets/welcome-motion/light/light.png";
-import lightTrail from "../../../../mobile/assets/welcome-motion/light/trail.png";
-import lightSpark from "../../../../mobile/assets/welcome-motion/light/spark.png";
-import welcome from "../../../../mobile/assets/welcome.jpg";
+import horizon from "../../../assets/shared/welcome-motion/horizon.jpg";
+import orbits from "../../../assets/shared/welcome-motion/orbits.png";
+import mark from "../../../assets/shared/welcome-motion/mark.png";
+import light from "../../../assets/shared/welcome-motion/light.png";
+import trail from "../../../assets/shared/welcome-motion/trail.png";
+import spark from "../../../assets/shared/welcome-motion/spark.png";
+import lightHorizon from "../../../assets/shared/welcome-motion/light/horizon.jpg";
+import lightOrbits from "../../../assets/shared/welcome-motion/light/orbits.png";
+import lightMark from "../../../assets/shared/welcome-motion/light/mark.png";
+import lightLight from "../../../assets/shared/welcome-motion/light/light.png";
+import lightTrail from "../../../assets/shared/welcome-motion/light/trail.png";
+import lightSpark from "../../../assets/shared/welcome-motion/light/spark.png";
+import welcome from "../../../assets/shared/welcome.jpg";
 
 type Scheme = "light" | "dark";
 const sources = {

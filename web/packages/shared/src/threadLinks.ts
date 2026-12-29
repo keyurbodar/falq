@@ -1,21 +1,23 @@
 import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";
-import { decodeMarkdownString } from "./markdownDecode.ts";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type { Nodes } from "mdast";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified, type Processor } from "unified";
 
-import { appUrl, DEFAULT_HOSTED_APP_URL, resolveAppOrigin } from "./connectAuth.ts";
+import { DEFAULT_HOSTED_APP_URL } from "./connectAuth.ts";
 import { UNFINISHED_DRIVE_PATH } from "./markdownLinks.ts";
+import { remarkKeepWindowsPaths } from "./markdownWindowsPaths.ts";
 import { parseUrl } from "./url.ts";
 
 export const THREAD_LINK_PROTOCOL = "t3-thread";
 const V1_PREFIX = `${THREAD_LINK_PROTOCOL}://v1/`;
 const V2_PREFIX = `${THREAD_LINK_PROTOCOL}://v2/`;
-// Messages hold links copied from this page's own app as well as from T3's hosted one.
-const HOSTED_PREFIXES = [...new Set([DEFAULT_HOSTED_APP_URL, resolveAppOrigin()])]
-  .filter((origin) => origin !== "")
-  .map((origin) => `${origin}/threads/`);
-const hostedPrefixOf = (href: string) => HOSTED_PREFIXES.find((prefix) => href.startsWith(prefix));
+const HOSTED_PREFIX = `${DEFAULT_HOSTED_APP_URL}/threads/`;
 const HOSTED_SEGMENT = "[A-Za-z0-9_%-]+(?:\\.+[A-Za-z0-9_%-]+)*";
-const HOSTED_LINK = `(?:${HOSTED_PREFIXES.map((prefix) => prefix.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|")})${HOSTED_SEGMENT}/${HOSTED_SEGMENT}`;
+const HOSTED_LINK = `${HOSTED_PREFIX.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}${HOSTED_SEGMENT}/${HOSTED_SEGMENT}`;
 const THREAD_HREF = String.raw`t3-thread:\/\/v[12]\/`;
 // Unescaped brackets end a label, so consecutive unclosed brackets cannot restart a long scan.
 // Code spans and autolinks bind tighter than brackets, so a label holding ` or < is left to the parser.
@@ -58,6 +60,7 @@ const DESTINATION_PADDING = String.raw`[ \t]*(?:(?:\r\n?|\n)[ \t]*)?`;
 const DESTINATION_END = String.raw`${DESTINATION_PADDING}\)`;
 const PADDED_DESTINATION_END = new RegExp(`^${DESTINATION_END}`);
 const THREAD_DESTINATION = String.raw`(?:(?:<(?<angleHref>${THREAD_HREF}[^\s<>]+|${HOSTED_LINK})>|(?<href>${HOSTED_LINK}))${DESTINATION_END}|(?<customHref>${THREAD_HREF}))`;
+const PARSED_THREAD_DESTINATION = new RegExp(`^${THREAD_DESTINATION}`);
 const TITLE_BREAK = String.raw`(?:\r\n?|\n)(?![ \t]*(?:\r|\n))`;
 const titleChars = (forbidden: string) =>
   String.raw`(?:\\(?:[^\r\n]|(?=\r|\n))|[^${forbidden}\\\r\n]|${TITLE_BREAK})*`;
@@ -173,15 +176,8 @@ function findCodeSpanEnd(
   return -1;
 }
 
-function decodeThreadId(value: string): ThreadId | null {
-  const id = value.trim();
-  return id === "" ? null : ThreadId.make(id);
-}
-
-function decodeEnvironmentId(value: string): EnvironmentId | null {
-  const id = value.trim();
-  return id === "" ? null : EnvironmentId.make(id);
-}
+const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
+const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
 
 /** A v1 link names no environment; the message's own, or a unique match, stands in. */
 export interface ThreadLink {
@@ -197,12 +193,10 @@ const hostedSegment = (id: string) =>
     (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
   );
 
-/** Opens the thread in the app at `origin`, by default the one this page is; see `resolveAppOrigin`. */
-export function hostedThreadLink(ref: ScopedThreadRef, origin?: string): string {
-  return appUrl(
-    `/threads/${hostedSegment(ref.environmentId)}/${hostedSegment(ref.threadId)}`,
-    origin,
-  );
+/** Opens the thread from anywhere: the hosted app offers the desktop app, the mobile app, or itself. */
+export function hostedThreadLink(ref: ScopedThreadRef, origin = DEFAULT_HOSTED_APP_URL): string {
+  const path = `/threads/${hostedSegment(ref.environmentId)}/${hostedSegment(ref.threadId)}`;
+  return new URL(path, origin).toString();
 }
 
 const HOSTED_PATH = new RegExp(`^(${HOSTED_SEGMENT})/(${HOSTED_SEGMENT})$`);
@@ -211,8 +205,8 @@ function parseHostedThreadLinkPath(path: string): ThreadLink | null {
   const match = HOSTED_PATH.exec(path);
   if (!match) return null;
   try {
-    const environmentId = decodeEnvironmentId(decodeURIComponent(match[1]!));
-    const threadId = decodeThreadId(decodeURIComponent(match[2]!));
+    const environmentId = Option.getOrNull(decodeEnvironmentId(decodeURIComponent(match[1]!)));
+    const threadId = Option.getOrNull(decodeThreadId(decodeURIComponent(match[2]!)));
     return environmentId === null || threadId === null
       ? null
       : { environmentId, threadId, hosted: true };
@@ -256,28 +250,27 @@ export function parseThreadLinkHref(
   href: string,
   appOrigins: ReadonlyArray<string> = [],
 ): ThreadLink | null {
-  const hostedPrefix = hostedPrefixOf(href);
-  if (hostedPrefix !== undefined) {
-    return parseHostedThreadLinkPath(href.slice(hostedPrefix.length));
+  if (href.startsWith(HOSTED_PREFIX)) {
+    return parseHostedThreadLinkPath(href.slice(HOSTED_PREFIX.length));
   }
   if (appOrigins.length > 0 && /^https?:/i.test(href)) return parseAppThreadLink(href, appOrigins);
   if (href.startsWith(V1_PREFIX)) {
-    const threadId = decodeThreadId(href.slice(V1_PREFIX.length));
+    const threadId = Option.getOrNull(decodeThreadId(href.slice(V1_PREFIX.length)));
     return threadId === null ? null : { environmentId: null, threadId };
   }
   if (!href.startsWith(V2_PREFIX)) return null;
   const path = href.slice(V2_PREFIX.length);
   const slash = path.indexOf("/");
   if (slash < 0) return null;
-  const environmentId = decodeEnvironmentId(path.slice(0, slash));
-  const threadId = decodeThreadId(path.slice(slash + 1));
+  const environmentId = Option.getOrNull(decodeEnvironmentId(path.slice(0, slash)));
+  const threadId = Option.getOrNull(decodeThreadId(path.slice(slash + 1)));
   return environmentId === null || threadId === null ? null : { environmentId, threadId };
 }
 
 function percentDecodedThreadLinkId(threadId: ThreadId): ThreadId | null {
   try {
     const decoded = decodeURIComponent(threadId);
-    return decoded === threadId ? null : decodeThreadId(decoded);
+    return decoded === threadId ? null : Option.getOrNull(decodeThreadId(decoded));
   } catch {
     return null;
   }
@@ -323,9 +316,8 @@ function threadLinkHref({ environmentId, threadId }: ThreadLink): string {
     return V1_PREFIX + (UNSAFE_HREF.test(threadId) ? encodeURIComponent(threadId) : threadId);
   }
   // A v2 link splits at its first slash, so an environment id holding one cannot be written there.
-  // Outside a web page the hosted form still needs an origin, or it would not read back.
   return environmentId.includes("/") || UNSAFE_HREF.test(environmentId + threadId)
-    ? hostedThreadLink({ environmentId, threadId }, resolveAppOrigin() || DEFAULT_HOSTED_APP_URL)
+    ? hostedThreadLink({ environmentId, threadId })
     : `${V2_PREFIX}${environmentId}/${threadId}`;
 }
 
@@ -344,155 +336,29 @@ const linkLabel = (label: string | undefined) =>
     );
 
 const LABEL_SYNTAX = /[\\&*_`~<[]/;
+const plainText = (node: Nodes): string =>
+  node.type === "break"
+    ? " "
+    : "value" in node
+      ? node.value
+      : "children" in node
+        ? node.children.map(plainText).join("")
+        : "alt" in node
+          ? (node.alt ?? "")
+          : "";
 
-function decodeInlineLabel(label: string): string {
-  let out = "";
-  let i = 0;
-  const len = label.length;
-  while (i < len) {
-    const ch = label[i]!;
-    // Hard line break (`\` followed by newline) becomes a space.
-    if (ch === "\\" && (label[i + 1] === "\n" || label[i + 1] === "\r")) {
-      out += " ";
-      i += label[i + 1] === "\r" && label[i + 2] === "\n" ? 3 : 2;
-      continue;
-    }
-    // Backslash escape of ASCII punctuation (kept literal inside a Windows drive path).
-    if (ch === "\\" && i + 1 < len && /[!-/:-@[-`{-~]/.test(label[i + 1]!)) {
-      const wordStart = label.lastIndexOf(" ", i) + 1;
-      if (UNFINISHED_DRIVE_PATH.test(label.slice(wordStart, i))) {
-        out += ch;
-        i++;
-      } else {
-        out += label[i + 1]!;
-        i += 2;
-      }
-      continue;
-    }
-    // Inline code span.
-    if (ch === "`") {
-      let runEnd = i + 1;
-      while (label[runEnd] === "`") runEnd++;
-      const tickCount = runEnd - i;
-      let close = -1;
-      for (let j = runEnd; j < len; j++) {
-        if (label[j] === "`") {
-          let endTick = j + 1;
-          while (label[endTick] === "`") endTick++;
-          if (endTick - j === tickCount) {
-            close = j;
-            break;
-          }
-          j = endTick - 1;
-        }
-      }
-      if (close !== -1) {
-        let code = label.slice(runEnd, close).replace(/\r\n?|\n/g, " ");
-        if (code.length >= 2 && code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code)) {
-          code = code.slice(1, -1);
-        }
-        out += code;
-        i = close + tickCount;
-        continue;
-      }
-      out += label.slice(i, runEnd);
-      i = runEnd;
-      continue;
-    }
-    // Embedded image `![alt](dest)` -> alt text.
-    if (ch === "!" && label[i + 1] === "[") {
-      let depth = 0;
-      let closeBracket = -1;
-      for (let j = i + 2; j < len; j++) {
-        if (label[j] === "\\" && j + 1 < len) {
-          j++;
-          continue;
-        }
-        if (label[j] === "[") depth++;
-        else if (label[j] === "]") {
-          if (depth === 0) {
-            closeBracket = j;
-            break;
-          }
-          depth--;
-        }
-      }
-      if (closeBracket !== -1 && label[closeBracket + 1] === "(") {
-        let pDepth = 0;
-        let closeParen = -1;
-        for (let j = closeBracket + 2; j < len; j++) {
-          if (label[j] === "\\" && j + 1 < len) {
-            j++;
-            continue;
-          }
-          if (label[j] === "(") pDepth++;
-          else if (label[j] === ")") {
-            if (pDepth === 0) {
-              closeParen = j;
-              break;
-            }
-            pDepth--;
-          }
-        }
-        if (closeParen !== -1) {
-          out += decodeInlineLabel(label.slice(i + 2, closeBracket));
-          i = closeParen + 1;
-          continue;
-        }
-      }
-    }
-    // Emphasis / strong / strikethrough (`*`, `**`, `_`, `__`, `~~`).
-    if (ch === "*" || ch === "_" || (ch === "~" && label[i + 1] === "~")) {
-      const prev = label[i - 1];
-      let runEnd = i + 1;
-      while (label[runEnd] === ch) runEnd++;
-      const runLen = runEnd - i;
-      const intrawordUnderscore =
-        ch === "_" && prev !== undefined && /[\p{L}\p{N}]/u.test(prev);
-      if (!intrawordUnderscore && runEnd < len && !/\s/.test(label[runEnd]!)) {
-        const delim = ch.repeat(runLen);
-        let close = -1;
-        for (let j = runEnd; j <= len - runLen; j++) {
-          if (label[j] === "\\" && j + 1 < len) {
-            j++;
-            continue;
-          }
-          if (label.startsWith(delim, j) && !/\s/.test(label[j - 1]!)) {
-            const after = label[j + runLen];
-            if (ch === "_" && after !== undefined && /[\p{L}\p{N}]/u.test(after)) continue;
-            close = j;
-            break;
-          }
-        }
-        if (close !== -1) {
-          out += decodeInlineLabel(label.slice(runEnd, close));
-          i = close + runLen;
-          continue;
-        }
-      }
-      out += label.slice(i, runEnd);
-      i = runEnd;
-      continue;
-    }
-    // Character reference.
-    if (ch === "&") {
-      const entity = /^&(?:#(?:[xX][0-9a-fA-F]+|\d+)|[a-zA-Z][a-zA-Z0-9]*);/.exec(label.slice(i));
-      if (entity) {
-        out += decodeMarkdownString(entity[0]);
-        i += entity[0].length;
-        continue;
-      }
-    }
-    out += ch;
-    i++;
-  }
-  return out;
+function createLabelParser() {
+  return unified().use(remarkParse).use(remarkGfm).use(remarkKeepWindowsPaths);
 }
+let labelParser: ReturnType<typeof createLabelParser> | undefined;
 
 /** A written label as the text a Markdown renderer shows: escapes, entities and emphasis resolved. */
 export function threadLinkLabelText(label: string): string {
   if (!LABEL_SYNTAX.test(label)) return label;
-  return decodeInlineLabel(label);
+  // Parsed as link text, as the renderer reads it, so a label starting `#` or `-` stays inline.
+  const link = (labelParser ??= createLabelParser()).parse(`[${label}](x)`).children[0];
+  const text = link?.type === "paragraph" ? link.children[0] : undefined;
+  return text?.type === "link" ? plainText(text) : label;
 }
 
 /** Without a label, an autolink: clients show the thread's current title. */
@@ -515,10 +381,7 @@ export function formatHostedThreadLink(
 }
 
 export function hasThreadLinks(markdown: string): boolean {
-  return (
-    markdown.includes(`${THREAD_LINK_PROTOCOL}://v`) ||
-    HOSTED_PREFIXES.some((prefix) => markdown.includes(prefix))
-  );
+  return markdown.includes(`${THREAD_LINK_PROTOCOL}://v`) || markdown.includes(HOSTED_PREFIX);
 }
 
 /** Every thread the markdown's links can name, so their titles are keyed reads. */
@@ -536,26 +399,45 @@ export function threadLinkRefs(
   return [...refs.values()];
 }
 
+const resourceStarts = new WeakMap<Nodes, number>();
+const destinationRanges = new WeakMap<Nodes, { start: number; end: number }>();
+
+function recordLinkPositions(this: Processor) {
+  (this.data().fromMarkdownExtensions ??= []).push({
+    enter: {
+      resourceDestination(token) {
+        const node = this.stack.at(-1);
+        const { start, end } = token;
+        if (
+          (node?.type === "link" || node?.type === "image") &&
+          start.offset !== undefined &&
+          end.offset !== undefined
+        ) {
+          destinationRanges.set(node, { start: start.offset, end: end.offset });
+        }
+      },
+      resource(token) {
+        const node = this.stack.at(-1);
+        if ((node?.type === "link" || node?.type === "image") && token.start.offset !== undefined) {
+          resourceStarts.set(node, token.start.offset);
+        }
+      },
+    },
+  });
+}
+
+// GFM like the chat renderer, so footnotes and other GFM containers hold prose, not code.
+function createMarkdownParser() {
+  return unified().use(remarkParse).use(remarkGfm).use(recordLinkPositions);
+}
+function createCommonMarkParser() {
+  return unified().use(remarkParse).use(recordLinkPositions);
+}
+let markdownParser: ReturnType<typeof createMarkdownParser> | undefined;
+let commonMarkParser: ReturnType<typeof createCommonMarkParser> | undefined;
 const INDENTED_CODE_LINE = /^[ \t>*+\-\d.)]*(?: {4}|\t)/m;
 const FENCE_LIKE_LINE = /^[ \t>*+\-\d.)]*(?:`{3}|~{3})/m;
 const LIST_ITEM_LINE = /^[ \t>]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|\r?$)/m;
-const HTML_BLOCK_START_RE =
-  /^ {0,3}<(?:\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\t \r\n/>]|$)|(?:pre|script|style|textarea)(?:[\t \r\n>]|$)|!--|\?|![A-Z]|!\[CDATA\[)/i;
-const FENCE_OPEN_SCAN_RE = /^( {0,3})(`{3,}|~{3,})([\s\S]*)$/;
-const FENCE_CLOSE_SCAN_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-const LIST_PREFIX_SCAN_RE = /^( {0,3})(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/;
-const REFERENCE_DEF_SCAN_RE = /^ {0,3}\[([^\]]+)\]:[ \t]*\S/;
-
-function expandIndentSpaces(line: string): number {
-  let spaces = 0;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!;
-    if (ch === " ") spaces += 1;
-    else if (ch === "\t") spaces += 4 - (spaces % 4);
-    else break;
-  }
-  return spaces;
-}
 
 function mayHaveComplexLabel(markdown: string) {
   if (!markdown.includes("](")) return false;
@@ -581,299 +463,19 @@ function mayHaveComplexLabel(markdown: string) {
   return false;
 }
 
-function scanSkippedBlockAndCodeRanges(
-  markdown: string,
-  text: string,
-): Array<{ start: number; end: number }> {
-  const skipped: Array<{ start: number; end: number }> = [];
-  const lines: Array<{ start: number; end: number; text: string }> = [];
-  let cursor = 0;
-  const endings = /\r\n?|\n/g;
-  while (cursor <= markdown.length) {
-    const m = endings.exec(markdown);
-    const end = m ? m.index : markdown.length;
-    lines.push({ start: cursor, end, text: markdown.slice(cursor, end) });
-    if (!m) break;
-    cursor = endings.lastIndex;
-  }
-
-  let openFence: {
-    start: number;
-    char: string;
-    len: number;
-    bqDepth: number;
-    listIndent: number;
-    lastEnd: number;
-  } | null = null;
-  let inHtmlBlock = false;
-  let inParagraph = false;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const raw = line.text;
-    const blank = /^[ \t]*$/.test(raw);
-
-    if (openFence) {
-      let pos = 0;
-      let bq = 0;
-      while (bq < openFence.bqDepth) {
-        const m = /^ {0,3}>[ \t]?/.exec(raw.slice(pos));
-        if (!m) break;
-        pos += m[0].length;
-        bq++;
-      }
-      const restAfterBq = raw.slice(pos);
-      const restBlank = /^[ \t]*$/.test(restAfterBq);
-      const restSpaces = expandIndentSpaces(restAfterBq);
-      if (
-        bq < openFence.bqDepth ||
-        (!restBlank && openFence.listIndent > 0 && restSpaces < openFence.listIndent)
-      ) {
-        skipped.push({ start: openFence.start, end: openFence.lastEnd });
-        openFence = null;
-        i -= 1;
-        continue;
-      }
-      const restForClose =
-        openFence.listIndent > 0
-          ? restAfterBq.slice(Math.min(openFence.listIndent, restAfterBq.length))
-          : restAfterBq;
-      const closeMatch = FENCE_CLOSE_SCAN_RE.exec(restForClose);
-      if (
-        closeMatch &&
-        closeMatch[1]![0] === openFence.char &&
-        closeMatch[1]!.length >= openFence.len
-      ) {
-        skipped.push({ start: openFence.start, end: line.end });
-        openFence = null;
-        inParagraph = false;
-        continue;
-      }
-      openFence.lastEnd = line.end;
-      continue;
-    }
-
-    if (inHtmlBlock) {
-      if (blank) {
-        inHtmlBlock = false;
-        inParagraph = false;
-      }
-      continue;
-    }
-
-    if (blank) {
-      inParagraph = false;
-      continue;
-    }
-
-    let pos = 0;
-    let bqDepth = 0;
-    let listIndent = 0;
-    for (;;) {
-      const bqMatch = /^ {0,3}>[ \t]?/.exec(raw.slice(pos));
-      if (bqMatch) {
-        pos += bqMatch[0].length;
-        bqDepth++;
-        listIndent = 0;
-        continue;
-      }
-      const listMatch = LIST_PREFIX_SCAN_RE.exec(raw.slice(pos));
-      if (listMatch) {
-        pos += listMatch[0].length;
-        listIndent += listMatch[0].length;
-        continue;
-      }
-      break;
-    }
-
-    const rest = raw.slice(pos);
-    const openMatch = FENCE_OPEN_SCAN_RE.exec(rest);
-    if (openMatch) {
-      const marker = openMatch[2]!;
-      if (marker[0] === "~" || !openMatch[3]!.includes("`")) {
-        inParagraph = false;
-        openFence = {
-          start: line.start + pos + openMatch[1]!.length,
-          char: marker[0]!,
-          len: marker.length,
-          bqDepth,
-          listIndent,
-          lastEnd: line.end,
-        };
-        continue;
-      }
-    }
-
-    if (!inParagraph && listIndent === 0 && expandIndentSpaces(rest) >= 4) {
-      skipped.push({ start: line.start + pos, end: line.end });
-      continue;
-    }
-
-    if (!inParagraph && HTML_BLOCK_START_RE.test(rest)) {
-      inHtmlBlock = true;
-      continue;
-    }
-
-    if (!inParagraph && REFERENCE_DEF_SCAN_RE.test(rest)) {
-      skipped.push({ start: line.start + pos, end: line.end });
-      continue;
-    }
-
-    inParagraph = true;
-  }
-
-  if (openFence) {
-    skipped.push({ start: openFence.start, end: openFence.lastEnd });
-  }
-
-  // Scan inline code spans outside skipped blocks.
-  const spanLines = codeSpanLines(text);
-  let lineIndex = 0;
-  let blockIdx = 0;
-  const ticks = new RegExp(String.raw`${ESCAPED_CHARACTER}|\`+`, "g");
-  for (let match = ticks.exec(text); match !== null; match = ticks.exec(text)) {
-    while (blockIdx < skipped.length && skipped[blockIdx]!.end <= match.index) blockIdx++;
-    const block = skipped[blockIdx];
-    if (block && block.start <= match.index) {
-      ticks.lastIndex = block.end;
-      continue;
-    }
-    if (match[0][0] !== "`") continue;
-    while (lineIndex + 1 < spanLines.length && spanLines[lineIndex + 1]!.start <= match.index) {
-      lineIndex++;
-    }
-    const spanEnd = findCodeSpanEnd(text, match.index, match[0].length, spanLines, lineIndex);
-    if (spanEnd === -1) continue;
-    skipped.push({ start: match.index, end: spanEnd });
-    ticks.lastIndex = spanEnd;
-  }
-
-  skipped.sort((a, b) => a.start - b.start);
-  return skipped;
-}
-
-function scanComplexLinks(
-  markdown: string,
-  text: string,
-  skippedRanges: ReadonlyArray<{ start: number; end: number }> | undefined,
-): Map<number, { end: number; href: string | undefined; label: string }> {
-  const links = new Map<number, { end: number; href: string | undefined; label: string }>();
-  const spanLines = codeSpanLines(text);
-  let lineIndex = 0;
-  let skipIdx = 0;
-  const len = markdown.length;
-
-  // Track open `[` positions; code spans and autolinks take precedence over brackets.
-  const bracketStack: number[] = [];
-  for (let i = 0; i < len; i++) {
-    while (skippedRanges?.[skipIdx] && skippedRanges[skipIdx]!.end <= i) skipIdx++;
-    const skip = skippedRanges?.[skipIdx];
-    if (skip && skip.start <= i) {
-      i = skip.end - 1;
-      bracketStack.length = 0;
-      continue;
-    }
-    const ch = markdown[i]!;
-    if (ch === "\\" && i + 1 < len && /[!-/:-@[-`{-~]/.test(markdown[i + 1]!)) {
-      i++;
-      continue;
-    }
-    if (ch === "`") {
-      let runEnd = i + 1;
-      while (markdown[runEnd] === "`") runEnd++;
-      while (lineIndex + 1 < spanLines.length && spanLines[lineIndex + 1]!.start <= i) {
-        lineIndex++;
-      }
-      const spanEnd = findCodeSpanEnd(text, i, runEnd - i, spanLines, lineIndex);
-      if (spanEnd !== -1) {
-        i = spanEnd - 1;
-        continue;
-      }
-      i = runEnd - 1;
-      continue;
-    }
-    if (ch === "<") {
-      const autolink = /^<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>/.exec(markdown.slice(i));
-      if (autolink) {
-        i += autolink[0].length - 1;
-        continue;
-      }
-    }
-    if (ch === "[") {
-      bracketStack.push(i);
-      continue;
-    }
-    if (ch === "]" && bracketStack.length > 0) {
-      const opening = bracketStack.pop()!;
-      if (markdown[i + 1] === "(") {
-        const label = markdown.slice(opening + 1, i);
-        const destStart = i + 2;
-        const paddingMatch = new RegExp(`^${DESTINATION_PADDING}`).exec(markdown.slice(destStart));
-        const afterPadding = destStart + (paddingMatch ? paddingMatch[0].length : 0);
-        let href: string | undefined;
-        let end = -1;
-        if (markdown[afterPadding] === "<") {
-          const closeAngle = markdown.indexOf(">", afterPadding + 1);
-          if (closeAngle !== -1 && !/[\r\n<]/.test(markdown.slice(afterPadding + 1, closeAngle))) {
-            const afterAngle = markdown.slice(closeAngle + 1);
-            const padEnd = PADDED_DESTINATION_END.exec(afterAngle);
-            if (padEnd) {
-              href = markdown.slice(afterPadding + 1, closeAngle);
-              end = closeAngle + 1 + padEnd[0].length;
-            }
-          }
-        } else {
-          const fakeMatch = Object.assign([""], {
-            index: opening,
-            groups: { customHref: "" },
-          }) as unknown as RegExpExecArray;
-          // Use readDestination logic starting at afterPadding.
-          let depth = 0;
-          for (let j = afterPadding; j < len; j++) {
-            const c = markdown[j]!;
-            if (c === "\\" && /[!-/:-@[-`{-~]/.test(markdown[j + 1] ?? "")) j++;
-            else if (c === "(" && ++depth > 32) break;
-            else if (c === ")" && depth-- === 0) {
-              const rawDest = markdown.slice(afterPadding, j);
-              href =
-                hostedPrefixOf(rawDest) !== undefined
-                  ? rawDest.replace(/\\([!-/:-@[-`{-~])/g, "$1")
-                  : rawDest.replace(/\\([!-/:-@[-`{-~])/g, "$1");
-              end = j + 1;
-              break;
-            } else if (/[\s\p{Cc}]/u.test(c)) {
-              const padding = depth === 0 ? PADDED_DESTINATION_END.exec(markdown.slice(j)) : null;
-              if (padding) {
-                href = markdown
-                  .slice(afterPadding, j)
-                  .replace(/\\([!-/:-@[-`{-~])/g, "$1");
-                end = j + padding[0].length;
-              } else {
-                const titleEnd = depth === 0 ? LINK_TITLE_END.exec(markdown.slice(j)) : null;
-                if (titleEnd) {
-                  href = undefined;
-                  end = j + titleEnd[0].length;
-                }
-              }
-              break;
-            }
-          }
-          void fakeMatch;
-        }
-        if (end !== -1) {
-          if (!FLAT_LABEL.test(label)) {
-            links.set(opening, { end, href, label });
-          }
-          // Skip past the link destination, except for images inside outer links (e.g. `[![Logo](logo.png)](url)`).
-          if (markdown[opening - 1] !== "!") {
-            bracketStack.length = 0;
-          }
-          i = end - 1;
-        }
-      }
+function parseMarkdown(markdown: string) {
+  // GFM walks the tree recursively. Plain CommonMark can still parse deeply nested input.
+  for (const parser of [
+    (markdownParser ??= createMarkdownParser()),
+    (commonMarkParser ??= createCommonMarkParser()),
+  ]) {
+    try {
+      return parser.parse(markdown);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
     }
   }
-  return links;
+  return undefined;
 }
 
 // An HTML tag's attribute may hold a backtick, which must not open a code span, or a thread URL,
@@ -909,7 +511,7 @@ function maskHtmlTags(markdown: string) {
 }
 
 function listMayAffectCode(markdown: string) {
-  // Column-one fences cannot belong to list items. Keep the block scanner for nested fences,
+  // Column-one fences cannot belong to list items. Keep the parser for nested fences,
   // code spans that may cross a list boundary, and HTML blocks that may absorb a fence.
   const rest = markdown.replace(/(^|[\r\n])(?:`{3,}|~{3,})/g, "$1");
   return /`|~~~|<(?!t3-thread:\/\/|https?:\/\/)/.test(rest);
@@ -917,6 +519,8 @@ function listMayAffectCode(markdown: string) {
 
 function parsedLinkSource(markdown: string) {
   const text = maskHtmlTags(markdown);
+  // Parse only when an indented line could be code, when a list could end an unclosed fence,
+  // when a footnote or link reference definition may appear, or when a label may exceed the flat scanner.
   const scanCode =
     markdown.includes("]:") ||
     INDENTED_CODE_LINE.test(markdown) ||
@@ -924,18 +528,71 @@ function parsedLinkSource(markdown: string) {
       (text !== markdown || (LIST_ITEM_LINE.test(markdown) && listMayAffectCode(markdown))));
   const scanLabels = mayHaveComplexLabel(markdown);
   const source = threadLinkSource(text);
-  if (!scanCode && !scanLabels) {
-    return {
-      text,
-      source,
-      links: new Map<number, { end: number; href: string | undefined; label: string }>(),
-      skippedRanges: undefined,
-    };
+  const links = new Map<number, { end: number; href: string | undefined; label: string }>();
+  if (!scanCode && !scanLabels) return { text, source, links, skippedRanges: undefined };
+
+  const root = parseMarkdown(markdown);
+  if (!root) return { text, source, links, skippedRanges: undefined };
+
+  const skippedRanges = scanCode ? new Array<{ start: number; end: number }>() : undefined;
+  let lines: ReturnType<typeof codeSpanLines> | undefined;
+  let lineIndex = 0;
+  const pending: Nodes[] = [root];
+  while (pending.length > 0) {
+    const node = pending.pop()!;
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (
+      node.type === "code" ||
+      node.type === "inlineCode" ||
+      node.type === "definition" ||
+      node.type === "linkReference" ||
+      node.type === "imageReference"
+    ) {
+      if (start !== undefined && end !== undefined) skippedRanges?.push({ start, end });
+      continue;
+    }
+    if (node.type === "html" && skippedRanges && start !== undefined && end !== undefined) {
+      // A raw HTML block has no inlineCode nodes; keep the flat scanner's code spans inside it.
+      lines ??= codeSpanLines(text);
+      // Bounded to the node: a span never leaves its block, and later blocks are not rescanned.
+      const block = text.slice(0, end);
+      const ticks = new RegExp(String.raw`${ESCAPED_CHARACTER}|\`+`, "g");
+      ticks.lastIndex = start;
+      for (let match = ticks.exec(block); match; match = ticks.exec(block)) {
+        if (match[0][0] !== "`") continue;
+        while (lineIndex + 1 < lines.length && lines[lineIndex + 1]!.start <= match.index)
+          lineIndex++;
+        const spanEnd = findCodeSpanEnd(block, match.index, match[0].length, lines, lineIndex);
+        if (spanEnd === -1) continue;
+        skippedRanges.push({ start: match.index, end: spanEnd });
+        ticks.lastIndex = spanEnd;
+      }
+      continue;
+    }
+    if (scanLabels && (node.type === "link" || node.type === "image")) {
+      const resource = resourceStarts.get(node);
+      if (start !== undefined && end !== undefined && resource !== undefined) {
+        const opening = node.type === "image" ? start + 1 : start;
+        const label = markdown.slice(opening + 1, resource - 1);
+        if (!FLAT_LABEL.test(label)) {
+          // Keep the image's leading !, matching the existing flat-label behavior.
+          const range = destinationRanges.get(node);
+          const href =
+            node.title == null && range
+              ? readParsedThreadDestination(markdown.slice(range.start, range.end), node.url)
+              : undefined;
+          links.set(opening, { end, href, label });
+          continue;
+        }
+      }
+    }
+    if ("children" in node) {
+      for (let index = node.children.length - 1; index >= 0; index--) {
+        pending.push(node.children[index]!);
+      }
+    }
   }
-  const skippedRanges = scanCode ? scanSkippedBlockAndCodeRanges(markdown, text) : undefined;
-  const links = scanLabels
-    ? scanComplexLinks(markdown, text, skippedRanges)
-    : new Map<number, { end: number; href: string | undefined; label: string }>();
   return { text, source: scanCode ? text : source, links, skippedRanges };
 }
 
@@ -960,6 +617,14 @@ function readDestination(markdown: string, match: RegExpExecArray) {
     }
   }
   return { href: undefined, end: match.index + 1 };
+}
+
+function readParsedThreadDestination(destination: string, decoded: string) {
+  // Hosted URLs allow Markdown escapes. Custom-scheme IDs keep their literal spelling.
+  if (decoded.startsWith(HOSTED_PREFIX)) return decoded;
+  const source = destination + ")";
+  const match = PARSED_THREAD_DESTINATION.exec(source);
+  return match?.groups?.customHref ? readDestination(source, match).href : match?.groups?.angleHref;
 }
 
 /** Rewrites each link outside code `replace` answers for. `label` is a Markdown link's own text. */

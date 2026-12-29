@@ -2,7 +2,7 @@ import { resolveLocaleSelection } from "@falq/client-runtime/locales";
 import { initializeGT, m as gtM, setLocale, type M } from "gt-i18n";
 import { useSyncExternalStore } from "react";
 
-import gtConfig from "../../../mobile/gt.config.json" with { type: "json" };
+import gtConfig from "./gt.config.json" with { type: "json" };
 
 export type MessageResolver = M;
 
@@ -12,17 +12,17 @@ export const SUPPORTED_LOCALES: ReadonlyArray<string> = [DEFAULT_LOCALE, ...gtCo
 // apps/mobile's committed catalogs: apps/mobile's gt.config.json scans this app too, so one
 // `vp run i18n:generate` there keeps both apps' keys. English is the source and loads nothing.
 const CATALOGS: Readonly<Record<string, () => Promise<{ readonly default: unknown }>>> = {
-  es: () => import("../../../mobile/src/i18n/translations/es.json", { with: { type: "json" } }),
-  zh: () => import("../../../mobile/src/i18n/translations/zh.json", { with: { type: "json" } }),
+  es: () => import("./translations/es.json", { with: { type: "json" } }),
+  zh: () => import("./translations/zh.json", { with: { type: "json" } }),
   "pt-BR": () =>
-    import("../../../mobile/src/i18n/translations/pt-BR.json", { with: { type: "json" } }),
-  fr: () => import("../../../mobile/src/i18n/translations/fr.json", { with: { type: "json" } }),
-  de: () => import("../../../mobile/src/i18n/translations/de.json", { with: { type: "json" } }),
-  ja: () => import("../../../mobile/src/i18n/translations/ja.json", { with: { type: "json" } }),
-  ko: () => import("../../../mobile/src/i18n/translations/ko.json", { with: { type: "json" } }),
-  pl: () => import("../../../mobile/src/i18n/translations/pl.json", { with: { type: "json" } }),
-  ru: () => import("../../../mobile/src/i18n/translations/ru.json", { with: { type: "json" } }),
-  sv: () => import("../../../mobile/src/i18n/translations/sv.json", { with: { type: "json" } }),
+    import("./translations/pt-BR.json", { with: { type: "json" } }),
+  fr: () => import("./translations/fr.json", { with: { type: "json" } }),
+  de: () => import("./translations/de.json", { with: { type: "json" } }),
+  ja: () => import("./translations/ja.json", { with: { type: "json" } }),
+  ko: () => import("./translations/ko.json", { with: { type: "json" } }),
+  pl: () => import("./translations/pl.json", { with: { type: "json" } }),
+  ru: () => import("./translations/ru.json", { with: { type: "json" } }),
+  sv: () => import("./translations/sv.json", { with: { type: "json" } }),
 };
 
 let gtInitPromise: Promise<void> | undefined;

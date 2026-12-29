@@ -1,5 +1,6 @@
 import * as ClientState from "@falq/client-runtime/state/client-state";
-import { Connection } from "@falq/client-runtime/connection";
+import { Connection, PrimaryConnectionTransport } from "@falq/client-runtime/connection";
+import { makeFalqTransport } from "@falq/client-runtime/falq";
 import { layerRemoteHttpClient } from "@falq/client-runtime/rpc";
 import { PullRequestDiffLoader } from "@falq/client-runtime/state/pull-requests";
 import { ShellSnapshotLoader } from "@falq/client-runtime/state/shell";
@@ -7,7 +8,9 @@ import {
   BoundedThreadSnapshotLoader,
   ThreadHistoryController,
 } from "@falq/client-runtime/state/threads";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import { Platform } from "nitro-ui-core";
 
@@ -138,12 +141,47 @@ const traceStartupFetch: typeof platformFetch = (input, init) => {
   );
 };
 
+const openFalqSocket = (url: string) => {
+  const raw = NitroWebSocket.openSocket(url);
+  const adapter = {
+    binaryType: "arraybuffer",
+    get readyState() {
+      return raw.readyState;
+    },
+    send(data: string | Uint8Array<ArrayBuffer>) {
+      raw.send(typeof data === "string" ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+    },
+    close(code?: number, reason?: string) {
+      raw.close(code, reason);
+    },
+    onopen: null as ((event: never) => void) | null,
+    onmessage: null as ((event: { readonly data: unknown }) => void) | null,
+    onclose: null as ((event: { readonly code: number; readonly reason: string }) => void) | null,
+  };
+  raw.addEventListener("open", (e) => adapter.onopen?.(e as never));
+  raw.addEventListener("message", (e) => adapter.onmessage?.(e as { readonly data: unknown }));
+  raw.addEventListener("close", (e) =>
+    adapter.onclose?.(e as unknown as { readonly code: number; readonly reason: string }),
+  );
+  return adapter;
+};
+
+const layerFalqPrimaryTransport = Layer.succeed(
+  PrimaryConnectionTransport,
+  makeFalqTransport({
+    bearerToken: Effect.succeed(Option.none()),
+    fetch: platformFetch,
+    webSocket: openFalqSocket,
+  }),
+);
+
 const layerHost = Layer.mergeAll(
   NitroWebSocket.layer,
   layerRemoteHttpClient(traceStartupFetch),
   Crypto.layer,
   ConnectionStorage.layer,
   ConnectionPlatform.layer,
+  layerFalqPrimaryTransport,
 );
 
 const layerHostWithRelay = Relay.layer.pipe(Layer.provideMerge(layerHost));

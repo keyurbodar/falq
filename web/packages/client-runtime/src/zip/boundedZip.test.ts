@@ -1,8 +1,12 @@
-/// <reference types="node" />
 import * as NodeZlib from "node:zlib";
 import * as DateTime from "effect/DateTime";
+import type JSZipType from "jszip";
+// @ts-expect-error -- jszip does not ship declaration files for its dist subpath
+import JSZipBrowser from "jszip/dist/jszip.min.js";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { boundedZip } from "./boundedZip.ts";
+
+const JSZip = JSZipBrowser as typeof JSZipType;
 
 interface SyntheticZipEntry {
   name: string;
@@ -112,12 +116,34 @@ function buildZip(entries: readonly SyntheticZipEntry[]): ArrayBuffer {
   return out.buffer;
 }
 
+async function readWithJsZip(bytes: ArrayBuffer) {
+  const zip = await JSZip.loadAsync(bytes);
+  const result = new Map<string, { bytes: Uint8Array; date: string; directory: boolean }>();
+  for (const entry of Object.values(zip.files)) {
+    result.set(entry.name, {
+      bytes: await entry.async("uint8array"),
+      date: entry.date.toISOString(),
+      directory: entry.dir,
+    });
+  }
+  return result;
+}
+
+function summarize(files: Map<string, { bytes: Uint8Array; date: Date; directory: boolean }>) {
+  return new Map(
+    [...files].map(([name, file]) => [
+      name,
+      { bytes: file.bytes, date: file.date.toISOString(), directory: file.directory },
+    ]),
+  );
+}
+
 describe("boundedZip", () => {
   it("enforces xmlLimit case-insensitively on unencrypted and encrypted ZIP entries", async () => {
     const payload = "x".repeat(200);
-    const bytes = buildZip([
-      { name: "word/document.XML", data: new TextEncoder().encode(payload), method: 0 },
-    ]);
+    const bytes = await new JSZip()
+      .file("word/document.XML", payload)
+      .generateAsync({ type: "arraybuffer", compression: "STORE" });
     await expect(boundedZip(bytes, 1000, { xmlLimit: 100 })).rejects.toMatchObject({
       code: "archive-expanded-too-large",
     });
@@ -167,20 +193,11 @@ describe("boundedZip", () => {
     ]);
 
     const actual = await boundedZip(bytes);
-    expect([...actual.keys()]).toEqual(["dir/", "stored.txt", "deflated.txt", "empty.txt"]);
-    expect(actual.get("dir/")).toEqual({
-      bytes: new Uint8Array(0),
-      date: new Date("1979-11-30T00:00:00.000Z"),
-      directory: true,
-    });
-    expect(new TextDecoder().decode(actual.get("stored.txt")?.bytes)).toBe("plain stored content");
+    const expected = await readWithJsZip(bytes);
+    expect([...actual.keys()]).toEqual([...expected.keys()]);
+    expect(summarize(actual)).toEqual(expected);
+    expect(actual.get("dir/")?.date.toISOString()).toBe("1979-11-30T00:00:00.000Z");
     expect(actual.get("stored.txt")?.date.toISOString()).toBe("2024-12-03T14:15:16.000Z");
-    expect(actual.get("stored.txt")?.directory).toBe(false);
-    expect(new TextDecoder().decode(actual.get("deflated.txt")?.bytes)).toBe(
-      "compressed payload ".repeat(500),
-    );
-    expect(actual.get("deflated.txt")?.date.toISOString()).toBe("2024-12-03T14:15:16.000Z");
-    expect(actual.get("empty.txt")?.bytes).toEqual(new Uint8Array(0));
   });
 
   it("enforces entryLimit, markupLimit, and abort during native decompression without unhandled rejections", async () => {
@@ -237,20 +254,18 @@ describe("boundedZip", () => {
     }
   });
 
-  it("falls back to zip.js for trailing deflate junk and missing DecompressionStream, and rejects size mismatches", async () => {
+  it("falls back to JSZip for trailing deflate junk and missing DecompressionStream, and rejects size mismatches", async () => {
     const encoder = new TextEncoder();
 
-    const junkPayload = "trailing junk test ".repeat(20);
     const junkBytes = buildZip([
       {
         name: "junk.txt",
-        data: encoder.encode(junkPayload),
+        data: encoder.encode("trailing junk test ".repeat(20)),
         method: 8,
         trailingJunk: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
       },
     ]);
-    const junkFiles = await boundedZip(junkBytes);
-    expect(new TextDecoder().decode(junkFiles.get("junk.txt")?.bytes)).toBe(junkPayload);
+    expect(summarize(await boundedZip(junkBytes))).toEqual(await readWithJsZip(junkBytes));
 
     const badSizeBytes = buildZip([
       {
@@ -262,19 +277,17 @@ describe("boundedZip", () => {
     ]);
     await expect(boundedZip(badSizeBytes)).rejects.toThrow("Bug : uncompressed data size mismatch");
 
-    const fallbackPayload = "without DecompressionStream";
     const fallbackBytes = buildZip([
       {
         name: "fallback.txt",
-        data: encoder.encode(fallbackPayload),
+        data: encoder.encode("without DecompressionStream"),
         method: 8,
       },
     ]);
     vi.stubGlobal("DecompressionStream", undefined);
     try {
-      const fallbackFiles = await boundedZip(fallbackBytes);
-      expect(new TextDecoder().decode(fallbackFiles.get("fallback.txt")?.bytes)).toBe(
-        fallbackPayload,
+      expect(summarize(await boundedZip(fallbackBytes))).toEqual(
+        await readWithJsZip(fallbackBytes),
       );
     } finally {
       vi.unstubAllGlobals();

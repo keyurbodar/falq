@@ -3,26 +3,20 @@ import { MarkedText, messageFromError, translatableMessage } from "../errors/tra
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { RelayHostRequest } from "@falq/contracts/relay";
 import { hostKeyThumbprint, hostRequestCode } from "@falq/shared/hostRequest";
+import { decodeRelayJwt } from "@falq/shared/relayJwt";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { findErrorTraceId } from "../errors/errorTrace.ts";
-import { accountTokenClaims } from "./accountToken.ts";
-import * as ManagedRelay from "./managedRelayClient.ts";
-import {
-  type ManagedRelaySession,
-  managedRelaySessionAtom,
-  ManagedRelaySessionError,
-} from "./managedRelaySession.ts";
+import * as ManagedRelay from "./managedRelay.ts";
 import { relayProtectedErrorText } from "./errorPresentation.ts";
-
-export * from "./managedRelaySession.ts";
 
 const DEFAULT_STALE_TIME_MS = 15_000;
 const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
@@ -34,6 +28,11 @@ const CLERK_TOKEN_EXPIRY_SKEW_MS = 5_000;
 const CLERK_TOKEN_READ_TIMEOUT_MS = 4_000;
 const CLERK_TOKEN_READ_ATTEMPTS = 3;
 const isManagedRelayRequestFailedError = Schema.is(ManagedRelay.ManagedRelayRequestFailedError);
+
+export interface ManagedRelaySession {
+  readonly accountId: string;
+  readonly readClerkToken: () => Effect.Effect<string | null, ManagedRelaySessionError>;
+}
 
 export interface ManagedRelaySessionInput {
   readonly accountId: string;
@@ -65,6 +64,20 @@ export interface ManagedRelayQueryEvent {
   readonly traceId?: string | null;
 }
 
+export class ManagedRelaySessionError extends Schema.TaggedError<ManagedRelaySessionError>()(
+  "ManagedRelaySessionError",
+  {
+    message: Schema.String,
+    i18nMessage: Schema.optionalKey(MarkedText),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+export const managedRelaySessionAtom = Atom.make<ManagedRelaySession | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("managed-relay:session"),
+);
+
 const managedRelaySessionControls = new WeakMap<ManagedRelaySession, ManagedRelaySessionControl>();
 
 export function createManagedRelaySession(input: ManagedRelaySessionInput): ManagedRelaySession {
@@ -95,7 +108,12 @@ export function createManagedRelaySession(input: ManagedRelaySessionInput): Mana
         cachedToken = null;
         return null;
       }
-      const expiresAtSeconds = accountTokenClaims(token)?.exp;
+      const expiresAtSeconds = Effect.runSync(
+        decodeRelayJwt(token).pipe(
+          Effect.map((claims) => claims.exp),
+          Effect.orElseSucceed(() => undefined),
+        ),
+      );
       cachedToken =
         typeof expiresAtSeconds === "number"
           ? { token, expiresAtMillis: expiresAtSeconds * 1_000 }
@@ -164,6 +182,16 @@ export function setManagedRelaySession(
     }
   }
   registry.set(managedRelaySessionAtom, createManagedRelaySession(input));
+}
+
+export function managedRelayAccountChanges(
+  registry: AtomRegistry.AtomRegistry,
+): Stream.Stream<string | null> {
+  return AtomRegistry.toStream(registry, managedRelaySessionAtom).pipe(
+    Stream.map((session) => session?.accountId ?? null),
+    Stream.changes,
+    Stream.drop(1),
+  );
 }
 
 function readSessionClerkToken(

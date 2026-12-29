@@ -7,8 +7,11 @@ package sh.falq.core
  */
 object FalqCoreBridge {
   init {
-    System.loadLibrary("falq_core")
-    System.loadLibrary("FalqCore")
+    try {
+      System.loadLibrary("falq_core")
+    } catch (_: UnsatisfiedLinkError) {
+      // Already loaded via libNitroUIRuntime.so dependency.
+    }
   }
 
   @JvmStatic external fun nativeAbiVersion(): Int

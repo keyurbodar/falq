@@ -19,6 +19,8 @@
   "workspaces": {
     "packages": [
       "apps/web",
+      "apps/mobile-nitro",
+      "apps/mobile-nitro/Modules/*",
       "packages/*"
     ],
     "catalog": {
@@ -73,6 +75,12 @@
     "@pierre/trees@1.0.0": "patches/@pierre__trees@1.0.0.patch",
     "effect@4.2.0": "patches/effect@4.2.0.patch",
     "@vitest/browser@5.1.2": "patches/@vitest__browser@5.1.2.patch",
-    "@zip.js/zip.js@2.25.0": "patches/@zip.js__zip.js@2.25.0.patch"
+    "@zip.js/zip.js@2.25.0": "patches/@zip.js__zip.js@2.25.0.patch",
+    "nitro-ui-bundler@0.6.1": "patches/nitro-ui-bundler@0.6.1.patch",
+    "nitro-ui-cli@0.6.1": "patches/nitro-ui-cli@0.6.1.patch",
+    "nitro-ui-dev@0.6.1": "patches/nitro-ui-dev@0.6.1.patch",
+    "nitro-ui-navigation@0.6.1": "patches/nitro-ui-navigation@0.6.1.patch",
+    "nitro-ui-renderer@0.6.1": "patches/nitro-ui-renderer@0.6.1.patch",
+    "nitro-ui-runtime@0.6.1": "patches/nitro-ui-runtime@0.6.1.patch"
   }
 }

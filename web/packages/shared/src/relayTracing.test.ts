@@ -16,12 +16,12 @@ import { vi } from "vite-plus/test";
 import {
   layer,
   makeConsent,
+  nonInterferingTracer,
   RelayClientTracer,
   type RelayTracingConsent,
   withLocalTracing,
   withRelayClientTracing,
 } from "./relayTracing.ts";
-import { nonInterferingTracer } from "./relayTracingExport.ts";
 
 function collectingTracer(spans: Array<string>): Tracer.Tracer {
   return Tracer.make({

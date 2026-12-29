@@ -82,6 +82,7 @@ namespace margelo::nitro::app::falqcore {
     jni::local_ref<jni::JString> highlightJson(const jni::local_ref<jni::JString>& code, const jni::local_ref<jni::JString>& lang);
     jni::local_ref<jni::JString> diffUnified(const jni::local_ref<jni::JString>& oldText, const jni::local_ref<jni::JString>& newText, jdouble contextLines);
     jni::local_ref<jni::JString> mdRenderHtml(const jni::local_ref<jni::JString>& markdown);
+    jni::local_ref<jni::JString> renderMermaidSvg(const jni::local_ref<jni::JString>& source);
 
   public:
     // Constructor and static members

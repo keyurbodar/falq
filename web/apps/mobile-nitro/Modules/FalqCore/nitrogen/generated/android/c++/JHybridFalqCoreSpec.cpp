@@ -37,6 +37,7 @@ namespace margelo::nitro::app::falqcore {
       clazz.registerHybridMethod("highlightJson", &JHybridFalqCoreSpec::highlightJson);
       clazz.registerHybridMethod("diffUnified", &JHybridFalqCoreSpec::diffUnified);
       clazz.registerHybridMethod("mdRenderHtml", &JHybridFalqCoreSpec::mdRenderHtml);
+      clazz.registerHybridMethod("renderMermaidSvg", &JHybridFalqCoreSpec::renderMermaidSvg);
       clazz.registerHybridConstructor(&JHybridFalqCoreSpec::constructor);
     });
     return hybridClass;
@@ -127,6 +128,11 @@ namespace margelo::nitro::app::falqcore {
   jni::local_ref<jni::JString> JHybridFalqCoreSpec::mdRenderHtml(const jni::local_ref<jni::JString>& markdown) {
     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jni::alias_ref<jni::JString> /* markdown */)>("mdRenderHtml");
     auto __result = __method(_javaPart, CxxPart::getClass(), markdown);
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqCoreSpec::renderMermaidSvg(const jni::local_ref<jni::JString>& source) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jni::alias_ref<jni::JString> /* source */)>("renderMermaidSvg");
+    auto __result = __method(_javaPart, CxxPart::getClass(), source);
     return __result;
   }
 

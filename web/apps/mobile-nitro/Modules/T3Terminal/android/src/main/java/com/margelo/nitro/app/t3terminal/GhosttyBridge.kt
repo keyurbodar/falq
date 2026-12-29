@@ -3,7 +3,7 @@ package com.margelo.nitro.app.t3terminal
 internal object GhosttyBridge {
   init {
     try {
-      System.loadLibrary("ghostty-vt")
+      System.loadLibrary("falq_core")
     } catch (_: UnsatisfiedLinkError) {
       // Already loaded via libNitroUIRuntime.so dependency.
     }

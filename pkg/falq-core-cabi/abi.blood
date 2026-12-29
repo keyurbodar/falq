@@ -12,11 +12,60 @@ pub const ERR_INVALID_UTF8: i64 = -1i64
 pub const ERR_INVALID_INPUT: i64 = -2i64
 pub const ERR_BUFFER_TOO_SMALL: i64 = -3i64
 
+/// Bit flags for `VtRunJson.fl` matching `TerminalCanvasView` (`T3VT` v1) plus `dim` and `inverse`.
+pub const VT_FLAG_BOLD: u16 = 1u16
+pub const VT_FLAG_ITALIC: u16 = 2u16
+pub const VT_FLAG_DIM: u16 = 4u16
+pub const VT_FLAG_INVERSE: u16 = 8u16
+pub const VT_FLAG_INVISIBLE: u16 = 16u16
+pub const VT_FLAG_STRIKE: u16 = 32u16
+pub const VT_FLAG_OVERLINE: u16 = 64u16
+pub const VT_FLAG_UNDERLINE: u16 = 128u16
+
+priv const MAX_SCROLLBACK_EXPORT_LINES: u64 = 256u64
+
 @derive(std.Json)
 priv struct HighlightSpan {
     pub s: u64
     pub e: u64
     pub t: str
+}
+
+@derive(Copy, std.Json)
+priv struct VtBgSpanJson {
+    pub s: u64
+    pub e: u64
+    pub bg: i64
+}
+
+@derive(std.Json)
+priv struct VtRunJson {
+    pub s: u64
+    pub e: u64
+    pub t: str
+    pub fg: i64
+    pub bg: i64
+    pub fl: u16
+}
+
+@derive(std.Json)
+priv struct VtRowJson {
+    pub bgs: Vec<VtBgSpanJson>
+    pub runs: Vec<VtRunJson>
+}
+
+@derive(std.Json)
+priv struct VtCellsFrame {
+    pub cols: u64
+    pub rows: u64
+    pub cx: u64
+    pub cy: u64
+    pub cvis: bool
+    pub cstyle: u8
+    pub cblink: bool
+    pub sb_len: u64
+    pub scrollback: Vec<str>
+    pub lines: Vec<VtRowJson>
 }
 
 priv fn write_bytes_out(bytes: [u8], mut out: [u8]) -> i64 {
@@ -79,9 +128,43 @@ priv fn build_ws_resume(base_url: str, epoch: u64, seq: u64) -> str {
     "${endpoint}?epoch=${epoch}&after_seq=${seq}"
 }
 
-/// Returns the ABI version (`2`).
+priv fn vt_color_rgb(palette: vt.Palette, color: vt.Color) -> i64 {
+    match color {
+        .Default => -1i64,
+        .Indexed(idx) => {
+            let rgb = palette.get(.Palette(idx))
+            ((rgb.r.to_u64() << 16u64) | (rgb.g.to_u64() << 8u64) | rgb.b.to_u64()).to_i64()
+        },
+        .Rgb { r, g, b } => {
+            ((r.to_u64() << 16u64) | (g.to_u64() << 8u64) | b.to_u64()).to_i64()
+        },
+    }
+}
+
+priv fn vt_style_flags(st: vt.Style) -> u16 {
+    let fl = 0u16
+    if st.has_attr(vt.ATTR_BOLD) { fl = fl | VT_FLAG_BOLD }
+    if st.has_attr(vt.ATTR_ITALIC) { fl = fl | VT_FLAG_ITALIC }
+    if st.has_attr(vt.ATTR_DIM) { fl = fl | VT_FLAG_DIM }
+    if st.has_attr(vt.ATTR_REVERSE) { fl = fl | VT_FLAG_INVERSE }
+    if st.has_attr(vt.ATTR_HIDDEN) { fl = fl | VT_FLAG_INVISIBLE }
+    if st.has_attr(vt.ATTR_STRIKE) { fl = fl | VT_FLAG_STRIKE }
+    if st.has_attr(vt.ATTR_OVERLINE) { fl = fl | VT_FLAG_OVERLINE }
+    if !(st.underline() is .None) { fl = fl | VT_FLAG_UNDERLINE }
+    fl
+}
+
+priv fn vt_cursor_style_code(shape: vt.CursorShape) -> u8 {
+    match shape {
+        .Bar => 0u8,
+        .Block => 1u8,
+        .Underline => 2u8,
+    }
+}
+
+/// Returns the ABI version (`3`).
 @export("falq_core_abi_version")
-pub fn c_abi_version() -> u32 { 2u32 }
+pub fn c_abi_version() -> u32 { 3u32 }
 
 /// Parses a `falq://pair?url=...&token=...` URI and writes canonical JSON `{"server_url":...,"token":...}` into `out`.
 @export("falq_parse_pair_uri")
@@ -157,6 +240,82 @@ pub fn c_vt_render_html(vt_bytes: [u8], cols: u32, rows: u32, mut out: [u8]) -> 
     write_str_out(html_out, mut out)
 }
 
+/// Feeds raw PTY/ANSI bytes into Blood's VT100 `vt.Terminal` and writes structured full-color
+/// JSON (`VtCellsFrame`: resolved 24-bit RGB fg/bg, style flags, cursor, and scrollback lines) into `out`.
+@export("falq_vt_render_cells")
+pub fn c_vt_render_cells(vt_bytes: [u8], cols: u32, rows: u32, mut out: [u8]) -> i64 {
+    let c = if cols == 0u32 { 80u64 } else if cols > 512u32 { 512u64 } else { cols.to_u64() }
+    let r = if rows == 0u32 { 24u64 } else if rows > 256u32 { 256u64 } else { rows.to_u64() }
+    let term = vt.Terminal.new(r, c)
+    term.feed(vt_bytes)
+    let snap = vt.Snapshot.empty()
+    vt.build_snapshot_into(term, mut snap)
+
+    let cx = 0u64
+    let cy = 0u64
+    let cvis = false
+    let cstyle = 1u8
+    let cblink = false
+    match snap.cursor {
+        .Visible { row, col, shape, blink } => {
+            cx = col
+            cy = row
+            cvis = true
+            cstyle = vt_cursor_style_code(shape)
+            cblink = blink
+        },
+        .Hidden => {},
+        .ScrolledAway => {},
+    }
+
+    let lines: Vec<VtRowJson> = Vec.with_capacity(snap.rows.len())
+    for row in snap.rows {
+        let bgs: Vec<VtBgSpanJson> = Vec.with_capacity(row.bg_spans.len())
+        for span in row.bg_spans {
+            bgs.push(VtBgSpanJson {
+                s: span.start_col,
+                e: span.end_col,
+                bg: vt_color_rgb(term.palette, span.color),
+            })
+        }
+        let runs: Vec<VtRunJson> = Vec.with_capacity(row.runs.len())
+        for run in row.runs {
+            runs.push(VtRunJson {
+                s: run.start_col,
+                e: run.end_col,
+                t: run.text.clone(),
+                fg: vt_color_rgb(term.palette, run.style.fg()),
+                bg: vt_color_rgb(term.palette, run.style.bg()),
+                fl: vt_style_flags(run.style),
+            })
+        }
+        lines.push(VtRowJson { bgs, runs })
+    }
+
+    let sb_len = term.scrollback_len()
+    let sb_start = if sb_len > MAX_SCROLLBACK_EXPORT_LINES { sb_len - MAX_SCROLLBACK_EXPORT_LINES } else { 0u64 }
+    let scrollback: Vec<str> = Vec.with_capacity(sb_len - sb_start)
+    let sb_i = sb_start
+    while sb_i < sb_len {
+        scrollback.push(term.scrollback_row_text(sb_i))
+        sb_i += 1u64
+    }
+
+    let frame = VtCellsFrame {
+        cols: snap.size.cols,
+        rows: snap.size.rows,
+        cx,
+        cy,
+        cvis,
+        cstyle,
+        cblink,
+        sb_len,
+        scrollback,
+        lines,
+    }
+    write_str_out(std.json.encode(frame), mut out)
+}
+
 /// Lexes `code_bytes` with Blood's zero-C `pkg/syntax` lexer for `lang_bytes` (e.g. `"ts"`, `"blood"`, `"rust"`, `"kotlin"`)
 /// and writes per-line token spans JSON `[[{s,e,t},...],...]` into `out`.
 @export("falq_highlight_json")
@@ -200,4 +359,20 @@ pub fn c_md_render_html(md_bytes: [u8], mut out: [u8]) -> i64 {
     }
     let rendered = md.to_html_with(src, md.Options.gfm())
     write_str_out(rendered, mut out)
+}
+
+/// Renders Mermaid diagram UTF-8 source into standalone static SVG 1.1 using Blood's `pkg/mermaid`
+/// and writes it into `out`.
+@export("falq_mermaid_render_svg")
+pub fn c_mermaid_render_svg(src_bytes: [u8], mut out: [u8]) -> i64 {
+    let .Ok(src) = try std.text.from_utf8_slice(src_bytes) else {
+        return ERR_INVALID_UTF8
+    }
+    let svg = mermaid.render_svg(src, mermaid.Style.dark()) catch {
+        mermaid.Error.Empty => return ERR_INVALID_INPUT,
+        mermaid.Error.UnsupportedDiagram { .. } => return ERR_INVALID_INPUT,
+        mermaid.Error.Syntax { .. } => return ERR_INVALID_INPUT,
+        mermaid.Error.LimitExceeded { .. } => return ERR_INVALID_INPUT,
+    }
+    write_str_out(svg, mut out)
 }

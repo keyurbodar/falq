@@ -24,4 +24,5 @@ object FalqCoreBridge {
   @JvmStatic external fun nativeHighlightJson(code: String, lang: String): String?
   @JvmStatic external fun nativeDiffUnified(oldText: String, newText: String, contextLines: Int): String?
   @JvmStatic external fun nativeMdRenderHtml(markdown: String): String?
+  @JvmStatic external fun nativeRenderMermaidSvg(source: String): String?
 }

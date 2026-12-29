@@ -70,6 +70,10 @@ abstract class HybridFalqCoreSpec: HybridObject() {
   @Keep
   abstract fun mdRenderHtml(markdown: String): String
 
+  @DoNotStrip
+  @Keep
+  abstract fun renderMermaidSvg(source: String): String
+
   // Default implementation of `HybridObject.toString()`
   override fun toString(): String {
     return "[HybridObject FalqCore]"

@@ -36,4 +36,7 @@ class HybridFalqCore : HybridFalqCoreSpec() {
 
   override fun mdRenderHtml(markdown: String): String =
     FalqCoreBridge.nativeMdRenderHtml(markdown) ?: ""
+
+  override fun renderMermaidSvg(source: String): String =
+    FalqCoreBridge.nativeRenderMermaidSvg(source) ?: ""
 }

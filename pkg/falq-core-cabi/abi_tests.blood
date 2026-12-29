@@ -1,4 +1,4 @@
-/// Unit tests for `pkg/falq-core-cabi` exported C-ABI functions (`protocol`, `vt`, `syntax`, `diff`, `md`).
+/// Unit tests for `pkg/falq-core-cabi` exported C-ABI functions (`protocol`, `vt`, `syntax`, `diff`, `md`, `mermaid`).
 namespace falq.core.cabi
 
 priv fn bytes_of(s: str) -> Vec<u8> {
@@ -6,7 +6,7 @@ priv fn bytes_of(s: str) -> Vec<u8> {
 }
 
 test "falq_core_abi_version and falq_parse_pair_uri roundtrip cleanly" {
-    assert c_abi_version() == 2u32
+    assert c_abi_version() == 3u32
     let uri = protocol.build_pair_uri("https://falq.example.com:4243", "fp_abc123")
     let buf = [0u8; 512u64].to_vec()
     let n = c_parse_pair_uri(bytes_of(uri).view_of(), mut buf.view_of_mut())
@@ -75,4 +75,68 @@ test "falq_highlight_json, falq_diff_unified, and falq_md_render_html work clean
     assert md_n > 0i64
     let md_html = std.text.from_utf8_slice(buf.view_of()[0u64..(md_n.to_u64())]) ?? ""
     assert md_html.contains("<h1>Falq</h1>") && md_html.contains("<strong>fast</strong>") && md_html.contains("<code>core</code>")
+}
+
+test "falq_vt_render_cells emits ANSI, 256-color, truecolor, style flags, cursor, and scrollback" {
+    let buf = [0u8; 16384u64].to_vec()
+    let stream = bytes_of(
+        "line0\r\nline1\r\n\x1b[31mred\x1b[0m \x1b[38;5;208morange\x1b[0m \x1b[1;3;4;38;2;10;20;30;48;2;1;2;3mrgb\x1b[0m \x1b[2;7minv\x1b[0m"
+    )
+    let n = c_vt_render_cells(stream.view_of(), 80u32, 2u32, mut buf.view_of_mut())
+    assert n > 0i64
+    let raw_json = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
+    let frame = std.json.decode<VtCellsFrame>(raw_json) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert frame.cols == 80u64 && frame.rows == 2u64
+    assert frame.cvis && frame.cy == 1u64 && frame.cx == 18u64
+    assert frame.sb_len == 1u64
+    assert frame.scrollback.len() == 1u64 && frame.scrollback[0u64] == "line0"
+    assert frame.lines.len() == 2u64
+
+    let styled_runs = frame.lines[1u64].runs
+    let saw_red = false
+    let saw_orange = false
+    let saw_rgb = false
+    let saw_inv = false
+    for run in styled_runs {
+        if run.t == "red" {
+            assert run.fg == 0xCD0000i64 && run.bg == -1i64 && run.fl == 0u16
+            saw_red = true
+        } else if run.t == "orange" {
+            assert run.fg == 0xFF8700i64 && run.bg == -1i64
+            saw_orange = true
+        } else if run.t == "rgb" {
+            let expected_fl = VT_FLAG_BOLD | VT_FLAG_ITALIC | VT_FLAG_UNDERLINE
+            assert run.fg == 0x0A141Ei64 && run.bg == 0x010203i64 && run.fl == expected_fl
+            saw_rgb = true
+        } else if run.t == "inv" {
+            let expected_fl = VT_FLAG_DIM | VT_FLAG_INVERSE
+            assert run.fl == expected_fl
+            saw_inv = true
+        }
+    }
+    assert saw_red && saw_orange && saw_rgb && saw_inv
+
+    let tiny = [0u8; 8u64].to_vec()
+    assert c_vt_render_cells(stream.view_of(), 80u32, 2u32, mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL
+}
+
+test "falq_mermaid_render_svg renders valid diagrams and rejects invalid syntax" {
+    let buf = [0u8; 32768u64].to_vec()
+    let src = bytes_of("graph TD\n  A[Start] --> B[End]\n")
+    let n = c_mermaid_render_svg(src.view_of(), mut buf.view_of_mut())
+    assert n > 0i64
+    let svg = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
+    assert svg.contains("<svg") && svg.contains("</svg>")
+    assert svg.contains("Start") && svg.contains("End")
+
+    let invalid = bytes_of("notADiagram\n  foo -> bar\n")
+    assert c_mermaid_render_svg(invalid.view_of(), mut buf.view_of_mut()) == ERR_INVALID_INPUT
+
+    let tiny = [0u8; 16u64].to_vec()
+    assert c_mermaid_render_svg(src.view_of(), mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL
 }

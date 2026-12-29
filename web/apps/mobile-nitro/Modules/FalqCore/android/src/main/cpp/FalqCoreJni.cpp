@@ -34,6 +34,7 @@ extern "C" {
       uint32_t context,
       uint8_t* out_ptr, uint64_t out_len);
   int64_t falq_md_render_html(const uint8_t* ptr, uint64_t len, uint8_t* out_ptr, uint64_t out_len);
+  int64_t falq_mermaid_render_svg(const uint8_t* ptr, uint64_t len, uint8_t* out_ptr, uint64_t out_len);
 }
 
 namespace {
@@ -166,5 +167,13 @@ Java_sh_falq_core_FalqCoreBridge_nativeMdRenderHtml(JNIEnv* env, jclass, jstring
   std::string m = fromJString(env, md);
   return invokeGrowing(env, std::max<size_t>(4096u, m.size() * 3u), [&](uint8_t* out, uint64_t cap) {
     return falq_md_render_html(reinterpret_cast<const uint8_t*>(m.data()), m.size(), out, cap);
+  });
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_sh_falq_core_FalqCoreBridge_nativeRenderMermaidSvg(JNIEnv* env, jclass, jstring source) {
+  std::string s = fromJString(env, source);
+  return invokeGrowing(env, std::max<size_t>(8192u, s.size() * 8u), [&](uint8_t* out, uint64_t cap) {
+    return falq_mermaid_render_svg(reinterpret_cast<const uint8_t*>(s.data()), s.size(), out, cap);
   });
 }

@@ -3,7 +3,7 @@ import { Android, type HybridObject } from "nitro-core";
 export * from "#nitro/FalqCore";
 
 /**
- * Pure-Blood on-device native core (`libfalq_core.so` — `pkg/vt`, `pkg/syntax`, `pkg/diff`, `pkg/md`, `pkg/protocol`).
+ * Pure-Blood on-device native core (`libfalq_core.so` — `pkg/vt`, `pkg/syntax`, `pkg/diff`, `pkg/md`, `pkg/mermaid`, `pkg/protocol`).
  */
 @Android({
   language: "kotlin",
@@ -22,4 +22,5 @@ export declare class FalqCore extends HybridObject {
   highlightJson(code: string, lang: string): string;
   diffUnified(oldText: string, newText: string, contextLines: number): string;
   mdRenderHtml(markdown: string): string;
+  renderMermaidSvg(source: string): string;
 }

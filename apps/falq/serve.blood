@@ -138,15 +138,19 @@ priv fn run_routine_tick(
         let _ = wf_fire_due_clock_and_advance(fx, clk)
     }
 
-    // 2. Evaluate due scheduled routines with persisted next_run_at_ms, circuit breaker, and guard commands.
-    let rs = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
+    // 2. Evaluate due scheduled routines with single-lock batch ext load, persisted next_run_at_ms, circuit breaker, and guard commands.
+    let (rs, exts) = std.sync.Shared.with_mutex<store.Store, (Vec<store.RoutineRow>, Vec<store.RoutineScheduleExtRow>)>(fx.db) { mut s =>
+        (s.list_routines() ?? [], (try s.list_routine_schedule_exts()).ok() ?? [])
+    }
+    let ext_map: Map<str, store.RoutineScheduleExtRow> = Map.new()
+    for e in exts {
+        ext_map.insert(e.routine_id.clone(), e.clone())
+    }
     for r in rs {
         if !r.enabled {
             continue
         }
-        let ext_opt = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
-            (try s.get_routine_schedule_ext(r.id)).ok() ?? .None
-        }
+        let ext_opt = (try ext_map.get(r.id)).ok()
         let has_ext = ext_opt.is_some()
         let ext = match move ext_opt {
             .Some(e) => e

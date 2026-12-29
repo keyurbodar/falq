@@ -324,6 +324,9 @@ priv fn wave1_data_dir(fx: FalqRuntime) -> str {
 }
 
 priv fn handle_wave1_otlp_traces(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if telemetry_tier_level(fx) == 0u64 {
+        return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
+    }
     let bytes = req.body_bytes()
     if bytes.is_empty() || bytes.len() > MAX_OTLP_BODY_BYTES {
         return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })

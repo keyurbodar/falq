@@ -135,6 +135,21 @@ pub fn ExtSnapshotStore.close(move st: ExtSnapshotStore) {
     std.sync.Shared.release_mutex<CompiledExtSnapshot>(move st.snapshot)
 }
 
+/// Shares handle references to the same underlying snapshot store. Every share needs its own `close`.
+pub fn ExtSnapshotStore.share(st: ExtSnapshotStore) -> ExtSnapshotStore {
+    ExtSnapshotStore {
+        epoch: st.epoch.share(),
+        snapshot: st.snapshot.share(),
+    }
+}
+
+/// Returns the latest compiled snapshot without bumping the epoch.
+pub fn ExtSnapshotStore.snapshot(st: ExtSnapshotStore) -> CompiledExtSnapshot {
+    std.sync.Shared.with_mutex<CompiledExtSnapshot, CompiledExtSnapshot>(st.snapshot, { mut snap =>
+        snap.clone()
+    })
+}
+
 /// Returns the current snapshot epoch via a single `Relaxed` atomic load (0 locks).
 pub fn ExtSnapshotStore.current_epoch(st: ExtSnapshotStore) -> u64 {
     std.sync.Shared.with<std.sync.Atomic<u64>, u64>(st.epoch, { a => a.load(std.sync.Ordering.Relaxed) })

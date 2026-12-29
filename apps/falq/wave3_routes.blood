@@ -1661,6 +1661,7 @@ priv fn handle_w3_server_telemetry_tier(
     if w3_set_meta(fx, W3_META_TELEMETRY_TIER, tier) is .Err(e) {
         return http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
+    let _ = set_telemetry_tier_level(fx, tier)
     http.Response.json(200u16, Wave3TelemetryTierReply { ok: true, tier: tier })
 }
 

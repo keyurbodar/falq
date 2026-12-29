@@ -91,6 +91,10 @@ pub linear struct FalqRuntime {
     pub listen_port: std.sync.Shared<std.sync.Atomic<u64>>
     /// Canonical extension host state (UI build hashes, lifecycles, reload epoch) shared across HTTP, watcher, and `ext_apply`.
     pub ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>
+    /// Persistent lock-free epoch-guarded compiled extension capability snapshot store.
+    pub ext_snapshots: agent.ExtSnapshotStore
+    /// Atomic telemetry verbosity tier (0=off, 1=basic, 2=standard, 3=verbose) gating OTLP & span ingestion.
+    pub telemetry_tier: std.sync.Shared<std.sync.Atomic<u64>>
     /// Lazily opened persistent WAL `telemetry.db` handle (eliminates per-request DB open/close churn).
     pub telemetry_db: std.sync.Shared<std.sync.Mutex<Option<store.TelemetryStore>>>
     /// Names the database for good; see `store.Store.get_or_create_environment_id`.
@@ -203,6 +207,8 @@ pub fn FalqRuntime.open(
         orchestrator_secret: orchestrator_secret(jwt_secret),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
         ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir))),
+        ext_snapshots: agent.ExtSnapshotStore.new(),
+        telemetry_tier: std.sync.Shared.new_atomic<u64>(2u64),
         telemetry_db: std.sync.Shared.new_mutex<Option<store.TelemetryStore>>(.None),
         environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,
@@ -262,6 +268,8 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         orchestrator_secret: fx.orchestrator_secret.clone(),
         listen_port: fx.listen_port.share(),
         ext_host: fx.ext_host.share(),
+        ext_snapshots: fx.ext_snapshots.share(),
+        telemetry_tier: fx.telemetry_tier.share(),
         telemetry_db: fx.telemetry_db.share(),
         environment_id: fx.environment_id.clone(),
         is_owner: false,
@@ -270,6 +278,57 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
 
 pub fn FalqRuntime.current_config(fx: FalqRuntime) -> store.Config {
     std.sync.Shared.with_mutex<store.Config, store.Config>(fx.config_shared, { mut c => c.clone() })
+}
+
+/// Converts a telemetry tier name (`off`, `basic`, `standard`, `verbose`) to its atomic numeric level.
+pub fn telemetry_tier_code(tier: str) -> u64 {
+    match tier.trim().lower() {
+        "off" | "none" | "disabled" => 0u64
+        "basic" | "minimal" => 1u64
+        "verbose" | "debug" | "full" => 3u64
+        _ => 2u64
+    }
+}
+
+/// Returns the current atomic telemetry tier level (`0=off, 1=basic, 2=standard, 3=verbose`) with 0 locks.
+pub fn telemetry_tier_level(fx: FalqRuntime) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fx.telemetry_tier, { a => a.load(std.sync.Ordering.Relaxed) })
+}
+
+/// Updates the atomic telemetry tier level for live OTLP / span gating.
+pub fn set_telemetry_tier_level(fx: FalqRuntime, tier: str) -> u64 {
+    let code = telemetry_tier_code(tier)
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.telemetry_tier, { a => a.store(code, std.sync.Ordering.Release) })
+    code
+}
+
+/// Loads any Vault-sealed `provider_auth:<provider>` API key for `harness` into `KEY=VALUE` env overrides.
+pub fn load_vault_provider_env(fx: FalqRuntime, harness: str) -> Vec<str> needs { std.sys.Fs } {
+    if fx.vault_key.is_empty() {
+        return []
+    }
+    let h = harness.trim().lower()
+    let (provider_id, env_var) = match h {
+        "claude" | "claude-code" | "claudeagent" | "anthropic" => ("anthropic", "ANTHROPIC_API_KEY")
+        "codex" | "openai" => ("openai", "OPENAI_API_KEY")
+        "gemini" | "antigravity" | "google" => ("google", "GEMINI_API_KEY")
+        "openrouter" => ("openrouter", "OPENROUTER_API_KEY")
+        "opencode" => ("opencode", "OPENCODE_API_KEY")
+        "cursor" => ("cursor", "CURSOR_API_KEY")
+        "copilot" | "github" => ("github", "GH_TOKEN")
+        _ => (h.clone(), "")
+    }
+    if provider_id.is_empty() || env_var.is_empty() {
+        return []
+    }
+    let candidates: Vec<str> = ["provider_auth:${provider_id}", "provider_auth:${h}"]
+    for key in candidates {
+        let opened = open_secret(fx.db, fx.vault_key.view_of(), key)
+        if opened.found && !opened.value.trim().is_empty() {
+            return ["${env_var}=${opened.value.trim()}"]
+        }
+    }
+    []
 }
 
 /// Applies `[agent] max_subagents`. Subagents already running keep their slots when the limit drops.
@@ -454,10 +513,12 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, telemetry_db, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, .. } = move fx
     std.sync.Shared.release_mutex_with<Option<store.TelemetryStore>>(move telemetry_db) { move opt =>
         if move opt is .Some(ts) { store.TelemetryStore.close(move ts) }
     }
+    agent.ExtSnapshotStore.close(move ext_snapshots)
+    std.sync.Shared.release_atomic<u64>(move telemetry_tier)
     store.GitStatusCache.close(move git_status)
     SessionVerifier.close(move sessions)
     if move snapshot_db is .Some(s) { std.sync.Shared.release_mutex_with<store.Store>(move s) { move s => s.close() } }
@@ -1863,7 +1924,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active:
                             config_overrides: o.config_overrides.clone(),
                             attachments: attachments,
                             config: live_cfg,
-                            base_env: fx.base_child_env.clone(),
+                            base_env: agent.merge_child_env(fx.base_child_env.view_of(), load_vault_provider_env(fx, harness).view_of()),
                             orchestrator: orchestrator_access(fx, job, is_remote),
                             fresh_context: is_fresh,
                         },

@@ -104,22 +104,15 @@ priv fn compiled_ext_snapshot_of(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     force_refresh: bool = false,
 ) -> agent.CompiledExtSnapshot needs { std.sys.Fs, std.sys.Clock } {
-    if !force_refresh {
-        let cached = std.sync.Shared.with_mutex<ExtHostState, Option<agent.CompiledExtSnapshot>>(ext_host) { mut st =>
-            st.compiled_snap.clone()
-        }
-        if cached is .Some(s) {
-            return s
-        }
+    if !force_refresh && fx.ext_snapshots.current_epoch() > 0u64 {
+        return fx.ext_snapshots.snapshot()
     }
     let installed = installed_extensions_v2(fx, "")
     let active_theme = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
         (s.get_meta("active_theme") ?? .None) ?? ""
     }
-    let snap_store = agent.ExtSnapshotStore.new()
-    let _ = sync_ext_snapshot(snap_store, active_theme, installed.view_of())
-    let snap = snap_store.refresh_if_stale(0u64) ?? agent.CompiledExtSnapshot { epoch: 0u64, active_theme: "", entries: Map.new() }
-    agent.ExtSnapshotStore.close(move snap_store)
+    let _ = sync_ext_snapshot(fx.ext_snapshots, active_theme, installed.view_of())
+    let snap = fx.ext_snapshots.snapshot()
     std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st =>
         st.compiled_snap = .Some(snap.clone())
     }
@@ -2011,12 +2004,6 @@ priv fn handle_ext_core_service(
     if !is_safe_ext_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
     }
-    let .Some(ext) = find_installed_extension_v2(fx, id) else {
-        return http.Response.error_json(404u16, "not_found", "extension '${id}' not found")
-    }
-    if !ext.enabled {
-        return http.Response.error_json(403u16, "disabled", "extension '${id}' is disabled")
-    }
     let svc = std.text.ascii_lower_str(service.trim())
     if svc != "vault" && svc != "models" && svc != "harnesses" && svc != "scheduler" && svc != "voice" && svc != "push" {
         return http.Response.error_json(404u16, "unknown_service", "unknown core service '${service}'")
@@ -2026,6 +2013,13 @@ priv fn handle_ext_core_service(
     if !allowed {
         // Re-check against a fresh snapshot once in case extension.toml changed on disk outside apply.
         let fresh = compiled_ext_snapshot_of(fx, ext_host, true)
+        let entry_opt = (try fresh.entries.get(id)).ok()
+        let .Some(entry) = entry_opt else {
+            return http.Response.error_json(404u16, "not_found", "extension '${id}' not found")
+        }
+        if !entry.enabled {
+            return http.Response.error_json(403u16, "disabled", "extension '${id}' is disabled")
+        }
         if !fast_check_service_cap(fresh, id, svc) {
             return http.Response.error_json(403u16, "forbidden", "extension '${id}' lacks the 'core_${svc}' capability")
         }
@@ -2042,7 +2036,12 @@ priv fn handle_ext_core_service(
         "models" => handle_ext_core_models(fx, action)
         "harnesses" => handle_ext_core_harnesses(fx, action)
         "scheduler" => handle_ext_core_scheduler(fx, id, action, parsed)
-        "push" => handle_ext_core_push(fx, ext_host, ext, action, parsed)
+        "push" => {
+            let .Some(ext) = find_installed_extension_v2(fx, id) else {
+                return http.Response.error_json(404u16, "not_found", "extension '${id}' not found")
+            }
+            handle_ext_core_push(fx, ext_host, ext, action, parsed)
+        }
         "vault" => handle_ext_core_vault(fx, id, action, parsed)
         "voice" => handle_ext_core_voice(fx, action)
         _ => http.Response.error_json(404u16, "unknown_service", "unknown core service '${service}'")
@@ -2139,23 +2138,21 @@ priv fn handle_ext_db(
     if !is_safe_ext_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
     }
-    let .Some(ext) = find_installed_extension_v2(fx, id) else {
+    let snap = compiled_ext_snapshot_of(fx, ext_host, false)
+    let eff_snap = if fast_check_db_cap(snap, id) { snap } else { compiled_ext_snapshot_of(fx, ext_host, true) }
+    let .Some(entry) = (try eff_snap.entries.get(id)).ok() else {
         return http.Response.error_json(404u16, "not_found", "extension '${id}' not found")
     }
-    if !ext.enabled {
+    if !entry.enabled {
         return http.Response.error_json(403u16, "disabled", "extension '${id}' is disabled")
     }
-    let snap = compiled_ext_snapshot_of(fx, ext_host, false)
-    if !fast_check_db_cap(snap, id) {
-        let fresh = compiled_ext_snapshot_of(fx, ext_host, true)
-        if !fast_check_db_cap(fresh, id) {
-            if !ext.caps.sqlite {
-                return http.Response.error_json(403u16, "forbidden", "extension '${id}' lacks the 'sqlite' capability")
-            }
-            return http.Response.error_json(403u16, "storage_mode_denied", "extension '${id}' storage mode '${agent.resolve_storage_mode(ext).as_str()}' does not allow SQLite access")
+    if !fast_check_db_cap(eff_snap, id) {
+        if !agent.cap_mask_allows(entry.cap_mask, agent.CAP_BIT_SQLITE) {
+            return http.Response.error_json(403u16, "forbidden", "extension '${id}' lacks the 'sqlite' capability")
         }
+        return http.Response.error_json(403u16, "storage_mode_denied", "extension '${id}' storage mode '${entry.storage_mode}' does not allow SQLite access")
     }
-    let mode = agent.resolve_storage_mode(ext)
+    let mode = if entry.storage_mode == "isolated" { agent.StorageMode.Isolated } else { agent.StorageMode.Shared }
     let parsed = std.json.Value.parse_bytes(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }

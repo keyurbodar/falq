@@ -1,0 +1,1829 @@
+/// Pure-Blood Effect-v4-grade durable workflow executor + dual `.toml`/`.json`/`.js` definition validator.
+/// Persists runs, memoized steps, durable deferreds, durable clocks, FIFO concurrency pools,
+/// and LIFO saga compensations in SQLite (`store.workflow_store`), broadcasting `workflow_runs_changed`.
+namespace falq
+
+/// Live event name emitted on `agent.APP_EVENTS_TOPIC` whenever durable workflow runs change.
+pub const WORKFLOW_RUNS_CHANGED_EVENT: str = "workflow_runs_changed"
+
+priv const WF_STEP_EXEC_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const WF_JS_VALIDATE_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+/// Declarative specification of a single durable workflow step.
+@derive(std.Json, Eq, Show)
+pub struct WfStepDef {
+    pub name: str
+    /// One of `"step"`, `"wait"`, `"agent"`, `"ask"`, `"sleep"`, `"queue"`, `"subworkflow"`.
+    pub kind: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    pub prompt: str = ""
+    pub project: str = ""
+    pub harness: str = ""
+    pub request_json: str = "{}"
+    pub ask_kind: str = ""
+    pub duration_ms: i64 = 0i64
+    pub signal_name: str = ""
+    pub pool: str = ""
+    pub max_concurrency: i64 = 1i64
+    pub subworkflow: str = ""
+    pub sub_version: i64 = 1i64
+    pub detached: bool = false
+    pub max_attempts: i64 = 3i64
+    pub retry_initial_ms: i64 = 1000i64
+    pub retry_backoff: i64 = 2i64
+    pub retry_max_ms: i64 = 60000i64
+    pub compensate_cmd: str = ""
+    pub compensate_args: Vec<str> = []
+}
+
+/// Declarative durable workflow definition loaded from `.toml` or `.json`.
+@derive(std.Json, Eq, Show)
+pub struct WfDefinitionSpec {
+    pub name: str
+    pub version: i64 = 1i64
+    pub title: str = ""
+    pub triggers: Vec<str> = []
+    pub suspend_on_failure: bool = false
+    pub auto_resume_delay_ms: i64 = 0i64
+    pub steps: Vec<WfStepDef> = []
+}
+
+/// Optional lineage/detachment settings for [[wf_start_durable_run]].
+@derive(std.Json, Eq, Show)
+pub struct WfStartOptions {
+    pub parent_run_id: str = ""
+    pub parent_step: str = ""
+    pub detached: bool = false
+}
+
+/// Resolution outcome for [[wf_resolve_signal_and_advance]] and [[wf_resolve_token_and_advance]].
+@derive(std.Json, Eq, Show)
+pub struct WfSignalResolution {
+    pub exit_status: str
+    pub exit_json: str = "null"
+}
+
+/// Line-numbered validation or parse diagnostic for a workflow definition file.
+@derive(std.Json, Eq, Show)
+pub struct WfDefProblem {
+    pub message: str
+    pub file: str = ""
+    pub line: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct WfJsValidateReply {
+    pub ok: bool = false
+    pub workflows: Vec<str> = []
+    pub problems: Vec<WfDefProblem> = []
+}
+
+@derive(std.Json)
+priv struct WfCompExecAction {
+    pub command: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+}
+
+@derive(std.Json)
+priv struct WfStepExecResult {
+    pub exit_code: i64 = 0i64
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+@derive(std.Json)
+priv struct WfRunsChangedPayload {
+    pub run_id: str
+    pub counts: store.WfRunCounts
+    pub open_questions: Vec<store.WfDeferredRow> = []
+}
+
+// ---- Definition validation ----
+
+priv fn is_valid_step_kind(kind: str) -> bool {
+    kind == "step"
+        || kind == "wait"
+        || kind == "agent"
+        || kind == "ask"
+        || kind == "sleep"
+        || kind == "queue"
+        || kind == "subworkflow"
+}
+
+priv fn validate_workflow_def_spec(spec: WfDefinitionSpec, file_name: str) -> Vec<WfDefProblem> {
+    let problems: Vec<WfDefProblem> = []
+    if spec.name.trim().is_empty() {
+        problems.push(WfDefProblem { message: "workflow 'name' must be non-empty", file: file_name.clone(), line: 1i64 })
+    }
+    if spec.version < 1i64 {
+        problems.push(WfDefProblem { message: "workflow 'version' must be >= 1", file: file_name.clone(), line: 1i64 })
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..spec.steps.len() {
+        let st = spec.steps[i]
+        let label = "step[${i}]"
+        if st.name.trim().is_empty() {
+            problems.push(WfDefProblem { message: "${label}: 'name' must be non-empty", file: file_name.clone(), line: 0i64 })
+        } else if seen.contains(st.name) {
+            problems.push(WfDefProblem { message: "duplicate step name '${st.name}'", file: file_name.clone(), line: 0i64 })
+        } else {
+            let _ = seen.insert(st.name.clone())
+        }
+        if !is_valid_step_kind(st.kind) {
+            problems.push(WfDefProblem { message: "step '${st.name}': unknown kind '${st.kind}'", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "step" && st.command.trim().is_empty() {
+            problems.push(WfDefProblem { message: "step '${st.name}': kind 'step' requires 'command'", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "sleep" && st.duration_ms < 0i64 {
+            problems.push(WfDefProblem { message: "step '${st.name}': 'duration_ms' must be >= 0", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "queue" && st.pool.trim().is_empty() {
+            problems.push(WfDefProblem { message: "step '${st.name}': kind 'queue' requires 'pool'", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "agent" && st.prompt.trim().is_empty() {
+            problems.push(WfDefProblem { message: "step '${st.name}': kind 'agent' requires 'prompt'", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "subworkflow" && st.subworkflow.trim().is_empty() {
+            problems.push(WfDefProblem { message: "step '${st.name}': kind 'subworkflow' requires 'subworkflow'", file: file_name.clone(), line: 0i64 })
+        }
+    }
+    problems
+}
+
+/// Parses and validates a JSON workflow definition.
+pub fn parse_workflow_def_json(raw: str, file_name: str = "") -> Result<WfDefinitionSpec, Vec<WfDefProblem>> {
+    let decoded: Result<WfDefinitionSpec, str> = try {
+        .Ok(std.json.decode<WfDefinitionSpec>(raw)?)
+    } catch {
+        err => .Err(std.text.show(err))
+    }
+    match decoded {
+        .Err(msg) => .Err([WfDefProblem { message: "invalid workflow JSON: ${msg}", file: file_name.clone(), line: 1i64 }])
+        .Ok(spec) => {
+            let problems = validate_workflow_def_spec(spec, file_name)
+            if problems.is_empty() { .Ok(spec) } else { .Err(problems) }
+        }
+    }
+}
+
+// ---- Pure-Blood TOML parser ----
+
+priv fn toml_strip_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            return line[0u64..i].trim().clone()
+        }
+    }
+    line.trim().clone()
+}
+
+priv fn toml_parse_string(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.len() < 2u64 {
+        return .Err("expected quoted string")
+    }
+    let first = s.byte(0u64)
+    let last = s.byte(s.len() - 1u64)
+    if first == '\'' && last == '\'' {
+        return .Ok(s[1u64..(s.len() - 1u64)].clone())
+    }
+    if first != '"' || last != '"' {
+        return .Err("unterminated or unquoted string")
+    }
+    let out = ""
+    let i = 1u64
+    let end = s.len() - 1u64
+    while i < end {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < end {
+            let nxt = s.byte(i + 1u64)
+            match nxt {
+                '"' => out.push("\"")
+                '\\' => out.push("\\")
+                'n' => out.push("\n")
+                'r' => out.push("\r")
+                't' => out.push("\t")
+                _ => return .Err("unsupported escape sequence '\\${s[(i + 1u64)..(i + 2u64)]}'")
+            }
+            i += 2u64
+        } else {
+            out.push(s[i..(i + 1u64)])
+            i += 1u64
+        }
+    }
+    .Ok(out)
+}
+
+priv fn toml_parse_bool(raw: str) -> Result<bool, str> {
+    let s = raw.trim()
+    if s == "true" { return .Ok(true) }
+    if s == "false" { return .Ok(false) }
+    .Err("expected boolean 'true' or 'false', got '${s}'")
+}
+
+priv fn toml_parse_i64(raw: str) -> Result<i64, str> {
+    let s = raw.trim().replace("_", "")
+    if s.is_empty() {
+        return .Err("expected integer")
+    }
+    let neg = s.starts_with("-")
+    let digits = if neg { s[1u64..s.len()].clone() } else { s.clone() }
+    if digits.is_empty() {
+        return .Err("invalid integer '${raw.trim()}'")
+    }
+    match (try std.num.parse_u64(digits)).ok() {
+        .Some(v) => .Ok(if neg { 0i64 - v.to_i64() } else { v.to_i64() })
+        .None => .Err("invalid integer '${raw.trim()}'")
+    }
+}
+
+priv fn toml_parse_string_array(raw: str) -> Result<Vec<str>, str> {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != '[' || s.byte(s.len() - 1u64) != ']' {
+        return .Err("expected string array '[...]'")
+    }
+    let inner = s[1u64..(s.len() - 1u64)].trim()
+    if inner.is_empty() {
+        return .Ok([])
+    }
+    let items: Vec<str> = []
+    let start = 0u64
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0u64..inner.len() {
+        let b = inner.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' { escaped = true } else if b == '"' { in_double = false }
+        } else if in_single {
+            if b == '\'' { in_single = false }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == ',' {
+            let tok = inner[start..i].trim()
+            if !tok.is_empty() {
+                match toml_parse_string(tok) {
+                    .Ok(v) => items.push(v)
+                    .Err(e) => return .Err(e)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if in_double || in_single {
+        return .Err("unterminated string inside array")
+    }
+    let tail = inner[start..inner.len()].trim()
+    if !tail.is_empty() {
+        match toml_parse_string(tail) {
+            .Ok(v) => items.push(v)
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(items)
+}
+
+priv fn toml_split_kv(line: str) -> Option<(str, str)> {
+    let in_double = false
+    let in_single = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '=' && !in_double && !in_single {
+            return .Some((line[0u64..i].trim().clone(), line[(i + 1u64)..line.len()].trim().clone()))
+        }
+    }
+    .None
+}
+
+priv fn apply_toml_top_key(
+    mut spec: WfDefinitionSpec,
+    key: str,
+    val: str,
+    file_name: str,
+    line_no: i64,
+    mut problems: Vec<WfDefProblem>,
+) {
+    match key {
+        "name" => match toml_parse_string(val) {
+            .Ok(v) => spec.name = v
+            .Err(e) => problems.push(WfDefProblem { message: "name: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "title" => match toml_parse_string(val) {
+            .Ok(v) => spec.title = v
+            .Err(e) => problems.push(WfDefProblem { message: "title: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "version" => match toml_parse_i64(val) {
+            .Ok(v) => spec.version = v
+            .Err(e) => problems.push(WfDefProblem { message: "version: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "triggers" => match toml_parse_string_array(val) {
+            .Ok(v) => spec.triggers = v
+            .Err(e) => problems.push(WfDefProblem { message: "triggers: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "suspend_on_failure" => match toml_parse_bool(val) {
+            .Ok(v) => spec.suspend_on_failure = v
+            .Err(e) => problems.push(WfDefProblem { message: "suspend_on_failure: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "auto_resume_delay_ms" => match toml_parse_i64(val) {
+            .Ok(v) => spec.auto_resume_delay_ms = v
+            .Err(e) => problems.push(WfDefProblem { message: "auto_resume_delay_ms: ${e}", file: file_name.clone(), line: line_no })
+        }
+        _ => problems.push(WfDefProblem { message: "unknown top-level key '${key}'", file: file_name.clone(), line: line_no })
+    }
+}
+
+priv fn apply_toml_step_key(
+    mut st: WfStepDef,
+    key: str,
+    val: str,
+    file_name: str,
+    line_no: i64,
+    mut problems: Vec<WfDefProblem>,
+) {
+    match key {
+        "name" => match toml_parse_string(val) {
+            .Ok(v) => st.name = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.name: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "kind" => match toml_parse_string(val) {
+            .Ok(v) => st.kind = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.kind: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "command" => match toml_parse_string(val) {
+            .Ok(v) => st.command = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.command: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "args" => match toml_parse_string_array(val) {
+            .Ok(v) => st.args = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.args: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "cwd" => match toml_parse_string(val) {
+            .Ok(v) => st.cwd = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.cwd: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "prompt" => match toml_parse_string(val) {
+            .Ok(v) => st.prompt = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.prompt: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "project" => match toml_parse_string(val) {
+            .Ok(v) => st.project = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.project: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "harness" => match toml_parse_string(val) {
+            .Ok(v) => st.harness = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.harness: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "request_json" => match toml_parse_string(val) {
+            .Ok(v) => st.request_json = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.request_json: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "ask_kind" => match toml_parse_string(val) {
+            .Ok(v) => st.ask_kind = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.ask_kind: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "duration_ms" => match toml_parse_i64(val) {
+            .Ok(v) => st.duration_ms = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.duration_ms: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "signal_name" => match toml_parse_string(val) {
+            .Ok(v) => st.signal_name = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.signal_name: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "pool" => match toml_parse_string(val) {
+            .Ok(v) => st.pool = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.pool: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "max_concurrency" => match toml_parse_i64(val) {
+            .Ok(v) => st.max_concurrency = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.max_concurrency: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "subworkflow" => match toml_parse_string(val) {
+            .Ok(v) => st.subworkflow = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.subworkflow: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "sub_version" => match toml_parse_i64(val) {
+            .Ok(v) => st.sub_version = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.sub_version: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "detached" => match toml_parse_bool(val) {
+            .Ok(v) => st.detached = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.detached: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "max_attempts" => match toml_parse_i64(val) {
+            .Ok(v) => st.max_attempts = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.max_attempts: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "retry_initial_ms" => match toml_parse_i64(val) {
+            .Ok(v) => st.retry_initial_ms = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.retry_initial_ms: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "retry_backoff" => match toml_parse_i64(val) {
+            .Ok(v) => st.retry_backoff = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.retry_backoff: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "retry_max_ms" => match toml_parse_i64(val) {
+            .Ok(v) => st.retry_max_ms = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.retry_max_ms: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "compensate_cmd" => match toml_parse_string(val) {
+            .Ok(v) => st.compensate_cmd = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.compensate_cmd: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "compensate_args" => match toml_parse_string_array(val) {
+            .Ok(v) => st.compensate_args = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.compensate_args: ${e}", file: file_name.clone(), line: line_no })
+        }
+        _ => problems.push(WfDefProblem { message: "unknown step key '${key}'", file: file_name.clone(), line: line_no })
+    }
+}
+
+/// Pure-Blood TOML parser for workflow definitions (`name`, `version`, `title`, `triggers`,
+/// `suspend_on_failure`, `auto_resume_delay_ms`, and `[[steps]]` blocks) with line-numbered errors.
+pub fn parse_workflow_def_toml(raw: str, file_name: str = "") -> Result<WfDefinitionSpec, Vec<WfDefProblem>> {
+    let spec = WfDefinitionSpec { name: "" }
+    let problems: Vec<WfDefProblem> = []
+    let in_steps = false
+    let step_lines: Vec<i64> = []
+    let lines = raw.split("\n")
+    for idx in 0u64..lines.len() {
+        let line_no: i64 = (idx + 1u64).to_i64()
+        let cleaned = toml_strip_comment(lines[idx])
+        if cleaned.is_empty() {
+            continue
+        }
+        if cleaned == "[[steps]]" {
+            in_steps = true
+            spec.steps.push(WfStepDef { name: "", kind: "step" })
+            step_lines.push(line_no)
+            continue
+        }
+        if cleaned.starts_with("[") {
+            problems.push(WfDefProblem {
+                message: "unsupported TOML section '${cleaned}' (only [[steps]] is supported)",
+                file: file_name.clone(),
+                line: line_no,
+            })
+            continue
+        }
+        let .Some((key, val)) = toml_split_kv(cleaned) else {
+            problems.push(WfDefProblem {
+                message: "expected 'key = value' assignment",
+                file: file_name.clone(),
+                line: line_no,
+            })
+            continue
+        }
+        if key.is_empty() {
+            problems.push(WfDefProblem { message: "empty key before '='", file: file_name.clone(), line: line_no })
+            continue
+        }
+        if in_steps {
+            let last_idx = spec.steps.len() - 1u64
+            let cur = spec.steps[last_idx].clone()
+            apply_toml_step_key(mut cur, key, val, file_name, line_no, mut problems)
+            spec.steps[last_idx] = cur
+        } else {
+            apply_toml_top_key(mut spec, key, val, file_name, line_no, mut problems)
+        }
+    }
+
+    if problems.is_empty() {
+        let sem = validate_workflow_def_spec(spec, file_name)
+        for p in sem {
+            let fixed_line = if p.line > 0i64 {
+                p.line
+            } else if !step_lines.is_empty() {
+                step_lines[0u64]
+            } else {
+                1i64
+            }
+            problems.push(WfDefProblem { message: p.message.clone(), file: p.file.clone(), line: fixed_line })
+        }
+    }
+
+    if problems.is_empty() { .Ok(spec) } else { .Err(problems) }
+}
+
+priv fn wf_locate_runner_script(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("scripts/falq_workflow_runner.mjs") ?? false) {
+        return "scripts/falq_workflow_runner.mjs"
+    }
+    if !fx.home_dir.is_empty() {
+        let candidate = "${fx.home_dir}/.falq/scripts/falq_workflow_runner.mjs"
+        if (std.sys.Fs.exists(candidate) ?? false) {
+            return candidate
+        }
+    }
+    "scripts/falq_workflow_runner.mjs"
+}
+
+/// Validates a JS/TS workflow file via `bun scripts/falq_workflow_runner.mjs --validate <file_path>`
+/// (5s timeout, no shell, graceful fallback if `bun` is absent). Returns `(workflows, problems)`.
+pub fn validate_js_workflow_file(
+    fx: FalqRuntime,
+    file_path: str,
+) -> (Vec<str>, Vec<WfDefProblem>) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        return ([], [WfDefProblem { message: "workflow file not found: ${file_path}", file: file_path.clone(), line: 0i64 }])
+    }
+    let script = wf_locate_runner_script(fx)
+    if !(std.sys.Fs.exists(script) ?? false) {
+        return ([], [WfDefProblem { message: "workflow runner script not found: ${script}", file: file_path.clone(), line: 0i64 }])
+    }
+    let argv: Vec<str> = [script.clone(), "--validate", file_path.clone()]
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+        program: "bun",
+        args: argv.clone(),
+        cwd: "",
+        env: .Some(fx.base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: WF_JS_VALIDATE_TIMEOUT_NS,
+    })
+    let out = match ran {
+        .Ok(o) => o
+        .Err(e) => {
+            if e.kind is .NotFound {
+                let node_ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+                    program: "node",
+                    args: argv,
+                    cwd: "",
+                    env: .Some(fx.base_child_env.clone()),
+                    stdout: .Capture,
+                    stderr: .Capture,
+                    timeout_ns: WF_JS_VALIDATE_TIMEOUT_NS,
+                })
+                match node_ran {
+                    .Ok(o2) => o2
+                    .Err(_) => {
+                        return ([], [WfDefProblem {
+                            message: "bun runtime not found; skipped JS/TS workflow validation",
+                            file: file_path.clone(),
+                            line: 0i64,
+                        }])
+                    }
+                }
+            } else {
+                return ([], [WfDefProblem {
+                    message: "failed to run JS/TS validator: ${e.kind.message()}",
+                    file: file_path.clone(),
+                    line: 0i64,
+                }])
+            }
+        }
+    }
+    if out.timed_out {
+        return ([], [WfDefProblem { message: "JS/TS workflow validation timed out after 5s", file: file_path.clone(), line: 0i64 }])
+    }
+    let stdout_trimmed = out.stdout.trim()
+    if (try std.json.decode<WfJsValidateReply>(stdout_trimmed)) is .Ok(reply) {
+        return (reply.workflows, reply.problems)
+    }
+    let err_text = out.stderr.trim().clone()
+    let msg = if err_text.is_empty() { "invalid JSON output from workflow validator" } else { err_text }
+    ([], [WfDefProblem { message: msg, file: file_path.clone(), line: 0i64 }])
+}
+
+// ---- Durable Executor helpers ----
+
+priv fn wf_is_terminal_status(status: str) -> bool {
+    status == "completed" || status == "stopped" || status == "skipped" || status == "cancelled"
+}
+
+priv fn wf_format_iso_ms(ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+priv fn wf_random_hex(prefix: str, byte_len: u64) -> Result<str, str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(byte_len) catch {
+        err => return .Err("random entropy failed: ${std.text.show(err)}")
+    }
+    .Ok("${prefix}${std.enc.hex_str(raw.view_of())}")
+}
+
+priv fn wf_broadcast_runs_changed(
+    fx: FalqRuntime,
+    run_id: str,
+) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let (counts, open_questions) = std.sync.Shared.with_mutex<store.Store, (store.WfRunCounts, Vec<store.WfDeferredRow>)>(fx.db) { mut s =>
+        let c = (try s.wf_counts()).ok() ?? store.WfRunCounts {}
+        let q = (try s.wf_list_open_questions(100i64)).ok() ?? []
+        (c, q)
+    }
+    let payload = std.json.encode(WfRunsChangedPayload {
+        run_id: run_id.clone(),
+        counts: counts,
+        open_questions: open_questions,
+    })
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, WORKFLOW_RUNS_CHANGED_EVENT, payload)
+}
+
+priv fn wf_save_run(fx: FalqRuntime, row: store.WfRunRow) -> Result<(), str> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+        try {
+            s.wf_upsert_run(row)?
+            .Ok(())
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }
+}
+
+priv fn wf_save_step(fx: FalqRuntime, row: store.WfStepRow) -> Result<(), str> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+        try {
+            s.wf_upsert_step(row)?
+            .Ok(())
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }
+}
+
+priv fn wf_load_run(fx: FalqRuntime, run_id: str) -> Result<Option<store.WfRunRow>, str> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Result<Option<store.WfRunRow>, str>>(fx.db) { mut s =>
+        try {
+            .Ok(s.wf_get_run(run_id)?)
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }
+}
+
+priv fn wf_load_step(fx: FalqRuntime, run_id: str, step_name: str) -> Result<Option<store.WfStepRow>, str> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Result<Option<store.WfStepRow>, str>>(fx.db) { mut s =>
+        try {
+            .Ok(s.wf_get_step(run_id, step_name)?)
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }
+}
+
+priv fn wf_exec_command(
+    fx: FalqRuntime,
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+) -> Result<WfStepExecResult, str> needs { std.sys.Process } {
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(fx.base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: WF_STEP_EXEC_TIMEOUT_NS,
+    })
+    match ran {
+        .Err(e) => .Err("failed to execute '${program}': ${e.kind.message()}")
+        .Ok(out) => {
+            if out.timed_out {
+                return .Err("command '${program}' timed out after 30s")
+            }
+            match out.status {
+                .Code { code: 0u8 } => .Ok(WfStepExecResult {
+                    exit_code: 0i64,
+                    stdout: out.stdout.clone(),
+                    stderr: out.stderr.clone(),
+                })
+                .Code { code } => {
+                    let detail = out.stderr.trim().clone()
+                    if detail.is_empty() {
+                        .Err("command '${program}' exited with code ${code}")
+                    } else {
+                        .Err("command '${program}' exited with code ${code}: ${detail}")
+                    }
+                }
+                _ => .Err("command '${program}' terminated by signal")
+            }
+        }
+    }
+}
+
+/// Unwinds all pending saga compensations for `run_id` in strict LIFO order.
+priv fn wf_unwind_compensations(
+    fx: FalqRuntime,
+    run_id: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pending = std.sync.Shared.with_mutex<store.Store, Vec<store.WfCompensationRow>>(fx.db) { mut s =>
+        (try s.wf_list_pending_compensations_lifo(run_id)).ok() ?? []
+    }
+    for comp in pending {
+        let now_ms = wall_ms()
+        if comp.action_kind == "exec" {
+            let decoded: Result<WfCompExecAction, str> = try {
+                .Ok(std.json.decode<WfCompExecAction>(comp.action_json)?)
+            } catch {
+                err => .Err(std.text.show(err))
+            }
+            let (status, err_msg) = match decoded {
+                .Err(e) => ("failed", "invalid compensation payload: ${e}")
+                .Ok(act) => match wf_exec_command(fx, act.command, act.args, act.cwd) {
+                    .Ok(_) => ("completed", "")
+                    .Err(e) => ("failed", e)
+                }
+            }
+            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.wf_mark_compensation(comp.id, status, err_msg, now_ms)).ok() ?? false
+            }
+        } else {
+            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.wf_mark_compensation(comp.id, "completed", "", now_ms)).ok() ?? false
+            }
+        }
+    }
+}
+
+/// Releases all concurrency pool leases/waiters held by `run_id` and returns woken `run_id`s.
+priv fn wf_release_all_pools_for_run(
+    fx: FalqRuntime,
+    run_id: str,
+    now_ms: i64,
+) -> Vec<str> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+        let woken: Vec<str> = []
+        let _ = (try s.ensure_workflow_engine_schema()).is_ok()
+        let params: Vec<bsqlite.OwnedVal> = [wf_sql_text(run_id)]
+        let rs_res = try s.db.query_params(
+            "SELECT pool_name, step_name FROM wf_pool_waiters WHERE run_id = ? ORDER BY id ASC",
+            params.view_of(),
+        )
+        if rs_res is .Ok(rs) {
+            let pairs: Vec<(str, str)> = []
+            for r in rs.rows {
+                pairs.push((wf_val_text(r.vals[0]), wf_val_text(r.vals[1])))
+            }
+            for (pool_name, step_name) in pairs {
+                if (try s.wf_pool_release(pool_name, run_id, step_name, now_ms)) is .Ok(.Some((next_run_id, _))) {
+                    if !woken.contains(next_run_id) {
+                        woken.push(next_run_id)
+                    }
+                }
+            }
+        }
+        woken
+    }
+}
+
+priv fn wf_wake_runs(
+    fx: FalqRuntime,
+    woken_run_ids: Vec<str>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    for next_id in woken_run_ids {
+        let _ = wf_advance_run(fx, next_id)
+    }
+}
+
+priv fn wf_finalize_failed_run(
+    fx: FalqRuntime,
+    run: store.WfRunRow,
+    terminal_status: str,
+    detail: str,
+) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let comp_run = store.WfRunRow {
+        status: "compensating",
+        detail: detail.clone(),
+        updated_at_ms: wall_ms(),
+        ..run.clone()
+    }
+    let _ = wf_save_run(fx, comp_run)
+    wf_unwind_compensations(fx, run.run_id)
+    let now_ms = wall_ms()
+    let woken = wf_release_all_pools_for_run(fx, run.run_id, now_ms)
+    let final_run = store.WfRunRow {
+        status: terminal_status.clone(),
+        detail: detail.clone(),
+        resumes_at_ms: 0i64,
+        updated_at_ms: now_ms,
+        ended_at_ms: now_ms,
+        ..run.clone()
+    }
+    match wf_save_run(fx, final_run) {
+        .Err(e) => return .Err(e)
+        .Ok(()) => ()
+    }
+    wf_broadcast_runs_changed(fx, final_run.run_id)
+    wf_wake_runs(fx, woken)
+    .Ok(final_run)
+}
+
+priv struct WfAgentThreadSpec {
+    pub thread_id: str
+    pub title: str
+    pub cwd: str
+    pub harness: str
+}
+
+priv fn wf_ensure_agent_thread(
+    fx: FalqRuntime,
+    spec: WfAgentThreadSpec,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let exists = (try s.get_thread(spec.thread_id)).ok() ?? .None
+        if exists is .None {
+            (try s.upsert_thread(store.ThreadRow {
+                id: spec.thread_id.clone(),
+                title: spec.title.clone(),
+                cwd: spec.cwd.clone(),
+                model: "",
+                harness: spec.harness.clone(),
+                machine_id: "",
+                interaction_mode: "default",
+                runtime_mode: "",
+                status: "idle",
+                brief: "",
+                provider_session_ids_json: "{}",
+                created_at: now_ms,
+                updated_at: now_ms,
+            })).is_ok()
+        } else {
+            true
+        }
+    }
+}
+
+// ---- Public Durable Workflow Execution Engine API ----
+
+/// Starts a durable workflow run (idempotently when `idempotency_key` is non-empty)
+/// and immediately advances it until completion or first durable suspension.
+pub fn wf_start_durable_run(
+    fx: FalqRuntime,
+    spec: WfDefinitionSpec,
+    payload_json: str,
+    idempotency_key: str,
+    opts: WfStartOptions = WfStartOptions {},
+) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let problems = validate_workflow_def_spec(spec, "")
+    if !problems.is_empty() {
+        return .Err("invalid workflow spec: ${problems[0u64].message}")
+    }
+    if !idempotency_key.is_empty() {
+        let existing_res = std.sync.Shared.with_mutex<store.Store, Result<Option<store.WfRunRow>, str>>(fx.db) { mut s =>
+            try {
+                .Ok(s.wf_find_run_by_idempotency(spec.name, spec.version, idempotency_key)?)
+            } catch {
+                err => .Err(std.text.show(err))
+            }
+        }
+        match existing_res {
+            .Err(e) => return .Err(e)
+            .Ok(.Some(existing)) => return .Ok(existing)
+            .Ok(.None) => ()
+        }
+    }
+    let run_id = if !idempotency_key.is_empty() {
+        durable.compute_deterministic_run_id(spec.name, spec.version, idempotency_key)
+    } else {
+        match wf_random_hex("wfr_", 12u64) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+    }
+    let now_ms = wall_ms()
+    let row = store.WfRunRow {
+        run_id: run_id.clone(),
+        workflow: spec.name.clone(),
+        version: spec.version,
+        idempotency_key: idempotency_key.clone(),
+        title: if spec.title.is_empty() { spec.name.clone() } else { spec.title.clone() },
+        status: "running",
+        detail: "",
+        payload_json: if payload_json.trim().is_empty() { "{}" } else { payload_json.clone() },
+        result_json: "null",
+        pauses: 0i64,
+        retired: false,
+        resumes_at_ms: 0i64,
+        parent_run_id: opts.parent_run_id.clone(),
+        parent_step: opts.parent_step.clone(),
+        detached: opts.detached,
+        tags_json: "[]",
+        subject_json: "",
+        definition_json: std.json.encode(spec),
+        started_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        ended_at_ms: 0i64,
+    }
+    match wf_save_run(fx, row) {
+        .Err(e) => return .Err(e)
+        .Ok(()) => ()
+    }
+    wf_broadcast_runs_changed(fx, run_id)
+    wf_advance_run(fx, run_id)
+}
+
+/// Advances a durable workflow run from its last memoized step until completion, failure, or suspension.
+pub fn wf_advance_run(
+    fx: FalqRuntime,
+    run_id: str,
+) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let run = match wf_load_run(fx, run_id) {
+        .Err(e) => return .Err(e)
+        .Ok(.None) => return .Err("workflow run not found: ${run_id}")
+        .Ok(.Some(r)) => r
+    }
+    if wf_is_terminal_status(run.status) {
+        return .Ok(run)
+    }
+    let spec: WfDefinitionSpec = match (try std.json.decode<WfDefinitionSpec>(run.definition_json)) {
+        .Ok(s) => s
+        .Err(err) => return wf_finalize_failed_run(fx, run, "stopped", "invalid definition_json: ${std.text.show(err)}")
+    }
+
+    if run.status != "running" {
+        run.status = "running"
+        run.resumes_at_ms = 0i64
+        run.updated_at_ms = wall_ms()
+        match wf_save_run(fx, run) {
+            .Err(e) => return .Err(e)
+            .Ok(()) => ()
+        }
+    }
+
+    let last_result_json = "null"
+    for step_idx in 0u64..spec.steps.len() {
+        let step = spec.steps[step_idx]
+        let step_order: i64 = (step_idx + 1u64).to_i64()
+        let existing_step = match wf_load_step(fx, run_id, step.name) {
+            .Err(e) => return .Err(e)
+            .Ok(opt) => opt
+        }
+
+        // O(1) Memoization Replay: completed steps never re-execute side effects.
+        if existing_step is .Some(st) && st.status == "completed" {
+            last_result_json = st.result_json.clone()
+            continue
+        }
+
+        let now_ms = wall_ms()
+
+        if step.kind == "step" {
+            let max_att = if step.max_attempts <= 0i64 { 1i64 } else { step.max_attempts }
+            let attempt = match existing_step {
+                .Some(st) => if st.status == "failed" { st.attempts + 1i64 } else { st.attempts }
+                .None => 1i64
+            }
+            let started_at = match existing_step {
+                .Some(st) => if st.started_at_ms > 0i64 { st.started_at_ms } else { now_ms }
+                .None => now_ms
+            }
+            let effective_max = match existing_step {
+                .Some(st) => if st.max_attempts > max_att { st.max_attempts } else { max_att }
+                .None => max_att
+            }
+            let running_row = store.WfStepRow {
+                run_id: run_id.clone(),
+                step_name: step.name.clone(),
+                step_order: step_order,
+                kind: "step",
+                status: "running",
+                attempts: attempt,
+                max_attempts: effective_max,
+                detail: step.command.clone(),
+                started_at_ms: started_at,
+                ended_at_ms: 0i64,
+            }
+            match wf_save_step(fx, running_row) {
+                .Err(e) => return .Err(e)
+                .Ok(()) => ()
+            }
+
+            match wf_exec_command(fx, step.command, step.args, step.cwd) {
+                .Ok(exec_res) => {
+                    let done_ms = wall_ms()
+                    let res_json = std.json.encode(exec_res)
+                    match wf_save_step(fx, store.WfStepRow {
+                        run_id: run_id.clone(),
+                        step_name: step.name.clone(),
+                        step_order: step_order,
+                        kind: "step",
+                        status: "completed",
+                        attempts: attempt,
+                        max_attempts: effective_max,
+                        detail: "",
+                        result_json: res_json.clone(),
+                        error_msg: "",
+                        started_at_ms: started_at,
+                        ended_at_ms: done_ms,
+                    }) {
+                        .Err(e) => return .Err(e)
+                        .Ok(()) => ()
+                    }
+                    if !step.compensate_cmd.is_empty() {
+                        let comp_json = std.json.encode(WfCompExecAction {
+                            command: step.compensate_cmd.clone(),
+                            args: step.compensate_args.clone(),
+                            cwd: step.cwd.clone(),
+                        })
+                        let _ = std.sync.Shared.with_mutex<store.Store, i64>(fx.db) { mut s =>
+                            (try s.wf_push_compensation(store.WfCompensationRow {
+                                run_id: run_id.clone(),
+                                seq: 0i64,
+                                step_name: step.name.clone(),
+                                action_kind: "exec",
+                                action_json: comp_json.clone(),
+                                status: "pending",
+                                error_msg: "",
+                                created_at_ms: done_ms,
+                                executed_at_ms: 0i64,
+                            })).ok() ?? 0i64
+                        }
+                    }
+                    last_result_json = res_json
+                    continue
+                }
+                .Err(err_msg) => {
+                    let fail_ms = wall_ms()
+                    match wf_save_step(fx, store.WfStepRow {
+                        run_id: run_id.clone(),
+                        step_name: step.name.clone(),
+                        step_order: step_order,
+                        kind: "step",
+                        status: "failed",
+                        attempts: attempt,
+                        max_attempts: effective_max,
+                        detail: err_msg.clone(),
+                        result_json: "null",
+                        error_msg: err_msg.clone(),
+                        started_at_ms: started_at,
+                        ended_at_ms: fail_ms,
+                    }) {
+                        .Err(e) => return .Err(e)
+                        .Ok(()) => ()
+                    }
+
+                    if attempt < effective_max {
+                        let policy = durable.RetryPolicy {
+                            max_attempts: effective_max.to_u64(),
+                            initial_delay_ms: step.retry_initial_ms,
+                            backoff_factor: step.retry_backoff,
+                            max_delay_ms: step.retry_max_ms,
+                        }
+                        let seed = std.hash.xxh64("${run_id}:${step.name}", 0u64)
+                        let delay_ms = durable.compute_retry_delay_ms(policy, attempt.to_u64(), seed)
+                        let wake_at_ms = fail_ms + delay_ms
+                        let clock_name = "retry:${step.name}:${attempt}"
+                        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                            (try s.wf_schedule_clock(store.WfClockRow {
+                                run_id: run_id.clone(),
+                                clock_name: clock_name.clone(),
+                                deferred_name: step.name.clone(),
+                                wake_at_ms: wake_at_ms,
+                                fired: false,
+                                created_at_ms: fail_ms,
+                            })).is_ok()
+                        }
+                        let waiting_run = store.WfRunRow {
+                            status: "waiting",
+                            detail: "retrying ${step.name} (attempt ${attempt}/${effective_max}): ${err_msg}",
+                            resumes_at_ms: wake_at_ms,
+                            updated_at_ms: fail_ms,
+                            ..run
+                        }
+                        match wf_save_run(fx, waiting_run.clone()) {
+                            .Err(e) => return .Err(e)
+                            .Ok(()) => ()
+                        }
+                        wf_broadcast_runs_changed(fx, run_id)
+                        return .Ok(waiting_run)
+                    }
+
+                    if spec.suspend_on_failure {
+                        let next_pauses = run.pauses + 1i64
+                        let resumes_at = if spec.auto_resume_delay_ms > 0i64 { fail_ms + spec.auto_resume_delay_ms } else { 0i64 }
+                        if resumes_at > 0i64 {
+                            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                                (try s.wf_schedule_clock(store.WfClockRow {
+                                    run_id: run_id.clone(),
+                                    clock_name: "pause:${step.name}:${next_pauses}",
+                                    deferred_name: step.name.clone(),
+                                    wake_at_ms: resumes_at,
+                                    fired: false,
+                                    created_at_ms: fail_ms,
+                                })).is_ok()
+                            }
+                        }
+                        let paused_run = store.WfRunRow {
+                            status: "paused",
+                            pauses: next_pauses,
+                            detail: err_msg.clone(),
+                            resumes_at_ms: resumes_at,
+                            updated_at_ms: fail_ms,
+                            ..run
+                        }
+                        match wf_save_run(fx, paused_run.clone()) {
+                            .Err(e) => return .Err(e)
+                            .Ok(()) => ()
+                        }
+                        wf_broadcast_runs_changed(fx, run_id)
+                        return .Ok(paused_run)
+                    }
+
+                    return wf_finalize_failed_run(fx, run, "stopped", err_msg)
+                }
+            }
+        } else if step.kind == "sleep" {
+            if step.duration_ms <= 0i64 {
+                let res_json = "{\"woken_at_ms\":${now_ms}}"
+                match wf_save_step(fx, store.WfStepRow {
+                    run_id: run_id.clone(),
+                    step_name: step.name.clone(),
+                    step_order: step_order,
+                    kind: "sleep",
+                    status: "completed",
+                    attempts: 1i64,
+                    max_attempts: 1i64,
+                    detail: wf_format_iso_ms(now_ms),
+                    result_json: res_json.clone(),
+                    started_at_ms: now_ms,
+                    ended_at_ms: now_ms,
+                }) {
+                    .Err(e) => return .Err(e)
+                    .Ok(()) => ()
+                }
+                last_result_json = res_json
+                continue
+            }
+            let clock_name = "sleep:${step.name}"
+            let wake_at_ms = now_ms + step.duration_ms
+            let iso = wf_format_iso_ms(wake_at_ms)
+            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.wf_schedule_clock(store.WfClockRow {
+                    run_id: run_id.clone(),
+                    clock_name: clock_name.clone(),
+                    deferred_name: step.name.clone(),
+                    wake_at_ms: wake_at_ms,
+                    fired: false,
+                    created_at_ms: now_ms,
+                })).is_ok()
+            }
+            match wf_save_step(fx, store.WfStepRow {
+                run_id: run_id.clone(),
+                step_name: step.name.clone(),
+                step_order: step_order,
+                kind: "sleep",
+                status: "running",
+                attempts: 1i64,
+                max_attempts: 1i64,
+                detail: iso.clone(),
+                started_at_ms: now_ms,
+                ended_at_ms: 0i64,
+            }) {
+                .Err(e) => return .Err(e)
+                .Ok(()) => ()
+            }
+            let waiting_run = store.WfRunRow {
+                status: "waiting",
+                detail: "sleeping until ${iso}",
+                resumes_at_ms: wake_at_ms,
+                updated_at_ms: now_ms,
+                ..run
+            }
+            match wf_save_run(fx, waiting_run.clone()) {
+                .Err(e) => return .Err(e)
+                .Ok(()) => ()
+            }
+            wf_broadcast_runs_changed(fx, run_id)
+            return .Ok(waiting_run)
+        } else if step.kind == "ask" || step.kind == "wait" {
+            let deferred_name = if !step.signal_name.is_empty() { step.signal_name.clone() } else { step.name.clone() }
+            let existing_def = std.sync.Shared.with_mutex<store.Store, Option<store.WfDeferredRow>>(fx.db) { mut s =>
+                (try s.wf_get_deferred(run_id, deferred_name)).ok() ?? .None
+            }
+            match existing_def {
+                .Some(def) => {
+                    if def.exit_status == "ok" || def.exit_status == "succeeded" {
+                        match wf_save_step(fx, store.WfStepRow {
+                            run_id: run_id.clone(),
+                            step_name: step.name.clone(),
+                            step_order: step_order,
+                            kind: step.kind.clone(),
+                            status: "completed",
+                            attempts: 1i64,
+                            max_attempts: 1i64,
+                            detail: "",
+                            result_json: def.exit_json.clone(),
+                            started_at_ms: def.asked_at_ms,
+                            ended_at_ms: now_ms,
+                        }) {
+                            .Err(e) => return .Err(e)
+                            .Ok(()) => ()
+                        }
+                        last_result_json = def.exit_json.clone()
+                        continue
+                    }
+                    if def.exit_status != "pending" {
+                        let _ = wf_save_step(fx, store.WfStepRow {
+                            run_id: run_id.clone(),
+                            step_name: step.name.clone(),
+                            step_order: step_order,
+                            kind: step.kind.clone(),
+                            status: "failed",
+                            attempts: 1i64,
+                            max_attempts: 1i64,
+                            error_msg: def.exit_json.clone(),
+                            started_at_ms: def.asked_at_ms,
+                            ended_at_ms: now_ms,
+                        })
+                        let term = if def.exit_status == "cancelled" { "cancelled" } else { "stopped" }
+                        return wf_finalize_failed_run(fx, run, term, "deferred '${deferred_name}' resolved as ${def.exit_status}")
+                    }
+                    let waiting_run = store.WfRunRow {
+                        status: "waiting",
+                        detail: "waiting for ${deferred_name}",
+                        resumes_at_ms: 0i64,
+                        updated_at_ms: now_ms,
+                        ..run
+                    }
+                    match wf_save_run(fx, waiting_run.clone()) {
+                        .Err(e) => return .Err(e)
+                        .Ok(()) => ()
+                    }
+                    wf_broadcast_runs_changed(fx, run_id)
+                    return .Ok(waiting_run)
+                }
+                .None => {
+                    let token = match wf_random_hex("wft_", 16u64) {
+                        .Ok(t) => t
+                        .Err(e) => return .Err(e)
+                    }
+                    let def_kind = if !step.ask_kind.is_empty() { step.ask_kind.clone() } else { step.kind.clone() }
+                    let req_json = if step.request_json.trim().is_empty() { "{}" } else { step.request_json.clone() }
+                    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                        (try s.wf_create_deferred(store.WfDeferredRow {
+                            run_id: run_id.clone(),
+                            deferred_name: deferred_name.clone(),
+                            token: token.clone(),
+                            kind: def_kind.clone(),
+                            request_json: req_json.clone(),
+                            exit_status: "pending",
+                            exit_json: "null",
+                            asked_at_ms: now_ms,
+                            resolved_at_ms: 0i64,
+                        })).ok() ?? false
+                    }
+                    match wf_save_step(fx, store.WfStepRow {
+                        run_id: run_id.clone(),
+                        step_name: step.name.clone(),
+                        step_order: step_order,
+                        kind: step.kind.clone(),
+                        status: "running",
+                        attempts: 1i64,
+                        max_attempts: 1i64,
+                        detail: "waiting:${deferred_name}",
+                        started_at_ms: now_ms,
+                        ended_at_ms: 0i64,
+                    }) {
+                        .Err(e) => return .Err(e)
+                        .Ok(()) => ()
+                    }
+                    let waiting_run = store.WfRunRow {
+                        status: "waiting",
+                        detail: "waiting for ${deferred_name}",
+                        resumes_at_ms: 0i64,
+                        updated_at_ms: now_ms,
+                        ..run
+                    }
+                    match wf_save_run(fx, waiting_run.clone()) {
+                        .Err(e) => return .Err(e)
+                        .Ok(()) => ()
+                    }
+                    wf_broadcast_runs_changed(fx, run_id)
+                    return .Ok(waiting_run)
+                }
+            }
+        } else if step.kind == "queue" {
+            let pool_name = if step.pool.trim().is_empty() { "default" } else { step.pool.clone() }
+            let max_conc = if step.max_concurrency < 1i64 { 1i64 } else { step.max_concurrency }
+            let acq_res = std.sync.Shared.with_mutex<store.Store, Result<(bool, i64), str>>(fx.db) { mut s =>
+                try {
+                    .Ok(s.wf_pool_acquire(pool_name, max_conc, run_id, step.name, now_ms)?)
+                } catch {
+                    err => .Err(std.text.show(err))
+                }
+            }
+            let (acquired, ahead) = match acq_res {
+                .Err(e) => return .Err(e)
+                .Ok(pair) => pair
+            }
+            if acquired {
+                let res_json = "{\"pool\":${std.json.encode(pool_name)},\"acquired\":true}"
+                match wf_save_step(fx, store.WfStepRow {
+                    run_id: run_id.clone(),
+                    step_name: step.name.clone(),
+                    step_order: step_order,
+                    kind: "queue",
+                    status: "completed",
+                    attempts: 1i64,
+                    max_attempts: 1i64,
+                    detail: "acquired:${pool_name}",
+                    result_json: res_json.clone(),
+                    started_at_ms: now_ms,
+                    ended_at_ms: now_ms,
+                }) {
+                    .Err(e) => return .Err(e)
+                    .Ok(()) => ()
+                }
+                last_result_json = res_json
+                continue
+            }
+            let wait_json = "{\"pool\":${std.json.encode(pool_name)},\"ahead\":${ahead}}"
+            match wf_save_step(fx, store.WfStepRow {
+                run_id: run_id.clone(),
+                step_name: step.name.clone(),
+                step_order: step_order,
+                kind: "queue",
+                status: "running",
+                attempts: 1i64,
+                max_attempts: 1i64,
+                detail: "waiting_pool:${pool_name}",
+                result_json: wait_json,
+                started_at_ms: now_ms,
+                ended_at_ms: 0i64,
+            }) {
+                .Err(e) => return .Err(e)
+                .Ok(()) => ()
+            }
+            let waiting_run = store.WfRunRow {
+                status: "waiting",
+                detail: "waiting_pool:${pool_name}",
+                resumes_at_ms: 0i64,
+                updated_at_ms: now_ms,
+                ..run
+            }
+            match wf_save_run(fx, waiting_run.clone()) {
+                .Err(e) => return .Err(e)
+                .Ok(()) => ()
+            }
+            wf_broadcast_runs_changed(fx, run_id)
+            return .Ok(waiting_run)
+        } else if step.kind == "agent" {
+            let thread_id = "wf:${run_id}:${step.name}"
+            let deferred_name = "agent:${step.name}"
+            let existing_def = std.sync.Shared.with_mutex<store.Store, Option<store.WfDeferredRow>>(fx.db) { mut s =>
+                (try s.wf_get_deferred(run_id, deferred_name)).ok() ?? .None
+            }
+            match existing_def {
+                .Some(def) => {
+                    if def.exit_status == "ok" || def.exit_status == "succeeded" {
+                        match wf_save_step(fx, store.WfStepRow {
+                            run_id: run_id.clone(),
+                            step_name: step.name.clone(),
+                            step_order: step_order,
+                            kind: "agent",
+                            status: "completed",
+                            attempts: 1i64,
+                            max_attempts: 1i64,
+                            thread_id: thread_id.clone(),
+                            result_json: def.exit_json.clone(),
+                            started_at_ms: def.asked_at_ms,
+                            ended_at_ms: now_ms,
+                        }) {
+                            .Err(e) => return .Err(e)
+                            .Ok(()) => ()
+                        }
+                        last_result_json = def.exit_json.clone()
+                        continue
+                    }
+                    if def.exit_status != "pending" {
+                        let _ = wf_save_step(fx, store.WfStepRow {
+                            run_id: run_id.clone(),
+                            step_name: step.name.clone(),
+                            step_order: step_order,
+                            kind: "agent",
+                            status: "failed",
+                            attempts: 1i64,
+                            max_attempts: 1i64,
+                            thread_id: thread_id.clone(),
+                            error_msg: def.exit_json.clone(),
+                            started_at_ms: def.asked_at_ms,
+                            ended_at_ms: now_ms,
+                        })
+                        return wf_finalize_failed_run(fx, run, "stopped", "agent step '${step.name}' failed")
+                    }
+                    return .Ok(run)
+                }
+                .None => {
+                    let token = match wf_random_hex("wft_", 16u64) {
+                        .Ok(t) => t
+                        .Err(e) => return .Err(e)
+                    }
+                    wf_ensure_agent_thread(fx, WfAgentThreadSpec {
+                        thread_id: thread_id.clone(),
+                        title: "${spec.name}: ${step.name}",
+                        cwd: step.cwd.clone(),
+                        harness: step.harness.clone(),
+                    }, now_ms)
+                    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                        (try s.wf_create_deferred(store.WfDeferredRow {
+                            run_id: run_id.clone(),
+                            deferred_name: deferred_name.clone(),
+                            token: token.clone(),
+                            kind: "agent",
+                            request_json: "{\"prompt\":${std.json.encode(step.prompt)}}",
+                            exit_status: "pending",
+                            exit_json: "null",
+                            thread_id: thread_id.clone(),
+                            asked_at_ms: now_ms,
+                            resolved_at_ms: 0i64,
+                        })).ok() ?? false
+                    }
+                    match wf_save_step(fx, store.WfStepRow {
+                        run_id: run_id.clone(),
+                        step_name: step.name.clone(),
+                        step_order: step_order,
+                        kind: "agent",
+                        status: "running",
+                        attempts: 1i64,
+                        max_attempts: 1i64,
+                        detail: "agent:${thread_id}",
+                        thread_id: thread_id.clone(),
+                        started_at_ms: now_ms,
+                        ended_at_ms: 0i64,
+                    }) {
+                        .Err(e) => return .Err(e)
+                        .Ok(()) => ()
+                    }
+                    let _ = submit_turn(fx, agent.TurnJob {
+                        turn_id: "wfturn:${run_id}:${step.name}",
+                        thread_id: thread_id.clone(),
+                        op_id: "wfop:${run_id}:${step.name}",
+                        prompt: step.prompt.clone(),
+                        options: agent.TurnOptions {
+                            harness: step.harness.clone(),
+                        },
+                    })
+                    let waiting_run = store.WfRunRow {
+                        status: "waiting",
+                        detail: "awaiting agent turn on ${thread_id}",
+                        resumes_at_ms: 0i64,
+                        updated_at_ms: now_ms,
+                        ..run
+                    }
+                    match wf_save_run(fx, waiting_run.clone()) {
+                        .Err(e) => return .Err(e)
+                        .Ok(()) => ()
+                    }
+                    wf_broadcast_runs_changed(fx, run_id)
+                    return .Ok(waiting_run)
+                }
+            }
+        } else if step.kind == "subworkflow" {
+            let children = std.sync.Shared.with_mutex<store.Store, Vec<store.WfRunRow>>(fx.db) { mut s =>
+                (try s.wf_list_child_runs(run_id)).ok() ?? []
+            }
+            let found: Option<store.WfRunRow> = .None
+            for ch in children {
+                if ch.parent_step == step.name {
+                    found = .Some(ch.clone())
+                    break
+                }
+            }
+            let child = match found {
+                .Some(c) => c
+                .None => {
+                    let child_id = match wf_random_hex("wfr_", 12u64) {
+                        .Ok(id) => id
+                        .Err(e) => return .Err(e)
+                    }
+                    let child_spec = WfDefinitionSpec {
+                        name: step.subworkflow.clone(),
+                        version: if step.sub_version < 1i64 { 1i64 } else { step.sub_version },
+                        title: step.subworkflow.clone(),
+                        steps: [],
+                    }
+                    let child_row = store.WfRunRow {
+                        run_id: child_id.clone(),
+                        workflow: child_spec.name.clone(),
+                        version: child_spec.version,
+                        title: child_spec.title.clone(),
+                        status: "running",
+                        payload_json: run.payload_json.clone(),
+                        parent_run_id: run_id.clone(),
+                        parent_step: step.name.clone(),
+                        detached: step.detached,
+                        definition_json: std.json.encode(child_spec),
+                        started_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    }
+                    match wf_save_run(fx, child_row) {
+                        .Err(e) => return .Err(e)
+                        .Ok(()) => ()
+                    }
+                    wf_broadcast_runs_changed(fx, child_id)
+                    child_row
+                }
+            }
+            if step.detached || child.status == "completed" {
+                let res_json = "{\"child_run_id\":${std.json.encode(child.run_id)},\"detached\":${if step.detached { "true" } else { "false" }}}"
+                match wf_save_step(fx, store.WfStepRow {
+                    run_id: run_id.clone(),
+                    step_name: step.name.clone(),
+                    step_order: step_order,
+                    kind: "subworkflow",
+                    status: "completed",
+                    attempts: 1i64,
+                    max_attempts: 1i64,
+                    detail: child.run_id.clone(),
+                    result_json: res_json.clone(),
+                    started_at_ms: now_ms,
+                    ended_at_ms: now_ms,
+                }) {
+                    .Err(e) => return .Err(e)
+                    .Ok(()) => ()
+                }
+                last_result_json = res_json
+                continue
+            }
+            if wf_is_terminal_status(child.status) {
+                return wf_finalize_failed_run(fx, run, "stopped", "subworkflow '${child.run_id}' ended with ${child.status}")
+            }
+            match wf_save_step(fx, store.WfStepRow {
+                run_id: run_id.clone(),
+                step_name: step.name.clone(),
+                step_order: step_order,
+                kind: "subworkflow",
+                status: "running",
+                attempts: 1i64,
+                max_attempts: 1i64,
+                detail: "child:${child.run_id}",
+                started_at_ms: now_ms,
+                ended_at_ms: 0i64,
+            }) {
+                .Err(e) => return .Err(e)
+                .Ok(()) => ()
+            }
+            let waiting_run = store.WfRunRow {
+                status: "waiting",
+                detail: "waiting for subworkflow ${child.run_id}",
+                resumes_at_ms: 0i64,
+                updated_at_ms: now_ms,
+                ..run
+            }
+            match wf_save_run(fx, waiting_run.clone()) {
+                .Err(e) => return .Err(e)
+                .Ok(()) => ()
+            }
+            wf_broadcast_runs_changed(fx, run_id)
+            return .Ok(waiting_run)
+        }
+    }
+
+    // All steps completed: release held pool leases, mark run completed, wake FIFO waiters.
+    let done_ms = wall_ms()
+    let woken = wf_release_all_pools_for_run(fx, run_id, done_ms)
+    let completed_run = store.WfRunRow {
+        status: "completed",
+        detail: "",
+        result_json: last_result_json,
+        resumes_at_ms: 0i64,
+        updated_at_ms: done_ms,
+        ended_at_ms: done_ms,
+        ..run
+    }
+    match wf_save_run(fx, completed_run.clone()) {
+        .Err(e) => return .Err(e)
+        .Ok(()) => ()
+    }
+    wf_broadcast_runs_changed(fx, run_id)
+    wf_wake_runs(fx, woken)
+    .Ok(completed_run)
+}
+
+/// Resolves a durable deferred signal `(run_id, deferred_name)` exactly once, broadcasts, and advances the run.
+pub fn wf_resolve_signal_and_advance(
+    fx: FalqRuntime,
+    run_id: str,
+    deferred_name: str,
+    resolution: WfSignalResolution,
+) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let now_ms = wall_ms()
+    let resolved = std.sync.Shared.with_mutex<store.Store, Result<bool, str>>(fx.db) { mut s =>
+        try {
+            .Ok(s.wf_resolve_deferred(run_id, deferred_name, store.WfDeferredResolution {
+                exit_status: resolution.exit_status.clone(),
+                exit_json: if resolution.exit_json.trim().is_empty() { "null" } else { resolution.exit_json.clone() },
+                resolved_at_ms: now_ms,
+            })?)
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }
+    match resolved {
+        .Err(e) => return .Err(e.clone())
+        .Ok(false) => return .Err("deferred '${deferred_name}' not found or already resolved")
+        .Ok(true) => ()
+    }
+    wf_broadcast_runs_changed(fx, run_id)
+    wf_advance_run(fx, run_id)
+}
+
+/// Resolves a durable deferred by its unique branded `Token` and advances the owning run.
+pub fn wf_resolve_token_and_advance(
+    fx: FalqRuntime,
+    token: str,
+    resolution: WfSignalResolution,
+) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let found = std.sync.Shared.with_mutex<store.Store, Result<Option<store.WfDeferredRow>, str>>(fx.db) { mut s =>
+        try {
+            .Ok(s.wf_get_deferred_by_token(token)?)
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }
+    match found {
+        .Err(e) => .Err(e.clone())
+        .Ok(.None) => .Err("deferred token not found")
+        .Ok(.Some(def)) => wf_resolve_signal_and_advance(fx, def.run_id, def.deferred_name, resolution)
+    }
+}
+
+/// Wakes a sleeping, retry-waiting, or failure-paused run when its `wf_clocks` row becomes due.
+pub fn wf_fire_due_clock_and_advance(
+    fx: FalqRuntime,
+    clock: store.WfClockRow,
+) -> Result<Option<store.WfRunRow>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let run = match wf_load_run(fx, clock.run_id) {
+        .Err(e) => return .Err(e)
+        .Ok(.None) => return .Ok(.None)
+        .Ok(.Some(r)) => r
+    }
+    if wf_is_terminal_status(run.status) {
+        return .Ok(.None)
+    }
+    let now_ms = wall_ms()
+    if clock.clock_name.starts_with("sleep:") {
+        let step_name = if !clock.deferred_name.is_empty() {
+            clock.deferred_name.clone()
+        } else {
+            clock.clock_name[6u64..clock.clock_name.len()].clone()
+        }
+        let existing = match wf_load_step(fx, clock.run_id, step_name) {
+            .Err(e) => return .Err(e)
+            .Ok(opt) => opt
+        }
+        let order = match existing {
+            .Some(st) => st.step_order
+            .None => 0i64
+        }
+        let started = match existing {
+            .Some(st) => st.started_at_ms
+            .None => clock.created_at_ms
+        }
+        match wf_save_step(fx, store.WfStepRow {
+            run_id: clock.run_id.clone(),
+            step_name: step_name.clone(),
+            step_order: order,
+            kind: "sleep",
+            status: "completed",
+            attempts: 1i64,
+            max_attempts: 1i64,
+            detail: wf_format_iso_ms(now_ms),
+            result_json: "{\"woken_at_ms\":${now_ms}}",
+            started_at_ms: started,
+            ended_at_ms: now_ms,
+        }) {
+            .Err(e) => return .Err(e)
+            .Ok(()) => ()
+        }
+    } else if clock.clock_name.starts_with("pause:") {
+        let _ = wf_bump_failed_steps_for_resume(fx, clock.run_id)
+    }
+    match wf_advance_run(fx, clock.run_id) {
+        .Err(e) => .Err(e)
+        .Ok(updated) => .Ok(.Some(updated))
+    }
+}
+
+priv fn wf_bump_failed_steps_for_resume(fx: FalqRuntime, run_id: str) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let steps = (try s.wf_list_steps(run_id)).ok() ?? []
+        for st in steps {
+            if st.status == "failed" && st.attempts >= st.max_attempts {
+                let bumped = store.WfStepRow {
+                    max_attempts: st.attempts + 1i64,
+                    ..st.clone()
+                }
+                let _ = (try s.wf_upsert_step(bumped)).is_ok()
+            }
+        }
+        true
+    }
+}
+
+/// Cancels a workflow run, cascading to non-detached child runs, unwinding LIFO compensations
+/// unless `unsafe_skip_comp` is true, releasing any pool slots, and broadcasting `workflow_runs_changed`.
+pub fn wf_cancel_run(
+    fx: FalqRuntime,
+    run_id: str,
+    unsafe_skip_comp: bool = false,
+) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let run = match wf_load_run(fx, run_id) {
+        .Err(e) => return .Err(e)
+        .Ok(.None) => return .Err("workflow run not found: ${run_id}")
+        .Ok(.Some(r)) => r
+    }
+    if wf_is_terminal_status(run.status) {
+        return .Ok(run)
+    }
+
+    // Cascade cancellation to linked (non-detached) child runs.
+    let children = std.sync.Shared.with_mutex<store.Store, Vec<store.WfRunRow>>(fx.db) { mut s =>
+        (try s.wf_list_child_runs(run_id)).ok() ?? []
+    }
+    for child in children {
+        if !child.detached && !wf_is_terminal_status(child.status) {
+            let _ = wf_cancel_run(fx, child.run_id, unsafe_skip_comp)
+        }
+    }
+
+    if !unsafe_skip_comp {
+        let comp_run = store.WfRunRow {
+            status: "compensating",
+            updated_at_ms: wall_ms(),
+            ..run.clone()
+        }
+        let _ = wf_save_run(fx, comp_run)
+        wf_unwind_compensations(fx, run_id)
+    }
+
+    let now_ms = wall_ms()
+    let woken = wf_release_all_pools_for_run(fx, run_id, now_ms)
+    let cancelled = store.WfRunRow {
+        status: "cancelled",
+        detail: if unsafe_skip_comp { "cancelled (unsafe_skip_comp)" } else { "cancelled" },
+        resumes_at_ms: 0i64,
+        updated_at_ms: now_ms,
+        ended_at_ms: now_ms,
+        ..run.clone()
+    }
+    match wf_save_run(fx, cancelled) {
+        .Err(e) => return .Err(e)
+        .Ok(()) => ()
+    }
+    wf_broadcast_runs_changed(fx, run_id)
+    wf_wake_runs(fx, woken)
+    .Ok(cancelled)
+}
+
+/// Resumes a `paused` or `waiting` workflow run and advances it.
+pub fn wf_resume_paused_run(
+    fx: FalqRuntime,
+    run_id: str,
+) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let run = match wf_load_run(fx, run_id) {
+        .Err(e) => return .Err(e)
+        .Ok(.None) => return .Err("workflow run not found: ${run_id}")
+        .Ok(.Some(r)) => r
+    }
+    if run.status != "paused" && run.status != "waiting" {
+        return .Err("workflow run '${run_id}' has status '${run.status}', expected 'paused' or 'waiting'")
+    }
+    if run.status == "paused" {
+        let _ = wf_bump_failed_steps_for_resume(fx, run_id)
+    }
+    let resumed = store.WfRunRow {
+        status: "running",
+        resumes_at_ms: 0i64,
+        updated_at_ms: wall_ms(),
+        ..run
+    }
+    match wf_save_run(fx, resumed) {
+        .Err(e) => return .Err(e)
+        .Ok(()) => ()
+    }
+    wf_broadcast_runs_changed(fx, run_id)
+    wf_advance_run(fx, run_id)
+}

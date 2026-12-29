@@ -25,12 +25,244 @@ priv fn sent_body(body: [u8]) -> std.json.Value fails { GhError } {
 
 /// Whether `op` is a route under `/api/v1/pull-requests/`.
 priv fn is_pr_op(op: str) -> bool {
-    let known: Vec<str> = ["summary", "detail", "preview", "checks", "activity", "thread-comments", "diff-file-contents", "files-viewed", "change-breakdown", "action", "reviewer-candidates", "label-candidates", "linked-threads", "invalidate"]
+    let known: Vec<str> = ["summary", "detail", "preview", "checks", "activity", "thread-comments", "diff-file-contents", "files-viewed", "change-breakdown", "action", "reviewer-candidates", "label-candidates", "linked-threads", "invalidate", "list-stats", "filter-options", "report-state"]
     known.contains(op) || (!op.contains(" ") && PR_CHANGES.contains(" ${op} "))
+}
+
+priv struct CachedPrRow {
+    pub host: str
+    pub repository: str
+    pub number: i64
+    pub kind: str
+    pub payload_json: str
+}
+
+priv struct PrRepoStatsAcc {
+    pub host: str
+    pub repository: str
+    pub total: i64 = 0i64
+    pub open: i64 = 0i64
+    pub draft: i64 = 0i64
+    pub merged: i64 = 0i64
+    pub closed: i64 = 0i64
+    pub review_requested: i64 = 0i64
+}
+
+priv fn load_cached_pr_rows(fx: FalqRuntime, include_labels: bool) -> Vec<CachedPrRow> needs { std.sys.Fs } {
+    let sql = if include_labels {
+        "SELECT host, repository, number, kind, payload_json FROM pr_cache WHERE kind IN ('summary', 'detail', 'labels') OR kind LIKE 'branch:%'"
+    } else {
+        "SELECT host, repository, number, kind, payload_json FROM pr_cache WHERE kind IN ('summary', 'detail') OR kind LIKE 'branch:%'"
+    }
+    std.sync.Shared.with_mutex<store.Store, Vec<CachedPrRow>>(fx.db) { mut s =>
+        let rs = s.db.query(sql) ?? return []
+        let out: Vec<CachedPrRow> = Vec.with_capacity(rs.rows.len())
+        for r in rs.rows {
+            let v = r.vals.view_of()
+            out.push(CachedPrRow {
+                host: db_str(v[0]),
+                repository: db_str(v[1]),
+                number: db_int(v[2]),
+                kind: db_str(v[3]),
+                payload_json: db_str(v[4]),
+            })
+        }
+        out
+    }
+}
+
+priv fn pr_kind_rank(kind: str) -> i64 {
+    if kind == "summary" { 3i64 } else if kind == "detail" { 2i64 } else { 1i64 }
+}
+
+/// Computes open/draft/merged/review-requested counts directly from SQLite `pr_cache` with zero GitHub API calls.
+priv fn pr_list_stats(fx: FalqRuntime, body: std.json.Value) -> str needs { std.sys.Fs } {
+    let host_filter = sent_str(body, "host").lower()
+    let repo_filter = sent_str(body, "repository").lower()
+    let rows = load_cached_pr_rows(fx, false)
+
+    // Deduplicate per (host, repository, number), keeping highest-priority kind (summary > detail > branch:*).
+    let best_rank: Map<str, i64> = Map.new()
+    let best_row: Map<str, (str, str, std.json.Value)> = Map.new()
+    for row in rows {
+        if !host_filter.is_empty() && row.host.lower() != host_filter { continue }
+        if !repo_filter.is_empty() && row.repository.lower() != repo_filter { continue }
+        let parsed = match try std.json.Value.parse(row.payload_json) {
+            .Ok(v) if v.is_object() => v
+            _ => continue
+        }
+        let num = if row.number > 0i64 { row.number } else { dig_int(parsed, "number") }
+        if num <= 0i64 { continue }
+        let pr_key = "${row.host.lower()}|${row.repository.lower()}|${num}"
+        let rank = pr_kind_rank(row.kind)
+        let prev_rank = best_rank.lookup_str(pr_key) ?? 0i64
+        if rank > prev_rank {
+            best_rank.insert(pr_key.clone(), rank)
+            best_row.insert(pr_key, (row.host.clone(), row.repository.clone(), parsed))
+        }
+    }
+
+    let by_repo: Map<str, PrRepoStatsAcc> = Map.new()
+    let repo_order: Vec<str> = []
+    for k in best_row.keys() {
+        let .Some((host, repo, v)) = best_row.get_cloned(k) else { continue }
+        let rkey = "${host.lower()}|${repo.lower()}"
+        let acc = match by_repo.get_cloned(rkey) {
+            .Some(existing) => existing
+            .None => {
+                repo_order.push(rkey.clone())
+                PrRepoStatsAcc { host: host.clone(), repository: repo.clone() }
+            }
+        }
+        acc.total += 1i64
+        let state = dig_str(v, "state").lower()
+        let is_draft = dig_bool(v, "isDraft") || dig_bool(v, "is_draft")
+        let decision = dig_str(v, "reviewDecision").lower()
+        if state == "merged" {
+            acc.merged += 1i64
+        } else if state == "closed" {
+            acc.closed += 1i64
+        } else {
+            acc.open += 1i64
+            if is_draft { acc.draft += 1i64 }
+            if decision == "review-required" || decision == "review_required" {
+                acc.review_requested += 1i64
+            }
+        }
+        by_repo.insert(rkey, acc)
+    }
+
+    let items: Vec<str> = []
+    for rkey in repo_order {
+        let .Some(acc) = by_repo.get_view(rkey) else { continue }
+        let o = JsonObj {}
+        o.str("host", acc.host)
+        o.str("repository", acc.repository)
+        o.int("total", acc.total)
+        o.int("open", acc.open)
+        o.int("draft", acc.draft)
+        o.int("merged", acc.merged)
+        o.int("closed", acc.closed)
+        o.int("review_requested", acc.review_requested)
+        items.push(o.end())
+    }
+    ok_with("stats", json_list(items.view_of()))
+}
+
+priv const PR_FILTER_OPTION_LIMIT: u64 = 500u64
+
+priv fn push_distinct_bounded(mut out: Vec<str>, mut seen: Set<str>, value: str, mut truncated: bool) {
+    let clean = value.trim()
+    if clean.is_empty() || seen.contains(clean) {
+        return
+    }
+    if out.len() >= PR_FILTER_OPTION_LIMIT {
+        truncated = true
+        return
+    }
+    let _ = seen.insert(clean.clone())
+    out.push(clean)
+}
+
+/// Collects distinct labels, authors, and PR references from SQLite `pr_cache` with zero GitHub API calls.
+priv fn pr_filter_options(fx: FalqRuntime, body: std.json.Value) -> str needs { std.sys.Fs } {
+    let host_filter = sent_str(body, "host").lower()
+    let repo_filter = sent_str(body, "repository").lower()
+    let rows = load_cached_pr_rows(fx, true)
+
+    let labels: Vec<str> = []
+    let seen_labels: Set<str> = Set.new()
+    let authors: Vec<str> = []
+    let seen_authors: Set<str> = Set.new()
+    let references: Vec<str> = []
+    let seen_refs: Set<str> = Set.new()
+    let truncated = false
+
+    for row in rows {
+        if !host_filter.is_empty() && row.host.lower() != host_filter { continue }
+        if !repo_filter.is_empty() && row.repository.lower() != repo_filter { continue }
+        let parsed = match try std.json.Value.parse(row.payload_json) {
+            .Ok(v) => v
+            .Err(_) => continue
+        }
+        if row.kind == "labels" && parsed.is_array() {
+            for i in 0u64..parsed.len() {
+                if parsed.at_view(i) is .Some(item) {
+                    push_distinct_bounded(mut labels, mut seen_labels, dig_str(item, "name"), mut truncated)
+                }
+            }
+            continue
+        }
+        if !parsed.is_object() { continue }
+        let num = if row.number > 0i64 { row.number } else { dig_int(parsed, "number") }
+        if num > 0i64 && !row.repository.is_empty() {
+            push_distinct_bounded(mut references, mut seen_refs, "${row.repository}#${num}", mut truncated)
+        }
+        let author = dig_str(parsed, "author.login")
+        if !author.is_empty() {
+            push_distinct_bounded(mut authors, mut seen_authors, author, mut truncated)
+        }
+        if parsed.get_view("labels") is .Some(lbls) && lbls.is_array() {
+            for i in 0u64..lbls.len() {
+                if lbls.at_view(i) is .Some(item) {
+                    push_distinct_bounded(mut labels, mut seen_labels, dig_str(item, "name"), mut truncated)
+                }
+            }
+        }
+    }
+
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.str("error", "")
+    o.put("labels", json_strings(labels.view_of()))
+    o.put("authors", json_strings(authors.view_of()))
+    o.put("references", json_strings(references.view_of()))
+    o.flag("truncated", truncated)
+    o.end()
+}
+
+priv const PR_REPORT_STATE_MAX_BYTES: u64 = 32_768u64
+
+/// Persists client PR view/filter state in `falq_meta`.
+priv fn pr_report_state(fx: FalqRuntime, body: std.json.Value) -> str needs { std.sys.Fs } fails { GhError } {
+    let encoded = std.json.encode(body)
+    if encoded.len() > PR_REPORT_STATE_MAX_BYTES {
+        fail GhError { reason: "invalid", detail: "report-state payload exceeds 32 KiB limit" }
+    }
+    let scope = sent_str(body, "scope")
+    let repo = sent_str(body, "repository")
+    let scoped_key = if !scope.is_empty() {
+        "pr_view_state:${scope}"
+    } else if !repo.is_empty() {
+        "pr_view_state:${repo}"
+    } else {
+        ""
+    }
+    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            s.set_meta("pr_view_state_json", encoded)?
+            if !scoped_key.is_empty() {
+                s.set_meta(scoped_key, encoded)?
+            }
+        }
+    }
+    if saved is .Err(e) {
+        fail GhError { reason: "invalid", detail: std.text.show(e) }
+    }
+    "{\"ok\":true}"
 }
 
 /// Does what the route `op` asks for.
 priv fn run_pr_op(fx: FalqRuntime, op: str, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    if op == "list-stats" {
+        return pr_list_stats(fx, body)
+    }
+    if op == "filter-options" {
+        return pr_filter_options(fx, body)
+    }
+    if op == "report-state" {
+        return pr_report_state(fx, body)?
+    }
     if op == "invalidate" && sent(body, "reference") is .None && sent(body, "repository") is .None && sent(body, "url") is .None {
         std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.invalidate_pr_cache("", "")).is_ok() }
         return "{\"ok\":true}"

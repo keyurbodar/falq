@@ -795,6 +795,43 @@ priv fn delivery_event_id(req: http.Request) -> str {
     ""
 }
 
+priv const WEBHOOK_DELIVERY_PREVIEW_MAX_BYTES: u64 = 512u64
+priv const WEBHOOK_DELIVERIES_MAX_KEEP: i64 = 50i64
+
+priv fn truncate_webhook_preview(payload: str) -> str {
+    if payload.len() <= WEBHOOK_DELIVERY_PREVIEW_MAX_BYTES {
+        payload.clone()
+    } else {
+        payload[0u64..payload.floor_char_boundary(WEBHOOK_DELIVERY_PREVIEW_MAX_BYTES)].clone()
+    }
+}
+
+priv fn record_webhook_delivery_event(
+    fx: FalqRuntime,
+    webhook_id: str,
+    event_id: str,
+    status: str,
+    http_status: i64,
+    error: str,
+    payload: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    let delivery_id = "whd:${now_ms}:${std.sync.next_unique_id()}"
+    let row = store.WebhookDeliveryRow {
+        id: delivery_id,
+        webhook_id: webhook_id.clone(),
+        event_id: event_id.clone(),
+        status: status.clone(),
+        http_status: http_status,
+        created_at: now_ms,
+        error: error.clone(),
+        payload_preview: truncate_webhook_preview(payload),
+    }
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        let _ = (try s.record_webhook_delivery(row, WEBHOOK_DELIVERIES_MAX_KEEP)).is_ok()
+    }
+}
+
 /// Queues the turn a verified delivery asks for.
 priv fn submit_webhook_turn(fx: FalqRuntime, wh: store.WebhookRow, payload: str, event_id: str, parent: Option<otel.TraceContext> = .None) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } {
     let prompt = if wh.prompt_template.contains("{{payload}}") {
@@ -822,9 +859,18 @@ priv fn submit_webhook_turn(fx: FalqRuntime, wh: store.WebhookRow, payload: str,
         },
     }, parent)
     match res {
-        .Queued => WebhookTriggerReply { ok: true, turn_id: turn_id }
-        .Duplicate { row } => WebhookTriggerReply { ok: true, turn_id: row.id }
-        .Rejected { error } => WebhookTriggerReply { ok: false, error: error }
+        .Queued => {
+            record_webhook_delivery_event(fx, wh.id, event_id, "delivered", 200i64, "", payload)
+            WebhookTriggerReply { ok: true, turn_id: turn_id }
+        }
+        .Duplicate { row } => {
+            record_webhook_delivery_event(fx, wh.id, event_id, "duplicate", 200i64, "", payload)
+            WebhookTriggerReply { ok: true, turn_id: row.id }
+        }
+        .Rejected { error } => {
+            record_webhook_delivery_event(fx, wh.id, event_id, "rejected", 503i64, error, payload)
+            WebhookTriggerReply { ok: false, error: error }
+        }
     }
 }
 
@@ -859,16 +905,23 @@ priv fn accept_delivery(fx: FalqRuntime, id: str, req: http.Request) -> WebhookT
     // An unknown id answers like a bad signature, so callers cannot probe for webhooks.
     let secret = if row is .Some(known) { known.secret.clone() } else { "" }
     if !delivery_is_authentic(secret, req, wall_ms() / 1000i64) {
+        if row is .Some(known) {
+            record_webhook_delivery_event(fx, known.id, delivery_event_id(req), "unauthorized", 401i64, "invalid or missing webhook signature", "")
+        }
         fail http.Answered { answer: http.Response.error_json(401u16, "unauthorized", "invalid or missing webhook signature") }
     }
     let .Some(wh) = row else {
         fail http.Answered { answer: http.Response.error_json(401u16, "unauthorized", "invalid or missing webhook signature") }
     }
     if !wh.enabled {
+        record_webhook_delivery_event(fx, wh.id, delivery_event_id(req), "disabled", 403i64, "this webhook is disabled", "")
         fail http.Answered { answer: http.Response.error_json(403u16, "webhook_disabled", "this webhook is disabled") }
     }
     let payload = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => fail http.Answered { answer: http.Response.error_json(400u16, "bad_request", "payload is not UTF-8") }
+        std.Malformed { .. } => {
+            record_webhook_delivery_event(fx, wh.id, delivery_event_id(req), "bad_request", 400i64, "payload is not UTF-8", "")
+            fail http.Answered { answer: http.Response.error_json(400u16, "bad_request", "payload is not UTF-8") }
+        }
     }
     let reply = submit_webhook_turn(fx, wh, payload, delivery_event_id(req), trace_parent(req.header("traceparent"), req.header("tracestate")))
     if !reply.ok {

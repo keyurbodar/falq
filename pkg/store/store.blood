@@ -1104,6 +1104,63 @@ pub fn Store.list_webhooks(mut s: Store) -> Vec<WebhookRow> needs { std.sys.Fs }
 pub fn Store.delete_webhook(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     let _ = s.db.exec_params("DELETE FROM webhooks WHERE id = ?", params.view_of())?
+    let _ = s.db.exec_params("DELETE FROM webhook_deliveries WHERE webhook_id = ?", params.view_of())?
+}
+
+/// Records a webhook delivery and prunes older deliveries beyond `max_per_webhook` (default 50).
+pub fn Store.record_webhook_delivery(mut s: Store, row: WebhookDeliveryRow, max_per_webhook: i64 = 50i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let keep = if max_per_webhook < 1i64 { 1i64 } else { max_per_webhook }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.id),
+        sql_text(row.webhook_id),
+        sql_text(row.event_id),
+        sql_text(row.status),
+        .Int(row.http_status),
+        .Int(row.created_at),
+        sql_text(row.error),
+        sql_text(row.payload_preview),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO webhook_deliveries (id, webhook_id, event_id, status, http_status, created_at, error, payload_preview) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    let prune: Vec<bsqlite.OwnedVal> = [sql_text(row.webhook_id), sql_text(row.webhook_id), .Int(keep)]
+    let _ = s.db.exec_params(
+        "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND id NOT IN (SELECT id FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC, id DESC LIMIT ?)",
+        prune.view_of(),
+    )?
+}
+
+priv fn decode_webhook_delivery(vals: [bsqlite.OwnedVal]) -> WebhookDeliveryRow {
+    WebhookDeliveryRow {
+        id: val_text(vals[0]),
+        webhook_id: val_text(vals[1]),
+        event_id: val_text(vals[2]),
+        status: val_text(vals[3]),
+        http_status: val_int(vals[4]),
+        created_at: val_int(vals[5]),
+        error: val_text(vals[6]),
+        payload_preview: val_text(vals[7]),
+    }
+}
+
+pub fn Store.list_webhook_deliveries(mut s: Store, webhook_id: str, limit: i64 = 50i64) -> Vec<WebhookDeliveryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit < 1i64 { 1i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(webhook_id), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, webhook_id, event_id, status, http_status, created_at, error, payload_preview FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+        params.view_of(),
+    )?
+    [decode_webhook_delivery(r.vals.view_of()) for r in rs.rows]
+}
+
+pub fn Store.get_webhook_delivery(mut s: Store, delivery_id: str) -> Option<WebhookDeliveryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(delivery_id)]
+    let rs = s.db.query_params(
+        "SELECT id, webhook_id, event_id, status, http_status, created_at, error, payload_preview FROM webhook_deliveries WHERE id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_webhook_delivery(rs.rows[0].vals.view_of())) }
 }
 
 // ---- per-thread todos ----

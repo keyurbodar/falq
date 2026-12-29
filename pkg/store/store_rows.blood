@@ -256,6 +256,18 @@ pub struct WebhookRow {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct WebhookDeliveryRow {
+    pub id: str
+    pub webhook_id: str
+    pub event_id: str = ""
+    pub status: str = "delivered"
+    pub http_status: i64 = 200i64
+    pub created_at: i64 = 0i64
+    pub error: str = ""
+    pub payload_preview: str = ""
+}
+
+@derive(std.Json, Eq, Show)
 pub struct TodoRow {
     pub thread_id: str
     pub id: str

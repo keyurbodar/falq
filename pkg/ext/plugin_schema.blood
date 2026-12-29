@@ -1,0 +1,92 @@
+/// Declarative Plugin Data Schema Registry (`pkg/ext/plugin_schema.blood`).
+///
+/// Plugins declare `tables`, `actions`, `tools`, `workflows`, and `preferences` once —
+/// Falq automatically backs every table with SQLite + `pkg/live` incremental splices and
+/// auto-renders `[preferences]` in both Web and Android Settings with zero plugin WS/SQL code!
+namespace ext
+
+@derive(std.Json, Eq, Show)
+pub struct PluginTableDef {
+    pub name: str
+    pub sort_col: str = "updated_at_ms"
+    pub columns: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginPrefDef {
+    pub key: str
+    pub label: str
+    /// `"string"`, `"boolean"`, `"number"`, `"select"`, or `"secret"`.
+    pub kind: str = "string"
+    pub description: str = ""
+    pub default_json: str = "null"
+    pub options: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginActionDef {
+    pub name: str
+    pub description: str = ""
+    pub mutates_tables: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginSchemaDecl {
+    pub plugin_id: str
+    pub title: str = ""
+    pub entry: str = ""
+    pub tables: Vec<PluginTableDef> = []
+    pub preferences: Vec<PluginPrefDef> = []
+    pub actions: Vec<PluginActionDef> = []
+    pub docs_paths: Vec<str> = []
+}
+
+pub struct PluginSchemaRegistry {
+    priv schemas: Map<str, PluginSchemaDecl>
+}
+
+pub fn PluginSchemaRegistry.new() -> PluginSchemaRegistry {
+    PluginSchemaRegistry { schemas: Map.new() }
+}
+
+pub fn is_valid_ident(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn PluginSchemaRegistry.register(mut r: PluginSchemaRegistry, decl: PluginSchemaDecl) -> Result<Vec<u32>, str> {
+    if !is_valid_ident(decl.plugin_id) {
+        return .Err("invalid plugin_id '${decl.plugin_id}'")
+    }
+    let table_ids: Vec<u32> = []
+    for t in decl.tables {
+        if !is_valid_ident(t.name) {
+            return .Err("invalid table name '${t.name}'")
+        }
+        table_ids.push(live.plugin_table_id(decl.plugin_id, t.name))
+    }
+    for p in decl.preferences {
+        if !is_valid_ident(p.key) {
+            return .Err("invalid preference key '${p.key}'")
+        }
+    }
+    r.schemas.insert(decl.plugin_id.clone(), decl.clone())
+    .Ok(table_ids)
+}
+
+pub fn PluginSchemaRegistry.get(r: PluginSchemaRegistry, plugin_id: str) -> Option<PluginSchemaDecl> {
+    r.schemas.get_cloned(plugin_id)
+}
+
+pub fn PluginSchemaRegistry.list(r: PluginSchemaRegistry) -> Vec<PluginSchemaDecl> {
+    r.schemas.values()
+}
+
+pub fn PluginSchemaRegistry.table_id(plugin_id: str, table_name: str) -> u32 {
+    live.plugin_table_id(plugin_id, table_name)
+}

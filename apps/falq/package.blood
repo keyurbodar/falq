@@ -8,6 +8,7 @@ Package {
         Dep { name: "durable" }
         Dep { name: "title" }
         Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "ext", caps: [.Clock, .Fs, .Process, .Random] }
         Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "realtime", caps: [.Clock, .Random] }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }

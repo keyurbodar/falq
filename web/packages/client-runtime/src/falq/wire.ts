@@ -5164,6 +5164,29 @@ const eventParsers = {
       updated_at_ms: num(o, "updated_at_ms"),
     };
   },
+  live_splice: (raw: unknown) => {
+    const o = obj(raw);
+    const rawOp = str(o, "op", "update");
+    const op: "insert" | "update" | "move" | "remove" | "reset" =
+      rawOp === "insert" ||
+      rawOp === "update" ||
+      rawOp === "move" ||
+      rawOp === "remove" ||
+      rawOp === "reset"
+        ? rawOp
+        : "update";
+    return {
+      view_id: num(o, "view_id", 0),
+      epoch: num(o, "epoch", 1),
+      seq: num(o, "seq", 0),
+      op,
+      row_id: str(o, "row_id"),
+      index: num(o, "index", 0),
+      old_index: num(o, "old_index", -1),
+      payload_json: str(o, "payload_json", "{}"),
+      total_rows: num(o, "total_rows", 0),
+    };
+  },
 } as const;
 
 type EventParsers = typeof eventParsers;
@@ -5385,6 +5408,10 @@ export type FalqExtensionBuildErrorEvent = Extract<
 export type FalqThreadIssueLinkEvent = Extract<
   FalqEvent,
   { readonly event: "thread_issue_linked" }
+>["data"];
+export type FalqLiveSpliceEvent = Extract<
+  FalqEvent,
+  { readonly event: "live_splice" }
 >["data"];
 
 export interface FalqHotSnapshotV1 {

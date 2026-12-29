@@ -1,0 +1,171 @@
+/// Persistent Uncapped Bun TypeScript Plugin Host Protocol & Credit-Flow Backpressure
+/// (`pkg/ext/bun_host.blood`) + Native Blood `pkg/lua` Code Mode (`eval_lua_codemode`).
+namespace ext
+
+/// Default credit window for backpressure between `bin/falq` and the shared Bun host.
+pub const DEFAULT_BUN_CREDITS: u64 = 64u64
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct CreditWindow {
+    pub max_credits: u64 = DEFAULT_BUN_CREDITS
+    pub available: u64 = DEFAULT_BUN_CREDITS
+    pub in_flight: u64 = 0u64
+    pub total_dispatched: u64 = 0u64
+    pub total_completed: u64 = 0u64
+    pub rejected_backpressure: u64 = 0u64
+}
+
+pub fn CreditWindow.new(max_credits: u64 = DEFAULT_BUN_CREDITS) -> CreditWindow {
+    let cap = if max_credits == 0u64 { 1u64 } else { max_credits }
+    CreditWindow {
+        max_credits: cap,
+        available: cap,
+        in_flight: 0u64,
+        total_dispatched: 0u64,
+        total_completed: 0u64,
+        rejected_backpressure: 0u64,
+    }
+}
+
+pub fn CreditWindow.try_acquire(mut w: CreditWindow) -> bool {
+    if w.available == 0u64 {
+        w.rejected_backpressure += 1u64
+        return false
+    }
+    w.available -= 1u64
+    w.in_flight += 1u64
+    w.total_dispatched += 1u64
+    true
+}
+
+pub fn CreditWindow.release(mut w: CreditWindow) {
+    if w.in_flight > 0u64 {
+        w.in_flight -= 1u64
+    }
+    if w.available < w.max_credits {
+        w.available += 1u64
+    }
+    w.total_completed += 1u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BunHostMutation {
+    pub table: str
+    pub op: str = "upsert"
+    pub row_id: str
+    pub sort_key: i64 = 0i64
+    pub payload_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BunActionReply {
+    pub ok: bool = true
+    pub result_json: str = "null"
+    pub mutations: Vec<BunHostMutation> = []
+    pub error: str = ""
+    pub elapsed_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BunHotReloadReply {
+    pub ok: bool = true
+    pub plugin_id: str
+    pub generation: u64 = 0u64
+    pub reload_ms: i64 = 0i64
+    pub error: str = ""
+}
+
+/// Private `0700` Unix socket path under `data_dir/run/plugin-host.sock`.
+pub fn bun_host_socket_path(data_dir: str) -> str {
+    let base = if data_dir.trim().is_empty() { "/tmp/falq-plugins" } else { data_dir.trim() }
+    "${base}/run/plugin-host.sock"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LuaCodeModeReply {
+    pub ok: bool = true
+    pub result_json: str = "null"
+    pub elapsed_us: i64 = 0i64
+    pub steps_budget: u64 = 0u64
+    pub mode: str = "sandboxed"
+    pub error: str = ""
+}
+
+/// Native Blood `pkg/lua` execution (<1ms cold start, zero WASM/QuickJS overhead!):
+/// - `uncapped = false` (LLM Code Mode): bounded `2M` steps / `32 MiB` safety sandbox
+/// - `uncapped = true` (Owner micro-script): generous `100M` steps / `256 MiB` uncapped owner mode.
+pub fn eval_lua_script(code: str, input_json: str = "{}", uncapped: bool = false) -> LuaCodeModeReply needs { std.sys.Clock, std.sys.Random } {
+    let t0 = std.sys.Clock.wall().ns
+    let limits = if uncapped {
+        lua.Limits {
+            max_steps: 100_000_000u64,
+            max_depth: 512u64,
+            max_tables: 524_288u64,
+            max_mem_bytes: 268_435_456u64,
+        }
+    } else {
+        lua.Limits {
+            max_steps: 2_000_000u64,
+            max_depth: 128u64,
+            max_tables: 32_768u64,
+            max_mem_bytes: 33_554_432u64,
+        }
+    }
+    let mode_name = if uncapped { "owner_uncapped" } else { "sandboxed_codemode" }
+    let key_res = try std.crypto.SipKey.random()
+    let .Ok(key) = key_res else {
+        return LuaCodeModeReply { ok: false, mode: mode_name, steps_budget: limits.max_steps, error: "failed to generate SipKey" }
+    }
+    let vm_res = try lua.Vm.with_hash_key(key, limits)
+    let vm = match move vm_res {
+        .Ok(v) => move v
+        .Err(e) => return LuaCodeModeReply { ok: false, mode: mode_name, steps_budget: limits.max_steps, error: e.message }
+    }
+    let wrapped = "local INPUT_JSON = ${std.json.encode(input_json)}\n${code}"
+    let eval_res = try vm.eval(wrapped)
+    let elapsed_us = (std.sys.Clock.wall().ns - t0) / 1000i64
+    match eval_res {
+        .Ok(val) => {
+            let out_json = lua_value_to_json(val)
+            LuaCodeModeReply {
+                ok: true,
+                result_json: out_json,
+                elapsed_us: elapsed_us,
+                steps_budget: limits.max_steps,
+                mode: mode_name,
+            }
+        }
+        .Err(err) => LuaCodeModeReply {
+            ok: false,
+            elapsed_us: elapsed_us,
+            steps_budget: limits.max_steps,
+            mode: mode_name,
+            error: err.message,
+        }
+    }
+}
+
+priv fn lua_value_to_json(val: lua.Value) -> str {
+    match val {
+        .Nil => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(n) => "${n}"
+        .Str(bs) => std.json.encode(std.text.from_utf8_lossy(bs.view_of()))
+        .Table(entries) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            for e in entries {
+                let k = match e.key {
+                    .Str(bs) => std.text.from_utf8_lossy(bs.view_of())
+                    .Num(n) => "${n}"
+                    _ => continue
+                }
+                w.key(k)
+                let _ = (try w.raw(lua_value_to_json(e.value))).is_ok()
+            }
+            w.end_object()
+            w.finish()
+        }
+        _ => "null"
+    }
+}

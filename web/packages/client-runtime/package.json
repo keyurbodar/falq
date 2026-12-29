@@ -4,6 +4,8 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
+    "./state/liveHolds": "./src/state/liveHolds.ts",
+    "./falq/liveExtClient": "./src/falq/liveExtClient.ts",
     "./list-format": "./src/listFormat.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./search-query-history": "./src/searchQueryHistory.ts",

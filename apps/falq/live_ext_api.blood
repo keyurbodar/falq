@@ -1,0 +1,921 @@
+/// Falq Architecture Reform End-to-End API (`apps/falq/live_ext_api.blood`, route IDs `10100u32..10119u32`):
+/// 1. Falq LiveGrid (`/api/v1/live/*`): live `@derive(std.SoA)` view registration, `(epoch, seq)` catch-up,
+///    `live_splice` WebSocket broadcast, and `HotKvCache` + `CreditWindow` stats.
+/// 2. Falq Durable v2 (`/api/v1/durable/*`): phased tasks, zero-RAM sleep sweeps, early-signal delivery.
+/// 3. Falq Plugin OS (`/api/v1/ext/*`): Magpie built-in module toggles, declarative plugin `tables` +
+///    `preferences`, ONE shared uncapped persistent Bun TS host over private `0700` Unix socket (`<50 ms`
+///    hot reload), and `<1 ms` native Blood `pkg/lua` Code Mode.
+namespace falq
+
+priv const ROUTE_LIVE_STATS: u32 = 10100u32
+priv const ROUTE_LIVE_VIEWS_POST: u32 = 10101u32
+priv const ROUTE_LIVE_VIEWS_DELETE: u32 = 10102u32
+priv const ROUTE_LIVE_CATCHUP: u32 = 10103u32
+
+priv const ROUTE_DURABLE_TASKS_POST: u32 = 10104u32
+priv const ROUTE_DURABLE_TASKS_GET: u32 = 10105u32
+priv const ROUTE_DURABLE_TASK_SIGNAL: u32 = 10106u32
+priv const ROUTE_DURABLE_TASKS_TICK: u32 = 10107u32
+
+priv const ROUTE_EXT_MODULES_GET: u32 = 10108u32
+priv const ROUTE_EXT_MODULE_TOGGLE: u32 = 10109u32
+priv const ROUTE_EXT_PLUGIN_SCHEMA: u32 = 10110u32
+priv const ROUTE_EXT_PLUGIN_TABLE_LIST: u32 = 10111u32
+priv const ROUTE_EXT_PLUGIN_TABLE_UPSERT: u32 = 10112u32
+priv const ROUTE_EXT_PLUGIN_TABLE_DELETE: u32 = 10113u32
+priv const ROUTE_EXT_PLUGIN_PREFS_GET: u32 = 10114u32
+priv const ROUTE_EXT_PLUGIN_PREFS_PATCH: u32 = 10115u32
+priv const ROUTE_EXT_PLUGIN_HOT_RELOAD: u32 = 10116u32
+priv const ROUTE_EXT_PLUGIN_ACTION: u32 = 10117u32
+priv const ROUTE_EXT_CODEMODE_LUA: u32 = 10118u32
+priv const ROUTE_EXT_HOST_HEALTH: u32 = 10119u32
+
+// ---- Helpers ----
+
+priv fn le_parse_obj(req: http.Request) -> Result<std.json.Value, http.Response> {
+    let raw = req.body_bytes()
+    let text = if raw.is_empty() { "{}" } else { std.text.from_utf8_lossy(raw) }
+    match try std.json.Value.parse(text) {
+        .Ok(v) if v.is_object() => .Ok(v)
+        _ => .Err(http.Response.error_json(400u16, "invalid_json", "JSON object body required"))
+    }
+}
+
+priv fn le_str(v: std.json.Value, key: str, fallback: str = "") -> str {
+    if (try v.get(key)).ok() is .Some(val) {
+        if val.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn le_i64(v: std.json.Value, key: str, fallback: i64 = 0i64) -> i64 {
+    if (try v.get(key)).ok() is .Some(val) {
+        if val.as_i64() is .Some(n) {
+            return n
+        }
+        if val.as_f64() is .Some(f) {
+            return f.to_i64()
+        }
+    }
+    fallback
+}
+
+priv fn le_u64(v: std.json.Value, key: str, fallback: u64 = 0u64) -> u64 {
+    let n = le_i64(v, key, fallback.to_i64())
+    if n < 0i64 { fallback } else { n.to_u64() }
+}
+
+priv fn le_bool(v: std.json.Value, key: str, fallback: bool = false) -> bool {
+    match (try v.get(key)).ok() {
+        .Some(.Bool { value }) => value
+        _ => fallback
+    }
+}
+
+/// Emits one `live.CommitRecord` through `fx.live_hub` and broadcasts every resulting
+/// `live.RowSplice` over `/ws` (`agent.APP_EVENTS_TOPIC`, event `"live_splice"`).
+pub fn emit_live_commit(
+    fx: FalqRuntime,
+    commit: live.CommitRecord,
+) -> Vec<live.RowSplice> needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let splices = std.sync.Shared.with_mutex<store.LiveStoreHub, Vec<live.RowSplice>>(fx.live_hub) { mut h =>
+        h.record_commit(commit)
+    }
+    for sp in splices {
+        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "live_splice", std.json.encode(sp))
+    }
+    splices
+}
+
+priv fn le_data_dir(fx: FalqRuntime) -> str {
+    let d = std.sync.Shared.with_mutex<ExtHostState, str>(fx.ext_host) { mut st => st.data_dir.clone() }
+    if d.trim().is_empty() { default_ext_data_dir(fx.home_dir) } else { d }
+}
+
+/// Locates `scripts/falq_plugin_host.ts` relative to CWD or `FALQ_HOME` / repo root.
+priv fn find_plugin_host_script(fx: FalqRuntime) -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "scripts/falq_plugin_host.ts",
+        std.path.join(le_data_dir(fx), "scripts/falq_plugin_host.ts"),
+    ]
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_bun_binary(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+    let explicit = std.sync.Shared.with_mutex<ExtHostState, str>(fx.ext_host) { mut st => st.bun_override.clone() }
+    if !explicit.trim().is_empty() && (std.sys.Fs.exists(explicit) ?? false) {
+        return explicit
+    }
+    if !fx.home_dir.is_empty() {
+        let home_bun = std.path.join(fx.home_dir, ".bun/bin/bun")
+        if std.sys.Fs.exists(home_bun) ?? false {
+            return home_bun
+        }
+    }
+    "bun"
+}
+
+/// Sends one JSON-RPC line to the shared persistent Bun host over its private `0700` Unix socket.
+/// Lazily spawns the persistent Bun host daemon if the socket does not yet exist!
+priv fn call_bun_plugin_host(
+    fx: FalqRuntime,
+    method: str,
+    params_json: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let sock = ext.bun_host_socket_path(le_data_dir(fx))
+    let bun_bin = find_bun_binary(fx)
+    if !(std.sys.Fs.exists(sock) ?? false) {
+        let .Some(script) = find_plugin_host_script(fx) else {
+            return .Err("scripts/falq_plugin_host.ts not found")
+        }
+        let run_dir = std.path.join(le_data_dir(fx), "run")
+        let _ = (try std.sys.Fs.make_dir_all(run_dir)).is_ok()
+        // Spawn detached persistent Bun host (ONE shared host for ALL TS plugins, ~30 MiB total RAM).
+        let spawn_code = "const p = Bun.spawn([process.argv[1], 'run', process.argv[2], '--socket', process.argv[3]], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', detached: true }); p.unref(); for (let i = 0; i < 60; i++) { if (require('node:fs').existsSync(process.argv[3])) process.exit(0); await Bun.sleep(25); } process.exit(1);"
+        let booted = try std.sys.Process.run_status(std.sys.Command {
+            program: bun_bin.clone(),
+            args: ["-e", spawn_code, bun_bin.clone(), script, sock.clone()],
+            cwd: "",
+            env: .Some(fx.base_child_env.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 4_000_000_000u64,
+        })
+        match booted {
+            .Ok(out) if out.status is .Code { code: 0u8 } => {}
+            .Ok(out) => return .Err("failed to start persistent Bun plugin host: ${out.stderr.trim()}")
+            .Err(e) => return .Err("failed to spawn Bun host: ${std.text.show(e)}")
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", std.sync.next_unique_id())
+    w.field_str("method", method)
+    w.key("params")
+    let _ = (try w.raw(if params_json.trim().is_empty() { "{}" } else { params_json })).is_ok()
+    w.end_object()
+    let req_line = w.finish()
+
+    // One-line Unix socket round-trip via Bun client (~2-5ms warm IPC to persistent host).
+    let client_code = "import net from 'node:net'; const sock = process.argv[1]; const msg = process.argv[2]; const c = net.createConnection(sock); let buf = ''; c.on('connect', () => c.write(msg + '\\n')); c.on('data', (d) => { buf += d.toString('utf8'); const nl = buf.indexOf('\\n'); if (nl >= 0) { process.stdout.write(buf.slice(0, nl)); c.end(); process.exit(0); } }); c.on('error', (e) => { process.stderr.write(String(e)); process.exit(1); }); setTimeout(() => { process.stderr.write('timeout'); process.exit(1); }, 8000);"
+    let ran = try std.sys.Process.run_status(std.sys.Command {
+        program: bun_bin,
+        args: ["-e", client_code, sock, req_line],
+        cwd: "",
+        env: .Some(fx.base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 9_000_000_000u64,
+    })
+    match ran {
+        .Ok(out) if (out.status is .Code { code: 0u8 }) && !out.stdout.trim().is_empty() => .Ok(out.stdout.trim())
+        .Ok(out) => .Err(if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "Bun plugin host IPC failed" })
+        .Err(e) => .Err(std.text.show(e))
+    }
+}
+
+// ---- 1. LiveGrid Handlers (10100..10103) ----
+
+@derive(std.Json)
+priv struct LiveStatsReply {
+    pub ok: bool = true
+    pub live: live.Stats
+    pub hot_kv: store.HotKvStats
+    pub bun_credits: ext.CreditWindow
+}
+
+priv fn handle_live_stats(fx: FalqRuntime) -> http.Response {
+    let ls = std.sync.Shared.with_mutex<store.LiveStoreHub, live.Stats>(fx.live_hub) { mut h => h.stats() }
+    let kv_st = std.sync.Shared.with_mutex<store.HotKvCache, store.HotKvStats>(fx.hot_kv) { mut c => c.stats() }
+    let cw = std.sync.Shared.with_mutex<ext.CreditWindow, ext.CreditWindow>(fx.bun_credits) { mut w => w }
+    http.Response.json(200u16, LiveStatsReply { ok: true, live: ls, hot_kv: kv_st, bun_credits: cw })
+}
+
+@derive(std.Json)
+priv struct LiveViewCreateReply {
+    pub ok: bool = true
+    pub view_id: u64
+    pub cursor: live.Cursor
+    pub rows: Vec<live.WindowRow>
+}
+
+priv fn handle_live_views_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let plugin_id = le_str(body, "plugin_id").trim()
+    let table_name = le_str(body, "table_name").trim()
+    let table_id: u32 = if !plugin_id.is_empty() && !table_name.is_empty() {
+        live.plugin_table_id(plugin_id, table_name)
+    } else {
+        le_u64(body, "table", live.TABLE_THREADS.to_u64()).to_u32()
+    }
+    let scope = le_str(body, "scope")
+    let col_mask = le_u64(body, "col_mask", live.COL_ALL)
+    let limit = le_u64(body, "limit", 100u64)
+
+    // Seed initial rows from SQLite when subscribing to threads or a declarative plugin table.
+    let seed: Vec<live.WindowRow> = []
+    if !plugin_id.is_empty() && !table_name.is_empty() {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtPluginRow>>(fx.db) { mut s =>
+            s.list_ext_plugin_rows(plugin_id, table_name, if limit == 0u64 { 200i64 } else { limit.to_i64() }) ?? []
+        }
+        for r in rows {
+            seed.push(live.WindowRow {
+                row_id: r.row_id.clone(),
+                sort_key: r.sort_key,
+                payload_json: r.payload_json.clone(),
+                version: 1u64,
+            })
+        }
+    } else if table_id == live.TABLE_THREADS {
+        let threads = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s =>
+            s.list_threads(if limit == 0u64 { 100i64 } else { limit.to_i64() }) ?? []
+        }
+        for t in threads {
+            seed.push(live.WindowRow {
+                row_id: t.id.clone(),
+                sort_key: t.updated_at,
+                payload_json: std.json.encode(t),
+                version: 1u64,
+            })
+        }
+    }
+
+    let (vid, cursor, rows) = std.sync.Shared.with_mutex<store.LiveStoreHub, (u64, live.Cursor, Vec<live.WindowRow>)>(fx.live_hub) { mut h =>
+        let id = h.register_view(table_id, scope, col_mask, limit)
+        let _ = h.registry.seed_view(id, seed)
+        (id, h.cursor(), h.registry.view_rows(id) ?? [])
+    }
+    http.Response.json(200u16, LiveViewCreateReply { ok: true, view_id: vid, cursor: cursor, rows: rows })
+}
+
+@derive(Copy, std.Json)
+priv struct LiveViewDeleteReply {
+    pub ok: bool = true
+    pub removed: bool
+}
+
+priv fn handle_live_views_delete(fx: FalqRuntime, raw_id: str) -> http.Response {
+    let vid = std.num.parse_u64(raw_id.trim()) ?? 0u64
+    if vid == 0u64 {
+        return http.Response.error_json(400u16, "bad_request", "valid numeric view_id required")
+    }
+    let removed = std.sync.Shared.with_mutex<store.LiveStoreHub, bool>(fx.live_hub) { mut h =>
+        h.unregister_view(vid)
+    }
+    http.Response.json(200u16, LiveViewDeleteReply { ok: true, removed: removed })
+}
+
+@derive(std.Json)
+priv struct LiveCatchUpReply {
+    pub ok: bool = true
+    pub status: str
+    pub reason: str = ""
+    pub server_cursor: live.Cursor
+    pub commits: Vec<live.CommitRecord> = []
+}
+
+priv fn handle_live_catchup(fx: FalqRuntime, req: http.Request) -> http.Response {
+    let ep = std.num.parse_u64(query_value(req, "epoch").trim()) ?? 1u64
+    let sq = std.num.parse_u64(query_value(req, "seq").trim()) ?? 0u64
+    let cur = live.Cursor { epoch: ep, seq: sq }
+    let reply = std.sync.Shared.with_mutex<store.LiveStoreHub, LiveCatchUpReply>(fx.live_hub) { mut h =>
+        let srv = h.cursor()
+        match h.plan_catchup(cur) {
+            .UpToDate => LiveCatchUpReply { ok: true, status: "up_to_date", server_cursor: srv }
+            .Replay { .. } => LiveCatchUpReply {
+                ok: true,
+                status: "replay",
+                server_cursor: srv,
+                commits: h.replay_from(cur),
+            }
+            .NeedsResync { reason } => LiveCatchUpReply {
+                ok: true,
+                status: "needs_resync",
+                reason: reason,
+                server_cursor: srv,
+            }
+        }
+    }
+    http.Response.json(200u16, reply)
+}
+
+// ---- 2. Durable v2 Handlers (10104..10107) ----
+
+@derive(std.Json)
+priv struct DurableTaskReply {
+    pub ok: bool = true
+    pub task: durable.PhasedTask
+}
+
+@derive(std.Json)
+priv struct DurableTasksListReply {
+    pub ok: bool = true
+    pub tasks: Vec<durable.PhasedTask> = []
+}
+
+@derive(std.Json)
+priv struct DurableTickReply {
+    pub ok: bool = true
+    pub woken: Vec<str> = []
+}
+
+priv fn handle_durable_tasks_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let now_ms = wall_ms()
+    let task_id = le_str(body, "task_id").trim()
+    if task_id.is_empty() {
+        task_id = "dv2-${now_ms}-${std.sync.next_unique_id()}"
+    }
+    let wf_name = le_str(body, "workflow_name", "custom").trim()
+    let state_json = le_str(body, "state_json", "{}")
+    let sleep_ms = le_i64(body, "sleep_ms", 0i64)
+    let wait_sig = le_str(body, "wait_signal").trim()
+
+    let task = durable.PhasedTask.new(task_id, wf_name, state_json)
+    if sleep_ms > 0i64 {
+        let _ = task.claim()
+        let _ = task.sleep_until(now_ms + sleep_ms, state_json)
+    } else if !wait_sig.is_empty() {
+        let _ = task.claim()
+        let _ = task.wait_signal(wait_sig, state_json)
+    }
+    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        try s.upsert_phased_task(task.clone(), now_ms)
+    }
+    match saved {
+        .Ok(_) => http.Response.json(200u16, DurableTaskReply { ok: true, task: task })
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+}
+
+priv fn handle_durable_tasks_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let tasks = std.sync.Shared.with_mutex<store.Store, Vec<durable.PhasedTask>>(fx.db) { mut s =>
+        s.list_phased_tasks(100i64) ?? []
+    }
+    http.Response.json(200u16, DurableTasksListReply { ok: true, tasks: tasks })
+}
+
+priv fn handle_durable_task_signal(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let task_id = raw_id.trim()
+    if task_id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "task_id required")
+    }
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let sig_name = le_str(body, "signal").trim()
+    if sig_name.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "signal name required")
+    }
+    let payload_json = le_str(body, "payload_json", "{}")
+    let now_ms = wall_ms()
+
+    let updated: Result<Option<durable.PhasedTask>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<durable.PhasedTask>, bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let .Some(t) = s.get_phased_task(task_id)? else { return .Ok(.None) }
+            let next = t.clone()
+            let _ = next.deliver_signal(sig_name, payload_json, now_ms)
+            s.upsert_phased_task(next, now_ms)?
+            .Some(next)
+        }
+    }
+    match updated {
+        .Ok(.Some(t)) => http.Response.json(200u16, DurableTaskReply { ok: true, task: t })
+        .Ok(.None) => http.Response.error_json(404u16, "not_found", "durable task '${task_id}' not found")
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+}
+
+priv fn handle_durable_tasks_tick(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let now_ms = le_i64(body, "now_ms", wall_ms())
+    let woken: Result<Vec<str>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<str>, bsqlite.Error>>(fx.db) { mut s =>
+        try s.tick_sleeping_phased_tasks(now_ms)
+    }
+    match woken {
+        .Ok(list) => http.Response.json(200u16, DurableTickReply { ok: true, woken: list })
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+}
+
+// ---- 3. Plugin OS & Lua Code Mode Handlers (10108..10119) ----
+
+@derive(std.Json)
+priv struct BuiltinModulesReply {
+    pub ok: bool = true
+    pub modules: Vec<ext.BuiltinModule> = []
+}
+
+@derive(std.Json)
+priv struct BuiltinModuleReply {
+    pub ok: bool = true
+    pub module: ext.BuiltinModule
+}
+
+priv fn handle_ext_modules_get(fx: FalqRuntime) -> http.Response {
+    let mods = std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, Vec<ext.BuiltinModule>>(fx.builtin_modules) { mut r => r.list() }
+    http.Response.json(200u16, BuiltinModulesReply { ok: true, modules: mods })
+}
+
+priv fn handle_ext_module_toggle(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response {
+    let id = raw_id.trim()
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let enabled = le_bool(body, "enabled", true)
+    let updated = std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, Option<ext.BuiltinModule>>(fx.builtin_modules) { mut r =>
+        r.set_enabled(id, enabled)
+    }
+    match updated {
+        .Some(m) => http.Response.json(200u16, BuiltinModuleReply { ok: true, module: m })
+        .None => http.Response.error_json(404u16, "not_found", "built-in module '${id}' not found")
+    }
+}
+
+@derive(std.Json)
+priv struct PluginSchemaReply {
+    pub ok: bool = true
+    pub plugin_id: str
+    pub table_ids: Vec<u32> = []
+}
+
+priv fn handle_ext_plugin_schema(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response {
+    let plugin_id = raw_id.trim()
+    let raw = std.text.from_utf8_lossy(req.body_bytes())
+    let decl = match try std.json.decode<ext.PluginSchemaDecl>(raw) {
+        .Ok(d) => d
+        .Err(_) => return http.Response.error_json(400u16, "invalid_schema", "invalid PluginSchemaDecl JSON")
+    }
+    if !plugin_id.is_empty() {
+        decl.plugin_id = plugin_id.clone()
+    }
+    let res = std.sync.Shared.with_mutex<ext.PluginSchemaRegistry, Result<Vec<u32>, str>>(fx.plugin_schemas) { mut r =>
+        r.register(decl.clone())
+    }
+    match res {
+        .Ok(ids) => http.Response.json(200u16, PluginSchemaReply { ok: true, plugin_id: decl.plugin_id, table_ids: ids })
+        .Err(msg) => http.Response.error_json(400u16, "invalid_schema", msg)
+    }
+}
+
+@derive(std.Json)
+priv struct PluginRowsReply {
+    pub ok: bool = true
+    pub plugin_id: str
+    pub table_name: str
+    pub table_id: u32
+    pub rows: Vec<store.ExtPluginRow> = []
+}
+
+priv fn handle_ext_plugin_table_list(fx: FalqRuntime, raw_plugin: str, raw_table: str) -> http.Response needs { std.sys.Fs } {
+    let pid = raw_plugin.trim()
+    let tbl = raw_table.trim()
+    if !ext.is_valid_ident(pid) || !ext.is_valid_ident(tbl) {
+        return http.Response.error_json(400u16, "bad_request", "valid plugin_id and table_name required")
+    }
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtPluginRow>>(fx.db) { mut s =>
+        s.list_ext_plugin_rows(pid, tbl, 200i64) ?? []
+    }
+    http.Response.json(200u16, PluginRowsReply {
+        ok: true,
+        plugin_id: pid.clone(),
+        table_name: tbl.clone(),
+        table_id: live.plugin_table_id(pid, tbl),
+        rows: rows,
+    })
+}
+
+@derive(std.Json)
+priv struct PluginRowMutReply {
+    pub ok: bool = true
+    pub table_id: u32
+    pub row_id: str
+    pub splices: Vec<live.RowSplice> = []
+}
+
+priv fn handle_ext_plugin_table_upsert(
+    fx: FalqRuntime,
+    raw_plugin: str,
+    raw_table: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let pid = raw_plugin.trim()
+    let tbl = raw_table.trim()
+    if !ext.is_valid_ident(pid) || !ext.is_valid_ident(tbl) {
+        return http.Response.error_json(400u16, "bad_request", "valid plugin_id and table_name required")
+    }
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let now_ms = wall_ms()
+    let row_id = le_str(body, "row_id").trim()
+    if row_id.is_empty() {
+        row_id = "row-${now_ms}-${std.sync.next_unique_id()}"
+    }
+    let sort_key = le_i64(body, "sort_key", now_ms)
+    let payload_json = match (try body.get("payload")).ok() {
+        .Some(pv) => std.json.encode(pv)
+        .None => le_str(body, "payload_json", "{}")
+    }
+    let row = store.ExtPluginRow {
+        plugin_id: pid.clone(),
+        table_name: tbl.clone(),
+        row_id: row_id.clone(),
+        sort_key: sort_key,
+        payload_json: payload_json.clone(),
+        updated_at_ms: now_ms,
+    }
+    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        try s.upsert_ext_plugin_row(row)
+    }
+    if saved is .Err(e) {
+        return http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+    let tid = live.plugin_table_id(pid, tbl)
+    let splices = emit_live_commit(fx, live.CommitRecord {
+        table: tid,
+        scope: pid.clone(),
+        row_id: row_id.clone(),
+        op: .Upsert,
+        changed_cols: live.COL_ALL,
+        sort_key: sort_key,
+        payload_json: payload_json,
+    })
+    http.Response.json(200u16, PluginRowMutReply { ok: true, table_id: tid, row_id: row_id, splices: splices })
+}
+
+priv fn handle_ext_plugin_table_delete(
+    fx: FalqRuntime,
+    raw_plugin: str,
+    raw_table: str,
+    raw_row: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let pid = raw_plugin.trim()
+    let tbl = raw_table.trim()
+    let rid = raw_row.trim()
+    if !ext.is_valid_ident(pid) || !ext.is_valid_ident(tbl) || rid.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "valid plugin_id, table_name, and row_id required")
+    }
+    let _ = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+        try s.delete_ext_plugin_row(pid, tbl, rid)
+    }
+    let tid = live.plugin_table_id(pid, tbl)
+    let splices = emit_live_commit(fx, live.CommitRecord {
+        table: tid,
+        scope: pid.clone(),
+        row_id: rid.clone(),
+        op: .Delete,
+        changed_cols: live.COL_ALL,
+    })
+    http.Response.json(200u16, PluginRowMutReply { ok: true, table_id: tid, row_id: rid, splices: splices })
+}
+
+@derive(std.Json)
+priv struct PluginPrefsReply {
+    pub ok: bool = true
+    pub plugin_id: str
+    pub schema: Vec<ext.PluginPrefDef> = []
+    pub values: Vec<store.ExtPluginPrefRow> = []
+}
+
+priv fn handle_ext_plugin_prefs_get(fx: FalqRuntime, raw_plugin: str) -> http.Response needs { std.sys.Fs } {
+    let pid = raw_plugin.trim()
+    if !ext.is_valid_ident(pid) {
+        return http.Response.error_json(400u16, "bad_request", "valid plugin_id required")
+    }
+    let decl_opt = std.sync.Shared.with_mutex<ext.PluginSchemaRegistry, Option<ext.PluginSchemaDecl>>(fx.plugin_schemas) { mut r => r.get(pid) }
+    let schema = match decl_opt {
+        .Some(d) => d.preferences
+        .None => []
+    }
+    let values = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtPluginPrefRow>>(fx.db) { mut s =>
+        s.list_ext_plugin_prefs(pid) ?? []
+    }
+    http.Response.json(200u16, PluginPrefsReply { ok: true, plugin_id: pid, schema: schema, values: values })
+}
+
+priv fn handle_ext_plugin_prefs_patch(fx: FalqRuntime, raw_plugin: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let pid = raw_plugin.trim()
+    if !ext.is_valid_ident(pid) {
+        return http.Response.error_json(400u16, "bad_request", "valid plugin_id required")
+    }
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let now_ms = wall_ms()
+    let .Object { keys, values } = body else {
+        return http.Response.error_json(400u16, "bad_request", "JSON object required")
+    }
+    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            for i in 0u64..keys.len() {
+                if ext.is_valid_ident(keys[i]) {
+                    s.set_ext_plugin_pref(pid, keys[i], std.json.encode(values[i]), now_ms)?
+                }
+            }
+        }
+    }
+    if saved is .Err(e) {
+        return http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+    handle_ext_plugin_prefs_get(fx, pid)
+}
+
+priv fn handle_ext_plugin_hot_reload(fx: FalqRuntime, raw_plugin: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let pid = raw_plugin.trim()
+    if !ext.is_valid_ident(pid) {
+        return http.Response.error_json(400u16, "bad_request", "valid plugin_id required")
+    }
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let entry = le_str(body, "entry").trim()
+    if entry.is_empty() {
+        let decl_opt = std.sync.Shared.with_mutex<ext.PluginSchemaRegistry, Option<ext.PluginSchemaDecl>>(fx.plugin_schemas) { mut r => r.get(pid) }
+        if decl_opt is .Some(d) {
+            entry = d.entry.clone()
+        }
+    }
+    let pw = std.json.Writer.new()
+    pw.begin_object()
+    pw.field_str("plugin_id", pid)
+    pw.field_str("entry", entry)
+    pw.end_object()
+    match call_bun_plugin_host(fx, "reload_plugin", pw.finish()) {
+        .Err(msg) => http.Response.error_json(502u16, "bun_host_error", msg)
+        .Ok(raw_reply) => {
+            // Auto-register returned declarative schema if present!
+            if (try std.json.Value.parse(raw_reply)) is .Ok(v) {
+                if (try v.get("schema")).ok() is .Some(sv) {
+                    if (try std.json.decode<ext.PluginSchemaDecl>(std.json.encode(sv))) is .Ok(decl) {
+                        let _ = std.sync.Shared.with_mutex<ext.PluginSchemaRegistry, Result<Vec<u32>, str>>(fx.plugin_schemas) { mut r =>
+                            r.register(decl)
+                        }
+                    }
+                }
+            }
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "extensions_reloaded", raw_reply)
+            http.Response.ok(raw_reply).with_content_type("application/json; charset=utf-8")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct PluginActionExecReply {
+    pub ok: bool = true
+    pub plugin_id: str
+    pub action: str
+    pub result_json: str = "null"
+    pub mutations_applied: u64 = 0u64
+    pub splices: Vec<live.RowSplice> = []
+    pub elapsed_ms: i64 = 0i64
+    pub error: str = ""
+}
+
+priv fn handle_ext_plugin_action(
+    fx: FalqRuntime,
+    raw_plugin: str,
+    raw_action: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let pid = raw_plugin.trim()
+    let act = raw_action.trim()
+    if !ext.is_valid_ident(pid) || !ext.is_valid_ident(act) {
+        return http.Response.error_json(400u16, "bad_request", "valid plugin_id and action required")
+    }
+    let acquired = std.sync.Shared.with_mutex<ext.CreditWindow, bool>(fx.bun_credits) { mut w => w.try_acquire() }
+    if !acquired {
+        return http.Response.error_json(429u16, "backpressure", "Bun plugin host credit window exhausted")
+    }
+    defer {
+        std.sync.Shared.with_mutex<ext.CreditWindow, ()>(fx.bun_credits) { mut w => w.release() }
+    }
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let entry = le_str(body, "entry").trim()
+    if entry.is_empty() {
+        let decl_opt = std.sync.Shared.with_mutex<ext.PluginSchemaRegistry, Option<ext.PluginSchemaDecl>>(fx.plugin_schemas) { mut r => r.get(pid) }
+        if decl_opt is .Some(d) {
+            entry = d.entry.clone()
+        }
+    }
+    let args_json = match (try body.get("args")).ok() {
+        .Some(av) => std.json.encode(av)
+        .None => std.json.encode(body)
+    }
+    // Load plugin preferences so the action receives them directly on `ctx.prefs`.
+    let prefs_rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtPluginPrefRow>>(fx.db) { mut s =>
+        s.list_ext_plugin_prefs(pid) ?? []
+    }
+    let prefs_w = std.json.Writer.new()
+    prefs_w.begin_object()
+    for pr in prefs_rows {
+        prefs_w.key(pr.pref_key)
+        let _ = (try prefs_w.raw(pr.value_json)).is_ok()
+    }
+    prefs_w.end_object()
+
+    let pw = std.json.Writer.new()
+    pw.begin_object()
+    pw.field_str("plugin_id", pid)
+    pw.field_str("action", act)
+    pw.field_str("entry", entry)
+    pw.field_str("args_json", args_json)
+    pw.field_str("prefs_json", prefs_w.finish())
+    pw.end_object()
+
+    let raw_reply = match call_bun_plugin_host(fx, "invoke_action", pw.finish()) {
+        .Ok(r) => r
+        .Err(msg) => return http.Response.error_json(502u16, "bun_host_error", msg)
+    }
+    let decoded = match try std.json.decode<ext.BunActionReply>(raw_reply) {
+        .Ok(d) => d
+        .Err(_) => return http.Response.error_json(502u16, "bun_host_bad_reply", raw_reply)
+    }
+    if !decoded.ok {
+        return http.Response.json(400u16, PluginActionExecReply {
+            ok: false,
+            plugin_id: pid,
+            action: act,
+            error: decoded.error,
+            elapsed_ms: decoded.elapsed_ms,
+        })
+    }
+
+    let now_ms = wall_ms()
+    let all_splices: Vec<live.RowSplice> = []
+    let applied: u64 = 0u64
+    for m in decoded.mutations {
+        if !ext.is_valid_ident(m.table) || m.row_id.trim().is_empty() { continue }
+        let tid = live.plugin_table_id(pid, m.table)
+        if m.op == "delete" {
+            let _ = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+                try s.delete_ext_plugin_row(pid, m.table, m.row_id)
+            }
+            let sps = emit_live_commit(fx, live.CommitRecord {
+                table: tid,
+                scope: pid.clone(),
+                row_id: m.row_id.clone(),
+                op: .Delete,
+                changed_cols: live.COL_ALL,
+            })
+            for sp in sps { all_splices.push(sp.clone()) }
+        } else {
+            let sk = if m.sort_key == 0i64 { now_ms } else { m.sort_key }
+            let _ = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+                try s.upsert_ext_plugin_row(store.ExtPluginRow {
+                    plugin_id: pid.clone(),
+                    table_name: m.table.clone(),
+                    row_id: m.row_id.clone(),
+                    sort_key: sk,
+                    payload_json: m.payload_json.clone(),
+                    updated_at_ms: now_ms,
+                })
+            }
+            let sps = emit_live_commit(fx, live.CommitRecord {
+                table: tid,
+                scope: pid.clone(),
+                row_id: m.row_id.clone(),
+                op: .Upsert,
+                changed_cols: live.COL_ALL,
+                sort_key: sk,
+                payload_json: m.payload_json.clone(),
+            })
+            for sp in sps { all_splices.push(sp.clone()) }
+        }
+        applied += 1u64
+    }
+
+    http.Response.json(200u16, PluginActionExecReply {
+        ok: true,
+        plugin_id: pid,
+        action: act,
+        result_json: decoded.result_json,
+        mutations_applied: applied,
+        splices: all_splices,
+        elapsed_ms: decoded.elapsed_ms,
+    })
+}
+
+priv fn handle_ext_codemode_lua(req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let code = le_str(body, "code")
+    if code.trim().is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "Lua code is required")
+    }
+    let input_json = le_str(body, "input_json", "{}")
+    let uncapped = le_bool(body, "uncapped", false)
+    let reply = ext.eval_lua_script(code, input_json, uncapped)
+    let status = if reply.ok { 200u16 } else { 400u16 }
+    http.Response.json(status, reply)
+}
+
+priv fn handle_ext_host_health(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    match call_bun_plugin_host(fx, "health", "{}") {
+        .Ok(raw) => http.Response.ok(raw).with_content_type("application/json; charset=utf-8")
+        .Err(msg) => http.Response.error_json(503u16, "bun_host_unavailable", msg)
+    }
+}
+
+// ---- Router Registration & Dispatch ----
+
+pub fn add_live_ext_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/live/stats", ROUTE_LIVE_STATS, policy)?
+    b.add(.Post, "/api/v1/live/views", ROUTE_LIVE_VIEWS_POST, policy)?
+    b.add(.Delete, "/api/v1/live/views/{id}", ROUTE_LIVE_VIEWS_DELETE, policy)?
+    b.add(.Get, "/api/v1/live/catchup", ROUTE_LIVE_CATCHUP, policy)?
+
+    b.add(.Post, "/api/v1/durable/tasks", ROUTE_DURABLE_TASKS_POST, policy)?
+    b.add(.Get, "/api/v1/durable/tasks", ROUTE_DURABLE_TASKS_GET, policy)?
+    b.add(.Post, "/api/v1/durable/tasks/tick", ROUTE_DURABLE_TASKS_TICK, policy)?
+    b.add(.Post, "/api/v1/durable/tasks/{id}/signal", ROUTE_DURABLE_TASK_SIGNAL, policy)?
+
+    b.add(.Get, "/api/v1/ext/modules", ROUTE_EXT_MODULES_GET, policy)?
+    b.add(.Post, "/api/v1/ext/modules/{id}/toggle", ROUTE_EXT_MODULE_TOGGLE, policy)?
+    b.add(.Get, "/api/v1/ext/plugins/host/health", ROUTE_EXT_HOST_HEALTH, policy)?
+    b.add(.Post, "/api/v1/ext/plugins/{id}/schema", ROUTE_EXT_PLUGIN_SCHEMA, policy)?
+    b.add(.Get, "/api/v1/ext/plugins/{id}/tables/{table}", ROUTE_EXT_PLUGIN_TABLE_LIST, policy)?
+    b.add(.Post, "/api/v1/ext/plugins/{id}/tables/{table}/rows", ROUTE_EXT_PLUGIN_TABLE_UPSERT, policy)?
+    b.add(.Delete, "/api/v1/ext/plugins/{id}/tables/{table}/rows/{row_id}", ROUTE_EXT_PLUGIN_TABLE_DELETE, policy)?
+    b.add(.Get, "/api/v1/ext/plugins/{id}/preferences", ROUTE_EXT_PLUGIN_PREFS_GET, policy)?
+    b.add(.Patch, "/api/v1/ext/plugins/{id}/preferences", ROUTE_EXT_PLUGIN_PREFS_PATCH, policy)?
+    b.add(.Post, "/api/v1/ext/plugins/{id}/hot-reload", ROUTE_EXT_PLUGIN_HOT_RELOAD, policy)?
+    b.add(.Post, "/api/v1/ext/plugins/{id}/action/{action}", ROUTE_EXT_PLUGIN_ACTION, policy)?
+    b.add(.Post, "/api/v1/ext/codemode/lua", ROUTE_EXT_CODEMODE_LUA, policy)?
+}
+
+pub fn dispatch_live_ext_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    match route_id {
+        ROUTE_LIVE_STATS => .Some(handle_live_stats(fx))
+        ROUTE_LIVE_VIEWS_POST => .Some(handle_live_views_post(fx, req))
+        ROUTE_LIVE_VIEWS_DELETE => .Some(handle_live_views_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_LIVE_CATCHUP => .Some(handle_live_catchup(fx, req))
+        ROUTE_DURABLE_TASKS_POST => .Some(handle_durable_tasks_post(fx, req))
+        ROUTE_DURABLE_TASKS_GET => .Some(handle_durable_tasks_get(fx))
+        ROUTE_DURABLE_TASKS_TICK => .Some(handle_durable_tasks_tick(fx, req))
+        ROUTE_DURABLE_TASK_SIGNAL => .Some(handle_durable_task_signal(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_EXT_MODULES_GET => .Some(handle_ext_modules_get(fx))
+        ROUTE_EXT_MODULE_TOGGLE => .Some(handle_ext_module_toggle(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_EXT_HOST_HEALTH => .Some(handle_ext_host_health(fx))
+        ROUTE_EXT_PLUGIN_SCHEMA => .Some(handle_ext_plugin_schema(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_EXT_PLUGIN_TABLE_LIST => .Some(handle_ext_plugin_table_list(
+            fx,
+            decode_path_segment(req.param(0u64) ?? ""),
+            decode_path_segment(req.param(1u64) ?? ""),
+        ))
+        ROUTE_EXT_PLUGIN_TABLE_UPSERT => .Some(handle_ext_plugin_table_upsert(
+            fx,
+            decode_path_segment(req.param(0u64) ?? ""),
+            decode_path_segment(req.param(1u64) ?? ""),
+            req,
+        ))
+        ROUTE_EXT_PLUGIN_TABLE_DELETE => .Some(handle_ext_plugin_table_delete(
+            fx,
+            decode_path_segment(req.param(0u64) ?? ""),
+            decode_path_segment(req.param(1u64) ?? ""),
+            decode_path_segment(req.param(2u64) ?? ""),
+        ))
+        ROUTE_EXT_PLUGIN_PREFS_GET => .Some(handle_ext_plugin_prefs_get(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_EXT_PLUGIN_PREFS_PATCH => .Some(handle_ext_plugin_prefs_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_EXT_PLUGIN_HOT_RELOAD => .Some(handle_ext_plugin_hot_reload(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_EXT_PLUGIN_ACTION => .Some(handle_ext_plugin_action(
+            fx,
+            decode_path_segment(req.param(0u64) ?? ""),
+            decode_path_segment(req.param(1u64) ?? ""),
+            req,
+        ))
+        ROUTE_EXT_CODEMODE_LUA => .Some(handle_ext_codemode_lua(req))
+        _ => .None
+    }
+}

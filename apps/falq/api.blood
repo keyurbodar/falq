@@ -505,12 +505,24 @@ pub layer FalqApiLive(
         }
         let asked = if own_dir.is_empty() { normalized } else { store.ThreadRow { cwd: own_dir.clone(), ..normalized } }
         // Published before the store is free again, so events come in the order of the writes.
-        std.sync.Shared.with_mutex<store.Store, CreateThreadReply>(db_ref) { mut s =>
+        let created = std.sync.Shared.with_mutex<store.Store, CreateThreadReply>(db_ref) { mut s =>
             if (try save_thread_in(mut s, asked, own_dir)) is .Err(e) { return CreateThreadReply { ok: false, error: std.text.show(e) } }
             let stored = s.get_thread(body.id) ?? .None
             if stored is .Some(row) { publish_whole_thread(hub, mut s, row) }
             CreateThreadReply { ok: true, thread: stored }
         }
+        if created.thread is .Some(t) {
+            let _ = emit_live_commit(fx, live.CommitRecord {
+                table: live.TABLE_THREADS,
+                scope: "",
+                row_id: t.id.clone(),
+                op: .Upsert,
+                changed_cols: live.COL_ALL,
+                sort_key: t.updated_at,
+                payload_json: std.json.encode(t),
+            })
+        }
+        created
     }
 
     fn get_thread(id: str) -> ThreadDetailReply {
@@ -565,7 +577,16 @@ pub layer FalqApiLive(
         }
         close_kept_agents(fx, id)
         forget_turn_work(fx)
-        if deleted.is_ok() { drop_scratch_dir(fx, cwd, machine_id) }
+        if deleted.is_ok() {
+            drop_scratch_dir(fx, cwd, machine_id)
+            let _ = emit_live_commit(fx, live.CommitRecord {
+                table: live.TABLE_THREADS,
+                scope: "",
+                row_id: id.clone(),
+                op: .Delete,
+                changed_cols: live.COL_ALL,
+            })
+        }
         ok_reply(deleted)
     }
 

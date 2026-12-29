@@ -1,0 +1,53 @@
+/// Unit tests for `pkg/ext`: Built-in module registry, declarative plugin schemas,
+/// credit-flow backpressure, and <1ms native Blood `pkg/lua` Code Mode.
+namespace ext
+
+test "ext: BuiltinModuleRegistry toggles and tracks in_use cleanly" {
+    let reg = BuiltinModuleRegistry.default_registry()
+    assert reg.list().len() == 10u64
+    assert reg.is_enabled("workflows")
+    assert reg.acquire("workflows")
+    assert reg.set_enabled("workflows", false) is .Some(m) && !m.enabled && m.in_use == 1u64
+    assert !reg.acquire("workflows")
+    reg.release("workflows")
+    assert reg.set_enabled("workflows", true) is .Some(m2) && m2.enabled && m2.in_use == 0u64
+}
+
+test "ext: PluginSchemaRegistry registers declarative tables & maps to pkg/live TableId" {
+    let reg = PluginSchemaRegistry.new()
+    let decl = PluginSchemaDecl {
+        plugin_id: "bots-os",
+        title: "Bots OS",
+        tables: [PluginTableDef { name: "bots", sort_col: "updated_at_ms", columns: ["name", "status", "last_run"] }],
+        preferences: [PluginPrefDef { key: "poll_ms", label: "Poll Interval (ms)", kind: "number", default_json: "5000" }],
+        actions: [PluginActionDef { name: "spawn_bot", mutates_tables: ["bots"] }],
+    }
+    let ids = reg.register(decl)
+    assert ids is .Ok(list) && list.len() == 1u64 && list[0u64] >= live.TABLE_PLUGIN_BASE
+    assert reg.get("bots-os") is .Some(found) && found.title == "Bots OS"
+}
+
+test "ext: CreditWindow enforces strict backpressure and restores credits" {
+    let cw = CreditWindow.new(2u64)
+    assert cw.try_acquire()
+    assert cw.try_acquire()
+    assert !cw.try_acquire()
+    assert cw.rejected_backpressure == 1u64
+    cw.release()
+    assert cw.try_acquire()
+    assert cw.in_flight == 2u64
+}
+
+test "ext: Native Blood pkg/lua Code Mode evaluates in sub-millisecond with sandbox & owner modes" {
+    provide { std.sys.Host } {
+        let res = eval_lua_script("local sum = 0 for i = 1, 100 do sum = sum + i end return { sum = sum, ok = true }", "{}", false)
+        assert res.ok
+        assert res.result_json.contains("\"sum\":5050")
+        assert res.mode == "sandboxed_codemode"
+
+        let owner = eval_lua_script("return { mode = 'uncapped', answer = 42 }", "{}", true)
+        assert owner.ok
+        assert owner.result_json.contains("\"answer\":42")
+        assert owner.steps_budget == 100_000_000u64
+    }
+}

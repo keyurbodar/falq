@@ -295,3 +295,65 @@ pub fn LocalMirror.get_theme(mut m: LocalMirror, id: str) -> Option<protocol.The
     let raw = val_text(rs.rows[0].vals[0])
     try { .Some(std.json.decode<protocol.ThemeSpec>(raw)?) } catch { std.json.Bad { .. } => .None }
 }
+
+/// Applies one ordered `pkg/live.CommitRecord` onto the Android/native local SQLite mirror
+/// using strict `(epoch, seq)` cursor monotonicity (shared ring-0 engine with `bin/falq`).
+pub fn LocalMirror.apply_live_commit(mut m: LocalMirror, commit: live.CommitRecord) -> live.ReplicaApplyOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = m.cursor()?
+    if cur.epoch != 0u64 && commit.epoch != cur.epoch {
+        return .NeedsResync
+    }
+    if cur.epoch == commit.epoch && commit.seq <= cur.seq {
+        return .Ignored
+    }
+    if cur.epoch == commit.epoch && cur.seq > 0u64 && commit.seq > cur.seq + 1u64 {
+        return .NeedsResync
+    }
+    let _ = m.db.exec(
+        "CREATE TABLE IF NOT EXISTS mirror_live_rows (table_id INTEGER NOT NULL, scope TEXT NOT NULL, row_id TEXT NOT NULL, sort_key INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL DEFAULT '{}', seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (table_id, scope, row_id))",
+    )?
+    match commit.op {
+        .Delete => {
+            let p: Vec<bsqlite.OwnedVal> = [.Int(commit.table.to_i64()), sql_text(commit.scope), sql_text(commit.row_id)]
+            let _ = m.db.exec_params("DELETE FROM mirror_live_rows WHERE table_id = ? AND scope = ? AND row_id = ?", p.view_of())?
+        }
+        .Upsert => {
+            let p: Vec<bsqlite.OwnedVal> = [
+                .Int(commit.table.to_i64()),
+                sql_text(commit.scope),
+                sql_text(commit.row_id),
+                .Int(commit.sort_key),
+                sql_text(commit.payload_json),
+                .Int(commit.seq.to_i64()),
+            ]
+            let _ = m.db.exec_params(
+                "INSERT INTO mirror_live_rows (table_id, scope, row_id, sort_key, payload_json, seq) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(table_id, scope, row_id) DO UPDATE SET sort_key = excluded.sort_key, payload_json = excluded.payload_json, seq = excluded.seq",
+                p.view_of(),
+            )?
+        }
+    }
+    m.set_cursor(protocol.SyncCursor { epoch: commit.epoch, seq: commit.seq })?
+    .Applied
+}
+
+pub fn LocalMirror.list_live_rows(mut m: LocalMirror, table_id: u32, scope: str) -> Vec<live.WindowRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = m.db.exec(
+        "CREATE TABLE IF NOT EXISTS mirror_live_rows (table_id INTEGER NOT NULL, scope TEXT NOT NULL, row_id TEXT NOT NULL, sort_key INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL DEFAULT '{}', seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (table_id, scope, row_id))",
+    )?
+    let p: Vec<bsqlite.OwnedVal> = [.Int(table_id.to_i64()), sql_text(scope)]
+    let rs = m.db.query_params(
+        "SELECT row_id, sort_key, payload_json, seq FROM mirror_live_rows WHERE table_id = ? AND scope = ? ORDER BY sort_key DESC, row_id ASC",
+        p.view_of(),
+    )?
+    let out: Vec<live.WindowRow> = []
+    for r in rs.rows {
+        let v = r.vals.view_of()
+        out.push(live.WindowRow {
+            row_id: val_text(v[0]),
+            sort_key: val_int(v[1]),
+            payload_json: val_text(v[2]),
+            version: val_int(v[3]).to_u64(),
+        })
+    }
+    out
+}

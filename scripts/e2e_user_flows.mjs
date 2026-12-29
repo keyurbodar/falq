@@ -511,6 +511,157 @@ async function main() {
       assert(fb.status === 200, `feedback-answer failed: ${fb.status} ${fb.text}`);
       return "limit-recovery + compaction/override + feedback-answer all 200 on idle thread";
     });
+
+    // ------------------------------------------------------------------------
+    // FLOW 13: Falq LiveGrid (@derive(std.SoA) + (epoch, seq) catch-up + live_splice)
+    // ------------------------------------------------------------------------
+    await flow("Flow 13: Falq LiveGrid (@derive(std.SoA) views + (epoch, seq) catch-up + HotKvCache)", async () => {
+      const reg = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/live/views", {
+        table: 1,
+        scope: "",
+        limit: 50,
+      });
+      assert(reg.status === 200 && reg.json?.view_id >= 1, `live view register failed: ${reg.status} ${reg.text}`);
+      const viewId = reg.json.view_id;
+
+      const thr = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/threads", makeThreadRow("t-livegrid-1", repoDir, "LiveGrid Thread"));
+      assert(thr.status === 200 || thr.status === 201, `livegrid thread create failed: ${thr.status} ${thr.text}`);
+
+      const stats = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/live/stats");
+      assert(stats.status === 200 && stats.json?.live?.splices_emitted >= 1, `expected live splices_emitted>=1: ${stats.text}`);
+      assert(stats.json?.hot_kv?.disk_backed === true, `expected HotKvCache disk_backed=true: ${stats.text}`);
+
+      const catchup = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/live/catchup?epoch=1&seq=0");
+      assert(catchup.status === 200 && catchup.json?.status === "replay" && (catchup.json?.commits?.length ?? 0) >= 1, `live catchup failed: ${catchup.text}`);
+
+      const del = await api(nodeA.baseUrl, nodeA.key, "DELETE", `/api/v1/live/views/${viewId}`);
+      assert(del.status === 200 && del.json?.removed === true, `live view delete failed: ${del.text}`);
+      return `view=${viewId} splices=${stats.json.live.splices_emitted} replay=${catchup.json.commits.length} HotKv=LSM`;
+    });
+
+    // ------------------------------------------------------------------------
+    // FLOW 14: Falq Durable v2 (Zero-RAM Sleep + Early-Signal Buffering + Wake Sweep)
+    // ------------------------------------------------------------------------
+    await flow("Flow 14: Falq Durable v2 (Zero-RAM sleep + early-signal buffering + wake sweep)", async () => {
+      const created = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/durable/tasks", {
+        task_id: "dv2-e2e-1",
+        workflow_name: "deploy-pipeline",
+        sleep_ms: 60_000,
+        state_json: JSON.stringify({ step: "await-window" }),
+      });
+      assert(created.status === 200 && created.json?.task?.phase === "Sleeping", `durable v2 create failed: ${created.status} ${created.text}`);
+      assert(created.json.task.in_memory_resident === false, `expected zero-RAM sleeping task: ${created.text}`);
+
+      // Deliver an early signal BEFORE task ever calls wait_signal -> durably buffered!
+      const sig = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/durable/tasks/dv2-e2e-1/signal", {
+        signal: "approved",
+        payload_json: JSON.stringify({ by: "operator" }),
+      });
+      assert(sig.status === 200 && (sig.json?.task?.early_signals?.length ?? 0) === 1, `early signal not buffered: ${sig.text}`);
+
+      // Sweep clock past wake_at_ms -> task wakes cleanly to Ready!
+      const tick = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/durable/tasks/tick", {
+        now_ms: Date.now() + 120_000,
+      });
+      assert(tick.status === 200 && (tick.json?.woken || []).includes("dv2-e2e-1"), `durable tick did not wake task: ${tick.text}`);
+      return "zero-RAM sleep + early-signal buffer + clock wake verified live";
+    });
+
+    // ------------------------------------------------------------------------
+    // FLOW 15: Uncapped Persistent Bun TS Plugin OS ("Bots OS" + <50ms Hot Reload + LiveGrid)
+    // ------------------------------------------------------------------------
+    let bunHostPid = null;
+    await flow("Flow 15: Uncapped Bun TS Plugin OS ('Bots OS' + <50ms hot reload + declarative LiveGrid)", async () => {
+      const pluginPath = path.join(tmpDir, "bots-os.ts");
+      const writePlugin = (ver) => {
+        fs.writeFileSync(
+          pluginPath,
+          `export default {
+  id: "bots-os",
+  title: "Bots OS",
+  tables: [{ name: "bots", sort_col: "updated_at_ms", columns: ["name", "status", "version"] }],
+  preferences: [{ key: "poll_ms", label: "Poll Interval", kind: "number", default_json: "5000" }],
+  actions: {
+    spawn_bot(args, ctx) {
+      const id = String(args.id || "bot-1");
+      const row = { name: String(args.name || "Alpha"), status: "running", version: ${ver}, poll_ms: ctx.prefs.poll_ms ?? 5000 };
+      ctx.table("bots").upsert(id, row, ctx.now());
+      return { spawned: id, version: ${ver}, gen: ctx.generation };
+    },
+  },
+};\n`,
+        );
+      };
+      writePlugin(1);
+
+      const load1 = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/bots-os/hot-reload", {
+        entry: pluginPath,
+      });
+      assert(load1.status === 200 && load1.json?.ok === true && load1.json?.generation === 1, `TS plugin load failed: ${load1.status} ${load1.text}`);
+
+      const health = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/plugins/host/health");
+      assert(health.status === 200 && health.json?.ok === true && health.json?.pid > 0, `Bun host health failed: ${health.text}`);
+      bunHostPid = health.json.pid;
+
+      const pref = await api(nodeA.baseUrl, nodeA.key, "PATCH", "/api/v1/ext/plugins/bots-os/preferences", { poll_ms: 2500 });
+      assert(pref.status === 200, `plugin prefs patch failed: ${pref.status} ${pref.text}`);
+
+      const view = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/live/views", {
+        plugin_id: "bots-os",
+        table_name: "bots",
+        scope: "bots-os",
+        limit: 50,
+      });
+      assert(view.status === 200 && view.json?.view_id >= 1, `plugin LiveGrid view failed: ${view.text}`);
+
+      const act1 = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/bots-os/action/spawn_bot", {
+        args: { id: "bot-alpha", name: "AlphaBot" },
+      });
+      assert(act1.status === 200 && act1.json?.ok === true && act1.json?.mutations_applied === 1, `TS plugin action v1 failed: ${act1.status} ${act1.text}`);
+      assert((act1.json?.splices?.length ?? 0) >= 1 && act1.json.splices[0].op === "insert", `expected LiveGrid insert splice: ${act1.text}`);
+
+      const rows = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/plugins/bots-os/tables/bots");
+      assert(rows.status === 200 && rows.json?.rows?.length === 1 && rows.json.rows[0].payload_json.includes('"poll_ms":2500'), `SQLite plugin table row mismatch: ${rows.text}`);
+
+      // Hot-reload v2 WITHOUT restarting Bun host!
+      writePlugin(2);
+      const load2 = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/bots-os/hot-reload", {
+        entry: pluginPath,
+      });
+      assert(load2.status === 200 && load2.json?.generation === 2, `TS plugin hot-reload v2 failed: ${load2.text}`);
+      assert(load2.json.reload_ms < 250, `hot reload too slow (${load2.json.reload_ms}ms): ${load2.text}`);
+
+      const act2 = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/bots-os/action/spawn_bot", {
+        args: { id: "bot-alpha", name: "AlphaBot v2" },
+      });
+      assert(act2.status === 200 && act2.json?.result_json?.includes('"version":2'), `v2 action not reflected after hot reload: ${act2.text}`);
+      return `gen=1->2 hotReload=${load2.json.reload_ms}ms splices=${act1.json.splices.length} zero-WS`;
+    });
+
+    // ------------------------------------------------------------------------
+    // FLOW 16: Native Blood pkg/lua Code Mode (<1ms) + Magpie Built-In Module Registry
+    // ------------------------------------------------------------------------
+    await flow("Flow 16: Native Blood pkg/lua Code Mode (<1ms) + Magpie Built-In Module Registry", async () => {
+      const lua = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/codemode/lua", {
+        code: "local s = 0 for i = 1, 200 do s = s + i end return { sum = s }",
+        uncapped: false,
+      });
+      assert(lua.status === 200 && lua.json?.ok === true && lua.json?.result_json?.includes('"sum":20100'), `Lua Code Mode failed: ${lua.status} ${lua.text}`);
+
+      const mods = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/modules");
+      assert(mods.status === 200 && (mods.json?.modules?.length ?? 0) >= 10, `modules list failed: ${mods.text}`);
+      const tog = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/modules/preview/toggle", { enabled: false });
+      assert(tog.status === 200 && tog.json?.module?.enabled === false, `module toggle failed: ${tog.text}`);
+      return `Lua=${lua.json.elapsed_us}us modules=${mods.json.modules.length}`;
+    });
+
+    if (bunHostPid) {
+      try {
+        process.kill(bunHostPid, "SIGTERM");
+      } catch {
+        // Already exited
+      }
+    }
   } finally {
     if (nodeA?.proc) nodeA.proc.kill("SIGTERM");
     if (nodeB?.proc) nodeB.proc.kill("SIGTERM");

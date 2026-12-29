@@ -1,0 +1,330 @@
+/// Store-level integration of Blood's `std.FieldPatch<T>`, Falq LiveGrid (`pkg/live`),
+/// Falq Durable v2 (`durable_v2_tasks`), and Declarative Plugin Tables/Preferences (`ext_plugin_*`).
+namespace store
+
+/// Tri-state typed patch built on Blood's native `std.FieldPatch<T>` (`Unchanged | Clear | Set`).
+/// Eliminates ambiguous sentinel strings (`""` meaning either "don't touch" or "clear")!
+@derive(std.Json, Eq, Show)
+pub struct ThreadFieldPatch {
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub model: std.FieldPatch<str> = .Unchanged
+    pub harness: std.FieldPatch<str> = .Unchanged
+    pub status: std.FieldPatch<str> = .Unchanged
+    pub brief: std.FieldPatch<str> = .Unchanged
+    pub pinned: std.FieldPatch<bool> = .Unchanged
+    pub archived: std.FieldPatch<bool> = .Unchanged
+}
+
+/// Applies `patch` onto `row`, returning the exact `live` column bitmask of mutated fields
+/// so `live.ViewRegistry` skips unrelated views in 1 CPU `AND` instruction!
+pub fn apply_thread_field_patch(mut row: ThreadRow, patch: ThreadFieldPatch) -> u64 {
+    let mask: u64 = 0u64
+    match patch.title {
+        .Unchanged => {}
+        .Clear => {
+            row.title = ""
+            mask = mask | live.THREAD_COL_TITLE
+        }
+        .Set { value } => {
+            row.title = value.clone()
+            mask = mask | live.THREAD_COL_TITLE
+        }
+    }
+    match patch.model {
+        .Unchanged => {}
+        .Clear => {
+            row.model = ""
+            mask = mask | live.THREAD_COL_MODEL
+        }
+        .Set { value } => {
+            row.model = value.clone()
+            mask = mask | live.THREAD_COL_MODEL
+        }
+    }
+    match patch.harness {
+        .Unchanged => {}
+        .Clear => {
+            row.harness = ""
+            mask = mask | live.THREAD_COL_MODEL
+        }
+        .Set { value } => {
+            row.harness = value.clone()
+            mask = mask | live.THREAD_COL_MODEL
+        }
+    }
+    match patch.status {
+        .Unchanged => {}
+        .Clear => {
+            row.status = "idle"
+            mask = mask | live.THREAD_COL_STATUS
+        }
+        .Set { value } => {
+            row.status = value.clone()
+            mask = mask | live.THREAD_COL_STATUS
+        }
+    }
+    match patch.brief {
+        .Unchanged => {}
+        .Clear => {
+            row.brief = ""
+            mask = mask | live.THREAD_COL_BRIEF
+        }
+        .Set { value } => {
+            row.brief = value.clone()
+            mask = mask | live.THREAD_COL_BRIEF
+        }
+    }
+    match patch.pinned {
+        .Unchanged => {}
+        .Clear => {
+            row.pinned = false
+            mask = mask | live.THREAD_COL_PINNED
+        }
+        .Set { value } => {
+            row.pinned = value
+            mask = mask | live.THREAD_COL_PINNED
+        }
+    }
+    match patch.archived {
+        .Unchanged => {}
+        .Clear => {
+            row.archived = false
+            mask = mask | live.THREAD_COL_ARCHIVED
+        }
+        .Set { value } => {
+            row.archived = value
+            mask = mask | live.THREAD_COL_ARCHIVED
+        }
+    }
+    mask
+}
+
+/// Shared LiveGrid + Group-Commit hub owned by `FalqRuntime`.
+pub struct LiveStoreHub {
+    pub registry: live.ViewRegistry
+    pub planner: durable.GroupCommitPlanner
+}
+
+pub fn LiveStoreHub.new(epoch: u64 = 1u64) -> LiveStoreHub {
+    LiveStoreHub {
+        registry: live.ViewRegistry.new(epoch, live.DEFAULT_HISTORY_CAP),
+        planner: durable.GroupCommitPlanner.new(64u64),
+    }
+}
+
+pub fn LiveStoreHub.register_view(
+    mut hub: LiveStoreHub,
+    table: u32,
+    scope: str,
+    col_mask: u64 = live.COL_ALL,
+    limit: u64 = 0u64,
+) -> u64 {
+    hub.registry.register_view(table, scope, col_mask, limit)
+}
+
+pub fn LiveStoreHub.unregister_view(mut hub: LiveStoreHub, view_id: u64) -> bool {
+    hub.registry.unregister_view(view_id)
+}
+
+pub fn LiveStoreHub.record_commit(mut hub: LiveStoreHub, commit: live.CommitRecord) -> Vec<live.RowSplice> {
+    hub.registry.apply_commit(commit)
+}
+
+pub fn LiveStoreHub.stats(hub: LiveStoreHub) -> live.Stats {
+    hub.registry.stats()
+}
+
+pub fn LiveStoreHub.cursor(hub: LiveStoreHub) -> live.Cursor {
+    hub.registry.cursor()
+}
+
+pub fn LiveStoreHub.plan_catchup(hub: LiveStoreHub, cursor: live.Cursor) -> live.CatchUpPlan {
+    hub.registry.plan_catchup(cursor)
+}
+
+pub fn LiveStoreHub.replay_from(hub: LiveStoreHub, cursor: live.Cursor) -> Vec<live.CommitRecord> {
+    hub.registry.replay_from(cursor)
+}
+
+// ---------------------------------------------------------------------------
+// SQLite Persistence for Durable v2 Phased Tasks (`durable_v2_tasks`)
+// & Declarative Plugin Tables / Preferences (`ext_plugin_rows`, `ext_plugin_prefs`)
+// ---------------------------------------------------------------------------
+
+pub fn ensure_reform_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS durable_v2_tasks (task_id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, phase TEXT NOT NULL, phase_index INTEGER NOT NULL DEFAULT 0, wake_at_ms INTEGER NOT NULL DEFAULT 0, waiting_signal TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
+    )?
+    let _ = db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_durable_v2_wake ON durable_v2_tasks(phase, wake_at_ms)",
+    )?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS ext_plugin_rows (plugin_id TEXT NOT NULL, table_name TEXT NOT NULL, row_id TEXT NOT NULL, sort_key INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL DEFAULT '{}', updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (plugin_id, table_name, row_id))",
+    )?
+    let _ = db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_ext_plugin_rows_sort ON ext_plugin_rows(plugin_id, table_name, sort_key DESC)",
+    )?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS ext_plugin_prefs (plugin_id TEXT NOT NULL, pref_key TEXT NOT NULL, value_json TEXT NOT NULL DEFAULT 'null', updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (plugin_id, pref_key))",
+    )?
+}
+
+pub fn Store.upsert_phased_task(mut s: Store, task: durable.PhasedTask, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let payload = std.json.encode(task)
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(task.task_id),
+        sql_text(task.workflow_name),
+        sql_text(task.phase.as_str()),
+        .Int(task.phase_index.to_i64()),
+        .Int(task.wake_at_ms),
+        sql_text(task.waiting_signal),
+        sql_text(payload),
+        .Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO durable_v2_tasks (task_id, workflow_name, phase, phase_index, wake_at_ms, waiting_signal, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET workflow_name = excluded.workflow_name, phase = excluded.phase, phase_index = excluded.phase_index, wake_at_ms = excluded.wake_at_ms, waiting_signal = excluded.waiting_signal, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.get_phased_task(mut s: Store, task_id: str) -> Option<durable.PhasedTask> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(task_id)]
+    let rs = s.db.query_params("SELECT payload_json FROM durable_v2_tasks WHERE task_id = ? LIMIT 1", params.view_of())?
+    if rs.rows.is_empty() { return .None }
+    let raw = val_text(rs.rows[0u64].vals[0u64])
+    (try std.json.decode<durable.PhasedTask>(raw)).ok()
+}
+
+pub fn Store.list_phased_tasks(mut s: Store, limit: i64 = 100i64) -> Vec<durable.PhasedTask> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let params: Vec<bsqlite.OwnedVal> = [.Int(if limit <= 0i64 { 100i64 } else { limit })]
+    let rs = s.db.query_params("SELECT payload_json FROM durable_v2_tasks ORDER BY updated_at_ms DESC LIMIT ?", params.view_of())?
+    let out: Vec<durable.PhasedTask> = []
+    for r in rs.rows {
+        let raw = val_text(r.vals[0u64])
+        if (try std.json.decode<durable.PhasedTask>(raw)) is .Ok(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Zero-RAM sleep sweep: queries ONLY sleeping tasks whose `wake_at_ms <= now_ms` via index
+/// (`idx_durable_v2_wake`), wakes them to `.Ready`, and persists them in one transaction.
+pub fn Store.tick_sleeping_phased_tasks(mut s: Store, now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let params: Vec<bsqlite.OwnedVal> = [.Int(now_ms)]
+    let rs = s.db.query_params(
+        "SELECT payload_json FROM durable_v2_tasks WHERE phase = 'sleeping' AND wake_at_ms <= ? ORDER BY wake_at_ms ASC LIMIT 200",
+        params.view_of(),
+    )?
+    let woken: Vec<str> = []
+    for r in rs.rows {
+        let raw = val_text(r.vals[0u64])
+        if (try std.json.decode<durable.PhasedTask>(raw)) is .Ok(t) {
+            let next = t.clone()
+            if next.tick_clock(now_ms) {
+                s.upsert_phased_task(next, now_ms)?
+                woken.push(next.task_id)
+            }
+        }
+    }
+    woken
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtPluginRow {
+    pub plugin_id: str
+    pub table_name: str
+    pub row_id: str
+    pub sort_key: i64 = 0i64
+    pub payload_json: str = "{}"
+    pub updated_at_ms: i64 = 0i64
+}
+
+pub fn Store.upsert_ext_plugin_row(mut s: Store, row: ExtPluginRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.plugin_id),
+        sql_text(row.table_name),
+        sql_text(row.row_id),
+        .Int(row.sort_key),
+        sql_text(row.payload_json),
+        .Int(row.updated_at_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO ext_plugin_rows (plugin_id, table_name, row_id, sort_key, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(plugin_id, table_name, row_id) DO UPDATE SET sort_key = excluded.sort_key, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.delete_ext_plugin_row(mut s: Store, plugin_id: str, table_name: str, row_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(table_name), sql_text(row_id)]
+    let changed = s.db.exec_params(
+        "DELETE FROM ext_plugin_rows WHERE plugin_id = ? AND table_name = ? AND row_id = ?",
+        params.view_of(),
+    )?
+    changed > 0i64
+}
+
+pub fn Store.list_ext_plugin_rows(mut s: Store, plugin_id: str, table_name: str, limit: i64 = 200i64) -> Vec<ExtPluginRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(plugin_id),
+        sql_text(table_name),
+        .Int(if limit <= 0i64 { 200i64 } else { limit }),
+    ]
+    let rs = s.db.query_params(
+        "SELECT plugin_id, table_name, row_id, sort_key, payload_json, updated_at_ms FROM ext_plugin_rows WHERE plugin_id = ? AND table_name = ? ORDER BY sort_key DESC, row_id ASC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<ExtPluginRow> = []
+    for r in rs.rows {
+        out.push(ExtPluginRow {
+            plugin_id: val_text(r.vals[0u64]),
+            table_name: val_text(r.vals[1u64]),
+            row_id: val_text(r.vals[2u64]),
+            sort_key: val_int(r.vals[3u64]),
+            payload_json: val_text(r.vals[4u64]),
+            updated_at_ms: val_int(r.vals[5u64]),
+        })
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtPluginPrefRow {
+    pub pref_key: str
+    pub value_json: str
+    pub updated_at_ms: i64 = 0i64
+}
+
+pub fn Store.set_ext_plugin_pref(mut s: Store, plugin_id: str, pref_key: str, value_json: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(pref_key), sql_text(value_json), .Int(now_ms)]
+    let _ = s.db.exec_params(
+        "INSERT INTO ext_plugin_prefs (plugin_id, pref_key, value_json, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(plugin_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_ext_plugin_prefs(mut s: Store, plugin_id: str) -> Vec<ExtPluginPrefRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_reform_tables(mut s.db)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id)]
+    let rs = s.db.query_params(
+        "SELECT pref_key, value_json, updated_at_ms FROM ext_plugin_prefs WHERE plugin_id = ? ORDER BY pref_key ASC",
+        params.view_of(),
+    )?
+    let out: Vec<ExtPluginPrefRow> = []
+    for r in rs.rows {
+        out.push(ExtPluginPrefRow {
+            pref_key: val_text(r.vals[0u64]),
+            value_json: val_text(r.vals[1u64]),
+            updated_at_ms: val_int(r.vals[2u64]),
+        })
+    }
+    out
+}

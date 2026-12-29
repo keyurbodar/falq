@@ -85,6 +85,7 @@ import {
   type FalqEvent,
   type FalqExtensionBuildErrorEvent,
   type FalqExtensionEvent,
+  type FalqLiveSpliceEvent,
   type FalqGitPr,
   type FalqGoal,
   type FalqHarnessCatalog,
@@ -267,6 +268,7 @@ export class FalqStore {
   #bootstrapExtensions: unknown = null;
   readonly #bootstrapExtensionsListeners = new Set<Listener<unknown>>();
   readonly #extensionEventListeners = new Set<Listener<FalqExtensionEvent>>();
+  readonly #liveSpliceListeners = new Set<Listener<FalqLiveSpliceEvent>>();
   #coalescer: FalqRequestCoalescer | null = null;
   /** The agent settings chosen for a thread, which Falq takes with a message and does not keep. */
   readonly #selections = new Map<string, ModelSelection>();
@@ -1042,6 +1044,10 @@ export class FalqStore {
       case "memory_updated":
         this.#coalescer?.invalidate("/api/v1/memory/");
         return;
+      case "live_splice":
+        this.#coalescer?.invalidate("/api/v1/live/");
+        for (const listener of this.#liveSpliceListeners) listener(event.data);
+        return;
       case "config_reloaded": {
         this.#coalescer?.invalidate("/api/v1/bootstrap");
         this.#coalescer?.invalidate("/api/v1/settings");
@@ -1630,6 +1636,11 @@ export class FalqStore {
     if (this.#bootstrapExtensions !== null) listener(this.#bootstrapExtensions);
     this.#bootstrapExtensionsListeners.add(listener);
     return () => void this.#bootstrapExtensionsListeners.delete(listener);
+  }
+
+  listenLiveSplices(listener: Listener<FalqLiveSpliceEvent>): () => void {
+    this.#liveSpliceListeners.add(listener);
+    return () => void this.#liveSpliceListeners.delete(listener);
   }
 
   listenExtensionEvents(listener: Listener<FalqExtensionEvent>): () => void {

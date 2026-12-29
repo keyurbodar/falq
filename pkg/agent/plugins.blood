@@ -532,15 +532,15 @@ pub layer ExtensionHost.None: ExtensionHost {
     fn publish_event(_topic: str, _event_name: str, _payload_json: str) -> bool { false }
 }
 
-/// Tight enough that a script stuck in a loop costs a turn milliseconds.
-pub const LUA_PLUGIN_LIMITS: lua.Limits = lua.Limits { max_steps: 500_000, max_depth: 128, max_tables: 32_768, max_mem_bytes: 8_388_608 }
-priv const LUA_PLUGIN_MAX_BYTES: u64 = 1048576u64
+/// Generous owner-grade plugin limits (lifted from the legacy 500k/8MiB/64-call cage so owner scripts never throttle).
+pub const LUA_PLUGIN_LIMITS: lua.Limits = lua.Limits { max_steps: 50_000_000, max_depth: 512, max_tables: 524_288, max_mem_bytes: 268_435_456 }
+priv const LUA_PLUGIN_MAX_BYTES: u64 = 8_388_608u64
 /// Past this many plugins, the one unused longest is forgotten and starts afresh when next called.
-priv const MAX_LUA_PLUGINS: u64 = 32u64
+priv const MAX_LUA_PLUGINS: u64 = 128u64
 /// How many hook calls of a plugin may fail in a row before it is not asked any more.
 pub const PLUGIN_BREAKER_THRESHOLD: u64 = 5u64
-/// The most [[ExtensionHost]] calls one call of a plugin makes; the VM's step limit does not see the time they take.
-priv const LUA_PLUGIN_MAX_HOST_CALLS: u64 = 64u64
+/// Generous host-call budget per owner plugin invocation (lifted from 64 to 4096).
+priv const LUA_PLUGIN_MAX_HOST_CALLS: u64 = 4096u64
 priv const LUA_PLUGIN_LIST_LIMIT: i64 = 50i64
 
 /// The functions a script calls through the tables of [[LUA_PLUGIN_PRELUDE]], or by these names.

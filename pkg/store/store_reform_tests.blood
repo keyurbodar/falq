@@ -1,0 +1,89 @@
+/// Tests for Phase 2 `pkg/store` upgrades: `HotKvCache` (`pkg/kv` LSM), `ThreadFieldPatch` (`std.FieldPatch`),
+/// `LiveStoreHub` (`pkg/live` + `GroupCommitPlanner`), `PhasedTaskStore` (Durable v2 SQLite), and declarative plugin rows/prefs.
+namespace store
+
+test "store_reform: ThreadFieldPatch uses std.FieldPatch and computes exact live col_mask" {
+    let row = ThreadRow {
+        id: "t-patch",
+        title: "Old",
+        cwd: "",
+        model: "default",
+        harness: "adk",
+        machine_id: "local",
+        interaction_mode: "default",
+        runtime_mode: "auto",
+        status: "idle",
+        brief: "keep me",
+        provider_session_ids_json: "{}",
+        pinned: false,
+        archived: false,
+        created_at: 1i64,
+        updated_at: 1i64,
+    }
+    let patch = ThreadFieldPatch {
+        title: .Set { value: "New Title" },
+        brief: .Clear,
+        pinned: .Set { value: true },
+        ..ThreadFieldPatch {}
+    }
+    let mask = apply_thread_field_patch(mut row, patch)
+    assert row.title == "New Title"
+    assert row.brief == ""
+    assert row.pinned
+    assert !row.archived
+    assert (mask & live.THREAD_COL_TITLE) != 0u64
+    assert (mask & live.THREAD_COL_BRIEF) != 0u64
+    assert (mask & live.THREAD_COL_PINNED) != 0u64
+    assert (mask & live.THREAD_COL_ARCHIVED) == 0u64
+}
+
+test "store_reform: HotKvCache memory & disk LSM kv.KvDb roundtrip" {
+    provide { std.sys.Host } {
+        let mem = HotKvCache.open_memory()
+        mem.put("etag:gh:1", "\"abc\"")
+        assert mem.get("etag:gh:1") == .Some("\"abc\"")
+        assert mem.get("missing") == .None
+        let st = mem.stats()
+        assert st.hits == 1u64 && st.misses == 1u64 && st.writes == 1u64
+        mem.delete("etag:gh:1")
+        assert mem.get("etag:gh:1") == .None
+        mem.close()
+    }
+}
+
+test "store_reform: Durable v2 PhasedTask + zero-RAM sleep sweep + declarative plugin tables & prefs in SQLite" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer s.close()
+
+        let task = durable.PhasedTask.new("dv2-1", "release-flow", "{\"stage\":1}")
+        assert task.claim()
+        assert task.sleep_until(1000i64, "{\"stage\":2}")
+        assert !task.in_memory_resident
+        s.upsert_phased_task(task, 500i64)?
+
+        let early = s.tick_sleeping_phased_tasks(900i64)?
+        assert early.is_empty()
+        let woken = s.tick_sleeping_phased_tasks(1000i64)?
+        assert woken.len() == 1u64 && woken[0u64] == "dv2-1"
+        let reloaded = s.get_phased_task("dv2-1")?
+        assert reloaded is .Some(rt) && rt.phase == .Ready
+
+        s.upsert_ext_plugin_row(ExtPluginRow {
+            plugin_id: "bots-os",
+            table_name: "bots",
+            row_id: "bot-1",
+            sort_key: 100i64,
+            payload_json: "{\"name\":\"Alpha\",\"status\":\"online\"}",
+            updated_at_ms: 100i64,
+        })?
+        let rows = s.list_ext_plugin_rows("bots-os", "bots", 50i64)?
+        assert rows.len() == 1u64 && rows[0u64].row_id == "bot-1"
+        assert s.delete_ext_plugin_row("bots-os", "bots", "bot-1")?
+        assert s.list_ext_plugin_rows("bots-os", "bots", 50i64)?.is_empty()
+
+        s.set_ext_plugin_pref("bots-os", "poll_ms", "5000", 100i64)?
+        let prefs = s.list_ext_plugin_prefs("bots-os")?
+        assert prefs.len() == 1u64 && prefs[0u64].pref_key == "poll_ms" && prefs[0u64].value_json == "5000"
+    }
+}

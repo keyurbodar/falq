@@ -97,6 +97,16 @@ pub linear struct FalqRuntime {
     pub telemetry_tier: std.sync.Shared<std.sync.Atomic<u64>>
     /// Lazily opened persistent WAL `telemetry.db` handle (eliminates per-request DB open/close churn).
     pub telemetry_db: std.sync.Shared<std.sync.Mutex<Option<store.TelemetryStore>>>
+    /// Falq LiveGrid (`pkg/live` `@derive(std.SoA)` reactive view registry + Group-Commit planner).
+    pub live_hub: std.sync.Shared<std.sync.Mutex<store.LiveStoreHub>>
+    /// Native Blood `pkg/kv` LSM hot cache (offloads ephemeral cache churn off SQLite write lock).
+    pub hot_kv: std.sync.Shared<std.sync.Mutex<store.HotKvCache>>
+    /// Magpie-grade toggleable built-in module registry (`pkg/ext`).
+    pub builtin_modules: std.sync.Shared<std.sync.Mutex<ext.BuiltinModuleRegistry>>
+    /// Declarative plugin schema registry (`tables`, `preferences`, `actions`).
+    pub plugin_schemas: std.sync.Shared<std.sync.Mutex<ext.PluginSchemaRegistry>>
+    /// Credit-flow backpressure window for the shared persistent Bun TS Plugin Host.
+    pub bun_credits: std.sync.Shared<std.sync.Mutex<ext.CreditWindow>>
     /// Names the database for good; see `store.Store.get_or_create_environment_id`.
     pub environment_id: str
     /// Only for the handle [[FalqRuntime.open]] made, whose close ends the runtime and so the children left in `processes`.
@@ -214,6 +224,16 @@ pub fn FalqRuntime.open(
             if saved is .Some(t) && !t.trim().is_empty() { telemetry_tier_code(t.trim()) } else { 2u64 }
         }),
         telemetry_db: std.sync.Shared.new_mutex<Option<store.TelemetryStore>>(.None),
+        live_hub: std.sync.Shared.new_mutex<store.LiveStoreHub>(store.LiveStoreHub.new(1u64)),
+        hot_kv: std.sync.Shared.new_mutex<store.HotKvCache>(if !db_path.is_empty() && db_path != ":memory:" {
+            let eff_dir = if !ext_data_dir.trim().is_empty() { ext_data_dir.trim() } else { default_ext_data_dir(home_dir) }
+            store.HotKvCache.open_disk(std.path.join(eff_dir, "hot-kv"))
+        } else {
+            store.HotKvCache.open_memory()
+        }),
+        builtin_modules: std.sync.Shared.new_mutex<ext.BuiltinModuleRegistry>(ext.BuiltinModuleRegistry.default_registry()),
+        plugin_schemas: std.sync.Shared.new_mutex<ext.PluginSchemaRegistry>(ext.PluginSchemaRegistry.new()),
+        bun_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
         environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,
     }
@@ -275,6 +295,11 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         ext_snapshots: fx.ext_snapshots.share(),
         telemetry_tier: fx.telemetry_tier.share(),
         telemetry_db: fx.telemetry_db.share(),
+        live_hub: fx.live_hub.share(),
+        hot_kv: fx.hot_kv.share(),
+        builtin_modules: fx.builtin_modules.share(),
+        plugin_schemas: fx.plugin_schemas.share(),
+        bun_credits: fx.bun_credits.share(),
         environment_id: fx.environment_id.clone(),
         is_owner: false,
     }
@@ -517,10 +542,15 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, live_hub, hot_kv, builtin_modules, plugin_schemas, bun_credits, .. } = move fx
     std.sync.Shared.release_mutex_with<Option<store.TelemetryStore>>(move telemetry_db) { move opt =>
         if move opt is .Some(ts) { store.TelemetryStore.close(move ts) }
     }
+    std.sync.Shared.release_mutex<store.LiveStoreHub>(move live_hub)
+    std.sync.Shared.release_mutex_with<store.HotKvCache>(move hot_kv) { move c => store.HotKvCache.close(move c) }
+    std.sync.Shared.release_mutex<ext.BuiltinModuleRegistry>(move builtin_modules)
+    std.sync.Shared.release_mutex<ext.PluginSchemaRegistry>(move plugin_schemas)
+    std.sync.Shared.release_mutex<ext.CreditWindow>(move bun_credits)
     agent.ExtSnapshotStore.close(move ext_snapshots)
     std.sync.Shared.release_atomic<u64>(move telemetry_tier)
     store.GitStatusCache.close(move git_status)

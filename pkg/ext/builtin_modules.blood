@@ -1,0 +1,78 @@
+/// Magpie-grade Built-in Module Registry (`pkg/ext/builtin_modules.blood`).
+///
+/// Built-in Falq subsystems are compiled directly into `bin/falq` as pure Blood modules
+/// (zero C ABI/.so fragility, zero 2-8s compile penalty) and toggled on/off with live `in_use`
+/// reference tracking so modules in active use report clearly before disabling.
+namespace ext
+
+@derive(std.Json, Eq, Show)
+pub struct BuiltinModule {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub enabled: bool = true
+    pub in_use: u64 = 0u64
+    pub category: str = "core"
+}
+
+pub struct BuiltinModuleRegistry {
+    priv modules: Vec<BuiltinModule>
+}
+
+pub fn BuiltinModuleRegistry.default_registry() -> BuiltinModuleRegistry {
+    BuiltinModuleRegistry {
+        modules: [
+            BuiltinModule { id: "workflows", title: "Durable Workflows", description: "Formally verified durable workflow engine + zero-RAM sleeps + early signals", enabled: true, category: "automation" },
+            BuiltinModule { id: "routines", title: "Routines & Webhooks", description: "Persisted scheduler (cron/interval/fixed_time/once) + HMAC webhook filter gate", enabled: true, category: "automation" },
+            BuiltinModule { id: "github", title: "GitHub Issues & PRs", description: "Hybrid GraphQL + ETag 304 PR/Issue engine + SQLite links", enabled: true, category: "scm" },
+            BuiltinModule { id: "review", title: "Review Annotations", description: "SQLite review comments + automatic git-diff line reanchoring", enabled: true, category: "scm" },
+            BuiltinModule { id: "devices", title: "Android ADB Controller", description: "Pure-Blood ADB device inspection, input, and screenshot capture", enabled: true, category: "devices" },
+            BuiltinModule { id: "peer_links", title: "Cross-Machine Peer Links", description: "QUIC/HTTP peer linking, remote history proxy, and idle thread move", enabled: true, category: "mesh" },
+            BuiltinModule { id: "preview", title: "Preview Browser & HTML", description: "Interactive web preview sessions and headless HTML rendering", enabled: true, category: "ui" },
+            BuiltinModule { id: "telemetry", title: "OTLP & Telemetry Store", description: "Dedicated telemetry.db WAL store with atomic tier gating", enabled: true, category: "observability" },
+            BuiltinModule { id: "lua_codemode", title: "Native Blood Lua Code Mode", description: "<1ms embedded Blood Lua VM for agent tool scripting & uncapped owner micro-scripts", enabled: true, category: "plugins" },
+            BuiltinModule { id: "ts_plugins", title: "Uncapped TypeScript Plugin Host", description: "One shared persistent Bun host over 0700 Unix socket with <50ms hot reload", enabled: true, category: "plugins" },
+        ],
+    }
+}
+
+pub fn BuiltinModuleRegistry.list(r: BuiltinModuleRegistry) -> Vec<BuiltinModule> {
+    r.modules.clone()
+}
+
+pub fn BuiltinModuleRegistry.is_enabled(r: BuiltinModuleRegistry, id: str) -> bool {
+    for m in r.modules {
+        if m.id == id { return m.enabled }
+    }
+    false
+}
+
+pub fn BuiltinModuleRegistry.set_enabled(mut r: BuiltinModuleRegistry, id: str, enabled: bool) -> Option<BuiltinModule> {
+    for i in 0u64..r.modules.len() {
+        if r.modules[i].id == id {
+            r.modules[i].enabled = enabled
+            return .Some(r.modules[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn BuiltinModuleRegistry.acquire(mut r: BuiltinModuleRegistry, id: str) -> bool {
+    for i in 0u64..r.modules.len() {
+        if r.modules[i].id == id {
+            if !r.modules[i].enabled { return false }
+            r.modules[i].in_use += 1u64
+            return true
+        }
+    }
+    false
+}
+
+pub fn BuiltinModuleRegistry.release(mut r: BuiltinModuleRegistry, id: str) {
+    for i in 0u64..r.modules.len() {
+        if r.modules[i].id == id && r.modules[i].in_use > 0u64 {
+            r.modules[i].in_use -= 1u64
+            return
+        }
+    }
+}

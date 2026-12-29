@@ -2312,6 +2312,7 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     add_wave2_routes(mut b, policy)?
     add_wave3_routes(mut b, policy)?
     add_wave4_routes(mut b, policy)?
+    add_live_ext_routes(mut b, policy)?
     if default_falq_namespace_registry() is .Ok(reg) {
         let r = reg.clone()
         if r.route_id("limit_recovery", 0u32) is .Ok(base) {
@@ -2647,9 +2648,12 @@ pub fn handle_falq_ext_request(
                 }
             }
             _ => {
-                if req.route_id >= 9800u32 && req.route_id <= 10099u32 {
+                if req.route_id >= 9800u32 && req.route_id <= 10199u32 {
                     let fx = FalqRuntime.from_cell(cell)
                     defer FalqRuntime.close(move fx)
+                    if dispatch_live_ext_route(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
                     if dispatch_parity_route(req.route_id, fx, ext_host, req) is .Some(resp) {
                         return resp
                     }

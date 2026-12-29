@@ -1,0 +1,10 @@
+Package {
+    name: "ext"
+    caps: [.Clock, .Fs, .Process, .Random]
+    test_caps: [.Clock, .Fs, .Process, .Random]
+    deps: [
+        Dep { name: "live" }
+        Dep { name: "durable" }
+        Dep { name: "lua", source: .Blood }
+    ]
+}

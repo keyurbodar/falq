@@ -21,6 +21,7 @@ import {
   mobileExtensionHost,
   parseMobileExtensionEvent,
 } from "../falq/mobileExtensions.ts";
+import { layerPhoneRpcBridge } from "../falq/phoneRpcBridge.ts";
 import * as Crypto from "../platform/crypto.ts";
 import { platformFetch } from "../platform/globals.ts";
 import { t3Platform } from "../platform/native.ts";
@@ -239,6 +240,7 @@ const layerConnection = layerClientState.pipe(
       BackgroundActivity.layerReporter,
       layerFalqDeviceSync,
       layerMobileExtensions,
+      layerPhoneRpcBridge,
       ShellSnapshotLoader.layer,
       BoundedThreadSnapshotLoader.layer,
       PullRequestDiffLoader.layer,

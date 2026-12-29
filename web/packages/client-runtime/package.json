@@ -56,6 +56,7 @@
     "./host-storage": "./src/hostStorage.ts",
     "./environment": "./src/environment/index.ts",
     "./falq": "./src/falq/index.ts",
+    "./plugins": "./src/plugins/index.ts",
     "./markdown-images": "./src/markdownImages.ts",
     "./media-reference": "./src/mediaReference.ts",
     "./media-source": "./src/mediaSource.ts",
@@ -322,6 +323,7 @@
   },
   "dependencies": {
     "@falq/contracts": "workspace:*",
+    "@falq/sdk": "workspace:*",
     "@falq/issue-tracker-linear": "workspace:*",
     "@falq/secret-provider-definitions": "workspace:*",
     "@falq/shared": "workspace:*",

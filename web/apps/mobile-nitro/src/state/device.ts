@@ -59,7 +59,7 @@ const deviceHubAccessAtom = Atom.family((environmentId: EnvironmentId) =>
         const prepared = Option.getOrNull(
           get(environmentSession.preparedConnectionValueAtom(environmentId)),
         );
-        return prepared === null
+        return prepared === null || prepared.transport === "falq"
           ? Effect.never
           : resolveDeviceHubAccess({ prepared, hubBasePath: "/api/device-hub" });
       })

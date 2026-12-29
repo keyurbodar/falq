@@ -24,6 +24,7 @@
     "@pierre/diffs": "catalog:",
     "@falq/client-runtime": "workspace:*",
     "@falq/contracts": "workspace:*",
+    "@falq/sdk": "workspace:*",
     "@falq/shared": "workspace:*",
     "app-falqcore": "workspace:*",
     "app-t3highlights": "workspace:*",

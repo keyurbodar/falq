@@ -40,6 +40,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.log10
@@ -267,23 +268,32 @@ class HybridT3Voice : HybridT3VoiceSpec() {
     ArrayBuffer.copy(ByteBuffer.wrap(bytes))
   }
 
-  override fun isAppleSpeechAvailable(): Boolean {
+  private fun isOnDeviceSpeechSupported(): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
     return runCatching {
       SpeechRecognizer.isOnDeviceRecognitionAvailable(AndroidHost.context)
     }.getOrDefault(false)
   }
 
+  private fun isStandardSpeechSupported(): Boolean =
+    runCatching {
+      SpeechRecognizer.isRecognitionAvailable(AndroidHost.context)
+    }.getOrDefault(false)
+
+  override fun isAppleSpeechAvailable(): Boolean =
+    isOnDeviceSpeechSupported() || isStandardSpeechSupported()
+
   override fun hasOnDeviceSpeech(): Promise<Boolean> = Promise.async {
-    if (!isAppleSpeechAvailable() || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-      return@async false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isOnDeviceSpeechSupported()) {
+      val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+      }
+      // A speech service that fails to bind answers neither callback, so the probe has a deadline.
+      val probed = withTimeoutOrNull(HAS_SPEECH_TIMEOUT_MS) { probeOnDeviceSpeech(intent) } ?: false
+      if (probed) return@async true
     }
-    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-    }
-    // A speech service that fails to bind answers neither callback, so the probe has a deadline.
-    withTimeoutOrNull(HAS_SPEECH_TIMEOUT_MS) { probeOnDeviceSpeech(intent) } ?: false
+    isStandardSpeechSupported()
   }
 
   private suspend fun probeOnDeviceSpeech(intent: Intent): Boolean =
@@ -325,141 +335,160 @@ class HybridT3Voice : HybridT3VoiceSpec() {
   }
 
   override fun prepareAppleSpeech(locale: String): Promise<String?> = Promise.async {
-    if (!isAppleSpeechAvailable() || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-      return@async null
-    }
     val requested = locale.trim().ifEmpty { Locale.getDefault().toLanguageTag() }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !isOnDeviceSpeechSupported()) {
+      return@async if (isStandardSpeechSupported()) requested else null
+    }
     val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
       putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
       putExtra(RecognizerIntent.EXTRA_LANGUAGE, requested)
       putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
     }
 
-    suspendCancellableCoroutine { cont ->
-      mainHandler.post {
-        val recognizer = runCatching {
-          SpeechRecognizer.createOnDeviceSpeechRecognizer(AndroidHost.context)
-        }.getOrNull()
-        if (recognizer == null) {
-          if (cont.isActive) cont.resume(null)
-          return@post
+    val prepared =
+      suspendCancellableCoroutine<String?> { cont ->
+        mainHandler.post {
+          val recognizer = runCatching {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(AndroidHost.context)
+          }.getOrNull()
+          if (recognizer == null) {
+            if (cont.isActive) cont.resume(null)
+            return@post
+          }
+
+          fun finish(result: String?) {
+            mainHandler.post { runCatching { recognizer.destroy() } }
+            if (cont.isActive) cont.resume(result)
+          }
+
+          recognizer.checkRecognitionSupport(
+            intent,
+            speechExecutor,
+            object : RecognitionSupportCallback {
+              override fun onSupportResult(support: RecognitionSupport) {
+                val installed = support.installedOnDeviceLanguages
+                val matchedInstalled = matchLocale(requested, installed)
+                if (matchedInstalled != null) {
+                  finish(matchedInstalled)
+                  return
+                }
+                val supported = support.supportedOnDeviceLanguages
+                val matchedSupported = matchLocale(requested, supported)
+                if (matchedSupported == null) {
+                  finish(installed.firstOrNull())
+                  return
+                }
+                val downloadIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                  putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  putExtra(RecognizerIntent.EXTRA_LANGUAGE, matchedSupported)
+                  putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                  recognizer.triggerModelDownload(
+                    downloadIntent,
+                    speechExecutor,
+                    object : ModelDownloadListener {
+                      override fun onProgress(completedPercent: Int) = Unit
+                      override fun onSuccess() = finish(matchedSupported)
+                      override fun onScheduled() = finish(null)
+                      override fun onError(error: Int) = finish(null)
+                    },
+                  )
+                } else {
+                  recognizer.triggerModelDownload(downloadIntent)
+                  finish(matchedSupported)
+                }
+              }
+
+              override fun onError(error: Int) {
+                finish(null)
+              }
+            },
+          )
         }
-
-        fun finish(result: String?) {
-          mainHandler.post { runCatching { recognizer.destroy() } }
-          if (cont.isActive) cont.resume(result)
-        }
-
-        recognizer.checkRecognitionSupport(
-          intent,
-          speechExecutor,
-          object : RecognitionSupportCallback {
-            override fun onSupportResult(support: RecognitionSupport) {
-              val installed = support.installedOnDeviceLanguages
-              val matchedInstalled = matchLocale(requested, installed)
-              if (matchedInstalled != null) {
-                finish(matchedInstalled)
-                return
-              }
-              val supported = support.supportedOnDeviceLanguages
-              val matchedSupported = matchLocale(requested, supported)
-              if (matchedSupported == null) {
-                finish(installed.firstOrNull())
-                return
-              }
-              val downloadIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, matchedSupported)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-              }
-              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                recognizer.triggerModelDownload(
-                  downloadIntent,
-                  speechExecutor,
-                  object : ModelDownloadListener {
-                    override fun onProgress(completedPercent: Int) = Unit
-                    override fun onSuccess() = finish(matchedSupported)
-                    override fun onScheduled() = finish(null)
-                    override fun onError(error: Int) = finish(null)
-                  },
-                )
-              } else {
-                recognizer.triggerModelDownload(downloadIntent)
-                finish(matchedSupported)
-              }
-            }
-
-            override fun onError(error: Int) {
-              finish(null)
-            }
-          },
-        )
       }
-    }
+    prepared ?: if (isStandardSpeechSupported()) requested else null
   }
 
   override fun transcribeWithAppleSpeech(path: String, locale: String): Promise<String> = Promise.async {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !isAppleSpeechAvailable()) {
-      throw UnsupportedOperationException("On-device speech recognition requires Android 13 or later")
+    val context = AndroidHost.context
+    val useOnDevice =
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isOnDeviceSpeechSupported()
+    val useStandardFallback = !useOnDevice && isStandardSpeechSupported()
+    if (!useOnDevice && !useStandardFallback) {
+      throw IllegalStateException("Speech recognition is not available on this device")
     }
+
+    val useAudioSource = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
     val file = File(path)
-    if (!file.exists() || file.length() == 0L) {
+    if (useAudioSource && (!file.exists() || file.length() == 0L)) {
       throw IllegalArgumentException("Recording file is empty or missing")
     }
 
-    val pipe = ParcelFileDescriptor.createPipe()
-    val readEnd = pipe[0]
-    val writeEnd = pipe[1]
     val requested = locale.trim().ifEmpty { Locale.getDefault().toLanguageTag() }
+    val pipe = if (useAudioSource) ParcelFileDescriptor.createPipe() else null
+    val readEnd = pipe?.get(0)
+    val writeEnd = pipe?.get(1)
 
-    val feeder = Thread({
-      try {
-        FileInputStream(file).use { input ->
-          ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { output ->
-            val header = ByteArray(4)
-            val readHeader = input.read(header)
-            if (readHeader == 4 && header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
-              header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte()
-            ) {
-              // Skip the remaining 40 bytes of a 44-byte WAV header if present.
-              var remaining = 40L
-              while (remaining > 0) {
-                val skipped = input.skip(remaining)
-                if (skipped <= 0) break
-                remaining -= skipped
+    val feeder =
+      if (useAudioSource && writeEnd != null) {
+        Thread({
+          try {
+            FileInputStream(file).use { input ->
+              ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { output ->
+                val header = ByteArray(4)
+                val readHeader = input.read(header)
+                if (readHeader == 4 && header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+                  header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte()
+                ) {
+                  // Skip the remaining 40 bytes of a 44-byte WAV header if present.
+                  var remaining = 40L
+                  while (remaining > 0) {
+                    val skipped = input.skip(remaining)
+                    if (skipped <= 0) break
+                    remaining -= skipped
+                  }
+                } else if (readHeader > 0) {
+                  output.write(header, 0, readHeader)
+                }
+                input.copyTo(output, bufferSize = 8192)
+                output.flush()
               }
-            } else if (readHeader > 0) {
-              output.write(header, 0, readHeader)
             }
-            input.copyTo(output, bufferSize = 8192)
-            output.flush()
+          } catch (_: Throwable) {
+            runCatching { writeEnd.close() }
           }
-        }
-      } catch (_: Throwable) {
-        runCatching { writeEnd.close() }
+        }, "t3-voice-pcm-feeder")
+      } else {
+        null
       }
-    }, "t3-voice-pcm-feeder")
 
     suspendCancellableCoroutine { cont ->
       mainHandler.post {
-        val recognizer = runCatching {
-          SpeechRecognizer.createOnDeviceSpeechRecognizer(AndroidHost.context)
-        }.getOrNull()
+        val recognizer =
+          runCatching {
+            if (useOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+              SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            } else {
+              SpeechRecognizer.createSpeechRecognizer(context)
+            }
+          }.getOrNull()
         if (recognizer == null) {
-          runCatching { readEnd.close() }
-          runCatching { writeEnd.close() }
+          runCatching { readEnd?.close() }
+          runCatching { writeEnd?.close() }
           if (cont.isActive) {
-            cont.resumeWithException(IllegalStateException("On-device SpeechRecognizer unavailable"))
+            cont.resumeWithException(IllegalStateException("SpeechRecognizer unavailable"))
           }
           return@post
         }
 
         val settled = AtomicBoolean(false)
         val segments = StringBuilder()
+        val latestPartial = AtomicReference("")
 
         fun cleanup() {
           mainHandler.post { runCatching { recognizer.destroy() } }
-          runCatching { readEnd.close() }
+          runCatching { readEnd?.close() }
         }
 
         fun succeed(text: String) {
@@ -486,7 +515,16 @@ class HybridT3Voice : HybridT3VoiceSpec() {
           override fun onBufferReceived(buffer: ByteArray?) = Unit
           override fun onEndOfSpeech() = Unit
           override fun onEvent(eventType: Int, params: Bundle?) = Unit
-          override fun onPartialResults(partialResults: Bundle?) = Unit
+
+          override fun onPartialResults(partialResults: Bundle?) {
+            val best = partialResults
+              ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+              ?.firstOrNull()
+              ?.trim()
+            if (!best.isNullOrEmpty()) {
+              latestPartial.set(best)
+            }
+          }
 
           override fun onSegmentResults(segmentResults: Bundle) {
             val best = segmentResults
@@ -514,15 +552,16 @@ class HybridT3Voice : HybridT3VoiceSpec() {
               if (segments.isNotEmpty()) segments.append(' ')
               segments.append(best)
             }
-            succeed(segments.toString())
+            val finalText = segments.toString().ifBlank { latestPartial.get() }
+            succeed(finalText)
           }
 
           override fun onError(error: Int) {
             mainHandler.removeCallbacks(timeoutRunnable)
             if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-              succeed(segments.toString())
+              succeed(segments.toString().ifBlank { latestPartial.get() })
             } else {
-              fail(IllegalStateException("On-device speech recognition failed (code $error)"))
+              fail(IllegalStateException("Speech recognition failed (code $error)"))
             }
           }
         })
@@ -536,13 +575,17 @@ class HybridT3Voice : HybridT3VoiceSpec() {
           putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
           putExtra(RecognizerIntent.EXTRA_LANGUAGE, requested)
           putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-          putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readEnd)
-          putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-          putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-          putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE)
-          putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+          putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+          putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+          if (useAudioSource && readEnd != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readEnd)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE)
+            putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+          }
         }
-        feeder.start()
+        feeder?.start()
         try {
           recognizer.startListening(intent)
         } catch (err: Throwable) {

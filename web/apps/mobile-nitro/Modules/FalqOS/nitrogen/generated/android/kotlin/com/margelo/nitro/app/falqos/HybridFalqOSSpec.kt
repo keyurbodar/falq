@@ -93,6 +93,14 @@ abstract class HybridFalqOSSpec: HybridObject() {
 
   @DoNotStrip
   @Keep
+  abstract fun captureScreen(displayId: Double?): Promise<String>
+
+  @DoNotStrip
+  @Keep
+  abstract fun performAction(actionJson: String): Boolean
+
+  @DoNotStrip
+  @Keep
   abstract fun tapNode(nodeId: Double): Boolean
 
   @DoNotStrip
@@ -106,6 +114,54 @@ abstract class HybridFalqOSSpec: HybridObject() {
   @DoNotStrip
   @Keep
   abstract fun globalAction(action: String): Boolean
+
+  @DoNotStrip
+  @Keep
+  abstract fun readNotifications(limit: Double): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun readSms(limit: Double): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun readCallLogs(limit: Double): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun getClipboard(): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun setClipboard(text: String): Boolean
+
+  @DoNotStrip
+  @Keep
+  abstract fun getLocation(): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun queryRecentPhotos(limit: Double): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun createAlarm(hour: Double, minute: Double, label: String): Boolean
+
+  @DoNotStrip
+  @Keep
+  abstract fun probeHealthConnect(): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun probeAppFunctions(): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun getNetworkType(): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun installApk(localPath: String): Boolean
 
   @DoNotStrip
   @Keep

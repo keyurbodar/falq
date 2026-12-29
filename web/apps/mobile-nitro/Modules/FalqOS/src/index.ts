@@ -46,6 +46,147 @@ export interface FalqModeDbExecResult {
   readonly lastInsertRowId: number;
 }
 
+export type FalqNetworkType = "wifi" | "cellular" | "ethernet" | "offline";
+
+export interface FalqSensorError {
+  readonly ok: false;
+  readonly reason: string;
+  readonly detail?: string;
+}
+
+export interface FalqBufferedNotification {
+  readonly id: string;
+  readonly packageName: string;
+  readonly title: string;
+  readonly text: string;
+  readonly timestampMs: number;
+  readonly otp: string | null;
+}
+
+export type FalqReadNotificationsResult =
+  | {
+      readonly ok: true;
+      readonly connected: boolean;
+      readonly count: number;
+      readonly notifications: ReadonlyArray<FalqBufferedNotification>;
+    }
+  | FalqSensorError;
+
+export interface FalqSmsMessage {
+  readonly id: number;
+  readonly address: string;
+  readonly body: string;
+  readonly timestampMs: number;
+  readonly type: string;
+  readonly read: boolean;
+  readonly otp: string | null;
+}
+
+export type FalqReadSmsResult =
+  | {
+      readonly ok: true;
+      readonly count: number;
+      readonly messages: ReadonlyArray<FalqSmsMessage>;
+    }
+  | FalqSensorError;
+
+export interface FalqCallLogEntry {
+  readonly id: number;
+  readonly number: string;
+  readonly name: string;
+  readonly type: string;
+  readonly timestampMs: number;
+  readonly durationSeconds: number;
+}
+
+export type FalqReadCallLogsResult =
+  | {
+      readonly ok: true;
+      readonly count: number;
+      readonly calls: ReadonlyArray<FalqCallLogEntry>;
+    }
+  | FalqSensorError;
+
+export type FalqClipboardResult =
+  | {
+      readonly ok: true;
+      readonly hasClip: boolean;
+      readonly text: string;
+      readonly mimeType: string;
+    }
+  | FalqSensorError;
+
+export type FalqLocationResult =
+  | {
+      readonly ok: true;
+      readonly latitude: number;
+      readonly longitude: number;
+      readonly accuracyMeters: number;
+      readonly altitudeMeters: number | null;
+      readonly bearing: number | null;
+      readonly speedMps: number | null;
+      readonly provider: string;
+      readonly timestampMs: number;
+    }
+  | FalqSensorError;
+
+export interface FalqPhotoMetadata {
+  readonly id: number;
+  readonly uri: string;
+  readonly displayName: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly timestampMs: number;
+  readonly width: number;
+  readonly height: number;
+  readonly relativePath?: string;
+  readonly ocrText: string | null;
+}
+
+export type FalqRecentPhotosResult =
+  | {
+      readonly ok: true;
+      readonly ocrAvailable: boolean;
+      readonly count: number;
+      readonly photos: ReadonlyArray<FalqPhotoMetadata>;
+    }
+  | FalqSensorError;
+
+export interface FalqHealthConnectProbeResult {
+  readonly ok: boolean;
+  readonly available: boolean;
+  readonly status: "available" | "provider_update_required" | "unavailable";
+  readonly provider: "platform" | "healthdata_app" | "sdk" | "none";
+  readonly sdkPresent: boolean;
+  readonly apiLevel: number;
+}
+
+export interface FalqAppFunctionsProbeResult {
+  readonly ok: boolean;
+  readonly supported: boolean;
+  readonly apiLevel: number;
+  readonly managerClass?: string;
+  readonly serviceAvailable?: boolean;
+  readonly methods?: ReadonlyArray<string>;
+  readonly reason?: string;
+}
+
+export type FalqScreenCaptureResult =
+  | {
+      readonly ok: true;
+      readonly displayId: number;
+      readonly width: number;
+      readonly height: number;
+      readonly mimeType: string;
+      readonly base64: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly errorCode?: number;
+      readonly displayId?: number;
+    };
+
 let cachedOs: FalqOS | null | undefined;
 
 export function getFalqOSNative(): FalqOS | null {
@@ -126,4 +267,125 @@ export function execModeDb(
   } catch {
     return null;
   }
+}
+
+export function readNotifications(limit = 20): FalqReadNotificationsResult {
+  const native = getFalqOSNative();
+  if (!native) return { ok: false, reason: "unavailable" };
+  try {
+    return JSON.parse(native.readNotifications(limit)) as FalqReadNotificationsResult;
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+}
+
+export function readSms(limit = 20): FalqReadSmsResult {
+  const native = getFalqOSNative();
+  if (!native) return { ok: false, reason: "unavailable" };
+  try {
+    return JSON.parse(native.readSms(limit)) as FalqReadSmsResult;
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+}
+
+export function readCallLogs(limit = 20): FalqReadCallLogsResult {
+  const native = getFalqOSNative();
+  if (!native) return { ok: false, reason: "unavailable" };
+  try {
+    return JSON.parse(native.readCallLogs(limit)) as FalqReadCallLogsResult;
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+}
+
+export function getClipboard(): FalqClipboardResult {
+  const native = getFalqOSNative();
+  if (!native) return { ok: false, reason: "unavailable" };
+  try {
+    return JSON.parse(native.getClipboard()) as FalqClipboardResult;
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+}
+
+export function setClipboard(text: string): boolean {
+  const native = getFalqOSNative();
+  return native ? native.setClipboard(text) : false;
+}
+
+export function getLocation(): FalqLocationResult {
+  const native = getFalqOSNative();
+  if (!native) return { ok: false, reason: "unavailable" };
+  try {
+    return JSON.parse(native.getLocation()) as FalqLocationResult;
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+}
+
+export function queryRecentPhotos(limit = 10): FalqRecentPhotosResult {
+  const native = getFalqOSNative();
+  if (!native) return { ok: false, reason: "unavailable" };
+  try {
+    return JSON.parse(native.queryRecentPhotos(limit)) as FalqRecentPhotosResult;
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+}
+
+export function createAlarm(hour: number, minute: number, label = ""): boolean {
+  const native = getFalqOSNative();
+  return native ? native.createAlarm(hour, minute, label) : false;
+}
+
+export function probeHealthConnect(): FalqHealthConnectProbeResult | null {
+  const native = getFalqOSNative();
+  if (!native) return null;
+  try {
+    return JSON.parse(native.probeHealthConnect()) as FalqHealthConnectProbeResult;
+  } catch {
+    return null;
+  }
+}
+
+export function probeAppFunctions(): FalqAppFunctionsProbeResult | null {
+  const native = getFalqOSNative();
+  if (!native) return null;
+  try {
+    return JSON.parse(native.probeAppFunctions()) as FalqAppFunctionsProbeResult;
+  } catch {
+    return null;
+  }
+}
+
+export function getNetworkType(): FalqNetworkType {
+  const native = getFalqOSNative();
+  if (!native) return "offline";
+  const value = native.getNetworkType();
+  if (value === "wifi" || value === "cellular" || value === "ethernet") {
+    return value;
+  }
+  return "offline";
+}
+
+export function installApk(localPath: string): boolean {
+  const native = getFalqOSNative();
+  return native ? native.installApk(localPath) : false;
+}
+
+export async function captureScreen(displayId?: number): Promise<FalqScreenCaptureResult> {
+  const native = getFalqOSNative();
+  if (!native) return { ok: false, reason: "unavailable" };
+  try {
+    const raw = await native.captureScreen(displayId);
+    return JSON.parse(raw) as FalqScreenCaptureResult;
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+}
+
+export function performAction(action: Record<string, unknown>): boolean {
+  const native = getFalqOSNative();
+  return native ? native.performAction(JSON.stringify(action)) : false;
 }

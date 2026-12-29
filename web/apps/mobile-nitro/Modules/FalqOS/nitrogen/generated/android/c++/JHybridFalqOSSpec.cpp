@@ -10,10 +10,10 @@
 #include <NitroModules/JSIConverter+JNIPrimitives.hpp>
 #include <NitroModules/JNIConverter+String.hpp>
 #include <NitroModules/JSIConverter+JString.hpp>
-#include <NitroModules/JNIConverter+Optional.hpp>
-#include <NitroModules/JSIConverter+JOptional.hpp>
 #include <NitroModules/JNIConverter+Promise.hpp>
 #include <NitroModules/JSIConverter+JTypedPromise.hpp>
+#include <NitroModules/JNIConverter+Optional.hpp>
+#include <NitroModules/JSIConverter+JOptional.hpp>
 #include <memory>
 #include <NitroModules/JNIConverter+HybridObject.hpp>
 
@@ -44,10 +44,24 @@ namespace margelo::nitro::app::falqos {
       clazz.registerHybridMethod("isAccessibilityEnabled", &JHybridFalqOSSpec::isAccessibilityEnabled);
       clazz.registerHybridMethod("openAccessibilitySettings", &JHybridFalqOSSpec::openAccessibilitySettings);
       clazz.registerHybridMethod("getAccessibilityTreeJson", &JHybridFalqOSSpec::getAccessibilityTreeJson);
+      clazz.registerHybridMethod("captureScreen", &JHybridFalqOSSpec::captureScreen);
+      clazz.registerHybridMethod("performAction", &JHybridFalqOSSpec::performAction);
       clazz.registerHybridMethod("tapNode", &JHybridFalqOSSpec::tapNode);
       clazz.registerHybridMethod("scroll", &JHybridFalqOSSpec::scroll);
       clazz.registerHybridMethod("inputText", &JHybridFalqOSSpec::inputText);
       clazz.registerHybridMethod("globalAction", &JHybridFalqOSSpec::globalAction);
+      clazz.registerHybridMethod("readNotifications", &JHybridFalqOSSpec::readNotifications);
+      clazz.registerHybridMethod("readSms", &JHybridFalqOSSpec::readSms);
+      clazz.registerHybridMethod("readCallLogs", &JHybridFalqOSSpec::readCallLogs);
+      clazz.registerHybridMethod("getClipboard", &JHybridFalqOSSpec::getClipboard);
+      clazz.registerHybridMethod("setClipboard", &JHybridFalqOSSpec::setClipboard);
+      clazz.registerHybridMethod("getLocation", &JHybridFalqOSSpec::getLocation);
+      clazz.registerHybridMethod("queryRecentPhotos", &JHybridFalqOSSpec::queryRecentPhotos);
+      clazz.registerHybridMethod("createAlarm", &JHybridFalqOSSpec::createAlarm);
+      clazz.registerHybridMethod("probeHealthConnect", &JHybridFalqOSSpec::probeHealthConnect);
+      clazz.registerHybridMethod("probeAppFunctions", &JHybridFalqOSSpec::probeAppFunctions);
+      clazz.registerHybridMethod("getNetworkType", &JHybridFalqOSSpec::getNetworkType);
+      clazz.registerHybridMethod("installApk", &JHybridFalqOSSpec::installApk);
       clazz.registerHybridMethod("getGrantedCapabilitiesJson", &JHybridFalqOSSpec::getGrantedCapabilitiesJson);
       clazz.registerHybridMethod("readClipboard", &JHybridFalqOSSpec::readClipboard);
       clazz.registerHybridMethod("writeClipboard", &JHybridFalqOSSpec::writeClipboard);
@@ -170,6 +184,16 @@ namespace margelo::nitro::app::falqos {
     auto __result = __method(_javaPart, CxxPart::getClass());
     return __result;
   }
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::captureScreen(const jni::local_ref<JOptional<jni::JDouble>>& displayId) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>(jni::alias_ref<JOptional<jni::JDouble>> /* displayId */)>("captureScreen");
+    auto __result = __method(_javaPart, CxxPart::getClass(), displayId);
+    return __result;
+  }
+  jboolean JHybridFalqOSSpec::performAction(const jni::local_ref<jni::JString>& actionJson) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jboolean(jni::alias_ref<jni::JString> /* actionJson */)>("performAction");
+    auto __result = __method(_javaPart, CxxPart::getClass(), actionJson);
+    return __result;
+  }
   jboolean JHybridFalqOSSpec::tapNode(jdouble nodeId) {
     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jboolean(jdouble /* nodeId */)>("tapNode");
     auto __result = __method(_javaPart, CxxPart::getClass(), nodeId);
@@ -188,6 +212,66 @@ namespace margelo::nitro::app::falqos {
   jboolean JHybridFalqOSSpec::globalAction(const jni::local_ref<jni::JString>& action) {
     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jboolean(jni::alias_ref<jni::JString> /* action */)>("globalAction");
     auto __result = __method(_javaPart, CxxPart::getClass(), action);
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::readNotifications(jdouble limit) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* limit */)>("readNotifications");
+    auto __result = __method(_javaPart, CxxPart::getClass(), limit);
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::readSms(jdouble limit) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* limit */)>("readSms");
+    auto __result = __method(_javaPart, CxxPart::getClass(), limit);
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::readCallLogs(jdouble limit) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* limit */)>("readCallLogs");
+    auto __result = __method(_javaPart, CxxPart::getClass(), limit);
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::getClipboard() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("getClipboard");
+    auto __result = __method(_javaPart, CxxPart::getClass());
+    return __result;
+  }
+  jboolean JHybridFalqOSSpec::setClipboard(const jni::local_ref<jni::JString>& text) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jboolean(jni::alias_ref<jni::JString> /* text */)>("setClipboard");
+    auto __result = __method(_javaPart, CxxPart::getClass(), text);
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::getLocation() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("getLocation");
+    auto __result = __method(_javaPart, CxxPart::getClass());
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::queryRecentPhotos(jdouble limit) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* limit */)>("queryRecentPhotos");
+    auto __result = __method(_javaPart, CxxPart::getClass(), limit);
+    return __result;
+  }
+  jboolean JHybridFalqOSSpec::createAlarm(jdouble hour, jdouble minute, const jni::local_ref<jni::JString>& label) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jboolean(jdouble /* hour */, jdouble /* minute */, jni::alias_ref<jni::JString> /* label */)>("createAlarm");
+    auto __result = __method(_javaPart, CxxPart::getClass(), hour, minute, label);
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::probeHealthConnect() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("probeHealthConnect");
+    auto __result = __method(_javaPart, CxxPart::getClass());
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::probeAppFunctions() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("probeAppFunctions");
+    auto __result = __method(_javaPart, CxxPart::getClass());
+    return __result;
+  }
+  jni::local_ref<jni::JString> JHybridFalqOSSpec::getNetworkType() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("getNetworkType");
+    auto __result = __method(_javaPart, CxxPart::getClass());
+    return __result;
+  }
+  jboolean JHybridFalqOSSpec::installApk(const jni::local_ref<jni::JString>& localPath) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jboolean(jni::alias_ref<jni::JString> /* localPath */)>("installApk");
+    auto __result = __method(_javaPart, CxxPart::getClass(), localPath);
     return __result;
   }
   jni::local_ref<jni::JString> JHybridFalqOSSpec::getGrantedCapabilitiesJson() {

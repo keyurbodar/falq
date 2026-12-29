@@ -16,10 +16,10 @@
 #include <NitroModules/JSIConverter+JNIPrimitives.hpp>
 #include <NitroModules/JNIConverter+String.hpp>
 #include <NitroModules/JSIConverter+JString.hpp>
-#include <NitroModules/JNIConverter+Optional.hpp>
-#include <NitroModules/JSIConverter+JOptional.hpp>
 #include <NitroModules/JNIConverter+Promise.hpp>
 #include <NitroModules/JSIConverter+JTypedPromise.hpp>
+#include <NitroModules/JNIConverter+Optional.hpp>
+#include <NitroModules/JSIConverter+JOptional.hpp>
 #include <FalqOS/private/JHybridFalqOSSpec.hpp>
 #include <memory>
 #include <NitroModules/JNIConverter+HybridObject.hpp>
@@ -89,10 +89,24 @@ namespace margelo::nitro::app::falqos {
     jboolean isAccessibilityEnabled();
     void openAccessibilitySettings();
     jni::local_ref<jni::JString> getAccessibilityTreeJson();
+    jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> captureScreen(const jni::local_ref<JOptional<jni::JDouble>>& displayId);
+    jboolean performAction(const jni::local_ref<jni::JString>& actionJson);
     jboolean tapNode(jdouble nodeId);
     jboolean scroll(const jni::local_ref<jni::JString>& direction);
     jboolean inputText(jdouble nodeId, const jni::local_ref<jni::JString>& text);
     jboolean globalAction(const jni::local_ref<jni::JString>& action);
+    jni::local_ref<jni::JString> readNotifications(jdouble limit);
+    jni::local_ref<jni::JString> readSms(jdouble limit);
+    jni::local_ref<jni::JString> readCallLogs(jdouble limit);
+    jni::local_ref<jni::JString> getClipboard();
+    jboolean setClipboard(const jni::local_ref<jni::JString>& text);
+    jni::local_ref<jni::JString> getLocation();
+    jni::local_ref<jni::JString> queryRecentPhotos(jdouble limit);
+    jboolean createAlarm(jdouble hour, jdouble minute, const jni::local_ref<jni::JString>& label);
+    jni::local_ref<jni::JString> probeHealthConnect();
+    jni::local_ref<jni::JString> probeAppFunctions();
+    jni::local_ref<jni::JString> getNetworkType();
+    jboolean installApk(const jni::local_ref<jni::JString>& localPath);
     jni::local_ref<jni::JString> getGrantedCapabilitiesJson();
     jni::local_ref<JOptional<jni::JString>> readClipboard();
     jboolean writeClipboard(const jni::local_ref<jni::JString>& text);

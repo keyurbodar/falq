@@ -35,14 +35,32 @@ export declare class FalqOS extends HybridObject {
   openAssistantSettings(): void;
   getLastAssistContextJson(): string;
 
-  // Accessibility UI tree & actions
+  // Accessibility UI tree, screen capture & actions
   isAccessibilityEnabled(): boolean;
   openAccessibilitySettings(): void;
   getAccessibilityTreeJson(): string;
+  captureScreen(displayId?: number): Promise<string>;
+  performAction(actionJson: string): boolean;
   tapNode(nodeId: number): boolean;
   scroll(direction: string): boolean;
   inputText(nodeId: number, text: string): boolean;
   globalAction(action: string): boolean;
+
+  // Deep Android OS context sensors (runtime-permission-guarded JSON)
+  readNotifications(limit: number): string;
+  readSms(limit: number): string;
+  readCallLogs(limit: number): string;
+  getClipboard(): string;
+  setClipboard(text: string): boolean;
+  getLocation(): string;
+  queryRecentPhotos(limit: number): string;
+  createAlarm(hour: number, minute: number, label: string): boolean;
+  probeHealthConnect(): string;
+  probeAppFunctions(): string;
+
+  // Network connectivity & APK installation
+  getNetworkType(): string;
+  installApk(localPath: string): boolean;
 
   // OS data & biometrics
   getGrantedCapabilitiesJson(): string;

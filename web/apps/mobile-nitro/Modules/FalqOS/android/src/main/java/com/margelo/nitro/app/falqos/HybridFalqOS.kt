@@ -1,8 +1,13 @@
 package com.margelo.nitro.app.falqos
 
+import android.view.Display
 import com.margelo.nitro.core.Promise
 import com.margelo.nitro.renderer.AndroidHost
+import org.json.JSONObject
 import sh.falq.os.FalqAccessibilityService
+import sh.falq.os.FalqApkInstaller
+import sh.falq.os.FalqContextSensors
+import sh.falq.os.FalqNetworkMonitor
 import sh.falq.os.FalqOsData
 import sh.falq.os.FalqShortcutManager
 import sh.falq.os.FalqTileService
@@ -60,7 +65,7 @@ class HybridFalqOS : HybridFalqOSSpec() {
   override fun getLastAssistContextJson(): String =
     FalqVoiceInteractionSession.getLastAssistContextJson()
 
-  // Accessibility UI tree & actions
+  // Accessibility UI tree, screen capture & actions
   override fun isAccessibilityEnabled(): Boolean = FalqAccessibilityService.isRunning()
 
   override fun openAccessibilitySettings() {
@@ -69,6 +74,27 @@ class HybridFalqOS : HybridFalqOSSpec() {
 
   override fun getAccessibilityTreeJson(): String =
     FalqAccessibilityService.instance?.captureTreeJson() ?: "[]"
+
+  override fun captureScreen(displayId: Double?): Promise<String> =
+    Promise.async {
+      val resolvedDisplayId =
+        displayId?.takeIf { it.isFinite() }?.toInt() ?: Display.DEFAULT_DISPLAY
+      val service = FalqAccessibilityService.instance
+      if (service == null) {
+        JSONObject()
+          .apply {
+            put("ok", false)
+            put("reason", "accessibility_disabled")
+            put("displayId", resolvedDisplayId)
+          }
+          .toString()
+      } else {
+        service.captureScreenJson(resolvedDisplayId)
+      }
+    }
+
+  override fun performAction(actionJson: String): Boolean =
+    FalqAccessibilityService.instance?.performAction(actionJson) ?: false
 
   override fun tapNode(nodeId: Double): Boolean =
     FalqAccessibilityService.instance?.tapNode(nodeId.toInt()) ?: false
@@ -81,6 +107,44 @@ class HybridFalqOS : HybridFalqOSSpec() {
 
   override fun globalAction(action: String): Boolean =
     FalqAccessibilityService.instance?.performGlobal(action) ?: false
+
+  // Deep Android OS context sensors
+  override fun readNotifications(limit: Double): String =
+    FalqContextSensors.readNotifications(AndroidHost.context, limit)
+
+  override fun readSms(limit: Double): String =
+    FalqContextSensors.readSms(AndroidHost.context, limit)
+
+  override fun readCallLogs(limit: Double): String =
+    FalqContextSensors.readCallLogs(AndroidHost.context, limit)
+
+  override fun getClipboard(): String =
+    FalqContextSensors.getClipboard(AndroidHost.context)
+
+  override fun setClipboard(text: String): Boolean =
+    FalqContextSensors.setClipboard(AndroidHost.context, text)
+
+  override fun getLocation(): String =
+    FalqContextSensors.getLocation(AndroidHost.context)
+
+  override fun queryRecentPhotos(limit: Double): String =
+    FalqContextSensors.queryRecentPhotos(AndroidHost.context, limit)
+
+  override fun createAlarm(hour: Double, minute: Double, label: String): Boolean =
+    FalqContextSensors.createAlarm(AndroidHost.context, hour, minute, label)
+
+  override fun probeHealthConnect(): String =
+    FalqContextSensors.probeHealthConnect(AndroidHost.context)
+
+  override fun probeAppFunctions(): String =
+    FalqContextSensors.probeAppFunctions(AndroidHost.context)
+
+  // Network connectivity & APK installation
+  override fun getNetworkType(): String =
+    FalqNetworkMonitor.getNetworkType(AndroidHost.context)
+
+  override fun installApk(localPath: String): Boolean =
+    FalqApkInstaller.installApk(AndroidHost.context, localPath)
 
   // OS data & biometrics
   override fun getGrantedCapabilitiesJson(): String =

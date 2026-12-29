@@ -161,11 +161,10 @@ describe("live theme overlay wiring", () => {
 });
 
 describe("MobileSlot resolution and Command Palette mode items", () => {
-  it("returns empty content when no slots or lua trees exist, and resolves active slots + lua trees", () => {
+  it("returns empty content when no slots exist, and resolves active slots + declarative panels", () => {
     const host = new MobileExtensionHost();
     expect(resolveMobileSlotContent(host, "home.header")).toEqual({
       components: [],
-      luaTrees: [],
     });
 
     const SampleWidget = () => null;
@@ -180,19 +179,9 @@ describe("MobileSlot resolution and Command Palette mode items", () => {
     host.registry.activate(reg);
     host.registerMobileSlot("thread-banner", "v1", "thread.header", SampleWidget);
 
-    host.topics.publish("slot_ui:home.header", {
-      version: 1,
-      ext_id: "lua-banner",
-      surface: "mobile",
-      title: "Status",
-      nodes: [],
-    });
-
     const resolved = resolveMobileSlotContent(host, "home.header");
     expect(resolved.components).toHaveLength(1);
     expect(resolved.components[0]?.extId).toBe("status-bar");
-    expect(resolved.luaTrees).toHaveLength(1);
-    expect(resolved.luaTrees[0]?.ext_id).toBe("lua-banner");
 
     const threadResolved = resolveMobileSlotContent(host, "thread.header");
     expect(threadResolved.components).toHaveLength(1);
@@ -202,7 +191,6 @@ describe("MobileSlot resolution and Command Palette mode items", () => {
     host.registry.quarantine("status-bar", "crashed twice");
     const afterQuarantine = resolveMobileSlotContent(host, "home.header");
     expect(afterQuarantine.components).toHaveLength(0);
-    expect(afterQuarantine.luaTrees).toHaveLength(1);
     host.dispose();
   });
 

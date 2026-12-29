@@ -25,10 +25,12 @@ import sh.falq.os.OverlayHost
  */
 class HybridFalqOS : HybridFalqOSSpec() {
   companion object : HybridFalqOSSpec.Companion {
-    private val sqliteDispatcher =
+    private val sqliteExecutor =
       Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "falq-mode-db").apply { isDaemon = true }
-      }.asCoroutineDispatcher()
+      }
+
+    private val sqliteDispatcher = sqliteExecutor.asCoroutineDispatcher()
 
     override fun constructor(): HybridFalqOS = HybridFalqOS()
   }
@@ -228,6 +230,8 @@ class HybridFalqOS : HybridFalqOSSpec() {
     }
 
   override fun closeModeDb(modeId: String) {
-    LocalModeDb.closeModeDb(modeId)
+    sqliteExecutor.execute {
+      LocalModeDb.closeModeDb(modeId)
+    }
   }
 }

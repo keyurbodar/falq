@@ -20,7 +20,11 @@ import {
 } from "../../falq/selfUpdate.ts";
 import { openUrl, t3Platform } from "../../platform/native.ts";
 import { clearEnvironmentCaches } from "../../state/clientCache.ts";
-import { environmentCatalog, environmentPresentations } from "../../state/environments.ts";
+import {
+  environmentCatalog,
+  environmentPresentations,
+  readPrimaryFalqConnection,
+} from "../../state/environments.ts";
 import { preferencesAtom, savePreferences } from "../../state/preferences.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
@@ -69,6 +73,20 @@ export function AboutScreen() {
     return null;
   })();
 
+  const resolvePrimaryConnection = async (): Promise<{
+    readonly httpBaseUrl: string | null;
+    readonly bearerToken: string | null;
+  }> => {
+    const result = await runAtomCommand(appAtomRegistry, readPrimaryFalqConnection, undefined);
+    if (result._tag === "Success") {
+      return {
+        httpBaseUrl: result.value.httpBaseUrl ?? primaryHttpBaseUrl,
+        bearerToken: result.value.bearerToken,
+      };
+    }
+    return { httpBaseUrl: primaryHttpBaseUrl, bearerToken: null };
+  };
+
   const handleUpdatePress = async () => {
     if (checkingUpdate || installingUpdate) return;
     if (updateInfo?.updateAvailable) {
@@ -76,7 +94,8 @@ export function AboutScreen() {
       setInstallingUpdate(true);
       setUpdateStatus(mNow(msg("Downloading…")));
       try {
-        const result = await downloadAndInstallUpdate(updateInfo, flavor);
+        const { bearerToken } = await resolvePrimaryConnection();
+        const result = await downloadAndInstallUpdate(updateInfo, flavor, { bearerToken });
         if (result.ok) {
           setUpdateStatus(mNow(msg("Installer opened")));
         } else {
@@ -92,8 +111,10 @@ export function AboutScreen() {
     setCheckingUpdate(true);
     setUpdateStatus(mNow(msg("Checking…")));
     try {
+      const { httpBaseUrl, bearerToken } = await resolvePrimaryConnection();
       const info = await checkForFalqMobileUpdate({
-        httpBaseUrl: primaryHttpBaseUrl,
+        httpBaseUrl,
+        bearerToken,
       });
       setUpdateInfo(info);
       if (info === null) {

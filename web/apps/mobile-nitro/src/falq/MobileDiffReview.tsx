@@ -113,16 +113,22 @@ export function parseDiffReviewAnnotation(raw: unknown): DiffReviewAnnotation | 
     startLine,
     endLine,
     body,
-    resolved: Boolean(raw.resolved),
+    resolved: raw.status === "resolved" || raw.resolved === true,
     author: asString(raw.author, "Reviewer"),
     createdAt: asString(raw.createdAt ?? raw.created_at),
     replies,
   };
 }
 
-export function parseDiffLineAttribution(raw: unknown): DiffLineAttribution | null {
+export function parseDiffLineAttribution(
+  raw: unknown,
+  fallbackFilePath?: string,
+): DiffLineAttribution | null {
   if (!isRecord(raw)) return null;
-  const filePath = asString(raw.filePath ?? raw.file_path ?? raw.path).trim();
+  const filePath = asString(
+    raw.filePath ?? raw.file_path ?? raw.file ?? raw.path,
+    fallbackFilePath ?? "",
+  ).trim();
   if (!filePath) return null;
   const startLine = asPositiveInt(raw.startLine ?? raw.start_line, 1);
   const endLine = Math.max(startLine, asPositiveInt(raw.endLine ?? raw.end_line, startLine));
@@ -167,16 +173,25 @@ export function applyReviewAnnotationsEvent(payload: unknown): readonly DiffRevi
 }
 
 /** Applies a live `/ws` `review_attribution_updated` event payload to `reviewAttributionAtom`. */
-export function applyReviewAttributionEvent(payload: unknown): readonly DiffLineAttribution[] {
+export function applyReviewAttributionEvent(
+  payload: unknown,
+  fallbackFilePath?: string,
+): readonly DiffLineAttribution[] {
+  const defaultFile = isRecord(payload)
+    ? asString(payload.file ?? payload.file_path ?? payload.filePath, fallbackFilePath ?? "").trim() ||
+      undefined
+    : fallbackFilePath;
   const list = Array.isArray(payload)
     ? payload
-    : isRecord(payload) && Array.isArray(payload.attribution)
-      ? payload.attribution
-      : isRecord(payload) && Array.isArray(payload.items)
-        ? payload.items
-        : [];
+    : isRecord(payload) && Array.isArray(payload.ranges)
+      ? payload.ranges
+      : isRecord(payload) && Array.isArray(payload.attribution)
+        ? payload.attribution
+        : isRecord(payload) && Array.isArray(payload.items)
+          ? payload.items
+          : [];
   const parsed = list
-    .map(parseDiffLineAttribution)
+    .map((item) => parseDiffLineAttribution(item, defaultFile))
     .filter((item): item is DiffLineAttribution => item !== null);
   appAtomRegistry.set(reviewAttributionAtom, parsed);
   return parsed;
@@ -300,7 +315,7 @@ export async function toggleReviewAnnotationResolved(
   const res = await fetcher(`${base}/api/v1/review/annotations/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: authHeaders(connection.bearerToken),
-    body: JSON.stringify({ resolved }),
+    body: JSON.stringify({ status: resolved ? "resolved" : "open" }),
   });
   if (!res.ok) return false;
   const current = appAtomRegistry.get(reviewAnnotationsAtom);
@@ -319,15 +334,15 @@ export async function replyToReviewAnnotation(
   const base = normalizeBase(connection.httpBaseUrl);
   if (!base || !id || !body.trim()) return false;
   const fetcher = connection.fetchFn ?? platformFetch;
-  const res = await fetcher(`${base}/api/v1/review/annotations/${encodeURIComponent(id)}/reply`, {
-    method: "POST",
+  const res = await fetcher(`${base}/api/v1/review/annotations/${encodeURIComponent(id)}`, {
+    method: "PATCH",
     headers: authHeaders(connection.bearerToken),
-    body: JSON.stringify({ body: body.trim() }),
+    body: JSON.stringify({ reply: { author: "human", body: body.trim() } }),
   });
   if (!res.ok) return false;
   const reply: DiffReviewReply = {
     id: `reply-${Date.now()}`,
-    author: "You",
+    author: "human",
     body: body.trim(),
     createdAt: new Date().toISOString(),
   };
@@ -372,13 +387,20 @@ export async function sendReviewAnnotationsBatch(
 
 export async function fetchReviewAttribution(
   connection: MobileServerConnection,
-  query: { readonly threadId?: string; readonly filePath?: string } = {},
+  query: {
+    readonly file?: string;
+    readonly filePath?: string;
+    readonly worktree?: string;
+    readonly threadId?: string;
+  } = {},
 ): Promise<readonly DiffLineAttribution[]> {
   const base = normalizeBase(connection.httpBaseUrl);
   if (!base) return [];
   const params = new URLSearchParams();
-  if (query.threadId) params.set("thread_id", query.threadId);
-  if (query.filePath) params.set("file_path", query.filePath);
+  const file = (query.file ?? query.filePath)?.trim();
+  const worktree = query.worktree?.trim();
+  if (file) params.set("file", file);
+  if (worktree) params.set("worktree", worktree);
   const qs = params.toString();
   const fetcher = connection.fetchFn ?? platformFetch;
   const res = await fetcher(`${base}/api/v1/review/attribution${qs ? `?${qs}` : ""}`, {
@@ -387,13 +409,15 @@ export async function fetchReviewAttribution(
   });
   if (!res.ok) return [];
   const json: unknown = await res.json();
-  return applyReviewAttributionEvent(json);
+  return applyReviewAttributionEvent(json, file);
 }
 
 // ---- Native Android NitroUI Components ----
 
 export interface MobileAttributionBadgeProps {
   readonly filePath?: string;
+  readonly worktree?: string;
+  readonly connection?: MobileServerConnection | null;
   readonly items?: readonly DiffLineAttribution[];
   readonly compact?: boolean;
 }
@@ -401,11 +425,23 @@ export interface MobileAttributionBadgeProps {
 /** Renders AI vs Human line provenance indicator (`AI` / `Human` pill + summary count). */
 export function MobileAttributionBadge({
   filePath,
+  worktree,
+  connection,
   items,
   compact = false,
 }: MobileAttributionBadgeProps) {
   const theme = useTheme();
   const liveItems = useAtomValue(reviewAttributionAtom);
+  const activeConnection = connection ?? mobileExtensionHost.getLastConnection();
+
+  useEffect(() => {
+    if (items || !activeConnection || !filePath) return;
+    void fetchReviewAttribution(activeConnection, {
+      file: filePath,
+      ...(worktree ? { worktree } : {}),
+    });
+  }, [activeConnection, filePath, items, worktree]);
+
   const summary = useMemo(
     () => summarizeAttribution(items ?? liveItems, filePath),
     [items, liveItems, filePath],
@@ -449,6 +485,7 @@ export function MobileAttributionBadge({
 export interface MobileDiffAnnotationSheetProps {
   readonly threadId: string;
   readonly filePath?: string;
+  readonly worktree?: string;
   readonly connection?: MobileServerConnection | null;
   readonly onBatchSent?: (result: { readonly sentCount: number; readonly prompt: string }) => void;
   readonly onClose?: () => void;
@@ -464,6 +501,7 @@ export interface MobileDiffAnnotationSheetProps {
 export function MobileDiffAnnotationSheet({
   threadId,
   filePath,
+  worktree,
   connection,
   onBatchSent,
   onClose,
@@ -485,8 +523,13 @@ export function MobileDiffAnnotationSheet({
   useEffect(() => {
     if (!activeConnection) return;
     void fetchReviewAnnotations(activeConnection, { threadId, ...(filePath ? { filePath } : {}) });
-    void fetchReviewAttribution(activeConnection, { threadId, ...(filePath ? { filePath } : {}) });
-  }, [activeConnection, filePath, threadId]);
+    if (filePath) {
+      void fetchReviewAttribution(activeConnection, {
+        file: filePath,
+        ...(worktree ? { worktree } : {}),
+      });
+    }
+  }, [activeConnection, filePath, threadId, worktree]);
 
   const scoped = useMemo(
     () =>

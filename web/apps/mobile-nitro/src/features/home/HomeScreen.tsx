@@ -154,6 +154,8 @@ import {
   useSidebarRowThreadKey,
   useThreadListOnScreen,
 } from "../../state/threads.ts";
+import { mobileExtensionHost } from "../../falq/mobileExtensions.ts";
+import { MobileOsBanners } from "../../falq/MobileOsBanners.tsx";
 import { MobileSlot } from "../../falq/MobileSlot.tsx";
 import { type ChipButton, MenuChips } from "../../ui/MenuChips.tsx";
 import {
@@ -1905,6 +1907,7 @@ function ChatsContent() {
         railCompose
       />
       <MobileSlot name="home.header" />
+      <MobileOsBanners connection={mobileExtensionHost.getLastConnection()} />
       {hasAnyThreads ? (
         chatsList
       ) : (

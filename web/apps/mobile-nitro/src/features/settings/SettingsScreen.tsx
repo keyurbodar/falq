@@ -8,10 +8,12 @@ import { Text, View } from "nitro-ui-renderer";
 
 import {
   applyThemeFromServerEvent,
+  mobileExtensionHost,
   type MobileExtensionMetadata,
   mobileExtensionsMetadataAtom,
   setActiveMode,
 } from "../../falq/mobileExtensions.ts";
+import { platformFetch } from "../../platform/globals.ts";
 import { MobilePluginCatalogSection } from "../../falq/MobileCatalogAndTheme.tsx";
 import { MobileSlot } from "../../falq/MobileSlot.tsx";
 import { SUPPORTED_LOCALES, useMessages, type MessageResolver } from "../../i18n/messages.ts";
@@ -230,7 +232,24 @@ function settingsSections(input: {
                   title: ext.name,
                   detail: m(msg("Theme")),
                   terms: ["theme", "extension", ext.id, ext.name],
-                  open: () => applyThemeFromServerEvent(ext.id),
+                  open: () => {
+                    const conn = mobileExtensionHost.getLastConnection();
+                    const base = conn?.httpBaseUrl.trim().replace(/\/+$/, "");
+                    if (conn && base) {
+                      const headers: Record<string, string> = {
+                        "Content-Type": "application/json",
+                      };
+                      const token = conn.bearerToken?.trim();
+                      if (token) headers["Authorization"] = `Bearer ${token}`;
+                      const fetcher = conn.fetchFn ?? platformFetch;
+                      void fetcher(`${base}/api/v1/theme`, {
+                        method: "POST",
+                        headers,
+                        body: JSON.stringify({ theme: ext.id }),
+                      }).catch(() => undefined);
+                    }
+                    applyThemeFromServerEvent(ext.id);
+                  },
                 };
               }
               if (isMobileMode && ext.mountableOnMobile) {

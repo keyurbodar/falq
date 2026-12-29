@@ -20,7 +20,9 @@ import { useState } from "react";
 import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
 import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
 
-import { useMessages } from "../../i18n/messages.ts";
+import { mobileExtensionHost } from "../../falq/mobileExtensions.ts";
+import { m as mNow, useMessages } from "../../i18n/messages.ts";
+import { platformFetch } from "../../platform/globals.ts";
 import { useSelectedSplitDetail } from "../../navigation/rootNavigation.ts";
 import { selectSplitDetail, useSplitRole } from "../../navigation/splitView.ts";
 import type { DetailRoutes } from "../../routes.ts";
@@ -34,6 +36,7 @@ import { useListBottomPadding } from "../../ui/bottomInsets.ts";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SegmentedControl } from "../../ui/SegmentedControl.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { alert, chooseOption } from "../../ui/uikit.ts";
 import { useForgeListTitle } from "../forge/forgeList.tsx";
 import { ListMessage } from "../forge/ForgeUI.tsx";
 import { WorkflowChip, workflowQueryError, workflowToneColor } from "./WorkflowStepCard.tsx";
@@ -280,6 +283,99 @@ export function WorkflowsScreen(props?: { readonly standalone?: boolean }) {
     ),
   );
   const preferences = useAtomValue(preferencesAtom);
+  const [startingWorkflow, setStartingWorkflow] = useState(false);
+
+  const openStartWorkflowSheet = async () => {
+    if (startingWorkflow) return;
+    const conn = mobileExtensionHost.getLastConnection();
+    const base = conn?.httpBaseUrl.trim().replace(/\/+$/, "");
+    if (!conn || !base) {
+      alert(mNow(msg("Not connected")), mNow(msg("Connect to a Falq server to start a workflow.")));
+      return;
+    }
+    setStartingWorkflow(true);
+    try {
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      };
+      const token = conn.bearerToken?.trim();
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const fetcher = conn.fetchFn ?? platformFetch;
+      const res = await fetcher(`${base}/api/v1/workflows/definitions`, {
+        method: "GET",
+        headers,
+      });
+      if (!res.ok) {
+        alert(
+          mNow(msg("Couldn't load workflows")),
+          mNow(msg`Server returned status ${{ status: res.status }}.`),
+        );
+        return;
+      }
+      const payload: unknown = await res.json();
+      const rawDefs = Array.isArray(payload)
+        ? payload
+        : typeof payload === "object" &&
+            payload !== null &&
+            Array.isArray((payload as Record<string, unknown>).definitions)
+          ? ((payload as Record<string, unknown>).definitions as unknown[])
+          : typeof payload === "object" &&
+              payload !== null &&
+              Array.isArray((payload as Record<string, unknown>).workflows)
+            ? ((payload as Record<string, unknown>).workflows as unknown[])
+            : [];
+      const definitions = rawDefs
+        .map((item) => {
+          if (typeof item === "string") return { name: item, title: item };
+          if (typeof item === "object" && item !== null) {
+            const rec = item as Record<string, unknown>;
+            const name = typeof rec.name === "string" ? rec.name.trim() : "";
+            if (!name) return null;
+            const desc = typeof rec.description === "string" ? rec.description.trim() : "";
+            return { name, title: desc ? `${name} — ${desc}` : name };
+          }
+          return null;
+        })
+        .filter((item): item is { readonly name: string; readonly title: string } => item !== null);
+      if (definitions.length === 0) {
+        alert(
+          mNow(msg("No workflow definitions")),
+          mNow(msg("No runnable workflow definitions were found on this server.")),
+        );
+        return;
+      }
+      const pickedIndex = await chooseOption(
+        mNow(msg("Start workflow")),
+        definitions.map((def) => ({ title: def.title, selected: false })),
+      );
+      const picked = definitions[pickedIndex];
+      if (!picked) return;
+      const startRes = await fetcher(
+        `${base}/api/v1/workflows/${encodeURIComponent(picked.name)}/start`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({}),
+        },
+      );
+      if (!startRes.ok) {
+        alert(
+          mNow(msg("Couldn't start workflow")),
+          mNow(msg`Server returned status ${{ status: startRes.status }}.`),
+        );
+      } else {
+        alert(mNow(msg("Workflow started")), picked.name);
+      }
+    } catch (error) {
+      alert(
+        mNow(msg("Couldn't start workflow")),
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setStartingWorkflow(false);
+    }
+  };
 
   const navBar = (
     <NavigationBar
@@ -288,6 +384,18 @@ export function WorkflowsScreen(props?: { readonly standalone?: boolean }) {
           ? { text: m(msg({ context: "navigation tab, durable workflow runs" })`Workflows`) }
           : forgeTitle
       }
+      actions={{
+        items: [
+          {
+            id: "start-workflow",
+            title: m(msg("Start workflow")),
+            systemImage: "play.circle",
+          },
+        ],
+        onSelect: (id) => {
+          if (id === "start-workflow") void openStartWorkflowSheet();
+        },
+      }}
       railCompose={!props?.standalone}
     />
   );

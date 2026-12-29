@@ -27,6 +27,7 @@
     "@falq/sdk": "workspace:*",
     "@falq/shared": "workspace:*",
     "app-falqcore": "workspace:*",
+    "app-falqos": "workspace:*",
     "app-t3highlights": "workspace:*",
     "app-t3markdown": "workspace:*",
     "app-t3platform": "workspace:*",

@@ -3,6 +3,7 @@ import { errorDisplayMessage } from "@falq/client-runtime/errors";
 import { msg } from "gt-i18n";
 import { useEffect, useRef, useState } from "react";
 import { Platform } from "nitro-ui-core";
+import { Text, TextInput, View } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { getFalqPushEndpoint, setFalqPushEndpoint, syncPushRegistration } from "../../falq/deviceSync.ts";
@@ -15,6 +16,8 @@ import {
   savePreferences,
 } from "../../state/preferences.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
+import { useTheme } from "../../ui/theme.ts";
 import { showAlert } from "../../ui/uikit.ts";
 import {
   type NotificationPermission,
@@ -48,6 +51,7 @@ function isAndroidLiveUpdateSettingsSupported(): boolean {
 /** Settings → Notifications: UnifiedPush / device notifications and ongoing agent activity. */
 export function NotificationsScreen() {
   const m = useMessages();
+  const theme = useTheme();
   const registration = useAtomValue(pushRegistrationAtom);
   const preferences = useAtomValue(preferencesAtom);
   const preferencesLoaded = useAtomValue(preferencesLoadedAtom);
@@ -56,6 +60,10 @@ export function NotificationsScreen() {
   const [requesting, setRequesting] = useState(false);
   const [liveActivityUpdating, setLiveActivityUpdating] = useState(false);
   const [savingOnlyWhenNeeded, setSavingOnlyWhenNeeded] = useState(false);
+  const [savedEndpoint, setSavedEndpoint] = useState<string | null>(() => getFalqPushEndpoint());
+  const [endpointDraft, setEndpointDraft] = useState<string>(() => getFalqPushEndpoint() ?? "");
+  const [syncingEndpoint, setSyncingEndpoint] = useState(false);
+  const [endpointStatus, setEndpointStatus] = useState<string | null>(null);
   const liveActivityWriteInFlight = useRef(false);
 
   const isAndroid = Platform.OS === "android";
@@ -176,9 +184,42 @@ export function NotificationsScreen() {
     }
   };
 
+  const saveUnifiedPushEndpoint = async () => {
+    const trimmed = endpointDraft.trim();
+    setSyncingEndpoint(true);
+    setEndpointStatus(null);
+    try {
+      setFalqPushEndpoint(trimmed.length > 0 ? trimmed : null);
+      setSavedEndpoint(trimmed.length > 0 ? trimmed : null);
+      if (trimmed.length > 0) {
+        const synced = await syncPushRegistration(trimmed);
+        setEndpointStatus(
+          synced
+            ? mNow(msg("Registered with Falq server"))
+            : mNow(msg("Endpoint saved; will register when connected")),
+        );
+      } else {
+        setEndpointStatus(mNow(msg("UnifiedPush endpoint cleared")));
+      }
+    } finally {
+      setSyncingEndpoint(false);
+    }
+  };
+
   const notificationsReady =
     permission === "granted" &&
-    (registration.status === "registered" || getFalqPushEndpoint() !== null || environmentCount > 0);
+    ((registration.status === "registered" && registration.withPushToken) ||
+      savedEndpoint !== null);
+  const registrationStatusLabel =
+    savedEndpoint !== null
+      ? endpointStatus ?? m(msg("UnifiedPush endpoint configured"))
+      : registration.status === "registered" && registration.withPushToken
+        ? m(msg("Registered"))
+        : registration.status === "pending"
+          ? m(msg("Registering…"))
+          : registration.status === "failed"
+            ? m(msg("Registration failed"))
+            : m(msg("Not registered"));
   const liveActivityTitle = isAndroid
     ? supportsAndroidLiveUpdateSettings
       ? m(msg("Agent Live Updates"))
@@ -233,6 +274,79 @@ export function NotificationsScreen() {
             }}
           />
         ) : null}
+      </GroupedSection>
+      <GroupedSection
+        title={m(msg("UnifiedPush"))}
+        footer={registrationStatusLabel}
+      >
+        <View layout={{ flexDirection: "column", gap: 10, padding: 14 }}>
+          <Text fontSize={12} color={theme.muted} numberOfLines={0}>
+            {m(
+              msg(
+                "Paste your UnifiedPush distributor endpoint (e.g. ntfy) to receive alerts directly from your Falq server without Google/Clerk cloud relay.",
+              ),
+            )}
+          </Text>
+          <TextInput
+            defaultValue={endpointDraft}
+            placeholder="https://ntfy.sh/up..."
+            onTextChanged={(e) => setEndpointDraft(e.text)}
+            layout={{ height: 40, paddingHorizontal: 10, borderWidth: 1 }}
+            style={{
+              background: theme.inputBackground,
+              borderColor: theme.inputBorder,
+              cornerRadius: 10,
+            }}
+          />
+          <View layout={{ flexDirection: "row", gap: 8 }}>
+            <Pressable
+              disabled={syncingEndpoint}
+              onPress={() => void saveUnifiedPushEndpoint()}
+              layout={{
+                flex: 1,
+                paddingVertical: 9,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+              style={{
+                background: theme.primary,
+                cornerRadius: 10,
+                opacity: syncingEndpoint ? 0.5 : 1,
+              }}
+            >
+              <Text fontSize={12} fontWeight="semibold" color={theme.primaryForeground}>
+                {syncingEndpoint ? m(msg("Registering…")) : m(msg("Save & Register"))}
+              </Text>
+            </Pressable>
+            {savedEndpoint !== null ? (
+              <Pressable
+                disabled={syncingEndpoint}
+                onPress={() => {
+                  setEndpointDraft("");
+                  setFalqPushEndpoint(null);
+                  setSavedEndpoint(null);
+                  setEndpointStatus(mNow(msg("UnifiedPush endpoint cleared")));
+                }}
+                layout={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 9,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderWidth: 1,
+                }}
+                style={{
+                  background: theme.card,
+                  borderColor: theme.border,
+                  cornerRadius: 10,
+                }}
+              >
+                <Text fontSize={12} fontWeight="semibold" color={theme.foreground}>
+                  {m(msg("Clear"))}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
       </GroupedSection>
       {environmentCount === 0 ? (
         <Note>

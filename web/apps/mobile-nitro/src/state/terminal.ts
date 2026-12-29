@@ -7,18 +7,26 @@ import {
   type KnownTerminalSession,
   type TerminalSessionState,
 } from "@falq/client-runtime/state/terminal";
-import { AuthTerminalOperateScope, AuthTerminalReadScope } from "@falq/contracts/auth";
+import {
+  AuthTerminalOperateScope,
+  AuthTerminalReadScope,
+  sessionGrantsScope,
+} from "@falq/contracts/auth";
 import { type EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import type { TerminalAttachInput } from "@falq/contracts/terminal";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
 import { useMemo } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime.ts";
+import { resolveMobileTerminalAccess } from "../falq/MobileOsBanners.tsx";
 import { m } from "../i18n/messages.ts";
-import { useEnvironmentScope } from "./server.ts";
+import { environmentPresentations } from "./environments.ts";
+import { useOptionalAtomValue } from "./optionalAtom.ts";
+import { environmentSession } from "./server.ts";
 
 export const terminalEnvironment = createTerminalEnvironmentAtoms(connectionAtomRuntime);
 
@@ -44,13 +52,58 @@ function terminalErrorText(cause: Cause.Cause<unknown>): string {
     : m(msg("The environment request failed."));
 }
 
+function useMobileTerminalAccess(environmentId: EnvironmentId | null) {
+  const sessionResult = useOptionalAtomValue(
+    environmentId === null ? null : environmentSession.sessionStateAtom(environmentId),
+  );
+  const prepared = useOptionalAtomValue(
+    environmentId === null ? null : environmentSession.preparedConnectionValueAtom(environmentId),
+  );
+  const presentation = useOptionalAtomValue(
+    environmentId === null ? null : environmentPresentations.presentationAtom(environmentId),
+  );
+  if (environmentId === null) {
+    return { canRead: false, canOperate: false };
+  }
+  const session = sessionResult === null ? null : AsyncResult.getOrElse(sessionResult, () => null);
+  const preparedConn = prepared === null ? null : Option.getOrNull(prepared);
+  const sessionStateTag =
+    sessionResult === null
+      ? "Initial"
+      : sessionResult._tag === "Success"
+        ? "Success"
+        : sessionResult._tag === "Failure"
+          ? "Failure"
+          : AsyncResult.isWaiting(sessionResult)
+            ? "Waiting"
+            : "Initial";
+  const hasBearerAuth = Boolean(
+    preparedConn &&
+      "bearerToken" in preparedConn &&
+      typeof preparedConn.bearerToken === "string" &&
+      preparedConn.bearerToken.trim().length > 0,
+  );
+  const isFalqTransport = preparedConn?.transport === "falq";
+  const connectionPhase = presentation?.connection.phase ?? null;
+  const resolved = resolveMobileTerminalAccess({
+    sessionStateTag,
+    sessionAuthenticated: session?.authenticated === true,
+    sessionGrantsRead: session !== null && sessionGrantsScope(session, AuthTerminalReadScope),
+    sessionGrantsOperate: session !== null && sessionGrantsScope(session, AuthTerminalOperateScope),
+    connectionPhase,
+    hasPreparedConnection: preparedConn !== null,
+    isFalqTransport,
+    hasBearerAuth,
+  });
+  return { canRead: resolved.canRead, canOperate: resolved.canOperate };
+}
+
 /** apps/mobile's useAttachedTerminalSession, streaming only: output goes to the native view. */
 export function useAttachedTerminalSession(input: {
   readonly environmentId: EnvironmentId | null;
   readonly terminal: TerminalAttachInput | null;
 }): TerminalSessionState {
-  const canRead = useEnvironmentScope(input.environmentId, AuthTerminalReadScope);
-  const canOperate = useEnvironmentScope(input.environmentId, AuthTerminalOperateScope);
+  const { canRead, canOperate } = useMobileTerminalAccess(input.environmentId);
   const attach = useResult(
     input.environmentId !== null && input.terminal !== null
       ? canOperate
@@ -89,7 +142,7 @@ export function useKnownTerminalSessions(input: {
   readonly environmentId: EnvironmentId | null;
   readonly threadId: ThreadId | null;
 }) {
-  const canRead = useEnvironmentScope(input.environmentId, AuthTerminalReadScope);
+  const { canRead } = useMobileTerminalAccess(input.environmentId);
   const metadata = useResult(
     input.environmentId === null || !canRead
       ? null

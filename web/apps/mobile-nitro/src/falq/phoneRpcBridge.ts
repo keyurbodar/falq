@@ -13,6 +13,11 @@ import { Platform } from "nitro-ui-core";
 
 import { loadOrCreateDeviceId } from "../connection/backgroundActivity.ts";
 import { platformFetch } from "../platform/globals.ts";
+import {
+  createHostBoundaryState,
+  type HostProcessBoundaryState,
+  reconcileHostBoundaryState,
+} from "./hostBoundary.ts";
 
 export const PHONE_CAPABILITY_NAMES = [
   "phone_screen",
@@ -789,6 +794,20 @@ export function isPhoneRpcWsConnected(httpBaseUrl: string): boolean {
   return liveWsOrigins.has(normalizeWsBaseUrl(httpBaseUrl));
 }
 
+const hostBoundaryStates = new Map<string, HostProcessBoundaryState>();
+
+/** Returns the 3-state host liveness / contact boundary for `httpBaseUrl`. */
+export function getPhoneRpcHostBoundaryState(httpBaseUrl: string): HostProcessBoundaryState {
+  const key = normalizeWsBaseUrl(httpBaseUrl);
+  return (
+    hostBoundaryStates.get(key) ??
+    createHostBoundaryState(key, {
+      contactState: liveWsOrigins.has(key) ? "live" : "unverifiable",
+      reportedLive: liveWsOrigins.has(key) ? true : null,
+    })
+  );
+}
+
 /** Updates `/ws` liveness for `httpBaseUrl` so reverse-RPC HTTP polling pauses while `/ws` is live. */
 export function setPhoneRpcWsConnected(httpBaseUrl: string, connected: boolean): void {
   const key = normalizeWsBaseUrl(httpBaseUrl);
@@ -798,6 +817,19 @@ export function setPhoneRpcWsConnected(httpBaseUrl: string, connected: boolean):
   } else {
     liveWsOrigins.delete(key);
   }
+  const prev =
+    hostBoundaryStates.get(key) ??
+    createHostBoundaryState(key, {
+      contactState: had ? "live" : "unverifiable",
+      reportedLive: had ? true : null,
+    });
+  hostBoundaryStates.set(
+    key,
+    reconcileHostBoundaryState(prev, {
+      contactState: connected ? "live" : "unverifiable",
+      reportedLive: connected ? true : null,
+    }),
+  );
   if (had !== connected) {
     for (const listener of wsStateListeners) listener(key, connected);
   }

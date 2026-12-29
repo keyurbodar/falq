@@ -4,6 +4,7 @@ import {
   BearerConnectionRegistration,
   BearerConnectionTarget,
   ConnectionOnboarding,
+  CredentialStore,
   EnvironmentRegistry,
 } from "@falq/client-runtime/connection";
 import { createEnvironmentPresentationAtoms } from "@falq/client-runtime/state/presentation";
@@ -15,6 +16,8 @@ import {
 import { createMcpFailuresAtom } from "@falq/client-runtime/tools-settings";
 import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { Platform } from "nitro-ui-core";
 
 import { loadOrCreateDeviceId } from "../connection/backgroundActivity.ts";
@@ -137,6 +140,45 @@ export const connectFalqPairing = createRuntimeCommand(connectionAtomRuntime, {
     }),
 });
 
+/** Reads the primary enabled Falq environment's HTTP base URL and Bearer token from `CredentialStore`. */
+export const readPrimaryFalqConnection = createRuntimeCommand(connectionAtomRuntime, {
+  label: "nitro:connection:read-primary-falq-connection",
+  execute: () =>
+    Effect.gen(function* () {
+      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+      const credentialStore = yield* CredentialStore.ConnectionCredentialStore;
+      const entries = yield* SubscriptionRef.get(registry.entries);
+      for (const entry of entries.values()) {
+        if (!entry.enabled) continue;
+        if (entry.target._tag === "PrimaryConnectionTarget") {
+          return {
+            httpBaseUrl: entry.target.httpBaseUrl,
+            bearerToken: null as string | null,
+          };
+        }
+        if (
+          entry.target._tag === "BearerConnectionTarget" &&
+          Option.isSome(entry.profile) &&
+          entry.profile.value._tag === "BearerConnectionProfile"
+        ) {
+          const cred = yield* credentialStore
+            .get(entry.target.connectionId)
+            .pipe(Effect.catch(() => Effect.succeed(Option.none())));
+          const bearerToken = Option.isSome(cred)
+            ? cred.value._tag === "BearerConnectionCredential"
+              ? cred.value.token
+              : cred.value.accessToken
+            : null;
+          return {
+            httpBaseUrl: entry.profile.value.httpBaseUrl,
+            bearerToken,
+          };
+        }
+      }
+      return { httpBaseUrl: null as string | null, bearerToken: null as string | null };
+    }),
+});
+
 /**
  * Races all saved LAN/Tailscale/HTTPS candidate routes for `environmentId` and switches the
  * environment's active `httpBaseUrl` to the fastest reachable route if it changed.
@@ -153,7 +195,7 @@ export async function resolveFastestFalqRoute(
     async (url, signal) => {
       try {
         const res = await fetcher(`${url}/api/v1/health`, { method: "GET", signal });
-        return res.ok || res.status === 401 || res.status === 404;
+        return res.ok || res.status === 401;
       } catch {
         return false;
       }

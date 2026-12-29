@@ -10,12 +10,7 @@ import {
 } from "react";
 import { registerApp, ScrollView, ScrollViewContent, Text } from "nitro-ui-renderer";
 
-import {
-  markPerf,
-  markStartupPhase,
-  onFirstThreadRowsLoaded,
-  onLiveThreadShellDrawn,
-} from "./platform/startupTrace.ts";
+import { markPerf, markStartupPhase } from "./platform/startupTrace.ts";
 
 // Pool simulators do not stream app logs back, so startup failures render on screen.
 function FailureScreen(props: { readonly error: unknown }) {
@@ -69,7 +64,6 @@ const appLoad = import("./platform/intlPolyfills.ts")
   .then(({ ensureGTInitialized }) => ensureGTInitialized())
   .then(() =>
     Promise.all([
-      import("@falq/client-runtime/connection"),
       import("./state/environments.ts"),
       import("./state/registry.ts"),
       import("./state/relaySessionRestore.ts"),
@@ -79,7 +73,6 @@ const appLoad = import("./platform/intlPolyfills.ts")
   )
   .then(
     async ([
-      { hasRelayRoute },
       { environmentCatalog, environmentShell },
       { appAtomRegistry },
       { restoreRelaySession },
@@ -88,23 +81,6 @@ const appLoad = import("./platform/intlPolyfills.ts")
     ]): Promise<AppLoad> => {
       const prewarmStops: Array<() => void> = [];
       const prewarmedShells = new Set<string>();
-      let cloudStarted = false;
-      let cloudFallbackTimer: ReturnType<typeof setTimeout> | undefined;
-      let stopLiveListener: (() => void) | undefined;
-
-      const triggerCloudStart = () => {
-        if (cloudStarted) return;
-        cloudStarted = true;
-        if (cloudFallbackTimer !== undefined) {
-          clearTimeout(cloudFallbackTimer);
-          cloudFallbackTimer = undefined;
-        }
-        stopLiveListener?.();
-        stopLiveListener = undefined;
-        void import("./state/cloud.ts")
-          .then(({ startCloudAccount }) => startCloudAccount())
-          .catch(() => undefined);
-      };
 
       markPerf("connections-start");
       prewarmStops.push(appAtomRegistry.mount(environmentCatalog.catalogAtom));
@@ -122,7 +98,6 @@ const appLoad = import("./platform/intlPolyfills.ts")
           environmentCatalog.catalogValueAtom,
           (catalog) => {
             const entries = [...catalog.entries.values()];
-            // Before Clerk loads, so a saved relay token connects without waiting for it.
             restoreRelaySession(entries);
             const enabled = entries.filter((entry) => entry.enabled);
             for (const entry of enabled) {
@@ -132,54 +107,18 @@ const appLoad = import("./platform/intlPolyfills.ts")
                 prewarmStops.push(appAtomRegistry.mount(environmentShell.stateAtom(id)));
               }
             }
-            if (!cloudStarted && entries.length > 0) {
-              const hasEnabledRelay = enabled.some(
-                (entry) => entry.target._tag === "RelayConnectionTarget",
-              );
-              const hasEnabledRelayRoute = enabled.some((entry) => hasRelayRoute(entry));
-              const hasEnabledDirect = enabled.some(
-                (entry) => entry.target._tag !== "RelayConnectionTarget",
-              );
-              if (hasEnabledRelay || !hasEnabledDirect) {
-                triggerCloudStart();
-              } else if (stopLiveListener === undefined) {
-                if (cloudFallbackTimer !== undefined) {
-                  clearTimeout(cloudFallbackTimer);
-                }
-                // Direct targets with a relay fallback still need Clerk if LAN fails; waiting on
-                // live-shell would stall them behind the 500 ms timer, so start right after the
-                // first cached home rows draw.
-                stopLiveListener = hasEnabledRelayRoute
-                  ? onFirstThreadRowsLoaded(triggerCloudStart)
-                  : onLiveThreadShellDrawn(triggerCloudStart);
-                cloudFallbackTimer = setTimeout(
-                  triggerCloudStart,
-                  hasEnabledRelayRoute ? 350 : 500,
-                );
-              }
-            }
           },
           { immediate: true },
         ),
       );
 
       const stopPrewarming = () => {
-        if (cloudFallbackTimer !== undefined) {
-          clearTimeout(cloudFallbackTimer);
-          cloudFallbackTimer = undefined;
-        }
-        stopLiveListener?.();
-        stopLiveListener = undefined;
         for (const stop of prewarmStops) stop();
         prewarmStops.length = 0;
       };
 
       try {
         markStartupPhase("App import started");
-        if (!cloudStarted && stopLiveListener === undefined) {
-          // Empty or still-loading catalog: ensure cloud account starts promptly if no direct target claims priority.
-          cloudFallbackTimer = setTimeout(triggerCloudStart, 250);
-        }
         // Before the first render, so Chats lays out its shelves and filters once.
         (await import("./state/preferences.ts")).loadPreferences();
         const { App } = await import("./App.tsx");

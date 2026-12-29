@@ -209,44 +209,44 @@ export function getOsCapabilities(): FalqOsCapabilities | null {
   }
 }
 
-export function getAccessibilityTree(): ReadonlyArray<FalqAccessibilityNode> {
+export async function getAccessibilityTree(): Promise<ReadonlyArray<FalqAccessibilityNode>> {
   const native = getFalqOSNative();
   if (!native) return [];
   try {
-    return JSON.parse(native.getAccessibilityTreeJson()) as ReadonlyArray<FalqAccessibilityNode>;
+    return JSON.parse(await native.getAccessibilityTreeJson()) as ReadonlyArray<FalqAccessibilityNode>;
   } catch {
     return [];
   }
 }
 
-export function listCalendarEvents(hoursAhead = 24): ReadonlyArray<FalqCalendarEvent> {
+export async function listCalendarEvents(hoursAhead = 24): Promise<ReadonlyArray<FalqCalendarEvent>> {
   const native = getFalqOSNative();
   if (!native) return [];
   try {
-    return JSON.parse(native.listCalendarEventsJson(hoursAhead)) as ReadonlyArray<FalqCalendarEvent>;
+    return JSON.parse(await native.listCalendarEventsJson(hoursAhead)) as ReadonlyArray<FalqCalendarEvent>;
   } catch {
     return [];
   }
 }
 
-export function getRecentNotifications(): ReadonlyArray<FalqNotificationEntry> {
+export async function getRecentNotifications(): Promise<ReadonlyArray<FalqNotificationEntry>> {
   const native = getFalqOSNative();
   if (!native) return [];
   try {
-    return JSON.parse(native.getRecentNotificationsJson()) as ReadonlyArray<FalqNotificationEntry>;
+    return JSON.parse(await native.getRecentNotificationsJson()) as ReadonlyArray<FalqNotificationEntry>;
   } catch {
     return [];
   }
 }
 
-export function queryModeDb<T = Record<string, unknown>>(
+export async function queryModeDb<T = Record<string, unknown>>(
   modeId: string,
   sql: string,
   params: ReadonlyArray<unknown> = [],
-): ReadonlyArray<T> {
+): Promise<ReadonlyArray<T>> {
   const native = getFalqOSNative();
   if (!native) return [];
-  const raw = native.queryModeDb(modeId, sql, JSON.stringify(params));
+  const raw = await native.queryModeDb(modeId, sql, JSON.stringify(params));
   try {
     return JSON.parse(raw) as ReadonlyArray<T>;
   } catch {
@@ -254,14 +254,14 @@ export function queryModeDb<T = Record<string, unknown>>(
   }
 }
 
-export function execModeDb(
+export async function execModeDb(
   modeId: string,
   sql: string,
   params: ReadonlyArray<unknown> = [],
-): FalqModeDbExecResult | null {
+): Promise<FalqModeDbExecResult | null> {
   const native = getFalqOSNative();
   if (!native) return null;
-  const raw = native.execModeDb(modeId, sql, JSON.stringify(params));
+  const raw = await native.execModeDb(modeId, sql, JSON.stringify(params));
   try {
     return JSON.parse(raw) as FalqModeDbExecResult;
   } catch {
@@ -269,31 +269,31 @@ export function execModeDb(
   }
 }
 
-export function readNotifications(limit = 20): FalqReadNotificationsResult {
+export async function readNotifications(limit = 20): Promise<FalqReadNotificationsResult> {
   const native = getFalqOSNative();
   if (!native) return { ok: false, reason: "unavailable" };
   try {
-    return JSON.parse(native.readNotifications(limit)) as FalqReadNotificationsResult;
+    return JSON.parse(await native.readNotifications(limit)) as FalqReadNotificationsResult;
   } catch {
     return { ok: false, reason: "parse_error" };
   }
 }
 
-export function readSms(limit = 20): FalqReadSmsResult {
+export async function readSms(limit = 20): Promise<FalqReadSmsResult> {
   const native = getFalqOSNative();
   if (!native) return { ok: false, reason: "unavailable" };
   try {
-    return JSON.parse(native.readSms(limit)) as FalqReadSmsResult;
+    return JSON.parse(await native.readSms(limit)) as FalqReadSmsResult;
   } catch {
     return { ok: false, reason: "parse_error" };
   }
 }
 
-export function readCallLogs(limit = 20): FalqReadCallLogsResult {
+export async function readCallLogs(limit = 20): Promise<FalqReadCallLogsResult> {
   const native = getFalqOSNative();
   if (!native) return { ok: false, reason: "unavailable" };
   try {
-    return JSON.parse(native.readCallLogs(limit)) as FalqReadCallLogsResult;
+    return JSON.parse(await native.readCallLogs(limit)) as FalqReadCallLogsResult;
   } catch {
     return { ok: false, reason: "parse_error" };
   }
@@ -314,21 +314,21 @@ export function setClipboard(text: string): boolean {
   return native ? native.setClipboard(text) : false;
 }
 
-export function getLocation(): FalqLocationResult {
+export async function getLocation(): Promise<FalqLocationResult> {
   const native = getFalqOSNative();
   if (!native) return { ok: false, reason: "unavailable" };
   try {
-    return JSON.parse(native.getLocation()) as FalqLocationResult;
+    return JSON.parse(await native.getLocation()) as FalqLocationResult;
   } catch {
     return { ok: false, reason: "parse_error" };
   }
 }
 
-export function queryRecentPhotos(limit = 10): FalqRecentPhotosResult {
+export async function queryRecentPhotos(limit = 10): Promise<FalqRecentPhotosResult> {
   const native = getFalqOSNative();
   if (!native) return { ok: false, reason: "unavailable" };
   try {
-    return JSON.parse(native.queryRecentPhotos(limit)) as FalqRecentPhotosResult;
+    return JSON.parse(await native.queryRecentPhotos(limit)) as FalqRecentPhotosResult;
   } catch {
     return { ok: false, reason: "parse_error" };
   }
@@ -339,11 +339,11 @@ export function createAlarm(hour: number, minute: number, label = ""): boolean {
   return native ? native.createAlarm(hour, minute, label) : false;
 }
 
-export function probeHealthConnect(): FalqHealthConnectProbeResult | null {
+export async function probeHealthConnect(): Promise<FalqHealthConnectProbeResult | null> {
   const native = getFalqOSNative();
   if (!native) return null;
   try {
-    return JSON.parse(native.probeHealthConnect()) as FalqHealthConnectProbeResult;
+    return JSON.parse(await native.probeHealthConnect()) as FalqHealthConnectProbeResult;
   } catch {
     return null;
   }

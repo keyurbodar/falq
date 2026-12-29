@@ -13,36 +13,26 @@ import { useMessages } from "../../i18n/messages.ts";
 import { PresentedGroup } from "../../navigation/createSheetStackNavigator.tsx";
 import { activeNavigationRouteAtom } from "../../navigation/rootNavigation.ts";
 import type { SettingsRoutes } from "../../routes.ts";
-import { cloudAccountAtom, cloudAccountLoadedAtom } from "../../state/cloud.ts";
 import { environmentCatalog } from "../../state/environmentCatalog.ts";
 import { AddEnvironmentScreen } from "../settings/AddEnvironmentScreen.tsx";
-import { accountSheetOpenAtom, openAccount } from "../settings/T3ConnectProfilePage.tsx";
 import { WelcomeScreen } from "./WelcomeScreen.tsx";
 
 type WelcomeRoutes = { Welcome: undefined; AddEnvironment: SettingsRoutes["AddEnvironment"] };
 const Stack = createStackNavigator<WelcomeRoutes>();
 
 const welcomeDecisionAtom = Atom.make((get) => {
-  // Keep the presenter alive until the native sign-in sheet finishes dismissing.
-  if (get(accountSheetOpenAtom)) return undefined;
   const route = get(activeNavigationRouteAtom).name;
   if (route === null) return undefined;
   if (route !== "Chats") return false;
   const catalog = get(environmentCatalog.catalogValueAtom);
   if (!catalog.isReady) return undefined;
-  if (catalog.entries.size > 0) return false;
-  if (!get(cloudAccountLoadedAtom)) return undefined;
-  return get(cloudAccountAtom) === null;
+  return catalog.entries.size === 0;
 });
 
 function Welcome() {
   const navigation = useNavigation<StackNavigationProp<WelcomeRoutes>>();
-  return (
-    <WelcomeScreen
-      onSignIn={openAccount}
-      onPair={() => navigation.navigate("AddEnvironment", { mode: "direct" })}
-    />
-  );
+  const openDirectPairing = () => navigation.navigate("AddEnvironment", { mode: "direct" });
+  return <WelcomeScreen onSignIn={openDirectPairing} onPair={openDirectPairing} />;
 }
 
 export function WelcomeCoordinator() {

@@ -27,7 +27,11 @@ import {
   applyReviewAnnotationsEvent,
   applyReviewAttributionEvent,
 } from "../falq/MobileDiffReview.tsx";
-import { applySystemPressureEvent } from "../falq/MobileOsBanners.tsx";
+import {
+  applyExtensionBuildErrorEvent,
+  applyRoutineAlertEvent,
+  applySystemPressureEvent,
+} from "../falq/MobileOsBanners.tsx";
 import { applyWorktreeCheckpointEvent } from "../falq/MobileWorkspaceExtras.tsx";
 import {
   handlePhoneRpcRequest,
@@ -117,7 +121,7 @@ const traceStartupFetch: typeof platformFetch = (input, init) => {
   markStartupPhase(`${request} requested #${requestId}`);
   const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
   const pending = (() => {
-    if (request === "Environment descriptor" && method === "GET") {
+    if (request === "Bootstrap snapshot" && method === "GET") {
       const ready = t3Platform().takePrefetchedGetSync(endpoint.href);
       if (ready !== undefined) {
         return Promise.resolve(makePrefetchedResponse(endpoint.href, ready));
@@ -135,11 +139,7 @@ const traceStartupFetch: typeof platformFetch = (input, init) => {
   return pending.then(
     (response) => {
       markStartupPhase(`${request} received #${requestId}`);
-      if (
-        request === "Environment descriptor" ||
-        request === "WebSocket ticket" ||
-        request === "HTTP shell snapshot"
-      ) {
+      if (request === "Bootstrap snapshot" || request === "Auth session") {
         const readBody = response.arrayBuffer.bind(response);
         response.arrayBuffer = async () => {
           markStartupPhase(`${request} body started #${requestId}`);
@@ -300,6 +300,26 @@ export function dispatchLiveFalqWsEvent(
       applySystemPressureEvent(envelope.payload);
       break;
     }
+    case "routine_alert": {
+      applyRoutineAlertEvent(envelope.payload);
+      if (extEvent === null) {
+        mobileExtensionHost.handleExtensionEvent({
+          name: "routine_alert",
+          data: envelope.payload,
+        });
+      }
+      break;
+    }
+    case "extensions_build_error": {
+      applyExtensionBuildErrorEvent(envelope.payload);
+      if (extEvent === null) {
+        mobileExtensionHost.handleExtensionEvent({
+          name: "extensions_build_error",
+          data: envelope.payload,
+        });
+      }
+      break;
+    }
     case "mode_open": {
       const rec = isRecordObject(envelope.payload) ? envelope.payload : null;
       const modeId =
@@ -324,6 +344,24 @@ export function dispatchLiveFalqWsEvent(
       break;
     }
   }
+}
+
+const seenOpenOrigins = new Set<string>();
+
+/** Tracks open WS origins across reconnects so subsequent opens trigger extension host reconnect. */
+export function notifyFalqSocketOpened(httpBaseUrl: string): boolean {
+  setPhoneRpcWsConnected(httpBaseUrl, true);
+  setDeviceSyncWsConnected(httpBaseUrl, true);
+  if (seenOpenOrigins.has(httpBaseUrl)) {
+    mobileExtensionHost.handleExtensionEvent({ name: "reconnected", data: null });
+    return true;
+  }
+  seenOpenOrigins.add(httpBaseUrl);
+  return false;
+}
+
+export function resetSeenOpenOriginsForTest(): void {
+  seenOpenOrigins.clear();
 }
 
 const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>) => {
@@ -366,14 +404,8 @@ const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>)
     onmessage: null as ((event: { readonly data: unknown }) => void) | null,
     onclose: null as ((event: { readonly code: number; readonly reason: string }) => void) | null,
   };
-  let openedOnce = false;
   raw.addEventListener("open", (e) => {
-    setPhoneRpcWsConnected(httpBaseUrl, true);
-    setDeviceSyncWsConnected(httpBaseUrl, true);
-    if (openedOnce) {
-      mobileExtensionHost.handleExtensionEvent({ name: "reconnected", data: null });
-    }
-    openedOnce = true;
+    notifyFalqSocketOpened(httpBaseUrl);
     adapter.onopen?.(e as never);
   });
   raw.addEventListener("message", (e) => {

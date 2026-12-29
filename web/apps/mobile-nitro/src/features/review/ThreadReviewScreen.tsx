@@ -386,6 +386,10 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
       : null;
 
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const activeFilePath =
+    data.files.find((file) => file.id === selectedFileId)?.path ??
+    target?.path ??
+    data.files[0]?.path;
   const scrollToChangedFile = (fileId: string) => {
     setSelectedFileId(fileId);
     setCollapsed((current) => {
@@ -528,12 +532,18 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
       />
       <View layout={{ paddingHorizontal: 14, paddingTop: 6, gap: 6 }}>
         <MobileWorktreeStatusStrip {...(cwd ? { workspacePath: cwd } : {})} />
-        <MobileAttributionBadge compact />
+        <MobileAttributionBadge
+          {...(activeFilePath ? { filePath: activeFilePath } : {})}
+          {...(cwd ? { worktree: cwd } : {})}
+          compact
+        />
       </View>
       {annotationsOpen ? (
         <View layout={{ paddingHorizontal: 14, paddingVertical: 8 }}>
           <MobileDiffAnnotationSheet
             threadId={threadId}
+            {...(activeFilePath ? { filePath: activeFilePath } : {})}
+            {...(cwd ? { worktree: cwd } : {})}
             onClose={() => setAnnotationsOpen(false)}
           />
         </View>

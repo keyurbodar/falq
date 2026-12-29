@@ -1,4 +1,6 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { createHourlyCheck } from "@falq/client-runtime/app-store";
+import { runAtomCommand } from "@falq/client-runtime/state/runtime";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
 import { useEffect, useLayoutEffect, useState } from "react";
@@ -38,6 +40,7 @@ import { UsageScreen } from "./features/usage/UsageScreen.tsx";
 import { WrappedScreen } from "./features/wrapped/WrappedScreen.tsx";
 import { installMobileSdkGlobal } from "./falq/mobileSdk.ts";
 import { ModeHost } from "./falq/ModeHost.tsx";
+import { checkForFalqMobileUpdate } from "./falq/selfUpdate.ts";
 import { WidgetSyncCoordinator } from "./widgets/WidgetSyncCoordinator.tsx";
 import { useMessages } from "./i18n/messages.ts";
 import { createSheetSplitNavigator } from "./navigation/createSheetSplitNavigator.tsx";
@@ -60,12 +63,14 @@ import { SplitEmptyDetail } from "./navigation/SplitEmptyDetail.tsx";
 import { subscribeTabSplitLayout } from "./navigation/splitView.ts";
 import type { RootRoutes, TabRoutes, TabStackRoutes, UsageRoutes } from "./routes.ts";
 import { beginNewChat, restoreUnsentNewChats } from "./state/newChat.ts";
+import { readPrimaryFalqConnection } from "./state/environments.ts";
 import { preferencesAtom, preferencesLoadedAtom } from "./state/preferences.ts";
 import { installIdleThreadPages } from "./state/threads.ts";
 import { appAtomRegistry } from "./state/registry.ts";
 import { workspaceConnections } from "./state/threadList.ts";
 import { installMovedThreadDrafts } from "./state/threadRun.ts";
 import { onAppStateChange } from "./platform/deviceSignals.ts";
+import { whenLaunchSettled } from "./platform/startupTrace.ts";
 import { flushComposerDrafts } from "./state/composerDrafts.ts";
 import { useAppearanceTypography } from "./ui/fonts.ts";
 import { buildAndroidChromeConfigJson, useTheme } from "./ui/theme.ts";
@@ -188,7 +193,28 @@ export function App() {
     const stopAgentRowLayout = installAgentThreadRowLayout();
     const stopMovedThreadDrafts = installMovedThreadDrafts();
     const stopIdleThreadPages = installIdleThreadPages();
-    const stopStoreUpdateChecks = installStoreUpdateChecks();
+    const stopStoreUpdateChecks =
+      Platform.OS === "android"
+        ? (() => {
+            const checkAndroidUpdate = createHourlyCheck(async () => {
+              const conn = await runAtomCommand(
+                appAtomRegistry,
+                readPrimaryFalqConnection,
+                undefined,
+              );
+              const { httpBaseUrl, bearerToken } =
+                conn._tag === "Success"
+                  ? conn.value
+                  : { httpBaseUrl: null, bearerToken: null };
+              await checkForFalqMobileUpdate({ httpBaseUrl, bearerToken });
+            });
+            const checkAfterLaunch = () => void whenLaunchSettled().then(checkAndroidUpdate);
+            checkAfterLaunch();
+            return onAppStateChange((state) => {
+              if (state === "active") checkAfterLaunch();
+            });
+          })()
+        : installStoreUpdateChecks();
     return () => {
       stopMovedThreadDrafts();
       stopIdleThreadPages();

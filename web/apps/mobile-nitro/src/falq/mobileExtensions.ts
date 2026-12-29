@@ -33,7 +33,8 @@ import { platformFetch } from "../platform/globals.ts";
 import { savePreferences } from "../state/preferences.ts";
 import { appAtomRegistry } from "../state/registry.ts";
 import { getFalqCoreNative } from "./falqBridge.ts";
-import { type FalqLuaUiTree, LuaUiTreeView } from "./LuaUiTreeView.tsx";
+import type { DeclarativePanelDocument } from "@falq/client-runtime/plugins";
+import { DeclarativePanelView, isDeclarativePanelDocument } from "./DeclarativePanelView.tsx";
 import {
   createMobilePluginSdk,
   type FalqMobilePluginSdk,
@@ -714,10 +715,9 @@ function createLuaUiComponent(
   const fetcher = connection.fetchFn ?? platformFetch;
 
   return function MobileLuaUiScreen(_props: RouteComponentProps) {
-    const [tree, setTree] = useState<FalqLuaUiTree | null>(null);
-    const [busy, setBusy] = useState(false);
+    const [doc, setDoc] = useState<DeclarativePanelDocument | null>(null);
 
-    const loadTree = useCallback(async () => {
+    const loadDoc = useCallback(async () => {
       try {
         const res = await fetcher(
           `${base}/api/v1/extensions/${encodeURIComponent(ext.id)}/ui?surface=mobile`,
@@ -725,51 +725,26 @@ function createLuaUiComponent(
         );
         if (!res.ok) return;
         const json: unknown = await res.json();
-        if (isRecord(json) && Array.isArray(json.nodes)) {
-          setTree(json as unknown as FalqLuaUiTree);
+        const candidate = isRecord(json) && json.tree !== undefined ? json.tree : json;
+        if (isDeclarativePanelDocument(candidate)) {
+          setDoc(candidate);
         }
       } catch {
-        // Keep last good Lua UI tree on transient network failure.
+        // Keep last good declarative panel document on transient network failure.
       }
     }, []);
 
     useEffect(() => {
-      void loadTree();
-      return topics.subscribe("ext_ui_updated", () => void loadTree());
-    }, [loadTree]);
+      void loadDoc();
+      return topics.subscribe("ext_ui_updated", () => void loadDoc());
+    }, [loadDoc]);
 
-    const onAction = useCallback(
-      async (actionId: string, payloadJson: string) => {
-        setBusy(true);
-        try {
-          const res = await fetcher(
-            `${base}/api/v1/extensions/${encodeURIComponent(ext.id)}/ui/action`,
-            {
-              method: "POST",
-              headers: buildAuthHeaders(connection.bearerToken),
-              body: JSON.stringify({
-                surface: "mobile",
-                action_id: actionId,
-                payload: payloadJson,
-              }),
-            },
-          );
-          if (!res.ok) return;
-          const json: unknown = await res.json();
-          if (isRecord(json) && isRecord(json.tree) && Array.isArray(json.tree.nodes)) {
-            setTree(json.tree as unknown as FalqLuaUiTree);
-          } else {
-            await loadTree();
-          }
-        } finally {
-          setBusy(false);
-        }
-      },
-      [loadTree],
-    );
-
-    if (tree === null) return null;
-    return createElement(LuaUiTreeView, { tree, onAction, disabled: busy });
+    if (doc === null) return null;
+    return createElement(DeclarativePanelView, {
+      document: doc,
+      extId: ext.id,
+      connection,
+    });
   };
 }
 

@@ -31,6 +31,7 @@ import * as ReactJsxDevRuntime from "react/jsx-dev-runtime";
 import * as ReactJsxRuntime from "react/jsx-runtime";
 
 import { getFalqCoreNative } from "./falqBridge.ts";
+import { ensureFalqOsSingleton } from "./falqOsSingleton.ts";
 
 /**
  * Capability-gated mobile OS namespaces exposed via `@falq/mobile-os` and `sdk.os`.
@@ -751,6 +752,7 @@ export async function runWithMobileSdkContext<T>(
  * with the global.
  */
 export function installMobileSdkGlobal(): FalqMobileSdkGlobal {
+  ensureFalqOsSingleton();
   if (globalThis.__FALQ_MOBILE_SDK__) return globalThis.__FALQ_MOBILE_SDK__;
 
   const jsxDevRuntime: typeof ReactJsxDevRuntime = Object.freeze({

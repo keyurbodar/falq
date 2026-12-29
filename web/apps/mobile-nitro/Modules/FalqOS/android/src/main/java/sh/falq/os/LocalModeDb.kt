@@ -99,6 +99,7 @@ object LocalModeDb {
     }
   }
 
+  /** Closes the mode database. Invoke off the main/UI thread (e.g. on `sqliteDispatcher`). */
   fun closeModeDb(modeId: String) {
     val sanitized = runCatching { sanitizeModeId(modeId) }.getOrNull() ?: return
     val lock = locks.computeIfAbsent(sanitized) { Any() }

@@ -70,14 +70,14 @@ export function parsePluginCatalogsResponse(raw: unknown): PluginCatalogsRespons
 
   for (const c of rawCatalogs) {
     if (!isRecord(c)) continue;
-    const url = asString(c.url).trim();
+    const url = asString(c.git_url ?? c.url).trim();
     const id = asString(c.id, url || `catalog-${catalogs.length + 1}`).trim();
     if (!id) continue;
     catalogs.push({
       id,
       name: asString(c.name, id),
       url,
-      ref: asString(c.ref, "main"),
+      ref: asString(c.git_ref ?? c.ref, "main"),
       ...(typeof c.updated_at === "string" ? { updatedAt: c.updated_at } : {}),
     });
     if (Array.isArray(c.entries)) {
@@ -151,8 +151,8 @@ export async function addPluginCatalog(
     method: "POST",
     headers: authHeaders(connection.bearerToken),
     body: JSON.stringify({
-      url,
-      ...(input.ref?.trim() ? { ref: input.ref.trim() } : {}),
+      git_url: url,
+      ...(input.ref?.trim() ? { git_ref: input.ref.trim() } : {}),
     }),
   });
   return res.ok;
@@ -181,7 +181,7 @@ export async function installCatalogPlugin(
     method: "POST",
     headers: authHeaders(connection.bearerToken),
     body: JSON.stringify({
-      id: input.id.trim(),
+      plugin_id: input.id.trim(),
       ...(input.catalogId ? { catalog_id: input.catalogId } : {}),
     }),
   });

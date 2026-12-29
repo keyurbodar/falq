@@ -15,7 +15,8 @@ object FalqApkInstaller {
     val trimmed = localPath.trim()
     if (trimmed.isEmpty()) return false
 
-    val file = File(trimmed)
+    val rawFile = File(trimmed)
+    val file = if (rawFile.isAbsolute) rawFile else File(context.cacheDir, trimmed)
     if (!file.exists() || !file.isFile || !file.canRead()) return false
 
     return runCatching {

@@ -1,0 +1,818 @@
+/// Exhaustive formal verification (`pkg/verify`) and unit tests for `workflow_engine.blood`.
+namespace durable
+
+priv const WF_MAX_STATES: u64 = 100_000u64
+priv const POOL_MAX_STATES: u64 = 50_000u64
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive Model Check of `WorkflowMachine`
+//    Proves: No Resurrection, Memoization Idempotency, LIFO Compensation Order,
+//    Deferred Exactly-Once Resolution, and Refusal Immutability.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WfOp {
+    BeginS1
+    CompleteS1
+    FailS1Retry
+    FailS1Stop
+    FailS1Pause
+    BeginS2
+    CompleteS2
+    FailS2Stop
+    SuspendClock
+    FireClockEarly
+    FireClockReady
+    SuspendDeferred
+    ResolveDeferredOk
+    ResolveDeferredConflict
+    SuspendQueue
+    GrantQueue
+    InterruptSafe
+    InterruptUnsafe
+    CompDone1
+    CompDone2
+    CompleteRun
+    SkipRun
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WfAct {
+    Do { op: WfOp }
+    Refuse { op: WfOp }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WfBug {
+    None
+    ResurrectOnClock
+    ReexecuteCompletedStep
+    OutOfOrderCompensation
+    OverwriteDeferred
+}
+
+@derive(Eq, Hash, Show)
+priv struct WfSpecState {
+    pub real: WorkflowMachine
+    /// Whether `s1` or `s2` was ever told `.Execute` after already reaching `.Completed`.
+    pub completed_reexecuted: bool
+    /// Sequence of compensation `seq` values accepted by `step_compensation_done`.
+    pub comp_order: Vec<u64>
+    /// Whether an out-of-order or duplicate compensation was accepted.
+    pub comp_order_broken: bool
+    /// Whether safe interrupt/failure reached terminal with undone compensations.
+    pub unsafe_skip_used: bool
+    /// First observed resolved deferred status & payload.
+    pub first_def_status: DeferredStatus
+    pub first_def_payload: str
+    pub deferred_corrupted: bool
+    /// Whether a terminal workflow ever mutated or became non-terminal.
+    pub resurrected: bool
+    /// Whether a refused call mutated `real`.
+    pub refusal_mutated: bool
+}
+
+@derive(Copy)
+priv struct WfSpec {
+    pub bug: WfBug
+}
+
+priv fn wf_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 2u64,
+        initial_delay_ms: 100i64,
+        backoff_factor: 2i64,
+        max_delay_ms: 500i64,
+    }
+}
+
+priv fn wf_no_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 1u64,
+        initial_delay_ms: 0i64,
+        backoff_factor: 1i64,
+        max_delay_ms: 0i64,
+    }
+}
+
+priv fn WfSpecState.initial() -> WfSpecState {
+    WfSpecState {
+        real: WorkflowMachine.start("run:1", "wf:order", 1i64, "idem:1"),
+        completed_reexecuted: false,
+        comp_order: [],
+        comp_order_broken: false,
+        unsafe_skip_used: false,
+        first_def_status: .Pending,
+        first_def_payload: "",
+        deferred_corrupted: false,
+        resurrected: false,
+        refusal_mutated: false,
+    }
+}
+
+priv fn wf_step_was_completed(m: WorkflowMachine, step_name: str) -> bool {
+    if m.get_step(step_name) is .Some(st) {
+        return st.status == .Completed
+    }
+    false
+}
+
+priv fn wf_apply(spec: WfSpec, s: WfSpecState, op: WfOp) -> (WfSpecState, bool) {
+    let n = s.clone()
+    let before = s.real.clone()
+    let was_terminal = before.status.is_terminal()
+    let ok = false
+
+    match op {
+        .BeginS1 => {
+            let was_done = wf_step_was_completed(before, "s1")
+            let prev_attempts = if before.get_step("s1") is .Some(st) { st.attempts } else { 0u64 }
+            if spec.bug == .ReexecuteCompletedStep && was_done && n.real.status == .Running {
+                n.completed_reexecuted = true
+                ok = true
+            } else if was_done || prev_attempts < 2u64 {
+                if (try n.real.begin_step("s1", .Step, 2u64)) is .Ok(dec) {
+                    ok = true
+                    if was_done {
+                        if dec is .Execute { .. } {
+                            n.completed_reexecuted = true
+                        }
+                    }
+                }
+            }
+        }
+        .CompleteS1 => {
+            if (try n.real.complete_step("s1", StepCompletion {
+                result_json: "{\"ok\":1}",
+                said: "done s1",
+                comp_action_kind: "undo_s1",
+                comp_action_json: "{}",
+            })).is_ok() {
+                ok = true
+            }
+        }
+        .FailS1Retry => {
+            if (try n.real.fail_step("s1", "transient", wf_retry_policy(), 1_000i64, false)).is_ok() {
+                ok = true
+            }
+        }
+        .FailS1Stop => {
+            if (try n.real.fail_step("s1", "fatal", wf_no_retry_policy(), 1_000i64, false)).is_ok() {
+                ok = true
+            }
+        }
+        .FailS1Pause => {
+            if n.real.pauses < 1u64 {
+                if (try n.real.fail_step("s1", "pause_err", wf_no_retry_policy(), 1_000i64, true)).is_ok() {
+                    ok = true
+                }
+            }
+        }
+        .BeginS2 => {
+            let was_done = wf_step_was_completed(before, "s2")
+            let prev_attempts = if before.get_step("s2") is .Some(st) { st.attempts } else { 0u64 }
+            if was_done || prev_attempts < 1u64 {
+                if (try n.real.begin_step("s2", .Step, 1u64)) is .Ok(dec) {
+                    ok = true
+                    if was_done {
+                        if dec is .Execute { .. } {
+                            n.completed_reexecuted = true
+                        }
+                    }
+                }
+            }
+        }
+        .CompleteS2 => {
+            if (try n.real.complete_step("s2", StepCompletion {
+                result_json: "{\"ok\":2}",
+                said: "done s2",
+                comp_action_kind: "undo_s2",
+                comp_action_json: "{}",
+            })).is_ok() {
+                ok = true
+            }
+        }
+        .FailS2Stop => {
+            if (try n.real.fail_step("s2", "s2_fatal", wf_no_retry_policy(), 2_000i64, false)).is_ok() {
+                ok = true
+            }
+        }
+        .SuspendClock => {
+            if (try n.real.suspend_on_clock("sleep:1", 5_000i64)).is_ok() {
+                ok = true
+            }
+        }
+        .FireClockEarly => {
+            let cname = match before.suspend_reason {
+                .Clock { clock_name, .. } => clock_name.clone()
+                _ => "sleep:1"
+            }
+            if (try n.real.fire_clock(cname, 1_000i64)).is_ok() {
+                ok = true
+            }
+        }
+        .FireClockReady => {
+            if spec.bug == .ResurrectOnClock && before.status.is_terminal() {
+                n.real.status = .Running
+                ok = true
+            } else {
+                let cname = match before.suspend_reason {
+                    .Clock { clock_name, .. } => clock_name.clone()
+                    _ => "sleep:1"
+                }
+                if (try n.real.fire_clock(cname, 10_000i64)).is_ok() {
+                    ok = true
+                }
+            }
+        }
+        .SuspendDeferred => {
+            if (try n.real.suspend_on_deferred("approval")).is_ok() {
+                ok = true
+            }
+        }
+        .ResolveDeferredOk => {
+            if (try n.real.resolve_deferred("approval", .Succeeded, "{\"approved\":true}")).is_ok() {
+                ok = true
+                if n.first_def_status == .Pending {
+                    n.first_def_status = .Succeeded
+                    n.first_def_payload = "{\"approved\":true}"
+                } else {
+                    n.deferred_corrupted = true
+                }
+            }
+        }
+        .ResolveDeferredConflict => {
+            if spec.bug == .OverwriteDeferred && n.first_def_status != .Pending && !before.status.is_terminal() {
+                for i in 0u64..n.real.deferreds.len() {
+                    if n.real.deferreds[i].deferred_name == "approval" {
+                        n.real.deferreds[i].status = .Failed
+                        n.real.deferreds[i].payload_json = "{\"corrupt\":true}"
+                    }
+                }
+                n.deferred_corrupted = true
+                ok = true
+            } else if (try n.real.resolve_deferred("approval", .Failed, "{\"approved\":false}")).is_ok() {
+                ok = true
+                if n.first_def_status == .Pending {
+                    n.first_def_status = .Failed
+                    n.first_def_payload = "{\"approved\":false}"
+                } else {
+                    n.deferred_corrupted = true
+                }
+            }
+        }
+        .SuspendQueue => {
+            if (try n.real.suspend_on_queue("pool:gpu")).is_ok() {
+                ok = true
+            }
+        }
+        .GrantQueue => {
+            if (try n.real.grant_queue_slot("pool:gpu")).is_ok() {
+                ok = true
+            }
+        }
+        .InterruptSafe => {
+            if (try n.real.request_interrupt(false)).is_ok() {
+                ok = true
+            }
+        }
+        .InterruptUnsafe => {
+            if (try n.real.request_interrupt(true)).is_ok() {
+                ok = true
+                n.unsafe_skip_used = true
+            }
+        }
+        .CompDone1 => {
+            if spec.bug == .OutOfOrderCompensation && before.status == .Compensating && before.compensations.len() >= 2u64 && !before.compensations[0].done && !before.compensations[1].done {
+                n.real.compensations[0].done = true
+                n.comp_order.push(1u64)
+                n.comp_order_broken = true
+                ok = true
+            } else if (try n.real.step_compensation_done(1u64)).is_ok() {
+                ok = true
+                if n.comp_order.contains(1u64) {
+                    n.comp_order_broken = true
+                }
+                if !n.comp_order.is_empty() && n.comp_order[n.comp_order.len() - 1u64] <= 1u64 {
+                    n.comp_order_broken = true
+                }
+                n.comp_order.push(1u64)
+            }
+        }
+        .CompDone2 => {
+            if (try n.real.step_compensation_done(2u64)).is_ok() {
+                ok = true
+                if n.comp_order.contains(2u64) {
+                    n.comp_order_broken = true
+                }
+                if !n.comp_order.is_empty() && n.comp_order[n.comp_order.len() - 1u64] <= 2u64 {
+                    n.comp_order_broken = true
+                }
+                n.comp_order.push(2u64)
+            }
+        }
+        .CompleteRun => {
+            if (try n.real.complete_run("{\"final\":true}")).is_ok() {
+                ok = true
+            }
+        }
+        .SkipRun => {
+            if (try n.real.skip_run("already_done")).is_ok() {
+                ok = true
+            }
+        }
+    }
+
+    if was_terminal && n.real != before {
+        n.resurrected = true
+    }
+    if !ok && n.real != before {
+        n.refusal_mutated = true
+    }
+    if n.first_def_status != .Pending {
+        if n.real.get_deferred("approval") is .Some(d) {
+            if d.status != n.first_def_status || d.payload_json != n.first_def_payload {
+                n.deferred_corrupted = true
+            }
+        } else {
+            n.deferred_corrupted = true
+        }
+    }
+    (n, ok)
+}
+
+priv fn wf_ops() -> Vec<WfOp> {
+    [
+        .BeginS1,
+        .CompleteS1,
+        .FailS1Retry,
+        .FailS1Stop,
+        .FailS1Pause,
+        .BeginS2,
+        .CompleteS2,
+        .FailS2Stop,
+        .SuspendClock,
+        .FireClockEarly,
+        .FireClockReady,
+        .SuspendDeferred,
+        .ResolveDeferredOk,
+        .ResolveDeferredConflict,
+        .SuspendQueue,
+        .GrantQueue,
+        .InterruptSafe,
+        .InterruptUnsafe,
+        .CompDone1,
+        .CompDone2,
+        .CompleteRun,
+        .SkipRun,
+    ]
+}
+
+impl verify.Named<WfAct> for WfSpec {
+    fn action_name(_m: WfSpec, a: WfAct) -> str {
+        match a {
+            .Do { op } => "${op}"
+            .Refuse { op } => "refuse_${op}"
+        }
+    }
+}
+
+impl verify.Model<WfSpecState, WfAct> for WfSpec {
+    fn init(_m: WfSpec, mut out: Vec<WfSpecState>) {
+        out.push(WfSpecState.initial())
+    }
+
+    fn actions(m: WfSpec, s: WfSpecState, mut out: Vec<WfAct>) {
+        for op in wf_ops() {
+            let (next, ok) = wf_apply(m, s, op)
+            if ok || next != s {
+                out.push(.Do { op: op })
+            } else {
+                out.push(.Refuse { op: op })
+            }
+        }
+    }
+
+    fn step(m: WfSpec, s: WfSpecState, a: WfAct) -> Option<WfSpecState> {
+        let op = match a {
+            .Do { op } => op
+            .Refuse { op } => op
+        }
+        let (next, _) = wf_apply(m, s, op)
+        .Some(next)
+    }
+
+    fn check(_m: WfSpec, s: WfSpecState, mut bad: Vec<verify.FailureId>) {
+        if s.resurrected {
+            bad.push(verify.FailureId.invariant("no_resurrection", .Custom("terminal_workflow_resurrected")))
+        }
+        if s.refusal_mutated {
+            bad.push(verify.FailureId.invariant("refusal", .Custom("refused_call_mutated_state")))
+        }
+        if s.completed_reexecuted {
+            bad.push(verify.FailureId.invariant("memoization", .Custom("completed_step_reexecuted")))
+        }
+        if s.comp_order_broken {
+            bad.push(verify.FailureId.invariant("lifo_comp", .Custom("compensation_order_or_duplicate_broken")))
+        }
+        if s.deferred_corrupted {
+            bad.push(verify.FailureId.invariant("deferred", .Custom("deferred_resolved_more_than_once")))
+        }
+        // Safe failure/interrupt must unwind every registered compensation before reaching Stopped/Cancelled.
+        if (s.real.status == .Stopped || s.real.status == .Cancelled) && !s.unsafe_skip_used {
+            if s.real.has_pending_compensations() {
+                bad.push(verify.FailureId.invariant("lifo_comp", .Custom("terminal_with_pending_compensations")))
+            }
+        }
+        // While Compensating, there must always be at least one undone compensation.
+        if s.real.status == .Compensating && !s.real.has_pending_compensations() {
+            bad.push(verify.FailureId.invariant("lifo_comp", .Custom("compensating_with_empty_stack")))
+        }
+        // Terminal workflows must not keep an active suspend reason.
+        if s.real.status.is_terminal() && s.real.suspend_reason != .None {
+            bad.push(verify.FailureId.invariant("terminal", .Custom("terminal_has_suspend_reason")))
+        }
+    }
+}
+
+test "workflow_verify: pkg/verify exhaustively proves WorkflowMachine safety (no resurrection, memoization, LIFO saga, deferred once)" {
+    let sp = verify.spec<WfSpec, WfSpecState, WfAct>(WfSpec { bug: .None })
+    let space = sp.explore(verify.ExploreOptions {
+        name: "workflow_machine",
+        deadlock: false,
+        max_states: .Some(WF_MAX_STATES),
+    })
+    assert space.is_exhausted() && space.states_len() >= 100u64
+}
+
+priv fn wf_mutant(bug: WfBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<WfSpec, WfSpecState, WfAct>(WfSpec { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "workflow_machine",
+        deadlock: false,
+        max_states: .Some(WF_MAX_STATES),
+    })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "workflow_verify: WorkflowMachine model catches resurrection, memo re-execution, out-of-order compensation, and deferred overwrite" {
+    verify.assert_all_break([
+        wf_mutant(.ResurrectOnClock, "no_resurrection", "terminal_workflow_resurrected"),
+        wf_mutant(.ReexecuteCompletedStep, "memoization", "completed_step_reexecuted"),
+        wf_mutant(.OutOfOrderCompensation, "lifo_comp", "compensation_order_or_duplicate_broken"),
+        wf_mutant(.OverwriteDeferred, "deferred", "deferred_resolved_more_than_once"),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exhaustive Model Check & Liveness of `PoolState` (Concurrency Pool)
+//    Proves: active_runs.len() <= max_concurrency, disjoint active & wait_queue,
+//    FIFO wake on release, work conservation, and liveness under fair releases.
+// ---------------------------------------------------------------------------
+
+priv const POOL_CAP: u64 = 1u64
+priv const POOL_RUNS: [str; 3] = ["r0", "r1", "r2"]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolOp {
+    Acquire { r: u64 }
+    Release { r: u64 }
+    CancelWaiter { r: u64 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolAct {
+    Do { op: PoolOp }
+    Refuse { op: PoolOp }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolBug {
+    None
+    OverCapacity
+    WrongFifoWake
+}
+
+@derive(Eq, Hash, Show)
+priv struct PoolSpecState {
+    pub pool: PoolState
+    pub fifo_broken: bool
+}
+
+@derive(Copy)
+priv struct PoolSpec {
+    pub bug: PoolBug
+}
+
+priv fn pool_apply(spec: PoolSpec, s: PoolSpecState, op: PoolOp) -> (PoolSpecState, bool) {
+    let n = s.clone()
+    let ok = false
+    match op {
+        .Acquire { r } => {
+            let rid = POOL_RUNS[r].clone()
+            if spec.bug == .OverCapacity && !n.pool.is_active(rid) {
+                n.pool.active_runs.push(rid)
+                ok = true
+            } else {
+                let (acq, _) = n.pool.acquire(rid)
+                ok = acq || n.pool != s.pool
+            }
+        }
+        .Release { r } => {
+            let rid = POOL_RUNS[r].clone()
+            let had_waiter = !s.pool.wait_queue.is_empty()
+            let expected_head = if had_waiter { s.pool.wait_queue[0].clone() } else { "" }
+            let was_active = s.pool.is_active(rid)
+            if spec.bug == .WrongFifoWake && was_active && s.pool.wait_queue.len() >= 2u64 {
+                n.pool.active_runs.retain({ id => id != rid })
+                let wrong = n.pool.wait_queue[1].clone()
+                n.pool.wait_queue.retain({ id => id != wrong })
+                n.pool.active_runs.push(wrong)
+                n.fifo_broken = true
+                ok = true
+            } else {
+                let woken = n.pool.release(rid)
+                ok = was_active
+                if was_active && had_waiter {
+                    if woken != .Some(expected_head.clone()) || !n.pool.is_active(expected_head) {
+                        n.fifo_broken = true
+                    }
+                }
+            }
+        }
+        .CancelWaiter { r } => {
+            let rid = POOL_RUNS[r].clone()
+            ok = n.pool.cancel_waiter(rid)
+        }
+    }
+    (n, ok)
+}
+
+priv fn pool_ops() -> Vec<PoolOp> {
+    let ops: Vec<PoolOp> = []
+    for r in 0u64..3u64 {
+        ops.push(.Acquire { r: r })
+        ops.push(.Release { r: r })
+        ops.push(.CancelWaiter { r: r })
+    }
+    ops
+}
+
+impl verify.Named<PoolAct> for PoolSpec {
+    fn action_name(_m: PoolSpec, a: PoolAct) -> str {
+        match a {
+            .Do { op } => "${op}"
+            .Refuse { op } => "refuse_${op}"
+        }
+    }
+}
+
+impl verify.Model<PoolSpecState, PoolAct> for PoolSpec {
+    fn init(_m: PoolSpec, mut out: Vec<PoolSpecState>) {
+        out.push(PoolSpecState {
+            pool: PoolState.new("gpu", POOL_CAP),
+            fifo_broken: false,
+        })
+    }
+
+    fn actions(m: PoolSpec, s: PoolSpecState, mut out: Vec<PoolAct>) {
+        for op in pool_ops() {
+            let (next, ok) = pool_apply(m, s, op)
+            if ok && next != s {
+                out.push(.Do { op: op })
+            } else {
+                out.push(.Refuse { op: op })
+            }
+        }
+    }
+
+    fn step(m: PoolSpec, s: PoolSpecState, a: PoolAct) -> Option<PoolSpecState> {
+        let op = match a {
+            .Do { op } => op
+            .Refuse { op } => op
+        }
+        let (next, _) = pool_apply(m, s, op)
+        .Some(next)
+    }
+
+    fn check(_m: PoolSpec, s: PoolSpecState, mut bad: Vec<verify.FailureId>) {
+        let p = s.pool
+        if p.active_runs.len() > p.max_concurrency {
+            bad.push(verify.FailureId.invariant("capacity", .Custom("active_exceeds_max_concurrency")))
+        }
+        if p.active_runs.len() < p.max_concurrency && !p.wait_queue.is_empty() {
+            bad.push(verify.FailureId.invariant("work_conserving", .Custom("waiter_parked_with_free_slot")))
+        }
+        for i in 0u64..p.active_runs.len() {
+            let id = p.active_runs[i].clone()
+            if p.wait_queue.contains(id) {
+                bad.push(verify.FailureId.invariant("disjoint", .Custom("run_both_active_and_waiting")))
+            }
+            for j in (i + 1u64)..p.active_runs.len() {
+                if p.active_runs[j] == id {
+                    bad.push(verify.FailureId.invariant("unique", .Custom("duplicate_active_run")))
+                }
+            }
+        }
+        for i in 0u64..p.wait_queue.len() {
+            for j in (i + 1u64)..p.wait_queue.len() {
+                if p.wait_queue[j] == p.wait_queue[i] {
+                    bad.push(verify.FailureId.invariant("unique", .Custom("duplicate_waiting_run")))
+                }
+            }
+        }
+        if s.fifo_broken {
+            bad.push(verify.FailureId.invariant("fifo", .Custom("release_did_not_wake_fifo_head")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PoolPred {
+    Waiting { r: u64 }
+    NotWaiting { r: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PoolLaw {
+    Release { r: u64 }
+}
+
+impl verify.Temporal<PoolSpecState, PoolAct, PoolPred, PoolLaw> for PoolSpec {
+    fn holds(_m: PoolSpec, p: PoolPred, s: PoolSpecState) -> bool {
+        match p {
+            .Waiting { r } => s.pool.is_waiting(POOL_RUNS[r])
+            .NotWaiting { r } => !s.pool.is_waiting(POOL_RUNS[r])
+        }
+    }
+
+    fn law(_m: PoolSpec, a: PoolAct) -> Option<PoolLaw> {
+        match a {
+            .Do { op: .Release { r } } => .Some(.Release { r: r })
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: PoolSpec, law: PoolLaw) -> u8 {
+        match law {
+            .Release { r } => r.to_u8()
+        }
+    }
+
+    fn properties(_m: PoolSpec, mut props: Vec<verify.Property<PoolPred>>, mut fair: Vec<verify.Fairness<PoolLaw>>) {
+        for r in 0u64..3u64 {
+            props.push(.LeadsTo { trigger: .Waiting { r: r }, response: .NotWaiting { r: r } })
+            fair.push(.Strong { law: .Release { r: r } })
+        }
+    }
+}
+
+test "workflow_verify: pkg/verify proves PoolState capacity, disjointness, FIFO wake, and liveness under fair releases" {
+    let sp = verify.spec<PoolSpec, PoolSpecState, PoolAct>(PoolSpec { bug: .None })
+    let space = sp.explore(verify.ExploreOptions {
+        name: "pool_state",
+        deadlock: true,
+        max_states: .Some(POOL_MAX_STATES),
+    })
+    assert space.is_exhausted() && space.states_len() >= 15u64
+    sp.liveness(space, .{ name: "pool_state" })
+
+    // Without fair releases, a waiter can starve forever; verifies the liveness proof is non-vacuous.
+    let props: Vec<verify.Property<PoolPred>> = [.LeadsTo { trigger: .Waiting { r: 0u64 }, response: .NotWaiting { r: 0u64 } }]
+    let unfair: Vec<verify.Fairness<PoolLaw>> = []
+    sp.try_liveness_of(space, props, unfair, .{ name: "pool_state" }).assert_violated()
+}
+
+priv fn pool_mutant(bug: PoolBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<PoolSpec, PoolSpecState, PoolAct>(PoolSpec { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "pool_state",
+        max_states: .Some(POOL_MAX_STATES),
+    })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "workflow_verify: PoolState model catches over-capacity and FIFO wake violations" {
+    verify.assert_all_break([
+        pool_mutant(.OverCapacity, "capacity", "active_exceeds_max_concurrency"),
+        pool_mutant(.WrongFifoWake, "fifo", "release_did_not_wake_fifo_head"),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unit Tests: Enum Parsing, Retry Determinism, Run ID, End-to-End Flows
+// ---------------------------------------------------------------------------
+
+test "workflow_engine: enum round-trips and terminal/human predicates" {
+    let statuses: Vec<WorkflowStatus> = [
+        .Running, .Waiting, .Paused, .Compensating, .Completed, .Stopped, .Skipped, .Cancelled,
+    ]
+    for st in statuses {
+        assert WorkflowStatus.parse(st.as_str()) == .Some(st)
+        let expected_term = st == .Completed || st == .Stopped || st == .Skipped || st == .Cancelled
+        assert st.is_terminal() == expected_term
+        assert st.needs_human() == (st == .Paused)
+    }
+    assert WorkflowStatus.parse("unknown") == .None
+
+    let kinds: Vec<StepKind> = [.Step, .Wait, .Agent, .Ask, .Sleep, .Queue]
+    for k in kinds {
+        assert StepKind.parse(k.as_str()) == .Some(k)
+    }
+    assert StepKind.parse("nope") == .None
+
+    let sstats: Vec<StepStatus> = [.Running, .Completed, .Failed]
+    for ss in sstats {
+        assert StepStatus.parse(ss.as_str()) == .Some(ss)
+    }
+    assert StepStatus.parse("pending") == .None
+
+    let dstats: Vec<DeferredStatus> = [.Pending, .Succeeded, .Failed, .Cancelled]
+    for ds in dstats {
+        assert DeferredStatus.parse(ds.as_str()) == .Some(ds)
+        assert ds.is_resolved() == (ds != .Pending)
+    }
+    assert DeferredStatus.parse("bogus") == .None
+}
+
+test "workflow_engine: compute_retry_delay_ms is deterministic, non-negative, and bounded by max_delay_ms" {
+    let policy = RetryPolicy {
+        max_attempts: 5u64,
+        initial_delay_ms: 1_000i64,
+        backoff_factor: 2i64,
+        max_delay_ms: 10_000i64,
+    }
+    for attempt in 1u64..12u64 {
+        for seed in 0u64..10u64 {
+            let d1 = compute_retry_delay_ms(policy, attempt, seed)
+            let d2 = compute_retry_delay_ms(policy, attempt, seed)
+            assert d1 == d2
+            assert d1 >= 0i64 && d1 <= policy.max_delay_ms
+        }
+    }
+    // Extreme attempt count must not overflow and must stay bounded.
+    let huge = compute_retry_delay_ms(policy, 100u64, 42u64)
+    assert huge >= 0i64 && huge <= policy.max_delay_ms
+    // Zero max_delay_ms always yields 0.
+    let zero_pol = RetryPolicy { max_attempts: 3u64, initial_delay_ms: 500i64, backoff_factor: 2i64, max_delay_ms: 0i64 }
+    assert compute_retry_delay_ms(zero_pol, 1u64, 99u64) == 0i64
+}
+
+test "workflow_engine: compute_deterministic_run_id is stable and collision-resistant across boundaries" {
+    let id1 = compute_deterministic_run_id("deploy", 1i64, "req-42")
+    let id2 = compute_deterministic_run_id("deploy", 1i64, "req-42")
+    assert id1 == id2
+    assert id1.len() == 36u64
+    assert id1[0..4] == "wfr_"
+    assert id1 != compute_deterministic_run_id("deploy", 2i64, "req-42")
+    assert id1 != compute_deterministic_run_id("deploy", 1i64, "req-43")
+    // Boundary collision test: ("a:b", 1, "c") vs ("a", 1, "b:c")
+    let b1 = compute_deterministic_run_id("a:b", 1i64, "c")
+    let b2 = compute_deterministic_run_id("a", 1i64, "b:c")
+    assert b1 != b2
+}
+
+test "workflow_engine: end-to-end LIFO saga compensation, SuspendOnFailure, and memoized replay" {
+    let run_id = compute_deterministic_run_id("checkout", 1i64, "order-99")
+    let m = WorkflowMachine.start(run_id, "checkout", 1i64, "order-99", "parent-1", true)
+    assert m.detached && m.parent_run_id == "parent-1"
+
+    assert (try m.begin_step("reserve_stock", .Step, 2u64)) == .Ok(.Execute { attempt: 1u64 })
+    assert (try m.complete_step("reserve_stock", StepCompletion {
+        result_json: "{\"sku\":\"A\"}",
+        said: "reserved",
+        comp_action_kind: "release_stock",
+        comp_action_json: "{\"sku\":\"A\"}",
+    })).is_ok()
+
+    // Replaying completed step returns cached result without re-executing.
+    assert (try m.begin_step("reserve_stock", .Step, 2u64)) == .Ok(.Replay { result_json: "{\"sku\":\"A\"}" })
+
+    assert (try m.begin_step("charge_card", .Step, 1u64)) == .Ok(.Execute { attempt: 1u64 })
+    assert (try m.complete_step("charge_card", StepCompletion {
+        result_json: "{\"tx\":7}",
+        said: "charged",
+        comp_action_kind: "refund_card",
+        comp_action_json: "{\"tx\":7}",
+    })).is_ok()
+
+    // Step 3 fails with SuspendOnFailure -> Paused (needs_human == true), pauses == 1.
+    assert (try m.begin_step("ship_order", .Agent, 1u64)) == .Ok(.Execute { attempt: 1u64 })
+    assert (try m.fail_step("ship_order", "carrier_down", wf_no_retry_policy(), 1_000i64, true)) == .Ok(.Paused)
+    assert m.status.needs_human() && m.pauses == 1u64
+
+    // Resume via fire_clock, then safe interrupt -> Compensating in strict LIFO order (seq 2 then seq 1).
+    assert (try m.fire_clock("resume", 1_000i64)).is_ok()
+    assert m.status == .Running
+    assert (try m.request_interrupt(false)) == .Ok(.Compensating)
+
+    // Out-of-order compensation (seq 1 before seq 2) is rejected.
+    assert (try m.step_compensation_done(1u64)).is_err()
+    assert (try m.step_compensation_done(2u64)) == .Ok(.Compensating)
+    assert (try m.step_compensation_done(1u64)) == .Ok(.Cancelled)
+    assert m.status.is_terminal()
+
+    // Terminal workflow rejects any further transitions.
+    assert (try m.begin_step("ship_order", .Agent, 1u64)).is_err()
+    assert (try m.complete_run("{}")).is_err()
+}

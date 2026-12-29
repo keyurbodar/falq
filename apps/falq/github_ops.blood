@@ -25,7 +25,7 @@ priv fn sent_body(body: [u8]) -> std.json.Value fails { GhError } {
 
 /// Whether `op` is a route under `/api/v1/pull-requests/`.
 priv fn is_pr_op(op: str) -> bool {
-    let known: Vec<str> = ["summary", "detail", "preview", "checks", "activity", "thread-comments", "diff-file-contents", "files-viewed", "change-breakdown", "action", "reviewer-candidates", "label-candidates", "linked-threads", "invalidate", "list-stats", "filter-options", "report-state"]
+    let known: Vec<str> = ["list", "summary", "detail", "preview", "checks", "activity", "thread-comments", "diff-file-contents", "files-viewed", "change-breakdown", "action", "reviewer-candidates", "label-candidates", "linked-threads", "invalidate", "list-stats", "filter-options", "report-state"]
     known.contains(op) || (!op.contains(" ") && PR_CHANGES.contains(" ${op} "))
 }
 
@@ -252,8 +252,296 @@ priv fn pr_report_state(fx: FalqRuntime, body: std.json.Value) -> str needs { st
     "{\"ok\":true}"
 }
 
+priv struct PrListTarget {
+    pub project_id: str = ""
+    pub host: str = ""
+    pub repository: str = ""
+    pub cwd: str = ""
+}
+
+priv fn pr_list_state_matches(entry_state: str, filter_state: str) -> bool {
+    let low = entry_state.trim().lower()
+    if filter_state == "all" || filter_state.is_empty() { return true }
+    if filter_state == "open" { return low == "open" || low.is_empty() }
+    low == filter_state
+}
+
+priv fn format_pr_list_entry_json(
+    host: str,
+    repository: str,
+    project_id: str,
+    item: std.json.Value,
+) -> str {
+    let num = dig_int(item, "number")
+    let title = dig_raw(item, "title")
+    let url = dig_str(item, "url")
+    if url.is_empty() && !repository.is_empty() && num > 0i64 {
+        url = "https://${host}/${repository}/pull/${num}"
+    }
+    let state_raw = dig_str(item, "state").lower()
+    let state = if state_raw.is_empty() { "open" } else { state_raw }
+    let is_draft = dig_bool(item, "isDraft") || dig_bool(item, "is_draft")
+    let head_ref = dig_str(item, "headRefName")
+    if head_ref.is_empty() { head_ref = dig_str(item, "head_ref") }
+    let base_ref = dig_str(item, "baseRefName")
+    if base_ref.is_empty() { base_ref = dig_str(item, "base_ref") }
+    let author = dig_str(item, "author.login")
+    if author.is_empty() { author = dig_str(item, "author") }
+    let labels = extract_string_field_list(item, "labels", "name")
+    let created_at = dig_str(item, "createdAt")
+    if created_at.is_empty() { created_at = dig_str(item, "created_at") }
+    let updated_at = dig_str(item, "updatedAt")
+    if updated_at.is_empty() { updated_at = dig_str(item, "updated_at") }
+    let additions = dig_int(item, "additions")
+    let deletions = dig_int(item, "deletions")
+    let changed_files = dig_int(item, "changedFiles")
+    if changed_files == 0i64 { changed_files = dig_int(item, "changed_files") }
+
+    let o = JsonObj {}
+    o.str("provider", "github")
+    o.str("host", host)
+    o.str("repository", repository)
+    if !project_id.is_empty() { o.str("projectId", project_id) }
+    o.int("number", num)
+    o.str("title", title)
+    o.str("url", url)
+    o.str("state", state)
+    o.flag("isDraft", is_draft)
+    o.str("headRefName", head_ref)
+    o.str("baseRefName", base_ref)
+    o.str("author", author)
+    o.put("labels", json_strings(labels.view_of()))
+    o.str("createdAt", created_at)
+    o.str("updatedAt", updated_at)
+    o.int("additions", additions)
+    o.int("deletions", deletions)
+    o.int("changedFiles", changed_files)
+    o.end()
+}
+
+priv struct PrListFilter {
+    pub host: str = ""
+    pub repository: str = ""
+    pub project_id: str = ""
+    pub state: str = "open"
+}
+
+priv fn cached_pr_list_entries(
+    rows: [CachedPrRow],
+    filter: PrListFilter,
+    limit: u64,
+) -> Vec<str> {
+    let best_rank: Map<str, i64> = Map.new()
+    let best_row: Map<str, (str, str, std.json.Value)> = Map.new()
+    let order: Vec<str> = []
+    for row in rows {
+        if !filter.host.is_empty() && row.host.lower() != filter.host.lower() { continue }
+        if !filter.repository.is_empty() && row.repository.lower() != filter.repository.lower() { continue }
+        let parsed = match try std.json.Value.parse(row.payload_json) {
+            .Ok(v) if v.is_object() => v
+            _ => continue
+        }
+        let num = if row.number > 0i64 { row.number } else { dig_int(parsed, "number") }
+        if num <= 0i64 { continue }
+        let pr_key = "${row.host.lower()}|${row.repository.lower()}|${num}"
+        let rank = pr_kind_rank(row.kind)
+        let prev_rank = best_rank.lookup_str(pr_key) ?? 0i64
+        if prev_rank == 0i64 {
+            order.push(pr_key.clone())
+        }
+        if rank > prev_rank {
+            best_rank.insert(pr_key.clone(), rank)
+            best_row.insert(pr_key, (row.host.clone(), row.repository.clone(), parsed))
+        }
+    }
+    let out: Vec<str> = []
+    for k in order {
+        if out.len() >= limit { break }
+        let .Some((h, r, v)) = best_row.get_cloned(k) else { continue }
+        if !pr_list_state_matches(dig_str(v, "state"), filter.state) { continue }
+        out.push(format_pr_list_entry_json(h, r, filter.project_id, v))
+    }
+    out
+}
+
+priv fn resolve_pr_list_target(
+    fx: FalqRuntime,
+    all_projects: [store.ProjectRow],
+    raw: PrListTarget,
+) -> Option<PrListTarget> needs { std.sys.Fs } {
+    let host = raw.host.trim().lower()
+    let repository = ""
+    if !raw.repository.trim().is_empty() {
+        let (h, o, n) = parse_repo_spec(raw.repository)
+        if !o.is_empty() && !n.is_empty() {
+            if host.is_empty() && !h.is_empty() { host = h }
+            repository = "${o}/${n}"
+        }
+    }
+    if repository.is_empty() && !raw.cwd.trim().is_empty() {
+        if store.git_repo_identity(raw.cwd.trim()) is .Some(id) {
+            if host.is_empty() { host = id.host.lower() }
+            repository = "${id.owner}/${id.name}"
+        }
+    }
+    if repository.is_empty() { return .None }
+    if host.is_empty() { host = "github.com" }
+    if !is_repository_name(repository) || !is_trusted_pr_host(fx, host, all_projects) {
+        return .None
+    }
+    .Some(PrListTarget {
+        project_id: raw.project_id.clone(),
+        host: host,
+        repository: repository,
+        cwd: raw.cwd.trim().clone(),
+    })
+}
+
+/// Lists pull requests across requested projects or repository (`POST /api/v1/pull-requests/list`),
+/// serving cached `pr_cache` entries when available (unless `refresh` is true) or querying `gh pr list`.
+priv fn pr_list(fx: FalqRuntime, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } {
+    let state_raw = sent_str(body, "state").trim().lower()
+    let state = if state_raw == "open" || state_raw == "closed" || state_raw == "merged" || state_raw == "all" {
+        state_raw
+    } else {
+        "open"
+    }
+    let limit_i64 = if sent(body, "limit") is .Some(lv) && lv.as_i64() is .Some(n) && n > 0i64 {
+        std.num.min(n, 100i64)
+    } else {
+        30i64
+    }
+    let limit = limit_i64.to_u64()
+    let refresh = sent_bool(body, "refresh")
+
+    let all_projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    let targets: Vec<PrListTarget> = []
+    let seen_repos: Set<str> = Set.new()
+
+    if sent(body, "projects") is .Some(pv) && pv.is_array() {
+        for i in 0u64..pv.len() {
+            let .Some(item) = pv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            if resolve_pr_list_target(
+                fx,
+                all_projects.view_of(),
+                PrListTarget {
+                    project_id: sent_str(item, "projectId"),
+                    cwd: sent_str(item, "cwd"),
+                    repository: sent_str(item, "repository"),
+                    host: sent_str(item, "host"),
+                },
+            ) is .Some(t) {
+                let rk = "${t.host}|${t.repository.lower()}"
+                if !seen_repos.contains(rk) {
+                    let _ = seen_repos.insert(rk)
+                    targets.push(t)
+                }
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        let top_cwd = sent_str(body, "cwd")
+        let top_repo = sent_str(body, "repository")
+        let top_host = sent_str(body, "host")
+        if !top_cwd.trim().is_empty() || !top_repo.trim().is_empty() {
+            if resolve_pr_list_target(
+                fx,
+                all_projects.view_of(),
+                PrListTarget {
+                    project_id: sent_str(body, "projectId"),
+                    cwd: top_cwd,
+                    repository: top_repo,
+                    host: top_host,
+                },
+            ) is .Some(t) {
+                targets.push(t)
+            }
+        }
+    }
+
+    let cached_rows = load_cached_pr_rows(fx, false)
+    let entries: Vec<str> = []
+    let errors: Vec<str> = []
+
+    if targets.is_empty() {
+        // No explicit project/repo targets resolved; return any cached PRs matching state (or graceful empty list).
+        entries = cached_pr_list_entries(cached_rows.view_of(), PrListFilter { state: state.clone() }, limit)
+    } else {
+        for t in targets {
+            if entries.len() >= limit { break }
+            let remaining = limit - entries.len()
+            let t_filter = PrListFilter {
+                host: t.host.clone(),
+                repository: t.repository.clone(),
+                project_id: t.project_id.clone(),
+                state: state.clone(),
+            }
+            if !refresh {
+                let cached = cached_pr_list_entries(cached_rows.view_of(), t_filter, remaining)
+                if !cached.is_empty() {
+                    for c in cached { entries.push(c.clone()) }
+                    continue
+                }
+            }
+            let args: Vec<str> = [
+                "pr", "list",
+                "--repo=${t.host}/${t.repository}",
+                "--state", state.clone(),
+                "--limit", "${remaining}",
+                "--json", "number,title,url,state,isDraft,headRefName,baseRefName,author,labels,createdAt,updatedAt,additions,deletions,changedFiles",
+            ]
+            match try run_gh(fx, args) {
+                .Ok((stdout, stderr, true)) => {
+                    if (try std.json.Value.parse(stdout)) is .Ok(arr) && arr.is_array() {
+                        for i in 0u64..arr.len() {
+                            if entries.len() >= limit { break }
+                            if arr.at_view(i) is .Some(item) && item.is_object() {
+                                entries.push(format_pr_list_entry_json(t.host, t.repository, t.project_id, item))
+                            }
+                        }
+                    } else if !stderr.trim().is_empty() {
+                        errors.push(stderr.trim().clone())
+                    }
+                }
+                .Ok((stdout, stderr, false)) => {
+                    let cached = cached_pr_list_entries(cached_rows.view_of(), t_filter, remaining)
+                    if !cached.is_empty() {
+                        for c in cached { entries.push(c.clone()) }
+                    } else {
+                        let err = gh_failure(stdout, stderr)
+                        errors.push(err.detail)
+                    }
+                }
+                .Err(e) => {
+                    let cached = cached_pr_list_entries(cached_rows.view_of(), t_filter, remaining)
+                    if !cached.is_empty() {
+                        for c in cached { entries.push(c.clone()) }
+                    } else {
+                        errors.push(e.detail)
+                    }
+                }
+            }
+        }
+    }
+
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("entries", json_list(entries.view_of()))
+    o.put("providers", "[\"github\"]")
+    o.put("viewers", "{}")
+    o.put("errors", json_strings(errors.view_of()))
+    o.flag("truncated", false)
+    o.put("nextCursors", "{}")
+    o.end()
+}
+
 /// Does what the route `op` asks for.
 priv fn run_pr_op(fx: FalqRuntime, op: str, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    if op == "list" {
+        return pr_list(fx, body)
+    }
     if op == "list-stats" {
         return pr_list_stats(fx, body)
     }

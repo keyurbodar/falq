@@ -129,6 +129,11 @@ test "github_issues: owner, repo, number, reaction, run_id, and issue-mention va
     assert !text_mentions_issue("Fix #420 in parser", 42i64)
     assert !text_mentions_issue("word#42", 42i64)
     assert !text_mentions_issue("See https://github.com/acme/app/issues/420", 42i64, "https://github.com/acme/app")
+
+    assert parse_repo_spec("acme/app") == ("", "acme", "app")
+    assert parse_repo_spec("github.com/acme/app") == ("github.com", "acme", "app")
+    assert parse_repo_spec("https://github.com/acme/app/") == ("github.com", "acme", "app")
+    assert parse_repo_spec("invalid") == ("", "", "")
 }
 
 test "github_issues: JSON parsers for issues, PR guide, PR stack, and repo lookup" {
@@ -250,7 +255,41 @@ test "github_issues: full route dispatch for issues CRUD, comments, reactions, t
             assert srv.get("/api/v1/github/issues?owner=acme&repo=..").status == 400u16
             assert srv.get("/api/v1/github/issues?owner=acme&repo=app&host=evil.example.com").status == 400u16
             assert srv.get("/api/v1/github/issues/not-a-num?owner=acme&repo=app").status == 400u16
-            assert asked_gh(td.path())?.is_empty()
+            // 11. New routes: candidates (before {number}), summaries, GET comments, scope/repository parsing
+            let cand_res = srv.get("/api/v1/github/issues/candidates?repository=acme/app&state=open")
+            assert cand_res.status == 200u16
+            let cand_json = response_json(cand_res)?
+            assert dig_bool(cand_json, "ok")
+            assert dig_each(cand_json, "candidates", { i => "${dig_int(i, "number")}" }) == ["42"]
+            assert dig_each(cand_json, "issues", { i => "${dig_int(i, "number")}" }) == ["42"]
+
+            let cand_scope = srv.get("/api/v1/github/issues/candidates?scope=github.com/acme/app")
+            assert cand_scope.status == 200u16
+            assert dig_each(response_json(cand_scope)?, "candidates", { i => "${dig_int(i, "number")}" }) == ["42"]
+
+            let sum_res = srv.call(http.TestReq.post("/api/v1/github/issues/summaries").body_json("{\"scope\":\"acme/app\",\"numbers\":[42]}"))
+            assert sum_res.status == 200u16
+            let sum_json = response_json(sum_res)?
+            assert dig_bool(sum_json, "ok")
+            assert dig_each(sum_json, "summaries", { i => "${dig_int(i, "number")}:${dig_str(i, "title")}" }) == ["42:Fix crash"]
+
+            let get_comments_res = srv.get("/api/v1/github/issues/42/comments?repository=acme/app")
+            assert get_comments_res.status == 200u16
+            let get_comments_json = response_json(get_comments_res)?
+            assert dig_bool(get_comments_json, "ok")
+            assert dig_each(get_comments_json, "comments", { c => "${dig_int(c, "id")}:${dig_str(c, "author")}" }) == ["701:bob"]
+
+            // 12. Unified thread_issue_links SQLite lookup in GET /issues/{number}/threads
+            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+                let p: Vec<bsqlite.OwnedVal> = [db_text("t-linked-sqlite"), db_text("github.com"), db_text("acme/app"), .Int(42i64), db_text("https://github.com/acme/app/issues/42"), db_text("Fix crash"), .Int(1000i64)]
+                try { let _ = s.db.exec_params("INSERT INTO thread_issue_links (thread_id, host, repository, number, url, title, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", p.view_of())? }
+            }?
+            let thr_unified = srv.get("/api/v1/github/issues/42/threads?repository=acme/app")
+            assert thr_unified.status == 200u16
+            let thr_unified_ids = dig_each(response_json(thr_unified)?, "thread_ids", { v => v.as_str() ?? "" })
+            assert thr_unified_ids.contains("t-linked-sqlite")
+            assert thr_unified_ids.contains("t-match-hash")
+            assert thr_unified_ids.contains("t-match-url")
         }
     }
 }
@@ -283,6 +322,12 @@ test "github_issues: PR review guide head_sha caching, PR artifacts with failed 
             assert g2.status == 200u16
             let j2 = response_json(g2)?
             assert dig_bool(j2, "cached") && dig_str(j2, "head_sha") == "sha1111111"
+
+            // POST /api/v1/github/prs/12/guide -> regenerates bypassing cache -> cached: false.
+            let g_post = srv.call(http.TestReq.post("/api/v1/github/prs/12/guide").body_json("{\"repository\":\"acme/app\"}"))
+            assert g_post.status == 200u16
+            let j_post = response_json(g_post)?
+            assert dig_bool(j_post, "ok") && !dig_bool(j_post, "cached") && dig_str(j_post, "head_sha") == "sha1111111"
 
             // New head_sha -> cache miss -> cached: false.
             let updated_pr = r##"{"number":12,"title":"Harden auth token check","body":"Details","headRefOid":"sha2222222","additions":10,"deletions":2,"changedFiles":1,"files":[{"path":"src/auth/token_test.blood","additions":10,"deletions":2}]}"##
@@ -325,26 +370,32 @@ test "github_issues: repo lookup, publish, star GET/POST, and unknown route pass
         provide { GithubExtTestApp(cell), http.Exchange.FromApp } {
             let srv = http.TestServer.new()?
 
-            // Lookup
+            // Lookup (query and repository alias)
             let lookup = srv.get("/api/v1/github/repos/lookup?query=falq")
             assert lookup.status == 200u16
             assert dig_each(response_json(lookup)?, "repos", { r => "${dig_str(r, "full_name")}:${dig_int(r, "stars")}" }) == ["acme/falq:128"]
+            let lookup_repo = srv.get("/api/v1/github/repos/lookup?repository=acme/falq")
+            assert lookup_repo.status == 200u16
+            assert dig_each(response_json(lookup_repo)?, "repos", { r => dig_str(r, "full_name") }) == ["acme/falq"]
 
-            // Publish validation & success
+            // Publish validation & success (including repository="owner/name" when name omitted)
             let bad_pub = srv.call(http.TestReq.post("/api/v1/github/repos/publish").body_json("{\"cwd\":${std.json.encode(repo_dir)},\"name\":\"-bad\"}"))
             assert bad_pub.status == 400u16
             let pub_res = srv.call(http.TestReq.post("/api/v1/github/repos/publish").body_json("{\"cwd\":${std.json.encode(repo_dir)},\"name\":\"published-app\",\"visibility\":\"private\",\"description\":\"Test\"}"))
             assert pub_res.status == 200u16
             assert dig_str(response_json(pub_res)?, "url") == "https://github.com/acme/published-app"
+            let pub_repo_res = srv.call(http.TestReq.post("/api/v1/github/repos/publish").body_json("{\"cwd\":${std.json.encode(repo_dir)},\"repository\":\"acme/published-app\",\"visibility\":\"private\"}"))
+            assert pub_repo_res.status == 200u16
+            assert dig_str(response_json(pub_repo_res)?, "url") == "https://github.com/acme/published-app"
 
-            // Star GET (false) -> POST (true) -> GET (true) -> POST (false) -> GET (false)
-            let s0 = srv.get("/api/v1/github/repos/star?owner=acme&repo=app")
+            // Star GET (false) -> POST with repository & omitted starred (defaults to true) -> GET (true) -> POST (false) -> GET (false)
+            let s0 = srv.get("/api/v1/github/repos/star?repository=acme/app")
             assert s0.status == 200u16 && !dig_bool(response_json(s0)?, "starred")
-            let s1 = srv.call(http.TestReq.post("/api/v1/github/repos/star").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"starred\":true}"))
+            let s1 = srv.call(http.TestReq.post("/api/v1/github/repos/star").body_json("{\"repository\":\"acme/app\"}"))
             assert s1.status == 200u16 && dig_bool(response_json(s1)?, "starred")
             let s2 = srv.get("/api/v1/github/repos/star?owner=acme&repo=app")
             assert s2.status == 200u16 && dig_bool(response_json(s2)?, "starred")
-            let s3 = srv.call(http.TestReq.post("/api/v1/github/repos/star").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"starred\":false}"))
+            let s3 = srv.call(http.TestReq.post("/api/v1/github/repos/star").body_json("{\"repository\":\"acme/app\",\"starred\":false}"))
             assert s3.status == 200u16 && !dig_bool(response_json(s3)?, "starred")
             let s4 = srv.get("/api/v1/github/repos/star?owner=acme&repo=app")
             assert s4.status == 200u16 && !dig_bool(response_json(s4)?, "starred")

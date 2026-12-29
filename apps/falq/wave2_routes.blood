@@ -276,6 +276,146 @@ priv fn wave2_is_safe_harness_id(id: str) -> bool {
 
 // ---- 1. POST /api/v1/threads/{id}/feedback-answer (10010) ----
 
+priv fn wave2_resolve_feedback_pending(
+    fx: FalqRuntime,
+    thread_id: str,
+    body: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let req_call_id = wave2_str(body, "call_id")
+    if req_call_id.is_empty() {
+        req_call_id = wave2_str(body, "request_id")
+    }
+    let answer_text = wave2_str(body, "answer")
+    if answer_text.is_empty() {
+        answer_text = wave2_str(body, "feedback")
+    }
+    if answer_text.is_empty() {
+        answer_text = std.json.encode(body)
+    }
+    let answers_json = wave2_str(body, "answers_json")
+    let dismissed = wave2_bool(body, "dismissed", false)
+
+    let (cards, raw_rows): (Vec<PendingCard>, Vec<store.PendingRequestRow>) = std.sync.Shared.with_mutex<store.Store, (Vec<PendingCard>, Vec<store.PendingRequestRow>)>(fx.db) { mut s =>
+        let rows = s.list_pending_requests(thread_id) ?? []
+        (cards_of(rows), rows)
+    }
+
+    // 1. Try to match a standard `${turn_id}:${call_id}` PendingCard (by call_id/request_id or latest on thread).
+    let matched_card: Option<PendingCard> = .None
+    if !req_call_id.is_empty() {
+        for c in cards {
+            if c.call_id == req_call_id || card_key(c.turn_id, c.call_id) == req_call_id {
+                matched_card = .Some(c.clone())
+                break
+            }
+        }
+    } else if !cards.is_empty() {
+        matched_card = .Some(cards[cards.len() - 1u64].clone())
+    }
+
+    if matched_card is .Some(card) {
+        if card.kind == "question" {
+            let reply = answer_question_thread(fx, thread_id, QuestionAnswerRequest {
+                call_id: card.call_id.clone(),
+                answer: answer_text.clone(),
+                answers_json: answers_json,
+                dismissed: dismissed,
+            })
+            if !reply.ok {
+                drop_card(fx.db, card.turn_id, card.call_id)
+                record_answered_card(fx, card, if dismissed {
+                    CardOutcome { decision: "dismissed" }
+                } else {
+                    CardOutcome { decision: "answered", answer: answer_text.clone() }
+                })
+                fx.turns.wake(thread_id)
+                publish_resolved(fx, thread_id, card.turn_id, .Some(card.clone()), card.call_id, "question")
+            }
+            return
+        }
+        if card.kind == "approval" {
+            let decision_raw = wave2_str(body, "decision")
+            let decision = if !decision_raw.is_empty() {
+                decision_raw
+            } else if body.get_view("approved") is .Some(av) && av.as_bool() is .Some(flag) {
+                if flag { "accept" } else { "decline" }
+            } else if dismissed {
+                "cancel"
+            } else {
+                "accept"
+            }
+            let approved = decision == "accept" || decision == "accept_for_session" || decision == "accept_always"
+            let reply = confirm_thread(fx, thread_id, ConfirmRequest {
+                call_id: card.call_id.clone(),
+                approved: approved,
+                decision: decision.clone(),
+                feedback: answer_text.clone(),
+            })
+            if !reply.ok {
+                drop_card(fx.db, card.turn_id, card.call_id)
+                record_answered_card(fx, card, CardOutcome { decision: decision, answer: answer_text.clone() })
+                fx.turns.wake(thread_id)
+                publish_resolved(fx, thread_id, card.turn_id, .Some(card.clone()), card.call_id, "approval")
+            }
+            return
+        }
+        if card.kind == "handoff" {
+            let status_raw = wave2_str(body, "status")
+            let status = if status_raw == "accepted" || status_raw == "declined" || status_raw == "cancelled" {
+                status_raw
+            } else if dismissed {
+                "declined"
+            } else {
+                "accepted"
+            }
+            let reply = answer_handoff_thread(fx, thread_id, HandoffAnswerRequest {
+                call_id: card.call_id.clone(),
+                status: status,
+                accepted_environment_id: wave2_str(body, "accepted_environment_id"),
+                accepted_label: wave2_str(body, "accepted_label"),
+                accepted_handoff_id: wave2_str(body, "accepted_handoff_id"),
+                failure: wave2_str(body, "failure"),
+            })
+            if !reply.ok {
+                drop_card(fx.db, card.turn_id, card.call_id)
+                fx.turns.wake(thread_id)
+                publish_resolved(fx, thread_id, card.turn_id, .Some(card.clone()), card.call_id, "handoff")
+            }
+            return
+        }
+        if fx.turns.active_turn(thread_id) is .Some(active_turn) {
+            let _ = agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, active_turn, card.call_id), answer_text, wall_ms())
+        }
+        drop_card(fx.db, card.turn_id, card.call_id)
+        record_answered_card(fx, card, CardOutcome { decision: if dismissed { "dismissed" } else { "answered" }, answer: answer_text })
+        fx.turns.wake(thread_id)
+        publish_resolved(fx, thread_id, card.turn_id, .Some(card.clone()), card.call_id, card.kind)
+        return
+    }
+
+    // 2. Fallback: resolve any raw `pending_requests` row on `thread_id` (e.g. non-prefixed call_id).
+    let matched_raw: Option<store.PendingRequestRow> = .None
+    if !req_call_id.is_empty() {
+        for r in raw_rows {
+            if r.call_id == req_call_id {
+                matched_raw = .Some(r.clone())
+                break
+            }
+        }
+    } else if !raw_rows.is_empty() {
+        matched_raw = .Some(raw_rows[raw_rows.len() - 1u64].clone())
+    }
+    if matched_raw is .Some(row) {
+        if fx.turns.active_turn(thread_id) is .Some(active_turn) {
+            let _ = agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, active_turn, row.call_id), answer_text, wall_ms())
+        }
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            let _ = (try s.resolve_pending_request(row.call_id)).is_ok()
+        }
+        fx.turns.wake(thread_id)
+    }
+}
+
 priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if id.is_empty() {
@@ -303,6 +443,7 @@ priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: h
     if saved is .Err(e) {
         return http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
+    wave2_resolve_feedback_pending(fx, id, body)
     wave2_broadcast_thread_updated(fx, id)
     http.Response.json(200u16, Wave2OkReply { ok: true })
 }
@@ -436,20 +577,24 @@ priv fn handle_wave2_thread_mcp_app_context(fx: FalqRuntime, raw_id: str, req: h
 
 // ---- 4 & 5. POST /api/v1/threads/{id}/issues/{link,unlink} (10013, 10014) ----
 
-priv fn wave2_issue_matches(a: Wave2LinkedIssue, host: str, repo: str, number: i64, url: str) -> bool {
-    if number > 0i64 && !repo.is_empty() {
-        return a.host.lower() == host.lower() && a.repository.lower() == repo.lower() && a.number == number
+priv fn wave2_load_linked_issues(mut s: store.Store, id: str) -> Vec<Wave2LinkedIssue> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [db_text(id)]
+    let rs = s.db.query_params(
+        "SELECT host, repository, number, url, title FROM thread_issue_links WHERE thread_id = ? ORDER BY created_at_ms ASC, rowid ASC",
+        params.view_of(),
+    )?
+    let out: Vec<Wave2LinkedIssue> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let v = r.vals.view_of()
+        out.push(Wave2LinkedIssue {
+            host: db_str(v[0u64]),
+            repository: db_str(v[1u64]),
+            number: db_int(v[2u64]),
+            url: db_str(v[3u64]),
+            title: db_str(v[4u64]),
+        })
     }
-    !url.is_empty() && a.url == url
-}
-
-priv fn wave2_load_linked_issues(mut s: store.Store, id: str) -> Vec<Wave2LinkedIssue> needs { std.sys.Fs } {
-    let raw = (try s.get_meta("thread_linked_issues:${id}")).ok() ?? .None
-    let text = raw ?? ""
-    if text.trim().is_empty() {
-        return []
-    }
-    std.json.decode<Vec<Wave2LinkedIssue>>(text) ?? []
+    out
 }
 
 priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
@@ -463,7 +608,7 @@ priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.
     }
     let repo = wave2_str(body, "repository")
     let host_raw = wave2_str(body, "host")
-    let host = if host_raw.is_empty() { "github.com" } else { host_raw }
+    let host = if host_raw.is_empty() { "github.com" } else { host_raw.lower() }
     let number = wave2_i64(body, "number")
     let url_raw = wave2_str(body, "url")
     let title = wave2_str(body, "title")
@@ -477,30 +622,36 @@ priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.
     } else {
         ""
     }
-    let entry = Wave2LinkedIssue {
-        repository: repo.clone(),
-        host: host.clone(),
-        number: number,
-        url: url.clone(),
-        title: title.clone(),
-    }
+    let now_ms = wall_ms()
     let updated: Result<Vec<Wave2LinkedIssue>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<Wave2LinkedIssue>, bsqlite.Error>>(fx.db) { mut s =>
         try {
-            let items = wave2_load_linked_issues(mut s, id)
-            let found_idx: Option<u64> = .None
-            for i in 0u64..items.len() {
-                if wave2_issue_matches(items[i], host, repo, number, url) {
-                    found_idx = .Some(i)
-                    break
-                }
+            if number > 0i64 && !repo.is_empty() {
+                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(host.lower()), db_text(repo.lower()), .Int(number)]
+                let _ = s.db.exec_params(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ? AND number = ?",
+                    del_params.view_of(),
+                )?
+            } else if !url.is_empty() {
+                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(url)]
+                let _ = s.db.exec_params(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND url = ?",
+                    del_params.view_of(),
+                )?
             }
-            if found_idx is .Some(idx) {
-                items[idx] = entry.clone()
-            } else {
-                items.push(entry.clone())
-            }
-            s.set_meta("thread_linked_issues:${id}", std.json.encode(items))?
-            items
+            let ins_params: Vec<bsqlite.OwnedVal> = [
+                db_text(id),
+                db_text(host),
+                db_text(repo),
+                .Int(number),
+                db_text(url),
+                db_text(title),
+                .Int(now_ms),
+            ]
+            let _ = s.db.exec_params(
+                "INSERT INTO thread_issue_links (thread_id, host, repository, number, url, title, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id, host, repository, number) DO UPDATE SET url = excluded.url, title = excluded.title, created_at_ms = excluded.created_at_ms",
+                ins_params.view_of(),
+            )?
+            wave2_load_linked_issues(mut s, id)?
         }
     }
     match updated {
@@ -526,7 +677,7 @@ priv fn handle_wave2_thread_issues_unlink(fx: FalqRuntime, raw_id: str, req: htt
     }
     let repo = wave2_str(body, "repository")
     let host_raw = wave2_str(body, "host")
-    let host = if host_raw.is_empty() { "github.com" } else { host_raw }
+    let host = if host_raw.is_empty() { "github.com" } else { host_raw.lower() }
     let number = wave2_i64(body, "number")
     let url = wave2_str(body, "url")
     if repo.is_empty() && url.is_empty() {
@@ -534,15 +685,26 @@ priv fn handle_wave2_thread_issues_unlink(fx: FalqRuntime, raw_id: str, req: htt
     }
     let updated: Result<Vec<Wave2LinkedIssue>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<Wave2LinkedIssue>, bsqlite.Error>>(fx.db) { mut s =>
         try {
-            let items = wave2_load_linked_issues(mut s, id)
-            let kept: Vec<Wave2LinkedIssue> = []
-            for it in items {
-                if !wave2_issue_matches(it, host, repo, number, url) {
-                    kept.push(it.clone())
-                }
+            if number > 0i64 && !repo.is_empty() {
+                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(host.lower()), db_text(repo.lower()), .Int(number)]
+                let _ = s.db.exec_params(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ? AND number = ?",
+                    del_params.view_of(),
+                )?
+            } else if !url.is_empty() {
+                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(url)]
+                let _ = s.db.exec_params(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND url = ?",
+                    del_params.view_of(),
+                )?
+            } else {
+                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(host.lower()), db_text(repo.lower())]
+                let _ = s.db.exec_params(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ?",
+                    del_params.view_of(),
+                )?
             }
-            s.set_meta("thread_linked_issues:${id}", std.json.encode(kept))?
-            kept
+            wave2_load_linked_issues(mut s, id)?
         }
     }
     match updated {

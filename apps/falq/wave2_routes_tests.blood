@@ -8,12 +8,16 @@ priv layer Wave2TestApp(
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let policy = http.RoutePolicy { body_plan: .Buffer }
         add_wave2_routes(mut b, policy)?
+        add_github_ext_routes(mut b, policy)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         if dispatch_wave2_route(req.route_id, fx, req) is .Some(res) {
+            return res
+        }
+        if dispatch_github_ext_route(req.route_id, fx, req) is .Some(res) {
             return res
         }
         http.unmatched_response(req) ?? http.Response.error_json(404u16, "not_found", "not found")
@@ -63,11 +67,25 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
         provide { Wave2TestApp(cell), http.Exchange.FromApp } {
             let srv = http.TestServer.new()?
 
-            // 1. feedback-answer
+            // 1. feedback-answer resolves pending request on thread_id AND persists feedback
+            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+                try s.upsert_pending_request(store.PendingRequestRow {
+                    call_id: "turn-fb:req-1",
+                    thread_id: "thr-w2",
+                    turn_id: "turn-fb",
+                    kind: "question",
+                    payload_json: "{\"question\":\"Ship it?\"}",
+                    created_at: 1001i64,
+                })
+            }?
+            let pending_before = std.sync.Shared.with_mutex<store.Store, Vec<store.PendingRequestRow>>(shared) { mut s => s.list_pending_requests("thr-w2") ?? [] }
+            assert pending_before.len() == 1u64
             let fb = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/feedback-answer").body_text("{\"request_id\":\"req-1\",\"answer\":\"looks great\"}"))
             assert fb.status == 200u16
             let fb_meta = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s => s.get_meta("thread_feedback:thr-w2") ?? .None }
             assert (fb_meta ?? "").contains("looks great")
+            let pending_after = std.sync.Shared.with_mutex<store.Store, Vec<store.PendingRequestRow>>(shared) { mut s => s.list_pending_requests("thr-w2") ?? [] }
+            assert pending_after.is_empty()
 
             // 2. handoff/adopt
             let ho = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/handoff/adopt").body_text("{\"summary\":\"Continue PR review\"}"))
@@ -83,7 +101,8 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
             let ctx_meta = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s => s.get_meta("thread_mcp_app_ctx:thr-w2") ?? .None }
             assert (ctx_meta ?? "").contains("C-42")
 
-            // 4. issues/link (and dedup)
+            // 4. issues/link (and dedup) persisted in indexed `thread_issue_links` SQLite table,
+            //    immediately visible via GET /api/v1/github/issues/42/threads!
             let lk1 = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/issues/link").body_text("{\"repository\":\"acme/app\",\"number\":42,\"title\":\"First\"}"))
             assert lk1.status == 200u16
             let lk1_rep = std.json.decode<Wave2LinkedIssuesReply>(lk1.body_text()?)?
@@ -94,11 +113,22 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
             let lk2_rep = std.json.decode<Wave2LinkedIssuesReply>(lk2.body_text()?)?
             assert lk2_rep.linked_issues.len() == 1u64 && lk2_rep.linked_issues[0u64].title == "Updated"
 
-            // 5. issues/unlink
+            let linked_threads_res = srv.call(http.TestReq.get("/api/v1/github/issues/42/threads?repository=acme/app"))
+            assert linked_threads_res.status == 200u16
+            let lt_val = std.json.Value.parse(linked_threads_res.body_text()?)?
+            let lt_ids = dig_each(lt_val, "thread_ids", { v => v.as_str() ?? "" })
+            assert lt_ids.contains("thr-w2")
+
+            // 5. issues/unlink removes row from `thread_issue_links`
             let ulk = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/issues/unlink").body_text("{\"repository\":\"acme/app\",\"number\":42}"))
             assert ulk.status == 200u16
             let ulk_rep = std.json.decode<Wave2LinkedIssuesReply>(ulk.body_text()?)?
             assert ulk_rep.ok && ulk_rep.linked_issues.is_empty()
+
+            let after_unlink_res = srv.call(http.TestReq.get("/api/v1/github/issues/42/threads?repository=acme/app"))
+            assert after_unlink_res.status == 200u16
+            let au_ids = dig_each(std.json.Value.parse(after_unlink_res.body_text()?)?, "thread_ids", { v => v.as_str() ?? "" })
+            assert !au_ids.contains("thr-w2")
 
             // 6. tool-overrides
             let to = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/tool-overrides").body_text("{\"disabled\":[\"shell\"]}"))
@@ -392,5 +422,24 @@ test "wave2 github: PR cache list-stats, filter-options, and report-state run wi
         assert rep_raw == "{\"ok\":true}"
         let stored_state = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s => s.get_meta("pr_view_state:inbox") ?? .None }
         assert (stored_state ?? "").contains("\"inbox\"")
+
+        // POST /api/v1/pull-requests/list (cached entries + refresh via fake gh + graceful empty)
+        assert is_pr_op("list")
+        let list_cached_raw = run_pr_op(fx, "list", sent_body("{\"repository\":\"acme/app\",\"state\":\"open\"}")?)?
+        let list_cached = std.json.Value.parse(list_cached_raw)?
+        assert dig_bool(list_cached, "ok")
+        assert !dig_bool(list_cached, "truncated")
+        assert dig_each(list_cached, "providers", { v => v.as_str() ?? "" }) == ["github"]
+        let cached_nums = dig_each(list_cached, "entries", { e => "${dig_int(e, "number")}" })
+        assert cached_nums.contains("10") && cached_nums.contains("11") && !cached_nums.contains("12")
+
+        let td_gh = std.r#test.TempDir.with_prefix("falq-w2-pr-list")?
+        defer { let _ = try td_gh.close() }
+        setup_fake_gh_issues(fx, td_gh.path())?
+        let list_fresh_raw = run_pr_op(fx, "list", sent_body("{\"projects\":[{\"projectId\":\"p1\",\"cwd\":\"\",\"repository\":\"acme/app\"}],\"state\":\"open\",\"limit\":2,\"refresh\":true}")?)?
+        let list_fresh = std.json.Value.parse(list_fresh_raw)?
+        assert dig_bool(list_fresh, "ok")
+        let fresh_nums = dig_each(list_fresh, "entries", { e => "${dig_int(e, "number")}:${dig_str(e, "projectId")}" })
+        assert fresh_nums == ["11:p1", "12:p1"]
     }
 }

@@ -5,7 +5,7 @@
 /// (zero shell interpolation) with strict owner/repo/host/number validation.
 namespace falq
 
-// ---- route IDs (9820..9839; disjoint from parity 9800..9819, usage_limits 9840..9849, gateway 9910..9911, ext_api 9950..10004) ----
+// ---- route IDs (9820..9834, 9870..9873; disjoint from parity 9800..9819, usage_limits 9840..9849, worktree_ops 9860..9869, gateway 9910..9911, ext_api 9950..10004) ----
 
 priv const ROUTE_GH_ISSUES_LIST: u32 = 9820u32
 priv const ROUTE_GH_ISSUES_TEMPLATES: u32 = 9821u32
@@ -22,12 +22,17 @@ priv const ROUTE_GH_REPOS_LOOKUP: u32 = 9831u32
 priv const ROUTE_GH_REPOS_PUBLISH: u32 = 9832u32
 priv const ROUTE_GH_REPOS_STAR_GET: u32 = 9833u32
 priv const ROUTE_GH_REPOS_STAR_POST: u32 = 9834u32
+priv const ROUTE_GH_ISSUES_CANDIDATES: u32 = 9870u32
+priv const ROUTE_GH_ISSUES_SUMMARIES: u32 = 9871u32
+priv const ROUTE_GH_ISSUES_COMMENTS_GET: u32 = 9872u32
+priv const ROUTE_GH_PR_GUIDE_POST: u32 = 9873u32
 
 priv const GH_TEMPLATE_MAX_BYTES: u64 = 262_144u64
 priv const GH_TEMPLATE_MAX_COUNT: u64 = 50u64
 priv const GH_FAILED_LOG_MAX_BYTES: u64 = 32_768u64
 priv const GH_FAILED_LOGS_MAX_RUNS: u64 = 3u64
 priv const GH_ISSUE_THREADS_SCAN_LIMIT: i64 = 1000i64
+priv const GH_ISSUE_SUMMARIES_MAX_COUNT: u64 = 50u64
 
 // ---- public router registration & dispatch ----
 
@@ -35,13 +40,17 @@ priv const GH_ISSUE_THREADS_SCAN_LIMIT: i64 = 1000i64
 pub fn add_github_ext_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
     b.add(.Get, "/api/v1/github/issues", ROUTE_GH_ISSUES_LIST, policy)?
     b.add(.Get, "/api/v1/github/issues/templates", ROUTE_GH_ISSUES_TEMPLATES, policy)?
+    b.add(.Get, "/api/v1/github/issues/candidates", ROUTE_GH_ISSUES_CANDIDATES, policy)?
+    b.add(.Post, "/api/v1/github/issues/summaries", ROUTE_GH_ISSUES_SUMMARIES, policy)?
     b.add(.Get, "/api/v1/github/issues/{number}", ROUTE_GH_ISSUES_GET, policy)?
     b.add(.Post, "/api/v1/github/issues", ROUTE_GH_ISSUES_CREATE, policy)?
     b.add(.Patch, "/api/v1/github/issues/{number}", ROUTE_GH_ISSUES_UPDATE, policy)?
+    b.add(.Get, "/api/v1/github/issues/{number}/comments", ROUTE_GH_ISSUES_COMMENTS_GET, policy)?
     b.add(.Post, "/api/v1/github/issues/{number}/comments", ROUTE_GH_ISSUES_COMMENT, policy)?
     b.add(.Post, "/api/v1/github/issues/{number}/reactions", ROUTE_GH_ISSUES_REACTION, policy)?
     b.add(.Get, "/api/v1/github/issues/{number}/threads", ROUTE_GH_ISSUES_THREADS, policy)?
     b.add(.Get, "/api/v1/github/prs/{number}/guide", ROUTE_GH_PR_GUIDE, policy)?
+    b.add(.Post, "/api/v1/github/prs/{number}/guide", ROUTE_GH_PR_GUIDE_POST, policy)?
     b.add(.Get, "/api/v1/github/prs/{number}/artifacts", ROUTE_GH_PR_ARTIFACTS, policy)?
     b.add(.Get, "/api/v1/github/prs/{number}/stack", ROUTE_GH_PR_STACK, policy)?
     b.add(.Get, "/api/v1/github/repos/lookup", ROUTE_GH_REPOS_LOOKUP, policy)?
@@ -50,7 +59,7 @@ pub fn add_github_ext_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy
     b.add(.Post, "/api/v1/github/repos/star", ROUTE_GH_REPOS_STAR_POST, policy)?
 }
 
-/// Dispatches a matched GitHub REST route (`9820u32`..`9834u32`), or returns `.None` for other route IDs.
+/// Dispatches a matched GitHub REST route (`9820u32`..`9834u32`, `9870u32`..`9873u32`), or returns `.None` for other route IDs.
 pub fn dispatch_github_ext_route(
     route_id: u32,
     fx: FalqRuntime,
@@ -59,13 +68,17 @@ pub fn dispatch_github_ext_route(
     match route_id {
         ROUTE_GH_ISSUES_LIST => .Some(gh_ext_reply(try handle_gh_issues_list(fx, req)))
         ROUTE_GH_ISSUES_TEMPLATES => .Some(gh_ext_reply(try handle_gh_issues_templates(req)))
+        ROUTE_GH_ISSUES_CANDIDATES => .Some(gh_ext_reply(try handle_gh_issues_candidates(fx, req)))
+        ROUTE_GH_ISSUES_SUMMARIES => .Some(gh_ext_reply(try handle_gh_issues_summaries(fx, req)))
         ROUTE_GH_ISSUES_GET => .Some(gh_ext_reply(try handle_gh_issues_get(fx, req)))
         ROUTE_GH_ISSUES_CREATE => .Some(gh_ext_reply(try handle_gh_issues_create(fx, req)))
         ROUTE_GH_ISSUES_UPDATE => .Some(gh_ext_reply(try handle_gh_issues_update(fx, req)))
+        ROUTE_GH_ISSUES_COMMENTS_GET => .Some(gh_ext_reply(try handle_gh_issues_comments_get(fx, req)))
         ROUTE_GH_ISSUES_COMMENT => .Some(gh_ext_reply(try handle_gh_issues_comment(fx, req)))
         ROUTE_GH_ISSUES_REACTION => .Some(gh_ext_reply(try handle_gh_issues_reaction(fx, req)))
         ROUTE_GH_ISSUES_THREADS => .Some(gh_ext_reply(try handle_gh_issues_threads(fx, req)))
         ROUTE_GH_PR_GUIDE => .Some(gh_ext_reply(try handle_gh_pr_guide(fx, req)))
+        ROUTE_GH_PR_GUIDE_POST => .Some(gh_ext_reply(try handle_gh_pr_guide_post(fx, req)))
         ROUTE_GH_PR_ARTIFACTS => .Some(gh_ext_reply(try handle_gh_pr_artifacts(fx, req)))
         ROUTE_GH_PR_STACK => .Some(gh_ext_reply(try handle_gh_pr_stack(fx, req)))
         ROUTE_GH_REPOS_LOOKUP => .Some(gh_ext_reply(try handle_gh_repos_lookup(fx, req)))
@@ -170,9 +183,33 @@ priv struct GhRepoInput {
     pub owner: str = ""
     pub repo: str = ""
     pub host: str = ""
+    pub repository: str = ""
+    pub scope: str = ""
 }
 
-/// Resolves a GitHub repository target from either `cwd` or explicit `owner` + `repo`
+/// Parses `"owner/repo"` or `"host/owner/repo"` (stripping optional `https://` / `http://` prefix).
+priv fn parse_repo_spec(raw: str) -> (str, str, str) {
+    let s = raw.trim().clone()
+    if s.is_empty() { return ("", "", "") }
+    if s.starts_with("https://") {
+        s = s[8u64..s.len()].clone()
+    } else if s.starts_with("http://") {
+        s = s[7u64..s.len()].clone()
+    }
+    while s.ends_with("/") {
+        s = s[0u64..s.len() - 1u64].clone()
+    }
+    let parts: Vec<str> = [p.trim() for p in s.split("/") if !p.trim().is_empty()]
+    if parts.len() == 2u64 {
+        ("", parts[0u64].clone(), parts[1u64].clone())
+    } else if parts.len() == 3u64 {
+        (parts[0u64].lower(), parts[1u64].clone(), parts[2u64].clone())
+    } else {
+        ("", "", "")
+    }
+}
+
+/// Resolves a GitHub repository target from `cwd`, `repository`, `scope`, or explicit `owner` + `repo`
 /// (with optional `host`, defaulting to `github.com`), validating host trust and segment safety.
 priv fn resolve_gh_repo(
     fx: FalqRuntime,
@@ -184,14 +221,33 @@ priv fn resolve_gh_repo(
     let host = input.host.trim().lower()
 
     if owner.is_empty() && name.contains("/") {
-        let (o, n) = repo_parts(name)
+        let (h, o, n) = parse_repo_spec(name)
+        if host.is_empty() && !h.is_empty() { host = h }
         owner = o
         name = n
     }
 
     if owner.is_empty() || name.is_empty() {
+        let spec = if !input.repository.trim().is_empty() {
+            input.repository.trim()
+        } else {
+            input.scope.trim()
+        }
+        if !spec.is_empty() {
+            let (h, o, n) = parse_repo_spec(spec)
+            if !o.is_empty() && !n.is_empty() {
+                if host.is_empty() && !h.is_empty() { host = h }
+                owner = o
+                name = n
+            } else if cwd.is_empty() {
+                fail GhError { reason: "invalid", detail: "'${spec}' is not a valid GitHub repository (expected owner/repo or host/owner/repo)" }
+            }
+        }
+    }
+
+    if owner.is_empty() || name.is_empty() {
         if !is_valid_cwd_input(cwd) {
-            fail GhError { reason: "invalid", detail: "provide either 'cwd' or both 'owner' and 'repo'" }
+            fail GhError { reason: "invalid", detail: "provide 'cwd', 'repository', 'scope', or both 'owner' and 'repo'" }
         }
         let .Some(id) = store.git_repo_identity(cwd) else {
             fail GhError { reason: "invalid", detail: "'${cwd}' has no remote repository" }
@@ -228,6 +284,8 @@ priv fn resolve_repo_from_query(fx: FalqRuntime, req: http.Request) -> GhRepoTar
         owner: query_value(req, "owner"),
         repo: query_value(req, "repo"),
         host: query_value(req, "host"),
+        repository: query_value(req, "repository"),
+        scope: query_value(req, "scope"),
     })?
 }
 
@@ -237,6 +295,8 @@ priv fn resolve_repo_from_body(fx: FalqRuntime, body: std.json.Value) -> GhRepoT
         owner: sent_str(body, "owner"),
         repo: sent_str(body, "repo"),
         host: sent_str(body, "host"),
+        repository: sent_str(body, "repository"),
+        scope: sent_str(body, "scope"),
     })?
 }
 
@@ -302,7 +362,7 @@ priv fn format_issue_detail_json(item: std.json.Value, comments: std.json.Value)
     o.end()
 }
 
-priv fn parse_issues_list_json(repo: str, raw: std.json.Value, is_search: bool) -> str {
+priv fn extract_issue_summary_items(raw: std.json.Value, is_search: bool) -> Vec<str> {
     let list_val = if is_search { raw.get("items") ?? .Null } else { raw }
     let items: Vec<str> = []
     if list_val.is_array() {
@@ -313,6 +373,11 @@ priv fn parse_issues_list_json(repo: str, raw: std.json.Value, is_search: bool) 
             items.push(format_issue_summary_json(item))
         }
     }
+    items
+}
+
+priv fn parse_issues_list_json(repo: str, raw: std.json.Value, is_search: bool) -> str {
+    let items = extract_issue_summary_items(raw, is_search)
     let o = JsonObj {}
     o.flag("ok", true)
     o.str("repo", repo)
@@ -321,6 +386,107 @@ priv fn parse_issues_list_json(repo: str, raw: std.json.Value, is_search: bool) 
 }
 
 // ---- 1. GitHub Issues handlers ----
+
+priv fn handle_gh_issues_candidates(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let state_raw = query_value(req, "state").trim().lower()
+    let state = if state_raw.is_empty() { "open" } else { state_raw }
+    if !is_valid_issue_state(state) {
+        fail GhError { reason: "invalid", detail: "'state' must be open, closed, or all" }
+    }
+    let limit_raw = query_value(req, "limit").trim().clone()
+    let limit = if limit_raw.is_empty() {
+        30i64
+    } else {
+        let .Some(n) = parse_positive_number(limit_raw) else {
+            fail GhError { reason: "invalid", detail: "'limit' must be a positive integer" }
+        }
+        std.num.min(n, 100i64)
+    }
+    let q = query_value(req, "query").trim().clone()
+    if q.is_empty() { q = query_value(req, "q").trim().clone() }
+    let (reply, is_search) = if q.is_empty() {
+        (github_rest_get_cached_json(fx, t.host, "repos/${t.repository}/issues?state=${state}&per_page=${limit}")?, false)
+    } else {
+        let state_filter = if state == "all" { "" } else { " is:${state}" }
+        let search_q = "repo:${t.repository} is:issue${state_filter} ${q}"
+        (github_rest_get_cached_json(fx, t.host, "search/issues?q=${url_encode_value(search_q)}&per_page=${limit}")?, true)
+    }
+    let items = extract_issue_summary_items(reply, is_search)
+    let list_json = json_list(items.view_of())
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.str("repo", t.repository)
+    o.put("candidates", list_json)
+    o.put("issues", list_json)
+    o.end()
+}
+
+priv fn handle_gh_issues_summaries(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+    let body = sent_body(req.body_bytes())?
+    let t = resolve_repo_from_body(fx, body)?
+    let numbers: Vec<i64> = []
+    if sent(body, "numbers") is .Some(nv) && nv.is_array() {
+        for i in 0u64..nv.len() {
+            if numbers.len() >= GH_ISSUE_SUMMARIES_MAX_COUNT { break }
+            let .Some(el) = nv.at_view(i) else { continue }
+            let num = if el.as_i64() is .Some(n) {
+                n
+            } else if el.as_str() is .Some(s) {
+                parse_positive_number(s) ?? 0i64
+            } else {
+                0i64
+            }
+            if num > 0i64 && !numbers.contains(num) {
+                numbers.push(num)
+            }
+        }
+    }
+    let summaries: Vec<str> = []
+    for num in numbers {
+        if (try github_rest_get_cached_json(fx, t.host, "repos/${t.repository}/issues/${num}")) is .Ok(issue) {
+            if !has_value(issue, "pull_request") {
+                summaries.push(format_issue_summary_json(issue))
+            }
+        }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.str("repo", t.repository)
+    o.put("summaries", json_list(summaries.view_of()))
+    o.end()
+}
+
+priv fn handle_gh_issues_comments_get(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let number = need_route_number(req)?
+    let limit_raw = query_value(req, "limit").trim().clone()
+    let limit = if limit_raw.is_empty() {
+        100i64
+    } else {
+        let .Some(n) = parse_positive_number(limit_raw) else {
+            fail GhError { reason: "invalid", detail: "'limit' must be a positive integer" }
+        }
+        std.num.min(n, 100i64)
+    }
+    let raw = github_rest_get_cached(fx, t.host, "repos/${t.repository}/issues/${number}/comments?per_page=${limit}")?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" }
+    }
+    let comments: Vec<str> = []
+    if parsed.is_array() {
+        for i in 0u64..parsed.len() {
+            if parsed.at_view(i) is .Some(c) {
+                comments.push(format_issue_comment_json(c))
+            }
+        }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.int("number", number)
+    o.put("comments", json_list(comments.view_of()))
+    o.end()
+}
 
 priv fn handle_gh_issues_list(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
@@ -566,29 +732,47 @@ priv fn text_mentions_issue(text: str, number: i64, repo_url_prefix: str = "") -
 priv fn handle_gh_issues_threads(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs } fails { GhError } {
     let number = need_route_number(req)?
     let repo_prefix = ""
+    let resolved_repo = ""
+    let resolved_host = ""
     let cwd = query_value(req, "cwd").trim().clone()
     let owner = query_value(req, "owner").trim().clone()
     let repo = query_value(req, "repo").trim().clone()
-    if !cwd.is_empty() || !owner.is_empty() || !repo.is_empty() {
-        let t = resolve_gh_repo(fx, GhRepoInput {
-            cwd: cwd,
-            owner: owner,
-            repo: repo,
-            host: query_value(req, "host"),
-        })?
+    let repository = query_value(req, "repository").trim().clone()
+    let scope = query_value(req, "scope").trim().clone()
+    if !cwd.is_empty() || !owner.is_empty() || !repo.is_empty() || !repository.is_empty() || !scope.is_empty() {
+        let t = resolve_repo_from_query(fx, req)?
         repo_prefix = "https://${t.host}/${t.repository}"
+        resolved_repo = t.repository.clone()
+        resolved_host = t.host.clone()
     }
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s =>
-        s.list_threads(GH_ISSUE_THREADS_SCAN_LIMIT) ?? []
+    let (linked_ids, rows): (Vec<str>, Vec<store.ThreadRow>) = std.sync.Shared.with_mutex<store.Store, (Vec<str>, Vec<store.ThreadRow>)>(fx.db) { mut s =>
+        let found: Vec<str> = []
+        let rs_opt = if !resolved_repo.is_empty() {
+            let params: Vec<bsqlite.OwnedVal> = [.Int(number), db_text(resolved_repo.lower()), db_text(resolved_host.lower())]
+            (try s.db.query_params("SELECT thread_id FROM thread_issue_links WHERE number = ? AND LOWER(repository) = ? AND LOWER(host) = ? ORDER BY created_at_ms DESC", params.view_of())).ok()
+        } else {
+            let params: Vec<bsqlite.OwnedVal> = [.Int(number)]
+            (try s.db.query_params("SELECT thread_id FROM thread_issue_links WHERE number = ? ORDER BY created_at_ms DESC", params.view_of())).ok()
+        }
+        if rs_opt is .Some(rs) {
+            for r in rs.rows {
+                let tid = db_str(r.vals[0u64])
+                if !tid.is_empty() && !found.contains(tid) {
+                    found.push(tid)
+                }
+            }
+        }
+        (found, s.list_threads(GH_ISSUE_THREADS_SCAN_LIMIT) ?? [])
     }
-    let ids: Vec<str> = []
+    let ids: Vec<str> = linked_ids
     for row in rows {
+        if ids.contains(row.id) { continue }
         let matched = text_mentions_issue(row.title, number, repo_prefix)
             || text_mentions_issue(row.brief, number, repo_prefix)
             || text_mentions_issue(row.tags_json, number, repo_prefix)
             || text_mentions_issue(row.goal_json, number, repo_prefix)
             || text_mentions_issue(row.model_options_json, number, repo_prefix)
-        if matched && !ids.contains(row.id) {
+        if matched {
             ids.push(row.id.clone())
         }
     }
@@ -782,17 +966,22 @@ priv fn build_pr_guide_json_from_batched(detail: BatchedPrDetail, cached: bool) 
     o.end()
 }
 
-priv fn handle_gh_pr_guide(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
-    let t = resolve_repo_from_query(fx, req)?
-    let number = need_route_number(req)?
+priv fn compute_gh_pr_guide(
+    fx: FalqRuntime,
+    t: GhRepoTarget,
+    number: i64,
+    force_refresh: bool,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
     if fetch_batched_pr_detail(fx, t, number) is .Some(detail) {
         if !detail.head_ref_oid.is_empty() {
             let key = pr_guide_cache_key(t.repository, number, detail.head_ref_oid)
-            let hit: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
-                (try s.get_meta(key)).ok() ?? .None
-            }
-            if hit is .Some(saved) && !saved.is_empty() {
-                return mark_cached_guide_json(saved)
+            if !force_refresh {
+                let hit: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+                    (try s.get_meta(key)).ok() ?? .None
+                }
+                if hit is .Some(saved) && !saved.is_empty() {
+                    return mark_cached_guide_json(saved)
+                }
             }
             let fresh = build_pr_guide_json_from_batched(detail, false)
             std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
@@ -816,11 +1005,13 @@ priv fn handle_gh_pr_guide(fx: FalqRuntime, req: http.Request) -> str needs { st
     let head_sha = dig_str(pr, "headRefOid")
     if !head_sha.is_empty() {
         let key = pr_guide_cache_key(t.repository, number, head_sha)
-        let hit: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
-            (try s.get_meta(key)).ok() ?? .None
-        }
-        if hit is .Some(saved) && !saved.is_empty() {
-            return mark_cached_guide_json(saved)
+        if !force_refresh {
+            let hit: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+                (try s.get_meta(key)).ok() ?? .None
+            }
+            if hit is .Some(saved) && !saved.is_empty() {
+                return mark_cached_guide_json(saved)
+            }
         }
         let fresh = build_pr_guide_json(number, pr, false)
         std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
@@ -829,6 +1020,24 @@ priv fn handle_gh_pr_guide(fx: FalqRuntime, req: http.Request) -> str needs { st
         return fresh
     }
     build_pr_guide_json(number, pr, false)
+}
+
+priv fn handle_gh_pr_guide(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let number = need_route_number(req)?
+    compute_gh_pr_guide(fx, t, number, false)?
+}
+
+priv fn handle_gh_pr_guide_post(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let body = sent_body(req.body_bytes())?
+    let has_body_repo = !sent_str(body, "cwd").trim().is_empty()
+        || !sent_str(body, "owner").trim().is_empty()
+        || !sent_str(body, "repo").trim().is_empty()
+        || !sent_str(body, "repository").trim().is_empty()
+        || !sent_str(body, "scope").trim().is_empty()
+    let t = if has_body_repo { resolve_repo_from_body(fx, body)? } else { resolve_repo_from_query(fx, req)? }
+    let number = need_route_number(req)?
+    compute_gh_pr_guide(fx, t, number, true)?
 }
 
 /// Extracts a numeric GitHub Actions run ID from a check details URL such as
@@ -1066,7 +1275,10 @@ priv fn parse_repo_lookup_json(reply: std.json.Value) -> str {
 priv fn handle_gh_repos_lookup(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let q = query_value(req, "query").trim().clone()
     if q.is_empty() {
-        fail GhError { reason: "invalid", detail: "'query' is required" }
+        q = query_value(req, "repository").trim().clone()
+    }
+    if q.is_empty() {
+        fail GhError { reason: "invalid", detail: "'query' or 'repository' is required" }
     }
     let host = query_value(req, "host").trim().lower()
     if host.is_empty() { host = "github.com" }
@@ -1104,6 +1316,13 @@ priv fn handle_gh_repos_publish(fx: FalqRuntime, req: http.Request) -> str needs
         fail GhError { reason: "invalid", detail: "'${cwd}' does not exist" }
     }
     let name = sent_str(body, "name").trim().clone()
+    if name.is_empty() {
+        let repo_arg = sent_str(body, "repository").trim().clone()
+        if !repo_arg.is_empty() {
+            let (_, _, parsed_name) = parse_repo_spec(repo_arg)
+            name = if !parsed_name.is_empty() { parsed_name } else { repo_arg }
+        }
+    }
     if !name.is_empty() && !is_repo_segment(name) && !is_repository_name(name) {
         fail GhError { reason: "invalid", detail: "'${name}' is not a valid repository name" }
     }
@@ -1153,11 +1372,14 @@ priv fn handle_gh_repos_star_get(fx: FalqRuntime, req: http.Request) -> str need
 priv fn handle_gh_repos_star_post(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
     let body = sent_body(req.body_bytes())?
     let t = resolve_repo_from_body(fx, body)?
-    let .Some(sv) = sent(body, "starred") else {
-        fail GhError { reason: "invalid", detail: "'starred' boolean is required" }
-    }
-    let .Some(starred) = sv.as_bool() else {
-        fail GhError { reason: "invalid", detail: "'starred' must be a boolean" }
+    let starred = match sent(body, "starred") {
+        .None => true
+        .Some(sv) => {
+            let .Some(b) = sv.as_bool() else {
+                fail GhError { reason: "invalid", detail: "'starred' must be a boolean" }
+            }
+            b
+        }
     }
     let method = if starred { "PUT" } else { "DELETE" }
     let _ = gh_rest(fx, t.host, method, "user/starred/${t.repository}")?

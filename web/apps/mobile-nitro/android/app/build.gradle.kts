@@ -47,6 +47,17 @@ android {
     }
   }
 
+  flavorDimensions += "tier"
+  productFlavors {
+    create("standard") {
+      dimension = "tier"
+      isDefault = true
+    }
+    create("full") {
+      dimension = "tier"
+    }
+  }
+
   signingConfigs {
     getByName("debug") {
       storeFile = file("debug.keystore")
@@ -54,13 +65,32 @@ android {
       keyAlias = "androiddebugkey"
       keyPassword = "android"
     }
-    // Published builds sign with the release key from CI; local builds keep the debug key.
-    System.getenv("NITRO_ANDROID_KEYSTORE_PATH")?.let { path ->
+    // Permanent SHA256withRSA release signing: prefer explicit env vars, then local ~/.falq keystore.
+    val releaseKeystoreFile =
+      System.getenv("FALQ_ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let(::file)
+        ?: System.getenv("NITRO_ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let(::file)
+        ?: File(System.getProperty("user.home"), ".falq/falq-release.keystore")
+    if (releaseKeystoreFile.exists()) {
+      val releaseStorePassword =
+        System.getenv("FALQ_ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: System.getenv("NITRO_ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: "falqrelease2026"
+      val releaseKeyAlias =
+        System.getenv("FALQ_ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+          ?: System.getenv("NITRO_ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+          ?: "falq"
+      val releaseKeyPassword =
+        System.getenv("FALQ_ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: System.getenv("NITRO_ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: releaseStorePassword
       create("release") {
-        storeFile = file(path)
-        storePassword = System.getenv("NITRO_ANDROID_KEYSTORE_PASSWORD")
-        keyAlias = System.getenv("NITRO_ANDROID_KEY_ALIAS")
-        keyPassword = System.getenv("NITRO_ANDROID_KEY_PASSWORD")
+        storeFile = releaseKeystoreFile
+        storePassword = releaseStorePassword
+        keyAlias = releaseKeyAlias
+        keyPassword = releaseKeyPassword
+        enableV1Signing = false
+        enableV2Signing = true
+        enableV3Signing = true
       }
     }
   }

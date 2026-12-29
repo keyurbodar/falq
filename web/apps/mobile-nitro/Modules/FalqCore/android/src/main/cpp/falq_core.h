@@ -39,6 +39,8 @@ extern uint32_t falq_live_plugin_table_id(const uint8_t *plugin_bytes_ptr, size_
 extern int64_t falq_live_replica_apply(const uint8_t *req_bytes_ptr, size_t req_bytes_len, uint8_t *out_ptr, size_t out_len);
 extern int64_t falq_live_pack_splice(const uint8_t *json_bytes_ptr, size_t json_bytes_len, uint8_t *out_ptr, size_t out_len);
 extern int64_t falq_live_unpack_splice(const uint8_t *packed_bytes_ptr, size_t packed_bytes_len, uint8_t *out_ptr, size_t out_len);
+extern int64_t falq_mirror_apply_commit(const uint8_t *db_path_bytes_ptr, size_t db_path_bytes_len, const uint8_t *commit_json_bytes_ptr, size_t commit_json_bytes_len, uint8_t *out_ptr, size_t out_len);
+extern int64_t falq_mirror_list_rows(const uint8_t *db_path_bytes_ptr, size_t db_path_bytes_len, uint32_t table_id, const uint8_t *scope_bytes_ptr, size_t scope_bytes_len, uint8_t *out_ptr, size_t out_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

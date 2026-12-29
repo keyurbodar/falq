@@ -1,6 +1,6 @@
-/// Pure-Blood headless client sync engine & offline SQLite mirror (`pkg/client-core`).
-/// Shared by Android and future native clients — zero UI dependencies, 100% deterministically testable.
-namespace client_core
+/// Pure-Blood headless client sync engine & offline SQLite mirror (`pkg/client-mirror`).
+/// Shared by Android (`libfalq_core.so`) and `pkg/client-core` — network-free (`caps: [.Clock, .Fs, .Stdio]`), 100% deterministically testable.
+namespace client_mirror
 
 @derive(std.Json, Eq, Show)
 pub struct MirrorThread {

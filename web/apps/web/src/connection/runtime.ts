@@ -21,6 +21,7 @@ import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
 import * as Runtime from "../lib/runtime";
 import { observeExtensionEvents } from "../plugins/extensionEvents";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { observeFalqMachineEvents } from "../state/falqMachines";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
 import {
@@ -74,6 +75,7 @@ const layerFalqConnection = falqLayerWithOptions({
   ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
   pingInterval: "10 seconds",
   primaryTransport: makeFalqTransport({
+    atomRegistry: appAtomRegistry,
     bearerToken: Effect.promise(readPrimaryBearerToken).pipe(Effect.map(Option.fromNullishOr)),
     webSocket: openFalqSocket,
     onAuthRejected: (rejectedToken) => {

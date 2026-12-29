@@ -152,3 +152,81 @@ pub fn pull_git_source(dest_dir: str) -> Result<str, str> needs { std.sys.Fs, st
         .Err(e) => .Err("git pull error: ${std.text.show(e)}")
     }
 }
+
+/// Validates and normalizes an `npm:` package specifier (rejecting CLI option injection and control bytes).
+pub fn normalize_npm_spec(spec: str) -> Result<str, str> {
+    let s = spec.trim()
+    let pkg = if s.starts_with("npm:") { s[4u64..s.len()].trim() } else { s }
+    if pkg.is_empty() || pkg.starts_with("-") || pkg.starts_with(".") {
+        return .Err("invalid npm source package spec")
+    }
+    for bad in [" ", "\t", "\n", "\r", "\0", ";", "|", "&", "`", "$", "(", ")"] {
+        if pkg.contains(bad) {
+            return .Err("npm package spec contains disallowed character")
+        }
+    }
+    .Ok(pkg)
+}
+
+/// Installs an `npm:` plugin package into `dest_dir` using `bun add` and returns the resolved version/spec.
+pub fn install_npm_source(spec: str, dest_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let pkg = match normalize_npm_spec(spec) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let _ = (try std.sys.Fs.make_dir_all(dest_dir)).is_ok()
+    let pkg_json = std.path.join(dest_dir, "package.json")
+    if !(std.sys.Fs.exists(pkg_json) ?? false) {
+        let _ = (try std.sys.Fs.write(pkg_json, std.bytes.of_str("{\"name\":\"falq-plugin\",\"private\":true}\n"))).is_ok()
+    }
+    let res = try std.sys.Process.run_status(std.sys.Command {
+        program: "bun",
+        args: ["add", "--no-progress", "--", pkg.clone()],
+        cwd: dest_dir.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000u64,
+    })
+    match res {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                .Ok(pkg)
+            } else {
+                .Err("bun add failed: ${out.stderr.trim()}")
+            }
+        }
+        .Err(e) => .Err("bun add error: ${std.text.show(e)}")
+    }
+}
+
+/// Updates an installed `npm:` plugin package in `dest_dir` via `bun update`.
+pub fn update_npm_source(dest_dir: str, fallback_spec: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(std.path.join(dest_dir, "package.json")) ?? false) {
+        return .Ok(fallback_spec.clone())
+    }
+    let res = try std.sys.Process.run_status(std.sys.Command {
+        program: "bun",
+        args: ["update", "--no-progress"],
+        cwd: dest_dir.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000u64,
+    })
+    match res {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                let lock_path = std.path.join(dest_dir, "bun.lock")
+                if (try std.sys.Fs.read_text(lock_path)).ok() is .Some(txt) {
+                    .Ok("npm-${txt.len()}")
+                } else {
+                    .Ok(fallback_spec.clone())
+                }
+            } else {
+                .Err("bun update failed: ${out.stderr.trim()}")
+            }
+        }
+        .Err(e) => .Err("bun update error: ${std.text.show(e)}")
+    }
+}

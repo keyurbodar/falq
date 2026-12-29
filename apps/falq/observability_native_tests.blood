@@ -408,8 +408,16 @@ test "a TLS server starts only with a certificate and key that load and belong t
         }
     }
     assert tls_paths(["falq", "serve"])? is .None
-    assert tls_paths(["falq", "--tls-cert", "c", "--tls-key=k"])? is .Some(p) && p.0 == "c" && p.1 == "k"
-    let refused: Vec<Vec<str>> = [["--tls-cert", "c"], ["--tls-key", "k"], ["--tls-cert", "--tls-key", "k"], ["--tls-cert=", "--tls-key=k"], ["--tls-key=k", "--tls-cert"]]
+    // AGENTS.md Rule 5: pre-alpha pkg/tls is refused by default unless --allow-unsafe-dev-tls is explicitly passed.
+    assert (try tls_paths(["falq", "--tls-cert", "c", "--tls-key=k"])).is_err()
+    assert tls_paths(["falq", "--tls-cert", "c", "--tls-key=k", "--allow-unsafe-dev-tls"])? is .Some(p) && p.0 == "c" && p.1 == "k"
+    let refused: Vec<Vec<str>> = [
+        ["--tls-cert", "c", "--allow-unsafe-dev-tls"],
+        ["--tls-key", "k", "--allow-unsafe-dev-tls"],
+        ["--tls-cert", "--tls-key", "k", "--allow-unsafe-dev-tls"],
+        ["--tls-cert=", "--tls-key=k", "--allow-unsafe-dev-tls"],
+        ["--tls-key=k", "--tls-cert", "--allow-unsafe-dev-tls"],
+    ]
     for args in refused {
         assert (try tls_paths(args.view_of())).is_err()
     }

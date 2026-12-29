@@ -194,7 +194,7 @@ pub fn send_prompt(
 /// Drains queued offline prompts in FIFO order, acknowledging each `op_id` in SQLite only on 2xx.
 /// Leaves non-2xx or unreachable items in the outbox for the next reconnect and returns the count drained.
 pub fn drain_offline_outbox(
-    mut mirror: LocalMirror,
+    mut mirror: client_mirror.LocalMirror,
     config: ClientConfig,
 ) -> u64 needs { std.sys.Fs, http.Call } fails { bsqlite.Error } {
     let pending = mirror.pending_outbox()?

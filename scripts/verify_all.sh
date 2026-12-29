@@ -24,7 +24,7 @@ trap cleanup EXIT
 
 echo "==> [Stage 1] Blood check, lint, and libfalq_core.so ELF symbol verification"
 blood check --all-errors
-blood lint pkg/live pkg/durable pkg/realtime pkg/store pkg/agent pkg/ext pkg/falq-core-cabi pkg/client-core apps/falq apps/falq-node
+blood lint pkg/live pkg/durable pkg/realtime pkg/store pkg/agent pkg/ext pkg/falq-core-cabi pkg/client-mirror pkg/client-core apps/falq apps/falq-node
 
 NM_BIN=""
 if command -v llvm-nm >/dev/null 2>&1; then

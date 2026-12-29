@@ -1,4 +1,4 @@
-namespace client_core
+namespace client_mirror
 
 test "LocalMirror enforces gapless (epoch, seq) sync and cross-device thread_read + card_resolved" {
     provide { std.sys.Host } {

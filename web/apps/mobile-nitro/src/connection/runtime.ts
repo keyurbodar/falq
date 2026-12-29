@@ -39,6 +39,7 @@ import {
   setPhoneRpcWsConnected,
 } from "../falq/phoneRpcBridge.ts";
 import { mergeSyncedPreferences } from "../state/preferences.ts";
+import { appAtomRegistry } from "../state/registry.ts";
 import * as Crypto from "../platform/crypto.ts";
 import { platformFetch } from "../platform/globals.ts";
 import { t3Platform } from "../platform/native.ts";
@@ -459,6 +460,7 @@ const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>)
 const layerFalqPrimaryTransport = Layer.succeed(
   PrimaryConnectionTransport,
   makeFalqTransport({
+    atomRegistry: appAtomRegistry,
     bearerToken: Effect.succeed(Option.none()),
     fetch: platformFetch,
     webSocket: openFalqSocket,

@@ -236,6 +236,7 @@ export function MobilePluginCatalogSection({ connection }: MobilePluginCatalogSe
   const [pluginSources, setPluginSources] = useState<readonly Record<string, unknown>[]>([]);
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [pluginPrefs, setPluginPrefs] = useState<readonly ResolvedPluginPreference[]>([]);
+  const [prefDrafts, setPrefDrafts] = useState<Readonly<Record<string, string>>>({});
 
   const liveExtClient = useMemo(() => {
     if (!activeConnection || !normalizeBase(activeConnection.httpBaseUrl)) return null;
@@ -286,19 +287,60 @@ export function MobilePluginCatalogSection({ connection }: MobilePluginCatalogSe
       setSelectedPluginId(pluginId);
       const res = await liveExtClient.getPluginPreferences(pluginId).catch(() => null);
       if (res?.ok) {
-        setPluginPrefs(resolvePluginPreferences(res.schema, res.values));
+        const resolved = resolvePluginPreferences(res.schema, res.values);
+        setPluginPrefs(resolved);
+        const drafts: Record<string, string> = {};
+        for (const p of resolved) {
+          drafts[p.key] = p.kind === "secret" ? "" : String(p.value ?? "");
+        }
+        setPrefDrafts(drafts);
       }
     },
     [liveExtClient],
   );
 
-  const handleToggleBoolPref = useCallback(
-    async (pluginId: string, pref: ResolvedPluginPreference) => {
+  const handleUpdatePluginSource = useCallback(
+    async (pluginId: string) => {
       if (!liveExtClient) return;
-      const nextVal = !Boolean(pref.value);
+      setBusy(true);
+      setStatus(null);
+      try {
+        const res = await liveExtClient.updatePluginSource(pluginId);
+        if (res.ok) {
+          setStatus(
+            res.updated
+              ? `Updated ${pluginId} (${res.old_sha || "none"} → ${res.new_sha})`
+              : `${pluginId} up to date (${res.docs_count} docs)`,
+          );
+          const refreshed = await liveExtClient.listPluginSources().catch(() => null);
+          if (refreshed?.ok) setPluginSources(refreshed.sources);
+        } else {
+          setStatus(`Failed to update ${pluginId}`);
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [liveExtClient],
+  );
+
+  const handleSavePrefValue = useCallback(
+    async (pluginId: string, pref: ResolvedPluginPreference, rawValue: unknown) => {
+      if (!liveExtClient) return;
+      let nextVal = rawValue;
+      if (pref.kind === "number") {
+        const num = Number(rawValue);
+        if (!Number.isFinite(num)) {
+          setStatus(`Invalid number for ${pref.label}`);
+          return;
+        }
+        nextVal = num;
+      }
       const res = await liveExtClient.patchPluginPreferences(pluginId, { [pref.key]: nextVal });
       if (res.ok) {
-        setPluginPrefs(resolvePluginPreferences(res.schema, res.values));
+        const resolved = resolvePluginPreferences(res.schema, res.values);
+        setPluginPrefs(resolved);
+        setStatus(`Saved ${pref.label}`);
       }
     },
     [liveExtClient],
@@ -603,15 +645,27 @@ export function MobilePluginCatalogSection({ connection }: MobilePluginCatalogSe
                       {`${String(src.source_kind ?? "folder")} · api ${String(src.api_range ?? "^1")}${sha ? ` · ${sha}` : ""}`}
                     </Text>
                   </View>
-                  <Pressable
-                    onPress={() => void handleOpenPluginPrefs(pid)}
-                    layout={{ paddingHorizontal: 10, paddingVertical: 6 }}
-                    style={{ background: theme.subtle, cornerRadius: 999 }}
-                  >
-                    <Text fontSize={10} fontWeight="semibold" color={theme.foreground}>
-                      Prefs
-                    </Text>
-                  </Pressable>
+                  <View layout={{ flexDirection: "row", gap: 6 }}>
+                    <Pressable
+                      disabled={busy}
+                      onPress={() => void handleUpdatePluginSource(pid)}
+                      layout={{ paddingHorizontal: 10, paddingVertical: 6 }}
+                      style={{ background: theme.subtle, cornerRadius: 999 }}
+                    >
+                      <Text fontSize={10} fontWeight="semibold" color={theme.foreground}>
+                        Update
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void handleOpenPluginPrefs(pid)}
+                      layout={{ paddingHorizontal: 10, paddingVertical: 6 }}
+                      style={{ background: theme.subtle, cornerRadius: 999 }}
+                    >
+                      <Text fontSize={10} fontWeight="semibold" color={theme.foreground}>
+                        Prefs
+                      </Text>
+                    </Pressable>
+                  </View>
                 </View>
               );
             })}
@@ -624,9 +678,8 @@ export function MobilePluginCatalogSection({ connection }: MobilePluginCatalogSe
                   <View
                     key={pref.key}
                     layout={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
+                      flexDirection: "column",
+                      gap: 6,
                       padding: 8,
                       borderWidth: 1,
                     }}
@@ -636,30 +689,108 @@ export function MobilePluginCatalogSection({ connection }: MobilePluginCatalogSe
                       cornerRadius: 8,
                     }}
                   >
-                    <View layout={{ flex: 1 }}>
-                      <Text fontSize={11} color={theme.foreground}>
-                        {pref.label}
-                      </Text>
-                      <Text fontSize={10} color={theme.muted}>
-                        {String(pref.value)}
-                      </Text>
-                    </View>
-                    {pref.kind === "boolean" && (
-                      <Pressable
-                        onPress={() => void handleToggleBoolPref(selectedPluginId, pref)}
-                        layout={{ paddingHorizontal: 10, paddingVertical: 5 }}
-                        style={{
-                          background: pref.value ? theme.primary : theme.subtle,
-                          cornerRadius: 999,
-                        }}
-                      >
-                        <Text
-                          fontSize={10}
-                          color={pref.value ? theme.primaryForeground : theme.muted}
-                        >
-                          {pref.value ? "ON" : "OFF"}
+                    <View
+                      layout={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <View layout={{ flex: 1 }}>
+                        <Text fontSize={11} color={theme.foreground}>
+                          {pref.label}
                         </Text>
-                      </Pressable>
+                        <Text fontSize={10} color={theme.muted}>
+                          {pref.kind === "secret"
+                            ? String(pref.value ?? "").length > 0
+                              ? "••••••••"
+                              : "(unset)"
+                            : String(pref.value ?? "")}
+                        </Text>
+                      </View>
+                      {pref.kind === "boolean" && (
+                        <Pressable
+                          onPress={() =>
+                            void handleSavePrefValue(selectedPluginId, pref, !Boolean(pref.value))
+                          }
+                          layout={{ paddingHorizontal: 10, paddingVertical: 5 }}
+                          style={{
+                            background: pref.value ? theme.primary : theme.subtle,
+                            cornerRadius: 999,
+                          }}
+                        >
+                          <Text
+                            fontSize={10}
+                            color={pref.value ? theme.primaryForeground : theme.muted}
+                          >
+                            {pref.value ? "ON" : "OFF"}
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                    {pref.kind === "select" && pref.options.length > 0 && (
+                      <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                        {pref.options.map((opt) => {
+                          const active = String(pref.value ?? "") === opt;
+                          return (
+                            <Pressable
+                              key={opt}
+                              onPress={() => void handleSavePrefValue(selectedPluginId, pref, opt)}
+                              layout={{ paddingHorizontal: 9, paddingVertical: 4 }}
+                              style={{
+                                background: active ? theme.primary : theme.subtle,
+                                cornerRadius: 999,
+                              }}
+                            >
+                              <Text
+                                fontSize={10}
+                                color={active ? theme.primaryForeground : theme.foreground}
+                              >
+                                {opt}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    )}
+                    {(pref.kind === "string" || pref.kind === "number" || pref.kind === "secret") && (
+                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <TextInput
+                          defaultValue={prefDrafts[pref.key] ?? ""}
+                          placeholder={
+                            pref.kind === "secret"
+                              ? "Enter new secret..."
+                              : pref.kind === "number"
+                                ? "Enter number..."
+                                : "Enter value..."
+                          }
+                          onTextChanged={(e) =>
+                            setPrefDrafts((prev) => ({ ...prev, [pref.key]: e.text }))
+                          }
+                          layout={{ flex: 1, height: 34, paddingHorizontal: 8, borderWidth: 1 }}
+                          style={{
+                            background: theme.inputBackground,
+                            borderColor: theme.inputBorder,
+                            cornerRadius: 8,
+                          }}
+                        />
+                        <Pressable
+                          onPress={() =>
+                            void handleSavePrefValue(
+                              selectedPluginId,
+                              pref,
+                              prefDrafts[pref.key] ?? "",
+                            )
+                          }
+                          layout={{ paddingHorizontal: 10, paddingVertical: 7 }}
+                          style={{ background: theme.primary, cornerRadius: 8 }}
+                        >
+                          <Text fontSize={10} fontWeight="semibold" color={theme.primaryForeground}>
+                            Save
+                          </Text>
+                        </Pressable>
+                      </View>
                     )}
                   </View>
                 ))}

@@ -4,7 +4,7 @@ import {
   resolvePluginPreferences,
   type ResolvedPluginPreference,
 } from "@falq/client-runtime/falq/liveExtClient";
-import { BlocksIcon, CheckIcon, SlidersHorizontalIcon } from "lucide-react";
+import { BlocksIcon, CheckIcon, RefreshCwIcon, SlidersHorizontalIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import {
@@ -91,28 +91,95 @@ export function useCommandPaletteFalqModulesItem(open: boolean): CommandPaletteS
     },
   }));
 
+  const sourceItems: CommandPaletteActionItem[] = [];
   const prefItems: CommandPaletteActionItem[] = [];
   for (const src of sources) {
     const pid = String(src.plugin_id ?? "");
+    if (!pid) continue;
+    const sourceKind = String(src.source_kind ?? "folder");
+    const pinnedSha = String(src.pinned_sha ?? "");
+    sourceItems.push({
+      kind: "action",
+      value: `falq:source-update:${pid}`,
+      searchTerms: [pid, sourceKind, pinnedSha, "plugin", "source", "update"],
+      title: `Update ${pid} (${sourceKind}${pinnedSha ? ` · ${pinnedSha}` : ""})`,
+      description: String(src.source_spec ?? "Pull latest plugin source and re-index docs"),
+      icon: <RefreshCwIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        const res = await client.updatePluginSource(pid);
+        if (res.ok) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "info",
+              title: res.updated ? `Updated ${pid}` : `${pid} already up to date`,
+              description: res.new_sha ? `${res.old_sha || "none"} → ${res.new_sha}` : `${res.docs_count} docs indexed`,
+            }),
+          );
+          const refreshed = await client.listPluginSources().catch(() => null);
+          if (refreshed?.ok) setSources(refreshed.sources);
+        }
+      },
+    });
     const resolved = prefsByPlugin[pid] ?? [];
     for (const pref of resolved) {
+      const displayVal =
+        pref.kind === "secret"
+          ? String(pref.value ?? "").length > 0
+            ? "••••••••"
+            : "(unset)"
+          : String(pref.value ?? "");
       prefItems.push({
         kind: "action",
         value: `falq:pref:${pid}:${pref.key}`,
-        searchTerms: [pid, pref.key, pref.label, "preference", "plugin"],
-        title: `${pid} · ${pref.label}: ${String(pref.value)}`,
-        description: pref.description || `Toggle or inspect ${pref.kind} preference`,
+        searchTerms: [pid, pref.key, pref.label, pref.kind, "preference", "plugin"],
+        title: `${pid} · ${pref.label}: ${displayVal}`,
+        description: pref.description || `Edit ${pref.kind} preference`,
         icon: <SlidersHorizontalIcon className={ITEM_ICON_CLASS} />,
         run: async () => {
+          let nextVal: unknown;
           if (pref.kind === "boolean") {
-            const nextVal = !Boolean(pref.value);
-            const res = await client.patchPluginPreferences(pid, { [pref.key]: nextVal });
-            if (res.ok) {
-              setPrefsByPlugin((prev) => ({
-                ...prev,
-                [pid]: resolvePluginPreferences(res.schema, res.values),
-              }));
+            nextVal = !Boolean(pref.value);
+          } else if (pref.kind === "select" && pref.options.length > 0) {
+            const idx = pref.options.indexOf(String(pref.value ?? ""));
+            nextVal = pref.options[(idx + 1) % pref.options.length];
+          } else if (typeof window !== "undefined" && typeof window.prompt === "function") {
+            const raw = window.prompt(
+              `${pid} · ${pref.label} (${pref.kind})`,
+              pref.kind === "secret" ? "" : String(pref.value ?? ""),
+            );
+            if (raw === null) return;
+            if (pref.kind === "number") {
+              const num = Number(raw);
+              if (!Number.isFinite(num)) {
+                toastManager.add(
+                  stackedThreadToast({
+                    type: "error",
+                    title: `Invalid number for ${pref.label}`,
+                    description: `"${raw}" is not a finite number.`,
+                  }),
+                );
+                return;
+              }
+              nextVal = num;
+            } else {
+              nextVal = raw;
             }
+          } else {
+            return;
+          }
+          const res = await client.patchPluginPreferences(pid, { [pref.key]: nextVal });
+          if (res.ok) {
+            setPrefsByPlugin((prev) => ({
+              ...prev,
+              [pid]: resolvePluginPreferences(res.schema, res.values),
+            }));
+            toastManager.add(
+              stackedThreadToast({
+                type: "info",
+                title: `Saved ${pid} · ${pref.label}`,
+                description: pref.kind === "secret" ? "Secret updated." : `Value set to ${String(nextVal)}`,
+              }),
+            );
           }
         },
       });
@@ -132,6 +199,15 @@ export function useCommandPaletteFalqModulesItem(open: boolean): CommandPaletteS
         label: "Built-in Falq modules",
         items: moduleItems,
       },
+      ...(sourceItems.length > 0
+        ? [
+            {
+              value: `${FALQ_MODULES_GROUP}-sources`,
+              label: "Installed plugin sources",
+              items: sourceItems,
+            },
+          ]
+        : []),
       ...(prefItems.length > 0
         ? [
             {

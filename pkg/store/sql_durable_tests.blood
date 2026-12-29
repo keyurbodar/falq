@@ -34,5 +34,27 @@ test "pkg/sql: @derive(sql.Row), sql.batch(), sql.insert_many(), sql.load_many()
             assert after.len() == 2u64
             assert after[0u64].row_id == "b3" && after[1u64].row_id == "b2"
         }
+
+        // Also prove production file-backed `sql_commit_plugin_mutations_file` via `sql.sqlite.Open`!
+        let td = std.testing.TempDir.new()?
+        defer { td.close() ?? () }
+        let db_file = "${td.path()}/prod.db"
+        provide { sql.sqlite.Open(db_file.clone(), sql.sqlite.OpenOptions {}) } {
+            sql_init_portable_durable_schema()?
+        }
+        let committed = sql_commit_plugin_mutations_file(
+            db_file,
+            "bots-os",
+            [
+                ExtPluginMutation { table_name: "bots", op: "upsert", row_id: "b10", sort_key: 100i64, payload_json: "{\"name\":\"ProdSql\"}" },
+                ExtPluginMutation { table_name: "bots", op: "upsert", row_id: "b11", sort_key: 200i64, payload_json: "{\"name\":\"ProdSql2\"}" },
+            ],
+            500i64,
+        )
+        assert committed == .Ok(2u64)
+        provide { sql.sqlite.Open(db_file, sql.sqlite.OpenOptions {}) } {
+            let loaded = sql_load_plugin_rows_for_plugins(["bots-os"])?
+            assert (loaded.get_cloned("bots-os") ?? []).len() == 2u64
+        }
     }
 }

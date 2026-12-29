@@ -42,6 +42,15 @@ extern "C" {
   int64_t falq_live_replica_apply(const uint8_t* req_ptr, uint64_t req_len, uint8_t* out_ptr, uint64_t out_len);
   int64_t falq_live_pack_splice(const uint8_t* json_ptr, uint64_t json_len, uint8_t* out_ptr, uint64_t out_len);
   int64_t falq_live_unpack_splice(const uint8_t* packed_ptr, uint64_t packed_len, uint8_t* out_ptr, uint64_t out_len);
+  int64_t falq_mirror_apply_commit(
+      const uint8_t* db_path_ptr, uint64_t db_path_len,
+      const uint8_t* commit_json_ptr, uint64_t commit_json_len,
+      uint8_t* out_ptr, uint64_t out_len);
+  int64_t falq_mirror_list_rows(
+      const uint8_t* db_path_ptr, uint64_t db_path_len,
+      uint32_t table_id,
+      const uint8_t* scope_ptr, uint64_t scope_len,
+      uint8_t* out_ptr, uint64_t out_len);
 }
 
 namespace {
@@ -234,5 +243,30 @@ Java_sh_falq_core_FalqCoreBridge_nativeLiveUnpackSplice(JNIEnv* env, jclass, jby
   if (len > 0) env->GetByteArrayRegion(packed, 0, len, reinterpret_cast<jbyte*>(in.data()));
   return invokeGrowing(env, std::max<size_t>(1024u, static_cast<size_t>(len) * 3u), [&](uint8_t* out, uint64_t cap) {
     return falq_live_unpack_splice(in.data(), in.size(), out, cap);
+  });
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_sh_falq_core_FalqCoreBridge_nativeMirrorApplyCommit(JNIEnv* env, jclass, jstring dbPath, jstring commitJson) {
+  std::string p = fromJString(env, dbPath);
+  std::string c = fromJString(env, commitJson);
+  return invokeGrowing(env, 1024u, [&](uint8_t* out, uint64_t cap) {
+    return falq_mirror_apply_commit(
+        reinterpret_cast<const uint8_t*>(p.data()), p.size(),
+        reinterpret_cast<const uint8_t*>(c.data()), c.size(),
+        out, cap);
+  });
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_sh_falq_core_FalqCoreBridge_nativeMirrorListRows(JNIEnv* env, jclass, jstring dbPath, jint tableId, jstring scope) {
+  std::string p = fromJString(env, dbPath);
+  std::string s = fromJString(env, scope);
+  return invokeGrowing(env, 4096u, [&](uint8_t* out, uint64_t cap) {
+    return falq_mirror_list_rows(
+        reinterpret_cast<const uint8_t*>(p.data()), p.size(),
+        static_cast<uint32_t>(tableId),
+        reinterpret_cast<const uint8_t*>(s.data()), s.size(),
+        out, cap);
   });
 }

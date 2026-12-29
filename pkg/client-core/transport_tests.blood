@@ -238,8 +238,8 @@ test "drain_offline_outbox sends pending prompts, acks 2xx only, and preserves f
     provide { std.sys.Host } {
         let st = std.sync.Shared.new_mutex<MockFalqState>(MockFalqState { fail_op_id: "op-2" })
         defer { std.sync.Shared.release_mutex<MockFalqState>(move st) }
-        let m = LocalMirror.open_memory()?
-        defer LocalMirror.close(move m)
+        let m = client_mirror.LocalMirror.open_memory()?
+        defer client_mirror.LocalMirror.close(move m)
 
         m.enqueue_offline_prompt("t-1", "op-1", "first prompt", 1000i64)?
         m.enqueue_offline_prompt("t-1", "op-2", "flaky prompt", 1001i64)?

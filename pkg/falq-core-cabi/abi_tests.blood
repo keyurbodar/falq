@@ -191,3 +191,32 @@ test "c_live_hash_scope, c_live_plugin_table_id, and c_live_replica_apply work a
     let unpacked_json = std.text.from_utf8_slice(buf.view_of()[0u64..(unpacked_n.to_u64())]) ?? ""
     assert unpacked_json.contains("BinaryABI") && unpacked_json.contains("\"seq\":11")
 }
+
+test "c_mirror_apply_commit and c_mirror_list_rows persist offline LocalMirror rows across C-ABI" {
+    provide { std.sys.Host } {
+        let td = std.testing.TempDir.new()?
+        defer { td.close() ?? () }
+        let db_path = "${td.path()}/mirror.db"
+        let buf = [0u8; 4096u64].to_vec()
+        let commit_json = std.json.encode(live.CommitRecord {
+            epoch: 3u64,
+            seq: 1u64,
+            table: 1u32,
+            scope: "/work/app",
+            row_id: "thr-offline-1",
+            op: .Upsert,
+            changed_cols: live.COL_ALL,
+            sort_key: 500i64,
+            payload_json: "{\"title\":\"Offline Mirror\"}",
+        })
+        let n = c_mirror_apply_commit(bytes_of(db_path).view_of(), bytes_of(commit_json).view_of(), mut buf.view_of_mut())
+        assert n > 0i64
+        let apply_out = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
+        assert apply_out.contains("\"applied\"") && apply_out.contains("\"seq\":1")
+
+        let rn = c_mirror_list_rows(bytes_of(db_path).view_of(), 1u32, bytes_of("/work/app").view_of(), mut buf.view_of_mut())
+        assert rn > 0i64
+        let rows_out = std.text.from_utf8_slice(buf.view_of()[0u64..(rn.to_u64())]) ?? ""
+        assert rows_out.contains("thr-offline-1") && rows_out.contains("Offline Mirror")
+    }
+}

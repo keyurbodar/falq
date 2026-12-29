@@ -628,9 +628,16 @@ pub struct ServeSettings {
 
 /// What `--tls-cert` and `--tls-key` in `args` name, `.None` without either. One alone is refused, and so is a flag
 /// without its value, since the server would otherwise answer in the clear.
+///
+/// Enforces AGENTS.md Rule 5: Blood's pre-alpha unaudited `pkg/tls` is refused unless `--allow-unsafe-dev-tls`
+/// is explicitly passed for local development. Production deployments terminate HTTPS via OpenSSL/reverse proxy.
 pub fn tls_paths(args: [str]) -> Option<(str, str)> fails { std.sys.IoError } {
     let paths: Vec<str> = []
     let asked = false
+    let allow_unsafe_dev_tls = false
+    for a in args {
+        if a == "--allow-unsafe-dev-tls" { allow_unsafe_dev_tls = true }
+    }
     for name in ["--tls-cert", "--tls-key"] {
         for a in args {
             if a == name || a.starts_with("${name}=") { asked = true }
@@ -641,6 +648,12 @@ pub fn tls_paths(args: [str]) -> Option<(str, str)> fails { std.sys.IoError } {
     }
     if !asked {
         return .None
+    }
+    if !allow_unsafe_dev_tls {
+        fail std.sys.IoError {
+            kind: .Invalid,
+            path: "pre-alpha pkg/tls is disabled by default (AGENTS.md Rule 5): terminate public HTTPS via OpenSSL/reverse proxy or pass --allow-unsafe-dev-tls for local dev only",
+        }
     }
     if paths.len() != 2u64 {
         fail std.sys.IoError { kind: .Invalid, path: "--tls-cert and --tls-key each need a path, and one needs the other" }

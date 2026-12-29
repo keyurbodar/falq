@@ -442,3 +442,44 @@ pub fn c_live_unpack_splice(packed_bytes: [u8], mut out: [u8]) -> i64 {
         .Err(_) => ERR_INVALID_INPUT
     }
 }
+
+@derive(std.Json)
+priv struct MirrorApplyResp {
+    pub outcome: str
+    pub cursor: protocol.SyncCursor
+}
+
+/// Applies one ordered `live.CommitRecord` onto the offline SQLite `client_mirror.LocalMirror` at `db_path`.
+@export("falq_mirror_apply_commit")
+pub fn c_mirror_apply_commit(db_path_bytes: [u8], commit_json_bytes: [u8], mut out: [u8]) -> i64 {
+    let .Ok(db_path) = try std.text.from_utf8_slice(db_path_bytes) else { return ERR_INVALID_UTF8 }
+    let .Ok(raw) = try std.text.from_utf8_slice(commit_json_bytes) else { return ERR_INVALID_UTF8 }
+    let .Ok(commit) = (try std.json.decode<live.CommitRecord>(raw)) else { return ERR_INVALID_INPUT }
+    if db_path.trim().is_empty() { return ERR_INVALID_INPUT }
+    provide { std.sys.Host } {
+        let .Ok(m) = (try client_mirror.LocalMirror.open(db_path)) else { return ERR_INVALID_INPUT }
+        defer client_mirror.LocalMirror.close(move m)
+        let .Ok(outcome) = (try m.apply_live_commit(commit)) else { return ERR_INVALID_INPUT }
+        let .Ok(cursor) = (try m.cursor()) else { return ERR_INVALID_INPUT }
+        let label = match outcome {
+            .Applied => "applied"
+            .Ignored => "ignored"
+            .NeedsResync => "needs_resync"
+        }
+        write_str_out(std.json.encode(MirrorApplyResp { outcome: label, cursor }), mut out)
+    }
+}
+
+/// Lists persisted offline LiveGrid rows for `(table_id, scope)` from `client_mirror.LocalMirror` at `db_path`.
+@export("falq_mirror_list_rows")
+pub fn c_mirror_list_rows(db_path_bytes: [u8], table_id: u32, scope_bytes: [u8], mut out: [u8]) -> i64 {
+    let .Ok(db_path) = try std.text.from_utf8_slice(db_path_bytes) else { return ERR_INVALID_UTF8 }
+    let .Ok(scope) = try std.text.from_utf8_slice(scope_bytes) else { return ERR_INVALID_UTF8 }
+    if db_path.trim().is_empty() { return ERR_INVALID_INPUT }
+    provide { std.sys.Host } {
+        let .Ok(m) = (try client_mirror.LocalMirror.open(db_path)) else { return ERR_INVALID_INPUT }
+        defer client_mirror.LocalMirror.close(move m)
+        let .Ok(rows) = (try m.list_live_rows(table_id, scope)) else { return ERR_INVALID_INPUT }
+        write_str_out(std.json.encode(rows), mut out)
+    }
+}

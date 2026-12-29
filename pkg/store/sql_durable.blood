@@ -107,3 +107,54 @@ pub fn sql_batch_upsert_and_read_plugin_rows(
     let res = b.run()?
     res.rows(slot)?
 }
+
+/// Production file-backed atomic plugin mutation commit using Blood's official `pkg/sql`
+/// (`provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) }` + `sql.batch()`).
+/// Runs all upserts and deletes in ONE atomic SQLite transaction with zero raw `bsqlite` unpacks.
+pub fn sql_commit_plugin_mutations_file(
+    db_path: str,
+    plugin_id: str,
+    muts: [ExtPluginMutation],
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    if muts.is_empty() { return .Ok(0u64) }
+    let res: Result<u64, sql.Error> = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            let b = sql.batch()
+            for m in muts {
+                if m.op == "delete" {
+                    let qb = sql.begin(3u64, 96u64)
+                    qb.lit("DELETE FROM ext_plugin_rows WHERE plugin_id = ")
+                    qb.val(plugin_id)
+                    qb.lit(" AND table_name = ")
+                    qb.val(m.table_name)
+                    qb.lit(" AND row_id = ")
+                    qb.val(m.row_id)
+                    let _ = b.exec(qb.finish())
+                } else {
+                    let qb = sql.begin(6u64, 240u64)
+                    qb.lit("INSERT INTO ext_plugin_rows (plugin_id, table_name, row_id, sort_key, payload_json, updated_at_ms) VALUES (")
+                    qb.val(plugin_id)
+                    qb.lit(", ")
+                    qb.val(m.table_name)
+                    qb.lit(", ")
+                    qb.val(m.row_id)
+                    qb.lit(", ")
+                    qb.val(m.sort_key)
+                    qb.lit(", ")
+                    qb.val(m.payload_json)
+                    qb.lit(", ")
+                    qb.val(now_ms)
+                    qb.lit(") ON CONFLICT(plugin_id, table_name, row_id) DO UPDATE SET sort_key = excluded.sort_key, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms")
+                    let _ = b.exec(qb.finish())
+                }
+            }
+            let _ = b.run()?
+            muts.len()
+        }
+    }
+    match res {
+        .Ok(n) => .Ok(n)
+        .Err(e) => .Err(std.text.show(e))
+    }
+}

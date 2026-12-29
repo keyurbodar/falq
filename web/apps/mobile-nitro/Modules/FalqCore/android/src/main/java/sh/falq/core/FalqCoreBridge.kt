@@ -30,4 +30,6 @@ object FalqCoreBridge {
   @JvmStatic external fun nativeLiveReplicaApply(reqJson: String): String?
   @JvmStatic external fun nativeLivePackSplice(jsonStr: String): ByteArray?
   @JvmStatic external fun nativeLiveUnpackSplice(packed: ByteArray): String?
+  @JvmStatic external fun nativeMirrorApplyCommit(dbPath: String, commitJson: String): String?
+  @JvmStatic external fun nativeMirrorListRows(dbPath: String, tableId: Int, scope: String): String?
 }

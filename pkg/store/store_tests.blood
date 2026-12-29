@@ -1362,3 +1362,69 @@ test "a thread moves and leaves its sessions behind, and approvals granted for g
         assert !db.has_approval_grant("t", "bash")?
     }
 }
+
+test "content-addressed filesystem blob store deduplicates, round-trips, deletes, and falls back to legacy SQLite blobs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-fs-blobs")?
+        defer { td.close() ?? () }
+        let db_path = std.path.join(td.path(), "falq.db")
+        let st = Store.open(db_path)?
+        defer { st.close() }
+
+        let payload = std.bytes.of_str("hello content-addressed blob store")
+        let meta = st.put_blob("text/plain", "hello.txt", payload.view_of(), 100i64)?
+        assert meta.size_bytes == payload.len().to_i64()
+
+        // Disk path is <db_parent>/blobs/<id[0..2]>/<id[2..4]>/<id> and file exists on disk.
+        let disk_opt = st.blob_disk_path(meta.id)
+        let disk_path = disk_opt ?? ""
+        assert !disk_path.is_empty()
+        assert disk_path.ends_with("/blobs/${meta.id[0u64..2u64]}/${meta.id[2u64..4u64]}/${meta.id}")
+        assert std.sys.Fs.exists(disk_path)?
+        assert std.sys.Fs.read(disk_path)? == payload
+
+        // SQLite row stores empty inline data (metadata-only row).
+        let rs = st.db.query_params("SELECT length(data) FROM blobs WHERE id = ?", [sql_text(meta.id)])?
+        assert !rs.rows.is_empty() && val_int(rs.rows[0].vals[0]) == 0i64
+
+        // Round-trip read returns exact bytes from disk.
+        let got = st.get_blob(meta.id)?
+        assert got is .Some(row) && row.data == payload && row.meta.filename == "hello.txt"
+
+        // Putting identical bytes deduplicates and preserves original metadata.
+        let dup = st.put_blob("application/octet-stream", "other.bin", payload.view_of(), 200i64)?
+        assert dup.id == meta.id && dup.filename == "hello.txt" && dup.mime_type == "text/plain" && dup.created_at == 100i64
+
+        // Delete removes both SQLite row and disk file; repeated delete ignores NotFound.
+        st.delete_blob(meta.id)?
+        assert st.get_blob(meta.id)? is .None
+        assert !(std.sys.Fs.exists(disk_path)?)
+        st.delete_blob(meta.id)?
+
+        // Legacy SQLite-inline blob without a disk file is read transparently.
+        let legacy_bytes = std.bytes.of_str("legacy inline sqlite blob")
+        let legacy_id = sha256_hex(legacy_bytes.view_of())
+        let legacy_params: Vec<bsqlite.OwnedVal> = [
+            sql_text(legacy_id),
+            sql_text("text/plain"),
+            sql_text("legacy.txt"),
+            .Int(legacy_bytes.len().to_i64()),
+            .Blob(legacy_bytes.clone()),
+            .Int(50i64),
+        ]
+        let _ = st.db.exec_params(
+            "INSERT INTO blobs (id, mime_type, filename, size_bytes, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            legacy_params.view_of(),
+        )?
+        assert st.blob_disk_path(legacy_id) is .Some(lp) && !(std.sys.Fs.exists(lp)?)
+        let legacy_got = st.get_blob(legacy_id)?
+        assert legacy_got is .Some(lrow) && lrow.data == legacy_bytes && lrow.meta.filename == "legacy.txt"
+
+        // :memory: stores have no disk path and keep blobs in SQLite.
+        let mem = Store.open_memory()?
+        defer { mem.close() }
+        let mem_meta = mem.put_blob("text/plain", "mem.txt", payload.view_of(), 300i64)?
+        assert mem.blob_disk_path(mem_meta.id) is .None
+        assert mem.get_blob(mem_meta.id)? is .Some(mrow) && mrow.data == payload
+    }
+}

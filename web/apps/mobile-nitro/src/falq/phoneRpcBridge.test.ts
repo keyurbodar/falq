@@ -59,7 +59,7 @@ function makeFullMockFalqOs(): {
         defaultAssistant: false,
       }),
     isAccessibilityEnabled: () => true,
-    getAccessibilityTreeJson: () =>
+    getAccessibilityTreeJson: async () =>
       JSON.stringify([{ id: 7, text: "Send", desc: "Send button", bounds: [0, 0, 100, 48], clickable: true }]),
     tapNode: (nodeId) => {
       calls.push({ fn: "tapNode", args: [nodeId] });
@@ -78,14 +78,14 @@ function makeFullMockFalqOs(): {
       return true;
     },
     readClipboard: () => "copied snippet",
-    listCalendarEventsJson: (hoursAhead) => {
+    listCalendarEventsJson: async (hoursAhead) => {
       calls.push({ fn: "listCalendarEventsJson", args: [hoursAhead] });
       return JSON.stringify([
         { id: 1, title: "Standup", startMs: 1000, endMs: 2000, location: "", allDay: false },
         { id: 2, title: "Design Review", startMs: 3000, endMs: 4000, location: "", allDay: false },
       ]);
     },
-    getRecentNotificationsJson: () =>
+    getRecentNotificationsJson: async () =>
       JSON.stringify([
         { id: 10, pkg: "com.chat", title: "Alice", text: "Ship it", postTime: 5000 },
       ]),
@@ -121,9 +121,9 @@ describe("getAvailablePhoneCapabilities and registerPhoneCapabilities", () => {
           notifications: true,
           pinShortcut: false,
         }),
-      getAccessibilityTreeJson: () => "[]",
+      getAccessibilityTreeJson: async () => "[]",
       tapNode: () => true,
-      getRecentNotificationsJson: () => "[]",
+      getRecentNotificationsJson: async () => "[]",
       showOverlay: () => true,
       pinModeShortcut: () => true,
     };

@@ -40,7 +40,7 @@ export interface FalqOsBridge {
   readonly isOverlayVisible?: () => boolean;
   readonly setOverlayExpanded?: (expanded: boolean) => boolean;
   readonly isAccessibilityEnabled?: () => boolean;
-  readonly getAccessibilityTreeJson?: () => string;
+  readonly getAccessibilityTreeJson?: () => Promise<string> | string;
   readonly tapNode?: (nodeId: number) => boolean;
   readonly scroll?: (direction: string) => boolean;
   readonly inputText?: (nodeId: number, text: string) => boolean;
@@ -48,11 +48,11 @@ export interface FalqOsBridge {
   readonly getGrantedCapabilitiesJson?: () => string;
   readonly readClipboard?: () => string | undefined;
   readonly writeClipboard?: (text: string) => boolean;
-  readonly listCalendarEventsJson?: (hoursAhead: number) => string;
-  readonly getRecentNotificationsJson?: () => string;
+  readonly listCalendarEventsJson?: (hoursAhead: number) => Promise<string> | string;
+  readonly getRecentNotificationsJson?: () => Promise<string> | string;
   readonly authenticateBiometric?: (title: string, subtitle: string) => Promise<boolean>;
-  readonly queryModeDb?: (modeId: string, sql: string, paramsJson: string) => string;
-  readonly execModeDb?: (modeId: string, sql: string, paramsJson: string) => string;
+  readonly queryModeDb?: (modeId: string, sql: string, paramsJson: string) => Promise<string> | string;
+  readonly execModeDb?: (modeId: string, sql: string, paramsJson: string) => Promise<string> | string;
   readonly localDbQuery?: (modeId: string, sql: string, paramsJson: string) => Promise<string> | string;
   readonly localDbExec?: (modeId: string, sql: string, paramsJson: string) => Promise<string> | string;
   readonly installApk?: (localPath: string) => Promise<boolean> | boolean;
@@ -433,7 +433,7 @@ async function dispatchPhoneTool(
       if (!enabled) {
         return { ok: false, error: "Android accessibility service is not enabled." };
       }
-      const nodes = parseJsonArraySafe(falqOs.getAccessibilityTreeJson());
+      const nodes = parseJsonArraySafe(await falqOs.getAccessibilityTreeJson());
       return {
         ok: true,
         result: {
@@ -547,7 +547,7 @@ async function dispatchPhoneTool(
           typeof args.hours_ahead === "number" && Number.isFinite(args.hours_ahead)
             ? args.hours_ahead
             : 24;
-        const events = parseJsonArraySafe(falqOs.listCalendarEventsJson(hoursAhead));
+        const events = parseJsonArraySafe(await falqOs.listCalendarEventsJson(hoursAhead));
         const sliced = limit === undefined ? events : events.slice(0, limit);
         return { ok: true, result: { ok: true, kind: "calendar", items: sliced } };
       }
@@ -555,7 +555,7 @@ async function dispatchPhoneTool(
         if (typeof falqOs.getRecentNotificationsJson !== "function") {
           return { ok: false, error: "FalqOS.getRecentNotificationsJson is not available." };
         }
-        const items = parseJsonArraySafe(falqOs.getRecentNotificationsJson());
+        const items = parseJsonArraySafe(await falqOs.getRecentNotificationsJson());
         const sliced = limit === undefined ? items : items.slice(0, limit);
         return { ok: true, result: { ok: true, kind: "notifications", items: sliced } };
       }

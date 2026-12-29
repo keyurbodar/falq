@@ -179,8 +179,8 @@ namespace margelo::nitro::app::falqos {
     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<void()>("openAccessibilitySettings");
     __method(_javaPart, CxxPart::getClass());
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::getAccessibilityTreeJson() {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("getAccessibilityTreeJson");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::getAccessibilityTreeJson() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>()>("getAccessibilityTreeJson");
     auto __result = __method(_javaPart, CxxPart::getClass());
     return __result;
   }
@@ -214,18 +214,18 @@ namespace margelo::nitro::app::falqos {
     auto __result = __method(_javaPart, CxxPart::getClass(), action);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::readNotifications(jdouble limit) {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* limit */)>("readNotifications");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::readNotifications(jdouble limit) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>(jdouble /* limit */)>("readNotifications");
     auto __result = __method(_javaPart, CxxPart::getClass(), limit);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::readSms(jdouble limit) {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* limit */)>("readSms");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::readSms(jdouble limit) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>(jdouble /* limit */)>("readSms");
     auto __result = __method(_javaPart, CxxPart::getClass(), limit);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::readCallLogs(jdouble limit) {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* limit */)>("readCallLogs");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::readCallLogs(jdouble limit) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>(jdouble /* limit */)>("readCallLogs");
     auto __result = __method(_javaPart, CxxPart::getClass(), limit);
     return __result;
   }
@@ -239,13 +239,13 @@ namespace margelo::nitro::app::falqos {
     auto __result = __method(_javaPart, CxxPart::getClass(), text);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::getLocation() {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("getLocation");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::getLocation() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>()>("getLocation");
     auto __result = __method(_javaPart, CxxPart::getClass());
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::queryRecentPhotos(jdouble limit) {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* limit */)>("queryRecentPhotos");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::queryRecentPhotos(jdouble limit) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>(jdouble /* limit */)>("queryRecentPhotos");
     auto __result = __method(_javaPart, CxxPart::getClass(), limit);
     return __result;
   }
@@ -254,8 +254,8 @@ namespace margelo::nitro::app::falqos {
     auto __result = __method(_javaPart, CxxPart::getClass(), hour, minute, label);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::probeHealthConnect() {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("probeHealthConnect");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::probeHealthConnect() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>()>("probeHealthConnect");
     auto __result = __method(_javaPart, CxxPart::getClass());
     return __result;
   }
@@ -289,13 +289,13 @@ namespace margelo::nitro::app::falqos {
     auto __result = __method(_javaPart, CxxPart::getClass(), text);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::listCalendarEventsJson(jdouble hoursAhead) {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jdouble /* hoursAhead */)>("listCalendarEventsJson");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::listCalendarEventsJson(jdouble hoursAhead) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>(jdouble /* hoursAhead */)>("listCalendarEventsJson");
     auto __result = __method(_javaPart, CxxPart::getClass(), hoursAhead);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::getRecentNotificationsJson() {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>()>("getRecentNotificationsJson");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::getRecentNotificationsJson() {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>()>("getRecentNotificationsJson");
     auto __result = __method(_javaPart, CxxPart::getClass());
     return __result;
   }
@@ -304,13 +304,13 @@ namespace margelo::nitro::app::falqos {
     auto __result = __method(_javaPart, CxxPart::getClass(), title, subtitle);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::queryModeDb(const jni::local_ref<jni::JString>& modeId, const jni::local_ref<jni::JString>& sql, const jni::local_ref<jni::JString>& paramsJson) {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jni::alias_ref<jni::JString> /* modeId */, jni::alias_ref<jni::JString> /* sql */, jni::alias_ref<jni::JString> /* paramsJson */)>("queryModeDb");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::queryModeDb(const jni::local_ref<jni::JString>& modeId, const jni::local_ref<jni::JString>& sql, const jni::local_ref<jni::JString>& paramsJson) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>(jni::alias_ref<jni::JString> /* modeId */, jni::alias_ref<jni::JString> /* sql */, jni::alias_ref<jni::JString> /* paramsJson */)>("queryModeDb");
     auto __result = __method(_javaPart, CxxPart::getClass(), modeId, sql, paramsJson);
     return __result;
   }
-  jni::local_ref<jni::JString> JHybridFalqOSSpec::execModeDb(const jni::local_ref<jni::JString>& modeId, const jni::local_ref<jni::JString>& sql, const jni::local_ref<jni::JString>& paramsJson) {
-    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jni::alias_ref<jni::JString> /* modeId */, jni::alias_ref<jni::JString> /* sql */, jni::alias_ref<jni::JString> /* paramsJson */)>("execModeDb");
+  jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>> JHybridFalqOSSpec::execModeDb(const jni::local_ref<jni::JString>& modeId, const jni::local_ref<jni::JString>& sql, const jni::local_ref<jni::JString>& paramsJson) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JTypedPromise<jni::local_ref<jni::JString>>>(jni::alias_ref<jni::JString> /* modeId */, jni::alias_ref<jni::JString> /* sql */, jni::alias_ref<jni::JString> /* paramsJson */)>("execModeDb");
     auto __result = __method(_javaPart, CxxPart::getClass(), modeId, sql, paramsJson);
     return __result;
   }

@@ -66,8 +66,8 @@ export interface FalqOsNativeModule {
   hasCapability?(capability: string): boolean;
   localDbQuery?(modeId: string, sql: string, paramsJson: string): Promise<string> | string;
   localDbExec?(modeId: string, sql: string, paramsJson: string): Promise<string> | string;
-  queryModeDb?(modeId: string, sql: string, paramsJson: string): string;
-  execModeDb?(modeId: string, sql: string, paramsJson: string): string;
+  queryModeDb?(modeId: string, sql: string, paramsJson: string): Promise<string> | string;
+  execModeDb?(modeId: string, sql: string, paramsJson: string): Promise<string> | string;
 }
 
 export class LocalDbUnavailableError extends Error {

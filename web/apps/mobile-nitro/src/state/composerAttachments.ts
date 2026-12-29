@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { ConnectionTransientError } from "@falq/client-runtime/connection";
+import { FalqBlob, falqBlobHeaders } from "@falq/client-runtime/falq";
 import { decodeUndeclaredUtf8Html } from "@falq/client-runtime/file-preview";
 import { IMAGE_ATTACHMENT_MAX_EDGE } from "@falq/client-runtime/image-attachment-size";
 import {
@@ -267,15 +268,108 @@ function attachmentReference(
 const UPLOAD_STALL_CHECK_MS = 10_000;
 const RETRYABLE_UPLOAD_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const isConnectionTransientError = Schema.is(ConnectionTransientError);
+const decodeFalqBlob = Schema.decodeUnknownOption(Schema.fromJsonString(FalqBlob));
+
+function parseFalqUploadErrorDetail(responseText: string): string | null {
+  if (!responseText) return null;
+  try {
+    const parsed: unknown = JSON.parse(responseText);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.message === "string" && record.message.trim().length > 0) {
+      return record.message.trim();
+    }
+    if (typeof record.error === "string" && record.error.trim().length > 0) {
+      return record.error.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Uploads cached bytes to a Falq server with Bearer auth + X-Filename and returns the SHA-256 blob id. */
+async function transferFalqBlob(
+  url: string,
+  attachment: DraftAttachment,
+  bearerToken: string | undefined,
+  signal: AbortSignal,
+  onProgress: (progress: number) => void,
+  onTransportFailure: () => void,
+): Promise<string> {
+  const mimeType = attachment.kind === "image" ? imageMimeType(attachment) : attachment.mimeType;
+  const rawBytes = await t3Platform().readCacheFileBytes(attachment.path);
+  if (rawBytes === undefined) {
+    throw new Error(
+      mNow(msg`Could not read cached file '${{ name: attachment.name }}'. Attach it again.`),
+    );
+  }
+  const headers: Record<string, string> = {
+    ...falqBlobHeaders({ name: attachment.name, mimeType }),
+    ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+  };
+  let response: Response;
+  try {
+    onProgress(0.1);
+    response = await globalThis.fetch(url, {
+      method: "POST",
+      headers,
+      body: rawBytes,
+      signal,
+    });
+  } catch (cause) {
+    if (signal.aborted) throw cause;
+    onTransportFailure();
+    throw new Error(
+      mNow(msg`Could not upload '${{ name: attachment.name }}'. Check the connection and retry.`),
+      { cause },
+    );
+  }
+  const responseText = await response.text();
+  if (response.status < 200 || response.status >= 300) {
+    const serverReason = parseFalqUploadErrorDetail(responseText);
+    const detail = serverReason
+      ? `Upload failed for '${attachment.name}' (${response.status}): ${serverReason}`
+      : `Upload failed for '${attachment.name}' (${response.status}).`;
+    throw RETRYABLE_UPLOAD_STATUSES.has(response.status)
+      ? new ConnectionTransientError({
+          reason: "remote-unavailable",
+          httpStatus: response.status,
+          detail,
+        })
+      : new Error(detail);
+  }
+  const stored = decodeFalqBlob(responseText).pipe(
+    Option.filter((blob) => blob.ok && blob.id !== ""),
+    Option.map((blob) => blob.id),
+  );
+  if (Option.isNone(stored)) {
+    throw new Error(`Upload rejected for '${attachment.name}': invalid blob response.`);
+  }
+  onProgress(1);
+  return stored.value;
+}
 
 /** Streams the cached file to the upload URL natively; aborting the signal cancels it. */
 async function transfer(
+  environmentId: EnvironmentId,
   url: string,
   attachment: DraftAttachment,
   signal: AbortSignal,
   onProgress: (progress: number) => void,
   onTransportFailure: () => void,
-): Promise<void> {
+): Promise<string | undefined> {
+  const connection = appAtomRegistry.get(
+    environmentSession.preparedConnectionValueAtom(environmentId),
+  );
+  if (Option.isSome(connection) && connection.value.transport === "falq") {
+    const bearerToken =
+      connection.value.httpAuthorization?._tag === "Bearer"
+        ? connection.value.httpAuthorization.token
+        : undefined;
+    return transferFalqBlob(url, attachment, bearerToken, signal, onProgress, onTransportFailure);
+  }
+
   const id = randomUUID();
   const cancel = () => t3Platform().cancelUpload(id);
   signal.addEventListener("abort", cancel);
@@ -319,6 +413,7 @@ async function transfer(
       ? new ConnectionTransientError({ reason: "remote-unavailable", httpStatus: status, detail })
       : new Error(detail);
   }
+  return undefined;
 }
 
 const uploadAttachment = Effect.fn("ComposerAttachments.upload")(function* (
@@ -339,6 +434,7 @@ const uploadAttachment = Effect.fn("ComposerAttachments.upload")(function* (
       reportDefect: false,
     });
   };
+  let falqBlobId: string | undefined;
   const result = yield* runAttachmentUploadCycle({
     registry: appAtomRegistry,
     createUploadUrl: attachmentCommands.createUploadUrl,
@@ -356,11 +452,21 @@ const uploadAttachment = Effect.fn("ComposerAttachments.upload")(function* (
     },
     transport: (url) =>
       Effect.tryPromise({
-        try: (signal) => transfer(url, attachment, signal, onProgress, checkHttpOrigin),
+        try: async (signal) => {
+          const uploadedId = await transfer(
+            environmentId,
+            url,
+            attachment,
+            signal,
+            onProgress,
+            checkHttpOrigin,
+          );
+          if (uploadedId) falqBlobId = uploadedId;
+        },
         catch: attachmentUploadError,
       }),
   });
-  if (result.status === "uploaded") return result.attachmentId;
+  if (result.status === "uploaded") return falqBlobId ?? result.attachmentId;
   if (result.attachmentId !== null) {
     deletePendingAttachmentUpload({
       registry: appAtomRegistry,

@@ -168,6 +168,24 @@ function uploadProtocol(job: UploadJob, mimeType: string) {
   };
 }
 
+function parseUploadErrorDetail(responseText: string): string | null {
+  if (!responseText) return null;
+  try {
+    const parsed: unknown = JSON.parse(responseText);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.message === "string" && record.message.trim().length > 0) {
+      return record.message.trim();
+    }
+    if (typeof record.error === "string" && record.error.trim().length > 0) {
+      return record.error.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function uploadBytes(input: {
   readonly url: string;
   readonly file: File;
@@ -181,6 +199,7 @@ function uploadBytes(input: {
   const xhr = new XMLHttpRequest();
   return new Promise((resolve, reject) => {
     xhr.open("POST", input.url, true);
+    xhr.withCredentials = !("Authorization" in input.headers);
     xhr.timeout = UPLOAD_STALL_TIMEOUT_MS;
     for (const [name, value] of Object.entries(input.headers)) xhr.setRequestHeader(name, value);
     const startedAt = performance.now();
@@ -200,7 +219,12 @@ function uploadBytes(input: {
       if (Option.isSome(stored)) {
         resolve(stored.value);
       } else {
-        reject(translatableError(msg`Upload rejected (${{ status: xhr.status }})`));
+        const detail = xhr.status >= 400 ? parseUploadErrorDetail(xhr.responseText) : null;
+        reject(
+          detail
+            ? translatableError(msg`Upload rejected (${{ status: xhr.status }}): ${{ detail }}`)
+            : translatableError(msg`Upload rejected (${{ status: xhr.status }})`),
+        );
       }
     });
     xhr.addEventListener("error", () => {
@@ -309,6 +333,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
 
   let lastStep = -1;
   let transportFailed = false;
+  let uploadedBlobId: string | undefined;
   const result = yield* runAttachmentUploadCycle({
     registry: appAtomRegistry,
     createUploadUrl: attachmentEnvironment.createUploadUrl,
@@ -327,8 +352,8 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
     },
     transport: (url) =>
       Effect.tryPromise({
-        try: (signal) =>
-          uploadBytes({
+        try: async (signal) => {
+          const storedId = await uploadBytes({
             url,
             file,
             ...uploadProtocol(job, mimeType),
@@ -347,21 +372,24 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
                 ...(job.previous ? { previous: job.previous } : {}),
               });
             },
-          }),
+          });
+          if (storedId) uploadedBlobId = storedId;
+        },
         catch: attachmentUploadError,
       }),
   });
   if (result.status === "uploaded") {
+    const attachmentId = uploadedBlobId ?? result.attachmentId;
     setUploadState(job.image.id, {
       status: "ready",
       environmentId: job.environmentId,
-      attachmentId: result.attachmentId,
+      attachmentId,
     });
-    stampDraftFileUpload(job, result.attachmentId);
+    stampDraftFileUpload(job, attachmentId);
     if (job.previous) {
       deletePendingUpload(job.previous.environmentId, job.previous.attachmentId);
     }
-    return result.attachmentId;
+    return attachmentId;
   }
   const m = yield* Effect.promise(() => getMessages());
   return yield* failUpload(

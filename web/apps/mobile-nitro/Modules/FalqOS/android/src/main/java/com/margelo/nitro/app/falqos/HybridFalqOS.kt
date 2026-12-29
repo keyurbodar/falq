@@ -3,6 +3,10 @@ package com.margelo.nitro.app.falqos
 import android.view.Display
 import com.margelo.nitro.core.Promise
 import com.margelo.nitro.renderer.AndroidHost
+import java.util.concurrent.Executors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import sh.falq.os.FalqAccessibilityService
 import sh.falq.os.FalqApkInstaller
@@ -21,6 +25,11 @@ import sh.falq.os.OverlayHost
  */
 class HybridFalqOS : HybridFalqOSSpec() {
   companion object : HybridFalqOSSpec.Companion {
+    private val sqliteDispatcher =
+      Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "falq-mode-db").apply { isDaemon = true }
+      }.asCoroutineDispatcher()
+
     override fun constructor(): HybridFalqOS = HybridFalqOS()
   }
 
@@ -72,8 +81,12 @@ class HybridFalqOS : HybridFalqOSSpec() {
     FalqAccessibilityService.openAccessibilitySettings(AndroidHost.context)
   }
 
-  override fun getAccessibilityTreeJson(): String =
-    FalqAccessibilityService.instance?.captureTreeJson() ?: "[]"
+  override fun getAccessibilityTreeJson(): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqAccessibilityService.instance?.captureTreeJson() ?: "[]"
+      }
+    }
 
   override fun captureScreen(displayId: Double?): Promise<String> =
     Promise.async {
@@ -109,14 +122,26 @@ class HybridFalqOS : HybridFalqOSSpec() {
     FalqAccessibilityService.instance?.performGlobal(action) ?: false
 
   // Deep Android OS context sensors
-  override fun readNotifications(limit: Double): String =
-    FalqContextSensors.readNotifications(AndroidHost.context, limit)
+  override fun readNotifications(limit: Double): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqContextSensors.readNotifications(AndroidHost.context, limit)
+      }
+    }
 
-  override fun readSms(limit: Double): String =
-    FalqContextSensors.readSms(AndroidHost.context, limit)
+  override fun readSms(limit: Double): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqContextSensors.readSms(AndroidHost.context, limit)
+      }
+    }
 
-  override fun readCallLogs(limit: Double): String =
-    FalqContextSensors.readCallLogs(AndroidHost.context, limit)
+  override fun readCallLogs(limit: Double): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqContextSensors.readCallLogs(AndroidHost.context, limit)
+      }
+    }
 
   override fun getClipboard(): String =
     FalqContextSensors.getClipboard(AndroidHost.context)
@@ -124,17 +149,29 @@ class HybridFalqOS : HybridFalqOSSpec() {
   override fun setClipboard(text: String): Boolean =
     FalqContextSensors.setClipboard(AndroidHost.context, text)
 
-  override fun getLocation(): String =
-    FalqContextSensors.getLocation(AndroidHost.context)
+  override fun getLocation(): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqContextSensors.getLocation(AndroidHost.context)
+      }
+    }
 
-  override fun queryRecentPhotos(limit: Double): String =
-    FalqContextSensors.queryRecentPhotos(AndroidHost.context, limit)
+  override fun queryRecentPhotos(limit: Double): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqContextSensors.queryRecentPhotos(AndroidHost.context, limit)
+      }
+    }
 
   override fun createAlarm(hour: Double, minute: Double, label: String): Boolean =
     FalqContextSensors.createAlarm(AndroidHost.context, hour, minute, label)
 
-  override fun probeHealthConnect(): String =
-    FalqContextSensors.probeHealthConnect(AndroidHost.context)
+  override fun probeHealthConnect(): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqContextSensors.probeHealthConnect(AndroidHost.context)
+      }
+    }
 
   override fun probeAppFunctions(): String =
     FalqContextSensors.probeAppFunctions(AndroidHost.context)
@@ -155,11 +192,19 @@ class HybridFalqOS : HybridFalqOSSpec() {
   override fun writeClipboard(text: String): Boolean =
     FalqOsData.writeClipboard(AndroidHost.context, text)
 
-  override fun listCalendarEventsJson(hoursAhead: Double): String =
-    FalqOsData.listCalendarEventsJson(AndroidHost.context, hoursAhead.toInt())
+  override fun listCalendarEventsJson(hoursAhead: Double): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqOsData.listCalendarEventsJson(AndroidHost.context, hoursAhead.toInt())
+      }
+    }
 
-  override fun getRecentNotificationsJson(): String =
-    FalqOsData.getRecentNotificationsJson(AndroidHost.context)
+  override fun getRecentNotificationsJson(): Promise<String> =
+    Promise.async {
+      withContext(Dispatchers.IO) {
+        FalqOsData.getRecentNotificationsJson(AndroidHost.context)
+      }
+    }
 
   override fun authenticateBiometric(title: String, subtitle: String): Promise<Boolean> =
     Promise.async {
@@ -168,11 +213,19 @@ class HybridFalqOS : HybridFalqOSSpec() {
     }
 
   // Isolated per-mode local SQLite (WAL)
-  override fun queryModeDb(modeId: String, sql: String, paramsJson: String): String =
-    LocalModeDb.queryModeDb(AndroidHost.context, modeId, sql, paramsJson)
+  override fun queryModeDb(modeId: String, sql: String, paramsJson: String): Promise<String> =
+    Promise.async {
+      withContext(sqliteDispatcher) {
+        LocalModeDb.queryModeDb(AndroidHost.context, modeId, sql, paramsJson)
+      }
+    }
 
-  override fun execModeDb(modeId: String, sql: String, paramsJson: String): String =
-    LocalModeDb.execModeDb(AndroidHost.context, modeId, sql, paramsJson)
+  override fun execModeDb(modeId: String, sql: String, paramsJson: String): Promise<String> =
+    Promise.async {
+      withContext(sqliteDispatcher) {
+        LocalModeDb.execModeDb(AndroidHost.context, modeId, sql, paramsJson)
+      }
+    }
 
   override fun closeModeDb(modeId: String) {
     LocalModeDb.closeModeDb(modeId)

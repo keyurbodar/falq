@@ -89,7 +89,7 @@ abstract class HybridFalqOSSpec: HybridObject() {
 
   @DoNotStrip
   @Keep
-  abstract fun getAccessibilityTreeJson(): String
+  abstract fun getAccessibilityTreeJson(): Promise<String>
 
   @DoNotStrip
   @Keep
@@ -117,15 +117,15 @@ abstract class HybridFalqOSSpec: HybridObject() {
 
   @DoNotStrip
   @Keep
-  abstract fun readNotifications(limit: Double): String
+  abstract fun readNotifications(limit: Double): Promise<String>
 
   @DoNotStrip
   @Keep
-  abstract fun readSms(limit: Double): String
+  abstract fun readSms(limit: Double): Promise<String>
 
   @DoNotStrip
   @Keep
-  abstract fun readCallLogs(limit: Double): String
+  abstract fun readCallLogs(limit: Double): Promise<String>
 
   @DoNotStrip
   @Keep
@@ -137,11 +137,11 @@ abstract class HybridFalqOSSpec: HybridObject() {
 
   @DoNotStrip
   @Keep
-  abstract fun getLocation(): String
+  abstract fun getLocation(): Promise<String>
 
   @DoNotStrip
   @Keep
-  abstract fun queryRecentPhotos(limit: Double): String
+  abstract fun queryRecentPhotos(limit: Double): Promise<String>
 
   @DoNotStrip
   @Keep
@@ -149,7 +149,7 @@ abstract class HybridFalqOSSpec: HybridObject() {
 
   @DoNotStrip
   @Keep
-  abstract fun probeHealthConnect(): String
+  abstract fun probeHealthConnect(): Promise<String>
 
   @DoNotStrip
   @Keep
@@ -177,11 +177,11 @@ abstract class HybridFalqOSSpec: HybridObject() {
 
   @DoNotStrip
   @Keep
-  abstract fun listCalendarEventsJson(hoursAhead: Double): String
+  abstract fun listCalendarEventsJson(hoursAhead: Double): Promise<String>
 
   @DoNotStrip
   @Keep
-  abstract fun getRecentNotificationsJson(): String
+  abstract fun getRecentNotificationsJson(): Promise<String>
 
   @DoNotStrip
   @Keep
@@ -189,11 +189,11 @@ abstract class HybridFalqOSSpec: HybridObject() {
 
   @DoNotStrip
   @Keep
-  abstract fun queryModeDb(modeId: String, sql: String, paramsJson: String): String
+  abstract fun queryModeDb(modeId: String, sql: String, paramsJson: String): Promise<String>
 
   @DoNotStrip
   @Keep
-  abstract fun execModeDb(modeId: String, sql: String, paramsJson: String): String
+  abstract fun execModeDb(modeId: String, sql: String, paramsJson: String): Promise<String>
 
   @DoNotStrip
   @Keep

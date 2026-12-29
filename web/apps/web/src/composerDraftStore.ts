@@ -118,6 +118,11 @@ import { persist, type PersistStorage, type StorageValue } from "zustand/middlew
 import { useShallow } from "zustand/react/shallow";
 import { draftModelSelectionApplies } from "./lib/chatThreadActions";
 import { createDeferredStorage, createMemoryStorage } from "./lib/storage";
+import {
+  deleteDraftImageDataUrl,
+  loadDraftImageDataUrl,
+  saveDraftImageDataUrl,
+} from "./lib/draftImageIdb";
 import { getDefaultServerModel } from "./providerModels";
 import {
   replaceComposerContextReferences,
@@ -272,36 +277,71 @@ function stringifyComposerDraftState(
   return `{"state":{"draftsByThreadKey":{${drafts.join(",")}},${rest},"version":${JSON.stringify(version ?? COMPOSER_DRAFT_STORAGE_VERSION)}}`;
 }
 
-const COMPOSER_IDLE_SAVE_MAX_WAIT_MS = 1_000;
-let composerDraftSaveIsUrgent = false;
-let composerDraftIdleSave: number | null = null;
+const INLINE_DRAFT_IMAGE_DATA_URL_MAX_BYTES = 16 * 1024;
+const idbOffloadedDataUrls = new Map<string, string>();
 
-function cancelComposerDraftIdleSave(): void {
-  if (composerDraftIdleSave !== null) cancelIdleCallback(composerDraftIdleSave);
-  composerDraftIdleSave = null;
+/** Offloads heavy inline image `dataUrl` blobs (>16 KiB) to IndexedDB so `localStorage` stays tiny. */
+function offloadHeavyAttachments(
+  attachments: ReadonlyArray<PersistedComposerImageAttachment>,
+): ReadonlyArray<PersistedComposerImageAttachment> {
+  let changed = false;
+  const next = attachments.map((attachment) => {
+    if (attachment.dataUrl.length <= INLINE_DRAFT_IMAGE_DATA_URL_MAX_BYTES) {
+      return attachment;
+    }
+    changed = true;
+    const idbKey = attachment.idbKey ?? attachment.id;
+    if (idbOffloadedDataUrls.get(idbKey) !== attachment.dataUrl) {
+      idbOffloadedDataUrls.set(idbKey, attachment.dataUrl);
+      void saveDraftImageDataUrl(idbKey, attachment.dataUrl);
+    }
+    return {
+      ...attachment,
+      dataUrl: "",
+      idbKey,
+    };
+  });
+  return changed ? next : attachments;
+}
+
+/** Strips inline `dataUrl` payloads from a persisted draft state as a quota-recovery fallback. */
+function stripInlineDataUrlsFromPersistedState(
+  state: PersistedComposerDraftStoreState,
+): PersistedComposerDraftStoreState {
+  const nextDrafts: Record<string, PersistedComposerThreadDraftState> = {};
+  for (const [key, draft] of Object.entries(state.draftsByThreadKey)) {
+    nextDrafts[key] = {
+      ...draft,
+      attachments: draft.attachments.map((attachment) => {
+        const idbKey = attachment.idbKey ?? attachment.id;
+        if (attachment.dataUrl.length > 0 && idbOffloadedDataUrls.get(idbKey) !== attachment.dataUrl) {
+          idbOffloadedDataUrls.set(idbKey, attachment.dataUrl);
+          void saveDraftImageDataUrl(idbKey, attachment.dataUrl);
+        }
+        return { ...attachment, dataUrl: "", idbKey };
+      }),
+    };
+  }
+  return { ...state, draftsByThreadKey: nextDrafts };
+}
+
+function stripInlineDataUrlsFromJson(text: string): string | null {
+  try {
+    const parsed = JSON.parse(text) as StorageValue<PersistedComposerDraftStoreState>;
+    if (!parsed || typeof parsed !== "object" || !parsed.state?.draftsByThreadKey) return null;
+    const stripped = stripInlineDataUrlsFromPersistedState(parsed.state);
+    return stringifyComposerDraftState(stripped, parsed.version);
+  } catch {
+    return null;
+  }
 }
 
 /** Saves the pending drafts now. False while they are still unsaved because storage failed. */
 function flushComposerDrafts(): boolean {
-  cancelComposerDraftIdleSave();
-  composerDraftSaveIsUrgent = true;
-  try {
-    return composerDebouncedStorage.flush();
-  } finally {
-    composerDraftSaveIsUrgent = false;
-  }
+  return composerDebouncedStorage.flush();
 }
 
 function serializeComposerDraftState(value: StorageValue<ComposerPersistState>): string | null {
-  // The debounce ends while the person may still be typing: null keeps the write pending, and the
-  // next idle moment makes it. Without idle callbacks, as in Safari, it goes out here.
-  if (!composerDraftSaveIsUrgent && typeof requestIdleCallback === "function") {
-    cancelComposerDraftIdleSave();
-    composerDraftIdleSave = requestIdleCallback(() => void flushComposerDrafts(), {
-      timeout: COMPOSER_IDLE_SAVE_MAX_WAIT_MS,
-    });
-    return null;
-  }
   composerDraftStoredText = null;
   if (!("capturedState" in value.state)) {
     return JSON.stringify({ state: value.state, version: value.version });
@@ -341,19 +381,40 @@ const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPers
       }
     },
     setItem: (name, text) => {
-      try {
-        if (text !== composerDraftStoredText) composerDraftBaseStorage.setItem(name, text);
+      const commitWrite = (writtenText: string, writtenMerged?: PersistedComposerDraftStoreState) => {
         if (composerDraftPendingWrite?.text === text) {
-          composerDraftLastWrite = composerDraftPendingWrite;
+          composerDraftLastWrite = {
+            ...composerDraftPendingWrite,
+            text: writtenText,
+            merged: writtenMerged ?? composerDraftPendingWrite.merged,
+          };
           for (const key of composerDraftPendingWrite.cleared) composerDraftClearedKeys.delete(key);
           confirmWrittenAttachments(composerDraftLastWrite.merged);
         }
+      };
+      try {
+        if (text !== composerDraftStoredText) composerDraftBaseStorage.setItem(name, text);
+        commitWrite(text);
       } catch {
-        // Leave composerDraftLastWrite unchanged so attachment verification detects failed writes.
+        // QuotaExceededError or oversized payload: strip inline image dataUrls and retry immediately
+        // so typed text prompts are NEVER silently dropped.
+        try {
+          const strippedMerged = composerDraftPendingWrite?.text === text
+            ? stripInlineDataUrlsFromPersistedState(composerDraftPendingWrite.merged)
+            : undefined;
+          const strippedText = strippedMerged
+            ? stringifyComposerDraftState(strippedMerged, COMPOSER_DRAFT_STORAGE_VERSION)
+            : stripInlineDataUrlsFromJson(text);
+          if (strippedText !== null && strippedText !== text) {
+            composerDraftBaseStorage.setItem(name, strippedText);
+            commitWrite(strippedText, strippedMerged);
+          }
+        } catch {
+          // Leave composerDraftLastWrite unchanged so attachment verification detects failed writes.
+        }
       }
     },
     removeItem: (name) => {
-      cancelComposerDraftIdleSave();
       try {
         composerDraftBaseStorage.removeItem(name);
       } catch {
@@ -398,6 +459,7 @@ export const PersistedComposerImageAttachment = Schema.Struct({
   sizeBytes: Schema.Number,
   source: Schema.optional(SnapShotSource),
   dataUrl: Schema.String,
+  idbKey: Schema.optionalKey(Schema.String),
 });
 export type PersistedComposerImageAttachment = typeof PersistedComposerImageAttachment.Type;
 
@@ -1631,6 +1693,7 @@ function normalizePersistedAttachment(value: unknown): PersistedComposerImageAtt
   const mimeType = candidate.mimeType;
   const sizeBytes = candidate.sizeBytes;
   const dataUrl = candidate.dataUrl;
+  const idbKey = typeof candidate.idbKey === "string" && candidate.idbKey.length > 0 ? candidate.idbKey : undefined;
   if (
     typeof id !== "string" ||
     typeof name !== "string" ||
@@ -1639,7 +1702,7 @@ function normalizePersistedAttachment(value: unknown): PersistedComposerImageAtt
     !Number.isFinite(sizeBytes) ||
     typeof dataUrl !== "string" ||
     id.length === 0 ||
-    dataUrl.length === 0
+    (dataUrl.length === 0 && idbKey === undefined)
   ) {
     return null;
   }
@@ -1649,6 +1712,7 @@ function normalizePersistedAttachment(value: unknown): PersistedComposerImageAtt
     mimeType,
     sizeBytes,
     dataUrl,
+    ...(idbKey !== undefined ? { idbKey } : {}),
     ...(isSnapShotSource(candidate.source) ? { source: candidate.source } : {}),
   };
 }
@@ -2687,7 +2751,7 @@ export function partializeComposerDraftStoreState(
     }
     const persistedDraft: Types.DeepMutable<PersistedComposerThreadDraftState> = {
       prompt: draft.prompt,
-      attachments,
+      attachments: offloadHeavyAttachments(attachments) as PersistedComposerImageAttachment[],
       ...(draft.files.length > 0
         ? {
             files: draft.files.map((file) => ({
@@ -2900,11 +2964,16 @@ function verifyPersistedAttachments(
       return state;
     }
     const imageIdSet = new Set(current.images.map((image) => image.id));
-    const savedUrls = new Map(saved.map(({ id, dataUrl }) => [id, dataUrl]));
+    const savedById = new Map(saved.map((item) => [item.id, item]));
     const ownedAttachments = current.persistedAttachments.filter(({ id }) => imageIdSet.has(id));
-    const confirmedAttachments = ownedAttachments.filter(
-      ({ id, dataUrl }) => savedUrls.get(id) === dataUrl,
-    );
+    const confirmedAttachments = ownedAttachments.filter((item) => {
+      const storedItem = savedById.get(item.id);
+      if (!storedItem) return false;
+      return (
+        storedItem.dataUrl === item.dataUrl ||
+        (storedItem.idbKey !== undefined && storedItem.idbKey === (item.idbKey ?? item.id))
+      );
+    });
     // A deferred write still carries the unconfirmed records; it clears their warning when it lands.
     const persistedAttachments = deferred ? ownedAttachments : confirmedAttachments;
     const persistedIdSet = new Set(confirmedAttachments.map(({ id }) => id));
@@ -2935,15 +3004,19 @@ function confirmWrittenAttachments(written: PersistedComposerDraftStoreState): v
     let nextDraftsByThreadKey: Record<string, ComposerThreadDraftState> | null = null;
     for (const [threadKey, draft] of Object.entries(state.draftsByThreadKey)) {
       if (draft.nonPersistedImageIds.length === 0) continue;
-      const savedUrls = new Map(
-        (written.draftsByThreadKey[threadKey]?.attachments ?? []).map(({ id, dataUrl }) => [
-          id,
-          dataUrl,
-        ]),
+      const savedById = new Map(
+        (written.draftsByThreadKey[threadKey]?.attachments ?? []).map((item) => [item.id, item]),
       );
       const confirmedIds = new Set(
         draft.persistedAttachments
-          .filter(({ id, dataUrl }) => savedUrls.get(id) === dataUrl)
+          .filter((item) => {
+            const storedItem = savedById.get(item.id);
+            if (!storedItem) return false;
+            return (
+              storedItem.dataUrl === item.dataUrl ||
+              (storedItem.idbKey !== undefined && storedItem.idbKey === (item.idbKey ?? item.id))
+            );
+          })
           .map(({ id }) => id),
       );
       const nonPersistedImageIds = draft.nonPersistedImageIds.filter((id) => !confirmedIds.has(id));
@@ -3044,8 +3117,10 @@ function toHydratedThreadDraft(
     images,
     files,
     nonPersistedImageIds: [],
-    persistedAttachments: persistedDraft.attachments.filter((attachment) =>
-      hydratedImageIds.has(attachment.id),
+    persistedAttachments: persistedDraft.attachments.filter(
+      (attachment) =>
+        hydratedImageIds.has(attachment.id) ||
+        (attachment.idbKey !== undefined && attachment.dataUrl.length === 0),
     ),
     terminalContexts:
       persistedDraft.terminalContexts?.map((context) => ({
@@ -4915,6 +4990,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             composerDraftClearedKeys.add(threadKey);
             for (const image of current.images) {
               revokeObjectPreviewUrl(image.previewUrl);
+              idbOffloadedDataUrls.delete(image.id);
+              void deleteDraftImageDataUrl(image.id);
             }
             const nextDraft: ComposerThreadDraftState = {
               ...current,
@@ -5019,6 +5096,56 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 );
 
 composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
+
+/** Asynchronously restores heavy draft image blobs offloaded to IndexedDB on page reload. */
+function hydrateOffloadedDraftImagesFromIdb(): void {
+  const drafts = composerDraftStore.getState().draftsByThreadKey;
+  for (const [threadKey, draft] of Object.entries(drafts)) {
+    const pending = draft.persistedAttachments.filter(
+      (attachment) =>
+        attachment.idbKey !== undefined &&
+        attachment.dataUrl.length === 0 &&
+        !draft.images.some((img) => img.id === attachment.id),
+    );
+    if (pending.length === 0) continue;
+    void Promise.all(
+      pending.map(async (attachment) => {
+        const dataUrl = await loadDraftImageDataUrl(attachment.idbKey!);
+        if (!dataUrl) return null;
+        return { ...attachment, dataUrl };
+      }),
+    ).then((loaded) => {
+      const resolved = loaded.filter(
+        (item): item is PersistedComposerImageAttachment => item !== null,
+      );
+      if (resolved.length === 0) return;
+      const hydrated = hydrateImagesFromPersisted(resolved);
+      if (hydrated.length === 0) return;
+      composerDraftStore.setState((state) => {
+        const current = state.draftsByThreadKey[threadKey];
+        if (!current) return state;
+        const existingIds = new Set(current.images.map((img) => img.id));
+        const additions = hydrated.filter((img) => !existingIds.has(img.id));
+        if (additions.length === 0) return state;
+        const resolvedById = new Map(resolved.map((item) => [item.id, item]));
+        return {
+          draftsByThreadKey: {
+            ...state.draftsByThreadKey,
+            [threadKey]: {
+              ...current,
+              images: [...current.images, ...additions],
+              persistedAttachments: current.persistedAttachments.map(
+                (item) => resolvedById.get(item.id) ?? item,
+              ),
+            },
+          },
+        };
+      });
+    });
+  }
+}
+
+hydrateOffloadedDraftImagesFromIdb();
 
 export const useComposerDraftStore = composerDraftStore;
 

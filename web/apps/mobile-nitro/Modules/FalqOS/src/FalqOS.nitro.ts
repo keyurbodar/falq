@@ -38,7 +38,7 @@ export declare class FalqOS extends HybridObject {
   // Accessibility UI tree, screen capture & actions
   isAccessibilityEnabled(): boolean;
   openAccessibilitySettings(): void;
-  getAccessibilityTreeJson(): string;
+  getAccessibilityTreeJson(): Promise<string>;
   captureScreen(displayId?: number): Promise<string>;
   performAction(actionJson: string): boolean;
   tapNode(nodeId: number): boolean;
@@ -47,15 +47,15 @@ export declare class FalqOS extends HybridObject {
   globalAction(action: string): boolean;
 
   // Deep Android OS context sensors (runtime-permission-guarded JSON)
-  readNotifications(limit: number): string;
-  readSms(limit: number): string;
-  readCallLogs(limit: number): string;
+  readNotifications(limit: number): Promise<string>;
+  readSms(limit: number): Promise<string>;
+  readCallLogs(limit: number): Promise<string>;
   getClipboard(): string;
   setClipboard(text: string): boolean;
-  getLocation(): string;
-  queryRecentPhotos(limit: number): string;
+  getLocation(): Promise<string>;
+  queryRecentPhotos(limit: number): Promise<string>;
   createAlarm(hour: number, minute: number, label: string): boolean;
-  probeHealthConnect(): string;
+  probeHealthConnect(): Promise<string>;
   probeAppFunctions(): string;
 
   // Network connectivity & APK installation
@@ -66,12 +66,12 @@ export declare class FalqOS extends HybridObject {
   getGrantedCapabilitiesJson(): string;
   readClipboard(): string | undefined;
   writeClipboard(text: string): boolean;
-  listCalendarEventsJson(hoursAhead: number): string;
-  getRecentNotificationsJson(): string;
+  listCalendarEventsJson(hoursAhead: number): Promise<string>;
+  getRecentNotificationsJson(): Promise<string>;
   authenticateBiometric(title: string, subtitle: string): Promise<boolean>;
 
   // Isolated per-mode local SQLite (WAL)
-  queryModeDb(modeId: string, sql: string, paramsJson: string): string;
-  execModeDb(modeId: string, sql: string, paramsJson: string): string;
+  queryModeDb(modeId: string, sql: string, paramsJson: string): Promise<string>;
+  execModeDb(modeId: string, sql: string, paramsJson: string): Promise<string>;
   closeModeDb(modeId: string): void;
 }

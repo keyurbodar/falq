@@ -302,6 +302,31 @@ pub layer FalqScmApiLive(
     fn raw_blob(id: str, max_edge: Option<u64>, req: http.Request) -> http.Response fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        let disk_path = std.sync.Shared.with_mutex<store.Store, Option<str>>(db_ref) { s => s.blob_disk_path(id) }
+        if disk_path is .Some(_) {
+            let edge: u64 = if max_edge is .Some(n) { std.num.clamp(n, BLOB_EDGE_MIN, BLOB_EDGE_MAX) } else { 0u64 }
+            let key = "blob|${id}|${edge}"
+            let known: Option<Thumbnail> = if edge == 0u64 { .None } else {
+                std.sync.Shared.with<KeptReplies<Thumbnail>, Option<Thumbnail>>(fx.web.thumbs) { c => c.find_thumbnail(key) }
+            }
+            if known is .Some(t) && !t.png.is_empty() {
+                return bytes_reply(req, "\"${id}-${edge}\"", "image/png", t.png.view_of(), "private, max-age=31536000, immutable")
+            }
+            let fetched = std.sync.Shared.with_mutex<store.Store, Result<Option<store.BlobRow>, bsqlite.Error>>(db_ref) { mut s => try s.get_blob(id) }
+            let row = match fetched {
+                .Ok(.Some(b)) => b
+                .Ok(.None) => fail answered(404u16, "unknown_blob", "no blob '${id}'")
+                .Err(e) => fail store_failed(e)
+            }
+            if edge > 0u64 && known is .None {
+                let made = shrink_blob(row, edge.to_u32())
+                std.sync.Shared.with<KeptReplies<Thumbnail>, ()>(fx.web.thumbs) { c => c.keep(key, made.clone(), made.png.len() + 64u64) }
+                if !made.png.is_empty() {
+                    return bytes_reply(req, "\"${id}-${edge}\"", "image/png", made.png.view_of(), "private, max-age=31536000, immutable")
+                }
+            }
+            return bytes_reply(req, "\"${row.meta.id}\"", plain_mime(row.meta.mime_type), row.data.view_of(), "private, max-age=31536000, immutable", blob_csp(row.meta.mime_type))
+        }
         serve_blob(fx, id, max_edge, req)?
     }
 

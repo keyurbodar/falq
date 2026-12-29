@@ -596,7 +596,24 @@ pub layer FalqApiLive(
     fn send_turn(id: str, body: SendRequest, traceparent: Option<str>, tracestate: Option<str>) -> SendReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        send_from_client(fx, id, body, trace_parent(traceparent, tracestate))
+        let reply = send_from_client(fx, id, body, trace_parent(traceparent, tracestate))
+        if reply.ok && !reply.turn_id.is_empty() && !reply.deduplicated && reply.phase == "queued" {
+            let now_ms = wall_ms()
+            let _ = std.sync.Shared.with_mutex<store.Store, Result<i64, bsqlite.Error>>(db_ref) { mut s =>
+                let _ = try backfill_timeline(mut s, id)
+                try s.append_turn_item(store.TurnItemRow {
+                    id: "${reply.turn_id}:user",
+                    thread_id: id.clone(),
+                    turn_id: reply.turn_id.clone(),
+                    kind: "user",
+                    content: body.prompt.clone(),
+                    meta_json: "{}",
+                    attachment_ids_json: std.json.encode(body.attachment_ids),
+                    created_at: now_ms,
+                })
+            }
+        }
+        reply
     }
 
     fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply {
@@ -1256,13 +1273,7 @@ pub layer FalqOpsApiLive(
     }
 
     fn get_blob(id: str) -> BlobGetReply {
-        let fx = FalqRuntime.from_cell(cell)
-        defer FalqRuntime.close(move fx)
-        let found = if fx.readers is .Some(rp) && (try rp.get_blob(id)) is .Ok(row) {
-            row
-        } else {
-            std.sync.Shared.with_mutex<store.Store, Option<store.BlobRow>>(db_ref) { mut s => s.get_blob(id) ?? .None }
-        }
+        let found = std.sync.Shared.with_mutex<store.Store, Option<store.BlobRow>>(db_ref) { mut s => s.get_blob(id) ?? .None }
         if found is .Some(b) {
             BlobGetReply {
                 found: true,

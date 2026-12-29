@@ -3,6 +3,7 @@ namespace store
 
 pub struct Store {
     pub db: bsqlite.Database
+    pub db_path: str = ""
 }
 
 priv fn sql_text(s: str) -> bsqlite.OwnedVal {
@@ -60,7 +61,8 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     converge_ext_schema(mut db)?
     converge_guest_share_schema(mut db)?
     converge_pr_schema(mut db)?
-    Store { db: move db }
+    let stored_path = if path == ":memory:" { "" } else { path.clone() }
+    Store { db: move db, db_path: stored_path }
 }
 
 pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
@@ -77,7 +79,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     converge_ext_schema(mut db)?
     converge_guest_share_schema(mut db)?
     converge_pr_schema(mut db)?
-    Store { db: move db }
+    Store { db: move db, db_path: "" }
 }
 
 /// Moves the write-ahead log into the database and empties its file when that is over `max_wal_bytes`; true when it did.
@@ -926,15 +928,68 @@ priv fn val_int(v: bsqlite.OwnedVal) -> i64 {
 
 // ---- content-addressed blobs ----
 
+priv fn blob_root_dir(db_path: str) -> Option<str> {
+    if db_path.is_empty() || db_path == ":memory:" {
+        return .None
+    }
+    let parent = std.path.parent(db_path) ?? "."
+    .Some(if parent.is_empty() { "blobs" } else { std.path.join(parent, "blobs") })
+}
+
+/// Content-addressed disk path `<db_parent>/blobs/<id[0..2]>/<id[2..4]>/<id>` for file-backed stores.
+/// Returns `.None` for `:memory:` stores or invalid blob ids.
+pub fn Store.blob_disk_path(s: Store, id: str) -> Option<str> {
+    if id.len() < 4u64 || id.contains("/") || id.contains("\\") || id.contains("..") {
+        return .None
+    }
+    if blob_root_dir(s.db_path) is .Some(root) {
+        .Some(std.path.join(root, "${id[0u64..2u64]}/${id[2u64..4u64]}/${id}"))
+    } else {
+        .None
+    }
+}
+
+priv fn write_blob_to_disk(db_path: str, final_path: str, id: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(final_path) ?? false {
+        return true
+    }
+    let root = match blob_root_dir(db_path) {
+        .Some(r) => r
+        .None => return false
+    }
+    let tmp_dir = std.path.join(root, ".tmp")
+    let final_parent = std.path.parent(final_path) ?? root
+    let tmp_path = std.path.join(tmp_dir, "${id}.tmp")
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        std.sys.Fs.make_dir_all(final_parent)?
+        std.sys.Fs.write(tmp_path, data.to_vec())?
+        std.sys.Fs.rename(tmp_path, final_path)?
+    }
+    if written.is_ok() {
+        true
+    } else {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        std.sys.Fs.exists(final_path) ?? false
+    }
+}
+
 pub fn Store.put_blob(mut s: Store, mime_type: str, filename: str, data: [u8], now_ms: i64) -> BlobMeta needs { std.sys.Fs } fails { bsqlite.Error } {
     let id = sha256_hex(data)
     let size = data.len().to_i64()
+    let stored_on_disk = if s.blob_disk_path(id) is .Some(disk_path) {
+        write_blob_to_disk(s.db_path, disk_path, id, data)
+    } else {
+        false
+    }
+    let empty_bytes: Vec<u8> = []
+    let inline_data = if stored_on_disk { empty_bytes } else { data.to_vec() }
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(id),
         sql_text(mime_type),
         sql_text(filename),
         .Int(size),
-        .Blob(data.to_vec()),
+        .Blob(inline_data),
         .Int(now_ms),
     ]
     let _ = s.db.exec_params(
@@ -958,6 +1013,11 @@ pub fn Store.get_blob(mut s: Store, id: str) -> Option<BlobRow> needs { std.sys.
         return .None
     }
     let vals = rs.rows[0].vals.view_of()
+    let data = if s.blob_disk_path(id) is .Some(disk_path) && (try std.sys.Fs.read(disk_path)) is .Ok(disk_bytes) {
+        disk_bytes
+    } else {
+        val_blob(vals[4])
+    }
     .Some(BlobRow {
         meta: BlobMeta {
             id: val_text(vals[0]),
@@ -966,13 +1026,16 @@ pub fn Store.get_blob(mut s: Store, id: str) -> Option<BlobRow> needs { std.sys.
             size_bytes: val_int(vals[3]),
             created_at: val_int(vals[5]),
         },
-        data: val_blob(vals[4]),
+        data: data,
     })
 }
 
 pub fn Store.delete_blob(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     let _ = s.db.exec_params("DELETE FROM blobs WHERE id = ?", params.view_of())?
+    if s.blob_disk_path(id) is .Some(disk_path) {
+        let _ = try std.sys.Fs.remove(disk_path)
+    }
 }
 
 // ---- inbound HMAC webhooks ----

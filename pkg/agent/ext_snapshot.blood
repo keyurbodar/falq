@@ -1,0 +1,187 @@
+/// Lock-free `AtomicU64` epoch-guarded compiled extension snapshot with `u64` capability bitmasks.
+///
+/// Hot-path capability checks execute as a single bitwise operation `(granted & required) == required`
+/// against an immutable snapshot; workers detect snapshot updates with a single `Relaxed` atomic load
+/// and only acquire the snapshot mutex when the epoch advances.
+namespace agent
+
+// ---- u64 capability bitmask constants ----
+
+pub const CAP_BIT_CORE_VAULT: u64 = 1u64 << 0u64
+pub const CAP_BIT_CORE_MODELS: u64 = 1u64 << 1u64
+pub const CAP_BIT_CORE_HARNESSES: u64 = 1u64 << 2u64
+pub const CAP_BIT_CORE_SCHEDULER: u64 = 1u64 << 3u64
+pub const CAP_BIT_CORE_VOICE: u64 = 1u64 << 4u64
+pub const CAP_BIT_CORE_PUSH: u64 = 1u64 << 5u64
+pub const CAP_BIT_SQLITE: u64 = 1u64 << 6u64
+pub const CAP_BIT_HTTP: u64 = 1u64 << 7u64
+pub const CAP_BIT_KV: u64 = 1u64 << 8u64
+pub const CAP_BIT_OS_OVERLAY: u64 = 1u64 << 9u64
+pub const CAP_BIT_OS_ACCESSIBILITY: u64 = 1u64 << 10u64
+pub const CAP_BIT_OS_SHORTCUTS: u64 = 1u64 << 11u64
+pub const CAP_BIT_OS_NOTIFICATIONS: u64 = 1u64 << 12u64
+pub const CAP_BIT_OS_BIOMETRICS: u64 = 1u64 << 13u64
+pub const CAP_BIT_OS_SENSORS: u64 = 1u64 << 14u64
+
+/// Maps a core service or OS/mobile capability name to its `u64` bitmask, or `0u64` if unknown.
+pub fn cap_bit_for_service(service_name: str) -> u64 {
+    match service_name.lower() {
+        "core_vault" | "vault" => CAP_BIT_CORE_VAULT
+        "core_models" | "models" => CAP_BIT_CORE_MODELS
+        "core_harnesses" | "harnesses" => CAP_BIT_CORE_HARNESSES
+        "core_scheduler" | "scheduler" => CAP_BIT_CORE_SCHEDULER
+        "core_voice" | "voice" => CAP_BIT_CORE_VOICE
+        "core_push" | "push" => CAP_BIT_CORE_PUSH
+        "sqlite" => CAP_BIT_SQLITE
+        "http" => CAP_BIT_HTTP
+        "kv" => CAP_BIT_KV
+        "os_overlay" | "mobile_overlay" | "overlay" => CAP_BIT_OS_OVERLAY
+        "os_accessibility" | "mobile_accessibility" | "accessibility" => CAP_BIT_OS_ACCESSIBILITY
+        "os_shortcuts" | "mobile_shortcuts" | "shortcuts" => CAP_BIT_OS_SHORTCUTS
+        "os_notifications" | "mobile_notifications" | "notifications" => CAP_BIT_OS_NOTIFICATIONS
+        "os_biometrics" | "mobile_biometrics" | "biometrics" => CAP_BIT_OS_BIOMETRICS
+        "os_sensors" | "mobile_sensors" | "sensors" => CAP_BIT_OS_SENSORS
+        _ => 0u64
+    }
+}
+
+/// Compiles declarative v2 extension capabilities into a single `u64` bitmask for O(1) runtime checks.
+pub fn compile_caps_v2_mask(caps: ExtensionCapsV2) -> u64 {
+    let mask: u64 = 0u64
+    if caps.core_vault || caps.vault { mask = mask | CAP_BIT_CORE_VAULT }
+    if caps.core_models { mask = mask | CAP_BIT_CORE_MODELS }
+    if caps.core_harnesses { mask = mask | CAP_BIT_CORE_HARNESSES }
+    if caps.core_scheduler { mask = mask | CAP_BIT_CORE_SCHEDULER }
+    if caps.core_voice { mask = mask | CAP_BIT_CORE_VOICE }
+    if caps.core_push { mask = mask | CAP_BIT_CORE_PUSH }
+    if caps.sqlite { mask = mask | CAP_BIT_SQLITE }
+    if caps.http { mask = mask | CAP_BIT_HTTP }
+    if caps.kv { mask = mask | CAP_BIT_KV }
+    for name in caps.os_caps {
+        mask = mask | cap_bit_for_service(name)
+    }
+    for name in caps.mobile_caps {
+        mask = mask | cap_bit_for_service(name)
+    }
+    mask
+}
+
+/// Returns `true` iff every bit set in `required_mask` is also set in `granted_mask`.
+pub fn cap_mask_allows(granted_mask: u64, required_mask: u64) -> bool {
+    (granted_mask & required_mask) == required_mask
+}
+
+// ---- Compiled immutable snapshot types ----
+
+@derive(std.Json, Eq, Show)
+pub struct CompiledExtEntry {
+    pub id: str
+    pub enabled: bool
+    pub kind: str
+    pub chrome: str
+    pub cap_mask: u64
+    pub storage_mode: str
+    pub has_web_bundle: bool
+    pub has_mobile_bundle: bool
+    pub has_overlay_bundle: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompiledExtSnapshot {
+    pub epoch: u64
+    pub active_theme: str
+    pub entries: Map<str, CompiledExtEntry>
+}
+
+pub struct ExtSnapshotStore {
+    epoch: std.sync.Shared<std.sync.Atomic<u64>>
+    snapshot: std.sync.Shared<std.sync.Mutex<CompiledExtSnapshot>>
+}
+
+priv fn compile_ext_entry(m: ExtensionManifestV2, enabled_ids: [str]) -> CompiledExtEntry {
+    let has_web = !m.ui.entry.is_empty() || m.ui_surfaces.contains("web")
+    let has_mobile = !m.mobile.entry.is_empty() || m.ui_surfaces.contains("mobile")
+    let has_overlay = !m.mobile.overlay.is_empty()
+    let is_enabled = m.enabled && enabled_ids.any({ id => id == m.id })
+    CompiledExtEntry {
+        id: m.id.clone(),
+        enabled: is_enabled,
+        kind: m.kind.clone(),
+        chrome: m.chrome.clone(),
+        cap_mask: compile_caps_v2_mask(m.caps),
+        storage_mode: resolve_storage_mode(m).as_str(),
+        has_web_bundle: has_web,
+        has_mobile_bundle: has_mobile,
+        has_overlay_bundle: has_overlay,
+    }
+}
+
+/// Creates a new empty snapshot store at epoch `0`.
+pub fn ExtSnapshotStore.new() -> ExtSnapshotStore {
+    let initial = CompiledExtSnapshot {
+        epoch: 0u64,
+        active_theme: "",
+        entries: Map.new(),
+    }
+    ExtSnapshotStore {
+        epoch: std.sync.Shared.new_atomic<u64>(0u64),
+        snapshot: std.sync.Shared.new_mutex<CompiledExtSnapshot>(move initial),
+    }
+}
+
+/// Releases the underlying shared atomic and mutex handles.
+pub fn ExtSnapshotStore.close(move st: ExtSnapshotStore) {
+    std.sync.Shared.release_atomic<u64>(move st.epoch)
+    std.sync.Shared.release_mutex<CompiledExtSnapshot>(move st.snapshot)
+}
+
+/// Returns the current snapshot epoch via a single `Relaxed` atomic load (0 locks).
+pub fn ExtSnapshotStore.current_epoch(st: ExtSnapshotStore) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(st.epoch, { a => a.load(std.sync.Ordering.Relaxed) })
+}
+
+/// Compiles an immutable snapshot outside the lock, swaps it under the mutex, and bumps the atomic epoch.
+pub fn ExtSnapshotStore.publish(
+    st: ExtSnapshotStore,
+    active_theme: str,
+    manifests: [ExtensionManifestV2],
+    enabled_ids: [str],
+) -> u64 {
+    let entries: Map<str, CompiledExtEntry> = Map.new()
+    for m in manifests {
+        let entry = compile_ext_entry(m, enabled_ids)
+        entries.insert(entry.id.clone(), entry)
+    }
+    let next_epoch = std.sync.Shared.with_mutex<CompiledExtSnapshot, u64>(st.snapshot, { mut snap =>
+        let bumped = snap.epoch + 1u64
+        snap = CompiledExtSnapshot {
+            epoch: bumped,
+            active_theme: active_theme.clone(),
+            entries: entries.clone(),
+        }
+        bumped
+    })
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(st.epoch, { a => a.store(next_epoch, std.sync.Ordering.Release) })
+    next_epoch
+}
+
+/// Returns `.None` immediately with 0 locks when `local_epoch == current_epoch`; otherwise returns the latest snapshot.
+pub fn ExtSnapshotStore.refresh_if_stale(st: ExtSnapshotStore, local_epoch: u64) -> Option<CompiledExtSnapshot> {
+    if st.current_epoch() == local_epoch {
+        return .None
+    }
+    let latest = std.sync.Shared.with_mutex<CompiledExtSnapshot, CompiledExtSnapshot>(st.snapshot, { mut snap =>
+        snap.clone()
+    })
+    .Some(latest)
+}
+
+/// O(1) capability check against a compiled snapshot. Disabled or unknown extensions are always denied.
+pub fn ExtSnapshotStore.check_cap(snap: CompiledExtSnapshot, ext_id: str, required_mask: u64) -> bool {
+    try {
+        let entry = snap.entries.get(ext_id)?
+        entry.enabled && cap_mask_allows(entry.cap_mask, required_mask)
+    } catch {
+        std.NotFound { .. } => false
+    }
+}

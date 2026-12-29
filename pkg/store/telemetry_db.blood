@@ -1,0 +1,238 @@
+/// Dedicated `telemetry.db` WAL store for high-frequency observability writes.
+///
+/// Isolates hang incident logs, extension error rings, and route latency samples from `core.db`
+/// so observability writes never contend with thread/turn commits.
+namespace store
+
+pub const TELEMETRY_MAX_HANG_EVENTS: i64 = 200i64
+pub const TELEMETRY_MAX_EXT_ERROR_EVENTS: i64 = 500i64
+pub const TELEMETRY_MAX_LATENCY_SAMPLES: i64 = 2000i64
+
+@derive(std.Json, Eq, Show)
+pub struct HangEventRow {
+    pub id: str
+    pub component: str
+    pub duration_ms: i64
+    pub tier: str
+    pub stack_summary: str = ""
+    pub thread_id: str = ""
+    pub timestamp_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtErrorEventRow {
+    pub id: i64 = 0i64
+    pub ext_id: str
+    pub surface: str = ""
+    pub message: str
+    pub stack: str = ""
+    pub timestamp_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LatencySampleRow {
+    pub id: i64 = 0i64
+    pub route: str
+    pub status: i64
+    pub duration_ms: i64
+    pub timestamp_ms: i64
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct LatencySummary {
+    pub count: i64 = 0i64
+    pub p50_ms: i64 = 0i64
+    pub p95_ms: i64 = 0i64
+    pub max_ms: i64 = 0i64
+    pub avg_ms: i64 = 0i64
+}
+
+pub struct TelemetryStore {
+    pub db: bsqlite.Database
+    pub db_path: str = ""
+}
+
+priv fn apply_telemetry_pragmas(mut db: bsqlite.Database, is_file: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.millis(5000i64))
+    let _ = db.exec("PRAGMA busy_timeout=5000")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    if is_file {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+    }
+}
+
+priv fn apply_telemetry_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS hang_events (id TEXT PRIMARY KEY, component TEXT NOT NULL, duration_ms INTEGER NOT NULL, tier TEXT NOT NULL, stack_summary TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', timestamp_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_hang_events_ts ON hang_events(timestamp_ms DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS ext_error_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ext_id TEXT NOT NULL, surface TEXT NOT NULL DEFAULT '', message TEXT NOT NULL, stack TEXT NOT NULL DEFAULT '', timestamp_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_ext_error_events_ext ON ext_error_events(ext_id, id DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS latency_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, route TEXT NOT NULL, status INTEGER NOT NULL, duration_ms INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_latency_samples_route ON latency_samples(route, id DESC)")?
+}
+
+/// Opens `<data_dir>/telemetry.db` (or `:memory:` for tests) with WAL mode and telemetry schema.
+pub fn TelemetryStore.open(path: str) -> TelemetryStore needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let is_mem = path == ":memory:"
+    let db = if is_mem {
+        bsqlite.Database.open_memory_rw()?
+    } else {
+        bsqlite.Database.open_rw(path)?
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    apply_telemetry_pragmas(mut db, !is_mem)?
+    apply_telemetry_schema(mut db)?
+    let stored_path = if is_mem { "" } else { path.clone() }
+    TelemetryStore { db: move db, db_path: stored_path }
+}
+
+/// Opens an in-memory telemetry database for unit tests.
+pub fn TelemetryStore.open_memory() -> TelemetryStore needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    TelemetryStore.open(":memory:")?
+}
+
+/// Closes the underlying SQLite connection.
+pub fn TelemetryStore.close(move s: TelemetryStore) needs { std.sys.Fs } {
+    bsqlite.Database.close(move s.db)
+}
+
+/// Records a hang incident and prunes `hang_events` to the latest `TELEMETRY_MAX_HANG_EVENTS` rows.
+pub fn TelemetryStore.record_hang(mut s: TelemetryStore, event: HangEventRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row: Vec<bsqlite.OwnedVal> = [
+        sql_text(event.id),
+        sql_text(event.component),
+        .Int(event.duration_ms),
+        sql_text(event.tier),
+        sql_text(event.stack_summary),
+        sql_text(event.thread_id),
+        .Int(event.timestamp_ms),
+    ]
+    let keep: Vec<bsqlite.OwnedVal> = [.Int(TELEMETRY_MAX_HANG_EVENTS)]
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO hang_events (id, component, duration_ms, tier, stack_summary, thread_id, timestamp_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            row.view_of(),
+        )?
+        let _ = db.exec_params(
+            "DELETE FROM hang_events WHERE id NOT IN (SELECT id FROM hang_events ORDER BY timestamp_ms DESC, id DESC LIMIT ?)",
+            keep.view_of(),
+        )?
+    }?
+}
+
+/// Lists hang incidents newest first, bounded by `limit`.
+pub fn TelemetryStore.list_hangs(mut s: TelemetryStore, limit: i64 = TELEMETRY_MAX_HANG_EVENTS) -> Vec<HangEventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = std.num.clamp(limit, 1i64, TELEMETRY_MAX_HANG_EVENTS)
+    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, component, duration_ms, tier, stack_summary, thread_id, timestamp_ms FROM hang_events ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
+        params.view_of(),
+    )?
+    [HangEventRow {
+        id: val_text(r.vals[0]),
+        component: val_text(r.vals[1]),
+        duration_ms: val_int(r.vals[2]),
+        tier: val_text(r.vals[3]),
+        stack_summary: val_text(r.vals[4]),
+        thread_id: val_text(r.vals[5]),
+        timestamp_ms: val_int(r.vals[6]),
+    } for r in rs.rows]
+}
+
+/// Records an extension error event and prunes `ext_error_events` to the latest `TELEMETRY_MAX_EXT_ERROR_EVENTS` rows.
+pub fn TelemetryStore.record_ext_error(mut s: TelemetryStore, event: ExtErrorEventRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row: Vec<bsqlite.OwnedVal> = [
+        sql_text(event.ext_id),
+        sql_text(event.surface),
+        sql_text(event.message),
+        sql_text(event.stack),
+        .Int(event.timestamp_ms),
+    ]
+    let keep: Vec<bsqlite.OwnedVal> = [.Int(TELEMETRY_MAX_EXT_ERROR_EVENTS)]
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params(
+            "INSERT INTO ext_error_events (ext_id, surface, message, stack, timestamp_ms) VALUES (?, ?, ?, ?, ?)",
+            row.view_of(),
+        )?
+        let _ = db.exec_params(
+            "DELETE FROM ext_error_events WHERE id NOT IN (SELECT id FROM ext_error_events ORDER BY id DESC LIMIT ?)",
+            keep.view_of(),
+        )?
+    }?
+}
+
+/// Lists extension error events newest first, filtered by `ext_id` when non-empty.
+pub fn TelemetryStore.list_ext_errors(mut s: TelemetryStore, ext_id: str = "", limit: i64 = TELEMETRY_MAX_EXT_ERROR_EVENTS) -> Vec<ExtErrorEventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = std.num.clamp(limit, 1i64, TELEMETRY_MAX_EXT_ERROR_EVENTS)
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(ext_id), sql_text(ext_id), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, ext_id, surface, message, stack, timestamp_ms FROM ext_error_events WHERE ? = '' OR ext_id = ? ORDER BY id DESC LIMIT ?",
+        params.view_of(),
+    )?
+    [ExtErrorEventRow {
+        id: val_int(r.vals[0]),
+        ext_id: val_text(r.vals[1]),
+        surface: val_text(r.vals[2]),
+        message: val_text(r.vals[3]),
+        stack: val_text(r.vals[4]),
+        timestamp_ms: val_int(r.vals[5]),
+    } for r in rs.rows]
+}
+
+/// Records a route latency sample and prunes `latency_samples` to the latest `TELEMETRY_MAX_LATENCY_SAMPLES` rows.
+pub fn TelemetryStore.record_latency(mut s: TelemetryStore, route: str, status: i64, duration_ms: i64, timestamp_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row: Vec<bsqlite.OwnedVal> = [
+        sql_text(route),
+        .Int(status),
+        .Int(duration_ms),
+        .Int(timestamp_ms),
+    ]
+    let keep: Vec<bsqlite.OwnedVal> = [.Int(TELEMETRY_MAX_LATENCY_SAMPLES)]
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params(
+            "INSERT INTO latency_samples (route, status, duration_ms, timestamp_ms) VALUES (?, ?, ?, ?)",
+            row.view_of(),
+        )?
+        let _ = db.exec_params(
+            "DELETE FROM latency_samples WHERE id NOT IN (SELECT id FROM latency_samples ORDER BY id DESC LIMIT ?)",
+            keep.view_of(),
+        )?
+    }?
+}
+
+priv fn percentile_index(count: u64, pct: u64) -> u64 {
+    if count == 0u64 {
+        return 0u64
+    }
+    let rank = (count * pct + 99u64) / 100u64
+    if rank == 0u64 { 0u64 } else { std.num.min(rank - 1u64, count - 1u64) }
+}
+
+/// Computes count, p50, p95, max, and average latency (ms) for `route` (or all routes if empty).
+pub fn TelemetryStore.latency_summary(mut s: TelemetryStore, route: str) -> LatencySummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(route), sql_text(route)]
+    let rs = s.db.query_params(
+        "SELECT duration_ms FROM latency_samples WHERE ? = '' OR route = ? ORDER BY duration_ms ASC",
+        params.view_of(),
+    )?
+    let n = rs.rows.len()
+    if n == 0u64 {
+        return LatencySummary {}
+    }
+    let durations: Vec<i64> = [val_int(r.vals[0]) for r in rs.rows]
+    let total: i64 = 0i64
+    for d in durations {
+        total = total + d
+    }
+    let p50 = durations[percentile_index(n, 50u64)]
+    let p95 = durations[percentile_index(n, 95u64)]
+    let max_v = durations[n - 1u64]
+    let avg_v = total / n.to_i64()
+    LatencySummary {
+        count: n.to_i64(),
+        p50_ms: p50,
+        p95_ms: p95,
+        max_ms: max_v,
+        avg_ms: avg_v,
+    }
+}

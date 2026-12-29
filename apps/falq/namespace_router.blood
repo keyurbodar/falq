@@ -1,0 +1,146 @@
+/// Namespace-mounted router registry replacing manual global route ID constants with
+/// deterministic, collision-checked namespace blocks.
+namespace falq
+
+@derive(std.Json, Eq, Show)
+pub struct NamespaceBlock {
+    pub name: str
+    pub prefix: str
+    pub base_id: u32
+    pub capacity: u32
+    pub count: u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NamespaceRouterRegistry {
+    pub blocks: Vec<NamespaceBlock>
+    pub next_id: u32
+}
+
+priv fn normalize_prefix(raw: str) -> str {
+    let trimmed = raw.trim()
+    let end = trimmed.len()
+    while end > 1u64 && trimmed[end - 1u64..end] == "/" {
+        end = end - 1u64
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn is_segment_prefix(shorter: str, longer: str) -> bool {
+    if shorter == "/" {
+        return true
+    }
+    if !longer.starts_with(shorter) {
+        return false
+    }
+    longer.len() == shorter.len() || longer[shorter.len()..shorter.len() + 1u64] == "/"
+}
+
+priv fn prefixes_overlap(a: str, b: str) -> bool {
+    a == b || is_segment_prefix(a, b) || is_segment_prefix(b, a)
+}
+
+/// Creates an empty namespace registry allocating route IDs starting at `start_id`.
+pub fn NamespaceRouterRegistry.new(start_id: u32 = 10_000u32) -> NamespaceRouterRegistry {
+    NamespaceRouterRegistry {
+        blocks: [],
+        next_id: start_id,
+    }
+}
+
+/// Mounts a namespace with a guaranteed-disjoint route ID block `[base_id, base_id + capacity)`.
+/// Rejects empty names, invalid or overlapping prefixes, duplicate names, zero capacity, and ID overflow.
+pub fn NamespaceRouterRegistry.mount(
+    mut reg: NamespaceRouterRegistry,
+    name: str,
+    prefix: str,
+    capacity: u32,
+) -> Result<u32, str> {
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        return .Err("namespace name must not be empty")
+    }
+    let clean_prefix = normalize_prefix(prefix)
+    if clean_prefix.is_empty() || !clean_prefix.starts_with("/") {
+        return .Err("namespace prefix '${prefix}' must start with '/'")
+    }
+    if capacity == 0u32 {
+        return .Err("namespace '${clean_name}' capacity must be > 0")
+    }
+    for b in reg.blocks {
+        if b.name == clean_name {
+            return .Err("duplicate namespace '${clean_name}'")
+        }
+        if prefixes_overlap(b.prefix, clean_prefix) {
+            return .Err("prefix '${clean_prefix}' overlaps existing namespace '${b.name}' ('${b.prefix}')")
+        }
+    }
+    let end_u64 = reg.next_id.to_u64() + capacity.to_u64()
+    if end_u64 > 4_294_967_295u64 {
+        return .Err("route id space exhausted mounting namespace '${clean_name}'")
+    }
+    let base_id = reg.next_id
+    reg.next_id = base_id + capacity
+    reg.blocks.push(NamespaceBlock {
+        name: clean_name,
+        prefix: clean_prefix,
+        base_id: base_id,
+        capacity: capacity,
+        count: 0u32,
+    })
+    .Ok(base_id)
+}
+
+/// Returns the deterministic global route ID for `(namespace_name, offset)`, bounds-checked against `capacity`.
+pub fn NamespaceRouterRegistry.route_id(
+    mut reg: NamespaceRouterRegistry,
+    namespace_name: str,
+    offset: u32,
+) -> Result<u32, str> {
+    for i in 0u64..reg.blocks.len() {
+        if reg.blocks[i].name == namespace_name {
+            if offset >= reg.blocks[i].capacity {
+                return .Err("route offset ${offset} out of bounds for namespace '${namespace_name}' (capacity ${reg.blocks[i].capacity})")
+            }
+            let used = offset + 1u32
+            if used > reg.blocks[i].count {
+                reg.blocks[i].count = used
+            }
+            return .Ok(reg.blocks[i].base_id + offset)
+        }
+    }
+    .Err("unknown namespace '${namespace_name}'")
+}
+
+/// Maps any allocated `route_id` back to its owning namespace name in O(N_namespaces).
+pub fn NamespaceRouterRegistry.resolve_namespace(reg: NamespaceRouterRegistry, route_id: u32) -> Option<str> {
+    for b in reg.blocks {
+        if route_id >= b.base_id && route_id < b.base_id + b.capacity {
+            return .Some(b.name.clone())
+        }
+    }
+    .None
+}
+
+/// Pre-registers all default Falq domain namespaces with disjoint prefixes and route ID blocks.
+pub fn default_falq_namespace_registry() -> Result<NamespaceRouterRegistry, str> {
+    let reg = NamespaceRouterRegistry.new(10_000u32)
+    let specs: Vec<(str, str, u32)> = [
+        ("parity", "/api/parity", 32u32),
+        ("github", "/api/github", 32u32),
+        ("usage", "/api/usage", 32u32),
+        ("review", "/api/review", 32u32),
+        ("worktrees", "/api/worktrees", 32u32),
+        ("plugins", "/api/plugins", 32u32),
+        ("reliability", "/api/reliability", 32u32),
+        ("os_parity", "/api/os", 32u32),
+        ("limit_recovery", "/api/limits", 32u32),
+    ]
+    for spec in specs {
+        match reg.mount(spec.0, spec.1, spec.2) {
+            .Ok(_) => {}
+            .Err(msg) => return .Err(msg)
+        }
+    }
+    .Ok(reg)
+}

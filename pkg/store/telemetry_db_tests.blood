@@ -1,0 +1,112 @@
+/// Unit tests for `TelemetryStore`: isolated WAL database, ring-buffer pruning, and p50/p95 latency summaries.
+namespace store
+
+test "telemetry_db: isolated file WAL store configures WAL mode and separates from core.db" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-telemetry-wal")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/telemetry.db"
+
+        let ts = TelemetryStore.open(path)?
+        defer TelemetryStore.close(move ts)
+
+        assert ts.db_path == path
+        let mode_rs = ts.db.query("PRAGMA journal_mode")?
+        assert !mode_rs.rows.is_empty()
+        assert val_text(mode_rs.rows[0].vals[0]).lower() == "wal"
+
+        ts.record_hang(HangEventRow {
+            id: "hang-1",
+            component: "turn_runtime",
+            duration_ms: 4200i64,
+            tier: "warn",
+            stack_summary: "await_stream",
+            thread_id: "t-1",
+            timestamp_ms: 1000i64,
+        })?
+        let hangs = ts.list_hangs(10i64)?
+        assert hangs.len() == 1u64 && hangs[0].id == "hang-1" && hangs[0].duration_ms == 4200i64
+    }
+}
+
+test "telemetry_db: hang_events auto-prunes to latest 200 rows" {
+    provide { std.sys.Host } {
+        let ts = TelemetryStore.open_memory()?
+        defer TelemetryStore.close(move ts)
+
+        for i in 1i64..=215i64 {
+            ts.record_hang(HangEventRow {
+                id: "h-${i}",
+                component: "worker",
+                duration_ms: i * 10i64,
+                tier: "crit",
+                timestamp_ms: i * 100i64,
+            })?
+        }
+        let all = ts.list_hangs()?
+        assert all.len() == TELEMETRY_MAX_HANG_EVENTS.to_u64()
+        assert all[0].id == "h-215"
+        assert all[all.len() - 1u64].id == "h-16"
+    }
+}
+
+test "telemetry_db: ext_error_events filters by ext_id and auto-prunes to latest 500 rows" {
+    provide { std.sys.Host } {
+        let ts = TelemetryStore.open_memory()?
+        defer TelemetryStore.close(move ts)
+
+        for i in 1i64..=510i64 {
+            let ext = if i % 2i64 == 0i64 { "ext-a" } else { "ext-b" }
+            ts.record_ext_error(ExtErrorEventRow {
+                ext_id: ext,
+                surface: "panel",
+                message: "err-${i}",
+                timestamp_ms: i,
+            })?
+        }
+        let all = ts.list_ext_errors()?
+        assert all.len() == TELEMETRY_MAX_EXT_ERROR_EVENTS.to_u64()
+        assert all[0].message == "err-510"
+        assert all[all.len() - 1u64].message == "err-11"
+
+        let only_a = ts.list_ext_errors("ext-a", 10i64)?
+        assert only_a.len() == 10u64
+        for e in only_a {
+            assert e.ext_id == "ext-a"
+        }
+    }
+}
+
+test "telemetry_db: latency_summary computes exact p50, p95, max, avg and prunes ring buffer" {
+    provide { std.sys.Host } {
+        let ts = TelemetryStore.open_memory()?
+        defer TelemetryStore.close(move ts)
+
+        // Empty route returns zeroed summary.
+        let empty = ts.latency_summary("/api/missing")?
+        assert empty.count == 0i64 && empty.p50_ms == 0i64 && empty.p95_ms == 0i64
+
+        // Insert 1..=100 ms for /api/turns and a separate value for /api/other.
+        for i in 1i64..=100i64 {
+            ts.record_latency("/api/turns", 200i64, i, i * 10i64)?
+        }
+        ts.record_latency("/api/other", 500i64, 999i64, 2000i64)?
+
+        let summary = ts.latency_summary("/api/turns")?
+        assert summary.count == 100i64
+        assert summary.p50_ms == 50i64
+        assert summary.p95_ms == 95i64
+        assert summary.max_ms == 100i64
+        assert summary.avg_ms == 50i64
+
+        // Verify ring buffer cap at 2000 rows by inserting beyond the cap directly then recording one more.
+        ts.db.transaction_immediate { mut db =>
+            for i in 0i64..2010i64 {
+                let _ = db.exec("INSERT INTO latency_samples (route, status, duration_ms, timestamp_ms) VALUES ('/api/bulk', 200, 12, ${i})")?
+            }
+        }?
+        ts.record_latency("/api/bulk", 200i64, 15i64, 9999i64)?
+        let rs = ts.db.query("SELECT COUNT(*) FROM latency_samples")?
+        assert val_int(rs.rows[0].vals[0]) == TELEMETRY_MAX_LATENCY_SAMPLES
+    }
+}

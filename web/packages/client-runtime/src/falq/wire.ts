@@ -287,7 +287,70 @@ export interface FalqThread {
   readonly model_options_json?: string;
   readonly goal_json?: string;
   readonly last_read_seq?: number;
+  readonly limit_recovery?: FalqLimitRecovery | null;
 }
+
+export interface FalqLimitRecovery {
+  readonly thread_id: string;
+  readonly run_id: string;
+  readonly reset_at: string;
+  readonly reset_at_ms: number;
+  readonly auto_resume: boolean;
+  readonly snooze: boolean;
+  readonly scheduled_routine_id: string;
+  readonly updated_at_ms: number;
+}
+
+export const parseFalqLimitRecovery: FalqParser<FalqLimitRecovery> = (raw) => {
+  const o = obj(raw);
+  return {
+    thread_id: str(o, "thread_id"),
+    run_id: reqStr(o, "run_id"),
+    reset_at: reqStr(o, "reset_at"),
+    reset_at_ms: num(o, "reset_at_ms"),
+    auto_resume: flag(o, "auto_resume"),
+    snooze: flag(o, "snooze"),
+    scheduled_routine_id: str(o, "scheduled_routine_id"),
+    updated_at_ms: num(o, "updated_at_ms"),
+  };
+};
+
+export interface FalqLimitRecoveryReply {
+  readonly ok: boolean;
+  readonly thread_id: string;
+  readonly limit_recovery: FalqLimitRecovery | null;
+  readonly error: string;
+}
+
+export const parseFalqLimitRecoveryReply: FalqParser<FalqLimitRecoveryReply> = (raw) => {
+  const o = obj(raw);
+  const limit_recovery = optNull(o, "limit_recovery", parseFalqLimitRecovery) ?? null;
+  return {
+    ok: flag(o, "ok", true),
+    thread_id: str(o, "thread_id"),
+    limit_recovery,
+    error: str(o, "error"),
+  };
+};
+
+export interface FalqCompactionOverrideReply {
+  readonly ok: boolean;
+  readonly thread_id: string;
+  readonly overridden: boolean;
+  readonly status: string;
+  readonly error: string;
+}
+
+export const parseFalqCompactionOverrideReply: FalqParser<FalqCompactionOverrideReply> = (raw) => {
+  const o = obj(raw);
+  return {
+    ok: flag(o, "ok", true),
+    thread_id: str(o, "thread_id"),
+    overridden: flag(o, "overridden", true),
+    status: str(o, "status", "interrupted"),
+    error: str(o, "error"),
+  };
+};
 
 export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
   const o = obj(raw);
@@ -333,6 +396,9 @@ export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
       ? { goal_json: o.goal_json === null ? "" : str(o, "goal_json") }
       : {}),
     ...(o.last_read_seq !== undefined ? { last_read_seq: num(o, "last_read_seq") } : {}),
+    ...(o.limit_recovery !== undefined
+      ? { limit_recovery: optNull(o, "limit_recovery", parseFalqLimitRecovery) ?? null }
+      : {}),
   };
 };
 
@@ -4167,12 +4233,23 @@ const eventParsers = {
   },
   compaction_completed: (raw: unknown) => {
     const o = obj(raw);
+    const status = str(o, "status");
     return {
       thread_id: str(o, "thread_id"),
       turn_id: str(o, "turn_id"),
       summary: str(o, "summary"),
       before_tokens: num(o, "before_tokens"),
       after_tokens: num(o, "after_tokens"),
+      ...(status !== "" ? { status } : {}),
+      ...(o.overridden !== undefined ? { overridden: flag(o, "overridden") } : {}),
+    };
+  },
+  thread_limit_recovery_updated: (raw: unknown) => {
+    const o = obj(raw);
+    const limit_recovery = optNull(o, "limit_recovery", parseFalqLimitRecovery) ?? null;
+    return {
+      thread_id: reqStr(o, "thread_id"),
+      limit_recovery,
     };
   },
   goal_updated: (raw: unknown) => {

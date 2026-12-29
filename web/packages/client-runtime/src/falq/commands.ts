@@ -17,7 +17,12 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { FalqClient, FalqConfirmInput, FalqThreadPatch } from "./client.ts";
+import type {
+  FalqClient,
+  FalqConfirmInput,
+  FalqLimitRecoverySetInput,
+  FalqThreadPatch,
+} from "./client.ts";
 import {
   falqRejection,
   type FalqRequestError,
@@ -40,7 +45,7 @@ import { openFalqGuestShare } from "./guests.ts";
 import { isLocalFalqMachine } from "./machines.ts";
 import { type FalqOrganization, falqOrganization, falqTags, falqTagsJson } from "./organize.ts";
 import type { FalqStore } from "./store.ts";
-import { falqQuestionAnswer } from "./thread.ts";
+import { falqLimitRecoveryFromWire, falqQuestionAnswer } from "./thread.ts";
 import type { FalqPrompt } from "./turns.ts";
 import type { FalqProject, FalqQueuedMessage, FalqThread } from "./wire.ts";
 
@@ -114,11 +119,14 @@ const sendMessage = Effect.fnUntraced(function* (
   const { interactionMode, runtimeMode } = falqThreadModes(row);
   const turnId = `turn:${threadId}:${message.messageId}`;
   const sent = store.model(threadId)?.turns.some((turn) => turn.id === turnId) ?? false;
-  const overrides = falqConfigOverrides(selection ?? store.selection(row));
+  const effectiveSelection = selection ?? store.selection(row);
+  const overrides = falqConfigOverrides(effectiveSelection);
   // The timeline shows the prompt as the agent got it, so a thread nobody has opened yet remembers
   // it as the user wrote it.
   store.openModel(threadId);
-  store.updateModel(threadId, (model) => model.send(turnId, promptOf(context, message)));
+  store.updateModel(threadId, (model) =>
+    model.send(turnId, promptOf(context, message), effectiveSelection),
+  );
   yield* client
     .send(threadId, {
       prompt: promptText(message),
@@ -200,15 +208,27 @@ const queueMessage = (
   );
 
 /** `holdQueue` leaves the follow-ups waiting; otherwise the next one starts. */
-const stopTurn = ({ client }: FalqCommandContext, threadId: string, holdQueue: boolean) =>
-  client.abort(threadId, { hold_queue: holdQueue }).pipe(
-    Effect.asVoid,
-    // Nothing left to stop is what was asked for.
-    Effect.catchIf(
-      (error) => error.code === "rejected",
-      () => Effect.void,
-    ),
-  );
+const stopTurn = ({ client, store }: FalqCommandContext, threadId: string, holdQueue: boolean) =>
+  Effect.gen(function* () {
+    if (store.model(threadId)?.hasRunningCompaction() === true) {
+      yield* client.overrideCompaction(threadId).pipe(
+        Effect.asVoid,
+        Effect.catchIf(
+          (error) => error._tag === "FalqUnsupportedError" || isMissingRoute(error),
+          () => Effect.void,
+        ),
+      );
+      store.updateModel(threadId, (model) => model.interruptCompaction());
+    }
+    yield* client.abort(threadId, { hold_queue: holdQueue }).pipe(
+      Effect.asVoid,
+      // Nothing left to stop is what was asked for.
+      Effect.catchIf(
+        (error) => error.code === "rejected",
+        () => Effect.void,
+      ),
+    );
+  });
 
 const COMPACT = /^\/compact(?:\s+([\s\S]*))?$/i;
 
@@ -304,6 +324,16 @@ const dispatchMessage = Effect.fnUntraced(function* (
       case "show":
         break;
     }
+  }
+  if (store.model(threadId)?.hasRunningCompaction() === true) {
+    yield* client.overrideCompaction(threadId).pipe(
+      Effect.asVoid,
+      Effect.catchIf(
+        (error) => error._tag === "FalqUnsupportedError" || isMissingRoute(error),
+        () => Effect.void,
+      ),
+    );
+    store.updateModel(threadId, (model) => model.interruptCompaction());
   }
   const { type: mode } = command.dispatchMode;
   if (running && (command.deliveryIntent === "restart" || mode === "restart_active")) {
@@ -1108,6 +1138,36 @@ export function dispatchFalqCommand(
         // The new title comes with `thread_updated`, once the model has written it.
         if (command.regenerateTitle === true) {
           yield* patch(command.threadId, { regenerate_title: true });
+        }
+        if (command.limitRecovery !== undefined) {
+          const body: FalqLimitRecoverySetInput =
+            command.limitRecovery === null
+              ? { clear: true }
+              : {
+                  run_id: command.limitRecovery.runId,
+                  reset_at: command.limitRecovery.resetAt,
+                  ...(command.limitRecovery.autoResume !== undefined
+                    ? { auto_resume: command.limitRecovery.autoResume }
+                    : {}),
+                  ...(command.limitRecovery.snooze !== undefined
+                    ? { snooze: command.limitRecovery.snooze }
+                    : {}),
+                };
+          const reply = yield* client.setLimitRecovery(command.threadId, body);
+          store.setLimitRecovery(command.threadId, falqLimitRecoveryFromWire(reply.limit_recovery));
+          if (command.limitRecovery !== null && command.limitRecovery.snooze !== undefined) {
+            const currentRow = store.thread(command.threadId);
+            if (currentRow !== undefined) {
+              const resetMs = Date.parse(command.limitRecovery.resetAt);
+              const nextSnoozedUntilMs =
+                command.limitRecovery.snooze && Number.isFinite(resetMs) && resetMs > store.now()
+                  ? resetMs
+                  : 0;
+              if (currentRow.snoozed_until_ms !== nextSnoozedUntilMs) {
+                store.setThread({ ...currentRow, snoozed_until_ms: nextSnoozedUntilMs });
+              }
+            }
+          }
         }
       });
     case "thread.model-selection.set":

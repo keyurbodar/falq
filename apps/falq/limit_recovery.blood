@@ -1,0 +1,643 @@
+/// Pure-Blood usage-limit recovery engine, one-shot auto-resume routine scheduling,
+/// thread snooze coordination, and compaction override/interrupt handling.
+///
+/// Route IDs: `9905u32..9907u32` (disjoint from all other modules).
+namespace falq
+
+// ---- Route IDs (9905..9907) ----
+
+pub const ROUTE_LIMIT_RECOVERY_GET: u32 = 9905u32
+pub const ROUTE_LIMIT_RECOVERY_SET: u32 = 9906u32
+pub const ROUTE_COMPACTION_OVERRIDE: u32 = 9907u32
+
+/// Prefix for `falq_meta` keys storing per-thread `ThreadLimitRecovery` JSON.
+pub const LIMIT_RECOVERY_META_PREFIX: str = "thread_limit_recovery:"
+
+/// Live event name broadcast over `agent.APP_EVENTS_TOPIC` whenever limit recovery changes.
+pub const LIMIT_RECOVERY_EVENT_NAME: str = "thread_limit_recovery_updated"
+
+/// Prefix for one-shot routines created by usage-limit auto-resume.
+pub const LIMIT_RESUME_ROUTINE_PREFIX: str = "limit-resume:"
+
+/// Prompt used by the scheduled one-shot routine when resuming after a usage limit reset.
+pub const LIMIT_RESUME_PROMPT: str = "Continue from where we hit the usage limit."
+
+// ---- Exported DTOs ----
+
+@derive(std.Json, Eq, Show)
+pub struct ParsedUsageLimitError {
+    pub is_usage_limit: bool = false
+    pub error_code: str = ""
+    pub reset_at_iso: str = ""
+    pub reset_at_ms: i64 = 0i64
+    pub summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadLimitRecovery {
+    pub thread_id: str
+    pub run_id: str
+    pub reset_at: str
+    pub reset_at_ms: i64 = 0i64
+    pub auto_resume: bool = false
+    pub snooze: bool = false
+    pub scheduled_routine_id: str = ""
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LimitRecoveryReply {
+    pub ok: bool = true
+    pub thread_id: str
+    pub limit_recovery: Option<ThreadLimitRecovery> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LimitRecoveryEventWire {
+    pub thread_id: str
+    pub limit_recovery: Option<ThreadLimitRecovery> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CompactionOverrideReply {
+    pub ok: bool = true
+    pub thread_id: str
+    pub overridden: bool = true
+    pub status: str = "interrupted"
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CompactionInterruptedEventWire {
+    pub ok: bool = true
+    pub thread_id: str
+    pub turn_id: str = ""
+    pub compacted: bool = false
+    pub overridden: bool = true
+    pub status: str = "interrupted"
+    pub through_seq: i64 = 0i64
+    pub summary: str = ""
+}
+
+// ---- Usage-limit error parser ----
+
+priv fn lr_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn lr_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn lr_is_word_byte(b: u8) -> bool {
+    lr_is_digit(b) || lr_is_alpha(b) || b == '_'
+}
+
+priv fn lr_parse_u64_digits(s: str, start: u64, end: u64) -> Option<i64> {
+    if start >= end || end > s.len() {
+        return .None
+    }
+    let acc: i64 = 0i64
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if !lr_is_digit(b) {
+            return .None
+        }
+        let d = (b - '0').to_i64()
+        if acc > 922_337_203_685_477_580i64 {
+            return .None
+        }
+        acc = acc * 10i64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn lr_format_ms_iso(ms: i64) -> str {
+    if ms <= 0i64 {
+        return ""
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+priv fn lr_parse_rfc3339_ms(iso: str) -> Option<i64> {
+    let trimmed = iso.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let ts = (try std.time.parse_rfc3339(trimmed)).ok()?
+    .Some(ts.ns / 1_000_000i64)
+}
+
+/// Scans `lower` starting at `start` for a relative duration like `3h 4m`, `45m`, `2d 1h 30m 10s`,
+/// `2 hours`, `15 minutes`, `120 seconds`. Returns total milliseconds when at least one unit matched.
+priv fn lr_parse_duration_ms_at(lower: str, start: u64) -> Option<i64> {
+    let pos = start
+    let total_ms: i64 = 0i64
+    let matched_any = false
+    while pos < lower.len() {
+        while pos < lower.len() && (lower.byte(pos) == ' ' || lower.byte(pos) == '\t' || lower.byte(pos) == ',') {
+            pos += 1u64
+        }
+        if pos + 4u64 <= lower.len() && lower[pos..pos + 4u64] == "and " {
+            pos += 4u64
+            continue
+        }
+        if pos >= lower.len() || !lr_is_digit(lower.byte(pos)) {
+            break
+        }
+        let num_start = pos
+        while pos < lower.len() && lr_is_digit(lower.byte(pos)) {
+            pos += 1u64
+        }
+        let .Some(amount) = lr_parse_u64_digits(lower, num_start, pos) else { break }
+        while pos < lower.len() && lower.byte(pos) == ' ' {
+            pos += 1u64
+        }
+        let unit_start = pos
+        while pos < lower.len() && lr_is_alpha(lower.byte(pos)) {
+            pos += 1u64
+        }
+        if unit_start == pos {
+            break
+        }
+        let unit = lower[unit_start..pos]
+        let mult_ms: i64 = match unit {
+            "d" | "day" | "days" => 86_400_000i64
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000i64
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000i64
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000i64
+            "ms" => 1i64
+            _ => 0i64
+        }
+        if mult_ms == 0i64 {
+            break
+        }
+        total_ms += amount * mult_ms
+        matched_any = true
+    }
+    if matched_any && total_ms > 0i64 { .Some(total_ms) } else { .None }
+}
+
+/// Finds a relative reset duration after phrases like `resets in `, `reset in `, `try again in `,
+/// `retry in `, `retry after `, `available in `, `wait `.
+priv fn lr_extract_relative_ms(lower: str) -> Option<i64> {
+    let prefixes = [
+        "resets in ",
+        "reset in ",
+        "try again in ",
+        "retry in ",
+        "retry after ",
+        "retry-after: ",
+        "retry-after ",
+        "available in ",
+        "wait ",
+    ]
+    for prefix in prefixes {
+        let p_len = prefix.len()
+        if lower.len() <= p_len {
+            continue
+        }
+        let i: u64 = 0u64
+        let limit = lower.len() - p_len
+        while i <= limit {
+            if lower[i..i + p_len] == prefix {
+                if lr_parse_duration_ms_at(lower, i + p_len) is .Some(dur_ms) {
+                    return .Some(dur_ms)
+                }
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Extracts a Unix timestamp (10-digit seconds or 13-digit ms >= 1_000_000_000) associated with reset/retry.
+priv fn lr_extract_unix_reset_ms(s: str) -> Option<i64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if lr_is_digit(s.byte(i)) {
+            let start = i
+            while i < s.len() && lr_is_digit(s.byte(i)) {
+                i += 1u64
+            }
+            let len = i - start
+            let left_ok = start == 0u64 || !lr_is_word_byte(s.byte(start - 1u64))
+            let right_ok = i == s.len() || !lr_is_word_byte(s.byte(i))
+            if left_ok && right_ok && (len == 10u64 || len == 13u64) {
+                if lr_parse_u64_digits(s, start, i) is .Some(val) {
+                    if len == 13u64 && val >= 1_000_000_000_000i64 && val <= 4_102_444_800_000i64 {
+                        return .Some(val)
+                    }
+                    if len == 10u64 && val >= 1_000_000_000i64 && val <= 4_102_444_800i64 {
+                        return .Some(val * 1_000i64)
+                    }
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Detects usage/rate-limit errors across Claude, Codex, Antigravity, OpenCode, and HTTP 429,
+/// extracting canonical `reset_at_ms` and `reset_at_iso` relative to `now_ms`.
+pub fn parse_usage_limit_error(message: str, now_ms: i64) -> ParsedUsageLimitError {
+    let trimmed = message.trim()
+    if trimmed.is_empty() {
+        return ParsedUsageLimitError {}
+    }
+    let lower = trimmed.lower()
+    let matched = for needle in [
+        "you've hit your weekly limit",
+        "hit your weekly limit",
+        "hit your limit",
+        "weekly limit",
+        "5-hour limit",
+        "five-hour limit",
+        "session limit",
+        "plan limit",
+        "usage limit",
+        "usage_limit",
+        "out of usage credits",
+        "usage credits",
+        "rate limit",
+        "rate_limit",
+        "quota exceeded",
+        "resource_exhausted",
+        "resource exhausted",
+        "too many requests",
+        "http 429",
+        "status 429",
+        "error 429",
+        "429 too many requests",
+        "capacity exhausted",
+        "credit balance is too low",
+        "spending cap",
+    ] {
+        if lower.contains(needle) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !matched {
+        return ParsedUsageLimitError {}
+    }
+
+    let reset_at_ms: i64 = 0i64
+    let reset_at_iso: str = ""
+
+    // 1. Prefer explicit ISO-8601 timestamp if present.
+    let raw_iso = extract_reset_at_iso(trimmed)
+    if !raw_iso.is_empty() {
+        if lr_parse_rfc3339_ms(raw_iso) is .Some(ms) && ms > 0i64 {
+            reset_at_ms = ms
+            reset_at_iso = lr_format_ms_iso(ms)
+        }
+    }
+
+    // 2. Otherwise check relative duration (`resets in 3h 4m`, `resets in 45m`, etc.).
+    if reset_at_ms == 0i64 {
+        if lr_extract_relative_ms(lower) is .Some(delta_ms) {
+            let target = now_ms + delta_ms
+            if target > 0i64 {
+                reset_at_ms = target
+                reset_at_iso = lr_format_ms_iso(target)
+            }
+        }
+    }
+
+    // 3. Otherwise check Unix epoch timestamps (seconds or milliseconds).
+    if reset_at_ms == 0i64 {
+        if lr_extract_unix_reset_ms(trimmed) is .Some(ms) {
+            reset_at_ms = ms
+            reset_at_iso = lr_format_ms_iso(ms)
+        }
+    }
+
+    ParsedUsageLimitError {
+        is_usage_limit: true,
+        error_code: "usage_limit_reached",
+        reset_at_iso: reset_at_iso,
+        reset_at_ms: reset_at_ms,
+        summary: clipped(trimmed, 240u64),
+    }
+}
+
+// ---- Storage & JSON helpers ----
+
+priv fn limit_recovery_meta_key(thread_id: str) -> str {
+    "${LIMIT_RECOVERY_META_PREFIX}${thread_id}"
+}
+
+priv fn limit_resume_routine_id(thread_id: str) -> str {
+    "${LIMIT_RESUME_ROUTINE_PREFIX}${thread_id}"
+}
+
+priv fn load_limit_recovery_locked(mut s: store.Store, thread_id: str) -> Option<ThreadLimitRecovery> needs { std.sys.Fs } {
+    let raw = (s.get_meta(limit_recovery_meta_key(thread_id)) ?? .None) ?? return .None
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return .None
+    }
+    (try std.json.decode<ThreadLimitRecovery>(trimmed)).ok()
+}
+
+priv fn publish_limit_recovery_event(
+    fx: FalqRuntime,
+    thread_id: str,
+    recovery: Option<ThreadLimitRecovery>,
+) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let frame = std.json.encode(LimitRecoveryEventWire {
+        thread_id: thread_id.clone(),
+        limit_recovery: recovery.clone(),
+    })
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, LIMIT_RECOVERY_EVENT_NAME, frame)
+}
+
+priv fn lr_json_str(v: std.json.Value, keys: [str]) -> str {
+    for k in keys {
+        if v.get_view(k) is .Some(x) && x.as_str_view() is .Some(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() {
+                return trimmed.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn lr_json_bool(v: std.json.Value, keys: [str]) -> Option<bool> {
+    for k in keys {
+        if v.get_view(k) is .Some(x) && x.as_bool() is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn lr_parse_reset_at_field(v: std.json.Value) -> Option<(str, i64)> {
+    for k in ["reset_at", "resetAt"] {
+        if v.get_view(k) is .Some(x) {
+            if x.as_str_view() is .Some(s) {
+                if lr_parse_rfc3339_ms(s) is .Some(ms) && ms > 0i64 {
+                    return .Some((lr_format_ms_iso(ms), ms))
+                }
+            }
+            if x.as_i64() is .Some(raw) && raw > 0i64 {
+                let ms = if raw > 100_000_000_000i64 { raw } else { raw * 1_000i64 }
+                return .Some((lr_format_ms_iso(ms), ms))
+            }
+        }
+    }
+    .None
+}
+
+// ---- HTTP handlers ----
+
+priv fn handle_limit_recovery_get(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let thread_id = (req.param(0u64) ?? "").trim()
+    if thread_id.is_empty() {
+        return http.Response.error_json(400u16, "missing_thread_id", "thread id is required")
+    }
+    let found = std.sync.Shared.with_mutex<store.Store, Option<Option<ThreadLimitRecovery>>>(fx.db) { mut s =>
+        if (s.get_thread(thread_id) ?? .None).is_none() {
+            return .None
+        }
+        .Some(load_limit_recovery_locked(mut s, thread_id))
+    }
+    match found {
+        .None => http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'")
+        .Some(recovery) => http.Response.json(200u16, LimitRecoveryReply {
+            ok: true,
+            thread_id: thread_id,
+            limit_recovery: recovery,
+        })
+    }
+}
+
+priv fn handle_limit_recovery_set(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let thread_id = (req.param(0u64) ?? "").trim()
+    if thread_id.is_empty() {
+        return http.Response.error_json(400u16, "missing_thread_id", "thread id is required")
+    }
+    let parsed = std.json.Value.parse_bytes(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "invalid_json", "request body must be valid JSON")
+    }
+    if !parsed.is_object() {
+        return http.Response.error_json(400u16, "invalid_json", "request body must be a JSON object")
+    }
+
+    let is_clear = lr_json_bool(parsed, ["clear"]) ?? false
+    let now_ms = wall_ms()
+    let routine_id = limit_resume_routine_id(thread_id)
+
+    if is_clear {
+        let cleared = std.sync.Shared.with_mutex<store.Store, Result<bool, http.Response>>(fx.db) { mut s =>
+            let .Some(_) = (s.get_thread(thread_id) ?? .None) else {
+                return .Err(http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'"))
+            }
+            let pending = s.list_pending_requests(thread_id) ?? []
+            if !pending.is_empty() {
+                return .Err(http.Response.error_json(409u16, "pending_request", "cannot update limit recovery while a request is pending"))
+            }
+            let prev = load_limit_recovery_locked(mut s, thread_id)
+            s.set_meta(limit_recovery_meta_key(thread_id), "") catch {
+                _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to clear limit recovery"))
+            }
+            let _ = s.delete_routine(routine_id) catch {
+                _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to delete auto-resume routine"))
+            }
+            if prev is .Some(p) && p.snooze {
+                if (try s.update_thread_meta(thread_id, store.ThreadPatch { snoozed_until_ms: .Some(0i64) })) is .Ok(.Some(updated_row)) {
+                    publish_whole_thread(fx.hub, mut s, updated_row)
+                }
+            }
+            .Ok(true)
+        }
+        match cleared {
+            .Err(resp) => return resp
+            .Ok(_) => {
+                publish_limit_recovery_event(fx, thread_id, .None)
+                return http.Response.json(200u16, LimitRecoveryReply {
+                    ok: true,
+                    thread_id: thread_id,
+                    limit_recovery: .None,
+                })
+            }
+        }
+    }
+
+    let req_run_id = lr_json_str(parsed, ["run_id", "runId"])
+    let req_reset = lr_parse_reset_at_field(parsed)
+    let req_auto_resume = lr_json_bool(parsed, ["auto_resume", "autoResume"])
+    let req_snooze = lr_json_bool(parsed, ["snooze"])
+
+    let result = std.sync.Shared.with_mutex<store.Store, Result<ThreadLimitRecovery, http.Response>>(fx.db) { mut s =>
+        let .Some(thread_row) = (s.get_thread(thread_id) ?? .None) else {
+            return .Err(http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'"))
+        }
+        let pending = s.list_pending_requests(thread_id) ?? []
+        if !pending.is_empty() {
+            return .Err(http.Response.error_json(409u16, "pending_request", "cannot update limit recovery while a request is pending"))
+        }
+        let prev = load_limit_recovery_locked(mut s, thread_id)
+        let run_id = if !req_run_id.is_empty() {
+            req_run_id.clone()
+        } else if prev is .Some(p) {
+            p.run_id.clone()
+        } else {
+            ""
+        }
+        if run_id.is_empty() {
+            return .Err(http.Response.error_json(400u16, "missing_run_id", "run_id is required"))
+        }
+        let (reset_at_iso, reset_at_ms) = match req_reset {
+            .Some(pair) => pair
+            .None => match prev {
+                .Some(p) if !p.reset_at.is_empty() && p.reset_at_ms > 0i64 => (p.reset_at.clone(), p.reset_at_ms)
+                _ => return .Err(http.Response.error_json(400u16, "invalid_reset_at", "reset_at must be a valid ISO-8601 timestamp"))
+            }
+        }
+        let same_target = prev is .Some(p) && p.run_id == run_id && p.reset_at == reset_at_iso
+        let auto_resume = match req_auto_resume {
+            .Some(b) => b
+            .None => if same_target && prev is .Some(p) { p.auto_resume } else { false }
+        }
+        let snooze = match req_snooze {
+            .Some(b) => b
+            .None => if same_target && prev is .Some(p) { p.snooze } else { false }
+        }
+
+        let scheduled_routine_id = if auto_resume && reset_at_ms > now_ms {
+            let routine = store.RoutineRow {
+                id: routine_id.clone(),
+                name: "Resume thread ${thread_id} at usage limit reset",
+                schedule: "once:${reset_at_ms / 1_000i64}",
+                machine_id: thread_row.machine_id.clone(),
+                prompt: LIMIT_RESUME_PROMPT,
+                enabled: true,
+                updated_at: now_ms,
+                thread_id: thread_id.clone(),
+            }
+            s.upsert_routine(routine) catch {
+                _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to schedule auto-resume routine"))
+            }
+            routine_id.clone()
+        } else {
+            let _ = s.delete_routine(routine_id) catch {
+                _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to delete auto-resume routine"))
+            }
+            ""
+        }
+
+        if req_snooze is .Some(snooze_val) {
+            let next_snooze_ms = if snooze_val && reset_at_ms > now_ms { reset_at_ms } else { 0i64 }
+            if (try s.update_thread_meta(thread_id, store.ThreadPatch { snoozed_until_ms: .Some(next_snooze_ms) })) is .Ok(.Some(updated_row)) {
+                publish_whole_thread(fx.hub, mut s, updated_row)
+            }
+        }
+
+        let recovery = ThreadLimitRecovery {
+            thread_id: thread_id.clone(),
+            run_id: run_id,
+            reset_at: reset_at_iso,
+            reset_at_ms: reset_at_ms,
+            auto_resume: auto_resume,
+            snooze: snooze,
+            scheduled_routine_id: scheduled_routine_id,
+            updated_at_ms: now_ms,
+        }
+        s.set_meta(limit_recovery_meta_key(thread_id), std.json.encode(recovery)) catch {
+            _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to persist limit recovery"))
+        }
+        .Ok(recovery)
+    }
+
+    match result {
+        .Err(resp) => resp
+        .Ok(recovery) => {
+            publish_limit_recovery_event(fx, thread_id, .Some(recovery.clone()))
+            http.Response.json(200u16, LimitRecoveryReply {
+                ok: true,
+                thread_id: thread_id,
+                limit_recovery: .Some(recovery),
+            })
+        }
+    }
+}
+
+priv fn handle_compaction_override(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let thread_id = (req.param(0u64) ?? "").trim()
+    if thread_id.is_empty() {
+        return http.Response.error_json(400u16, "missing_thread_id", "thread id is required")
+    }
+    let meta = std.sync.Shared.with_mutex<store.Store, Option<i64>>(fx.db) { mut s =>
+        if (s.get_thread(thread_id) ?? .None).is_none() {
+            return .None
+        }
+        let latest = s.latest_compaction(thread_id) ?? .None
+        let through_seq = if latest is .Some(c) { c.through_seq } else { 0i64 }
+        .Some(through_seq)
+    }
+    let .Some(through_seq) = meta else {
+        return http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'")
+    }
+
+    // Interrupt any in-flight compaction/turn cleanly while preserving full transcript history.
+    let active_turn_id = fx.turns.running_turn(thread_id) ?? ""
+    let _ = fx.turns.cancel_thread(thread_id)
+
+    let event_frame = std.json.encode(CompactionInterruptedEventWire {
+        ok: true,
+        thread_id: thread_id.clone(),
+        turn_id: active_turn_id,
+        compacted: false,
+        overridden: true,
+        status: "interrupted",
+        through_seq: through_seq,
+        summary: "",
+    })
+    publish_thread_event(fx, thread_id, "compaction_completed", event_frame)
+
+    http.Response.json(200u16, CompactionOverrideReply {
+        ok: true,
+        thread_id: thread_id,
+        overridden: true,
+        status: "interrupted",
+    })
+}
+
+// ---- Exported Router Registration & Dispatch ----
+
+/// Registers limit-recovery and compaction-override routes (`9905u32..9907u32`).
+pub fn add_limit_recovery_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/threads/{id}/limit-recovery", ROUTE_LIMIT_RECOVERY_GET, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/limit-recovery", ROUTE_LIMIT_RECOVERY_SET, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/compaction/override", ROUTE_COMPACTION_OVERRIDE, policy)?
+}
+
+/// Dispatches a matched limit-recovery or compaction-override route (`9905u32..9907u32`).
+pub fn dispatch_limit_recovery_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    match route_id {
+        ROUTE_LIMIT_RECOVERY_GET => .Some(handle_limit_recovery_get(fx, req))
+        ROUTE_LIMIT_RECOVERY_SET => .Some(handle_limit_recovery_set(fx, req))
+        ROUTE_COMPACTION_OVERRIDE => .Some(handle_compaction_override(fx, req))
+        _ => .None
+    }
+}

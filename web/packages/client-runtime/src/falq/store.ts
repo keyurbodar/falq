@@ -10,6 +10,7 @@ import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment
 import type { ModelSelection } from "@falq/contracts/modelSelection";
 import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
 import type {
+  OrchestrationV2LimitRecovery,
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
 } from "@falq/contracts/orchestrationV2";
@@ -69,10 +70,12 @@ import { falqTerminalKey } from "./terminals.ts";
 import {
   type FalqBtwEvent,
   type FalqBtwTurnState,
+  falqLimitRecoveryFromWire,
   type FalqRunningTerminal,
   type FalqSubagentState,
   FalqThreadModel,
   type FalqWorktreeSetupState,
+  parseUsageLimitFromText,
   pendingBackgroundTasksOf,
   resolveApprovalKind,
 } from "./thread.ts";
@@ -267,6 +270,7 @@ export class FalqStore {
   readonly #clones = new Map<string, FalqClone>();
   readonly #cloneListeners = new Set<Listener<ReadonlyArray<FalqClone>>>();
   readonly #guestShares = new Map<string, ThreadGuestShare | null>();
+  readonly #limitRecoveries = new Map<string, OrchestrationV2LimitRecovery | null>();
   #bootstrapTerminals: ReadonlyArray<FalqTerminal> = [];
   readonly #runningTerminals = new Map<
     string,
@@ -569,6 +573,9 @@ export class FalqStore {
           Math.max(this.#visitedAt.get(thread.id) ?? 0, lastVisitedAtMs),
         );
       }
+      if (thread.limit_recovery !== undefined) {
+        this.#limitRecoveries.set(thread.id, falqLimitRecoveryFromWire(thread.limit_recovery));
+      }
       const lastRunId = thread.last_run_id ?? "";
       const lastRunStatus = thread.last_run_status ?? "";
       const lastRunRequestedAtMs = thread.last_run_requested_at_ms ?? 0;
@@ -585,17 +592,31 @@ export class FalqStore {
               : lastRunCompletedAtMs > 0
                 ? lastRunCompletedAtMs
                 : thread.updated_at;
+          const completedAtMs =
+            lastRunCompletedAtMs > 0
+              ? lastRunCompletedAtMs
+              : isOpenRun(mappedStatus)
+                ? null
+                : requestedAtMs;
+          const parsedLimit =
+            mappedStatus === "failed" && lastRunError !== ""
+              ? parseUsageLimitFromText(lastRunError, completedAtMs ?? thread.updated_at)
+              : { isUsageLimit: false, errorCode: null, resetAt: null };
           this.#activity.set(thread.id, {
             turnId: lastRunId,
             status: mappedStatus,
             requestedAtMs,
-            completedAtMs:
-              lastRunCompletedAtMs > 0
-                ? lastRunCompletedAtMs
-                : isOpenRun(mappedStatus)
-                  ? null
-                  : requestedAtMs,
+            completedAtMs,
             error: mappedStatus === "failed" && lastRunError !== "" ? lastRunError : null,
+            ...(mappedStatus === "failed"
+              ? {
+                  errorClass: parsedLimit.isUsageLimit
+                    ? ("usage_limit" as const)
+                    : ("provider_error" as const),
+                  errorCode: parsedLimit.errorCode,
+                  resetAt: parsedLimit.resetAt,
+                }
+              : {}),
             request: null,
           });
         }
@@ -848,6 +869,13 @@ export class FalqStore {
         if (threadId !== "") this.setThreadGoal(threadId, goal);
         return;
       }
+      case "thread_limit_recovery_updated": {
+        const { thread_id: threadId, limit_recovery } = event.data;
+        if (threadId !== "") {
+          this.setLimitRecovery(threadId, falqLimitRecoveryFromWire(limit_recovery));
+        }
+        return;
+      }
       case "terminal_updated": {
         const { terminal_id: wireId, kind, has_running_subprocess: running, label } = event.data;
         const key = falqTerminalKey(wireId);
@@ -1085,13 +1113,19 @@ export class FalqStore {
           }
         }
         const failed = phase !== "done" && phase !== "cancelled";
-        const resolvedErrorCode = failed ? (errorCode?.trim() || null) : null;
+        const parsedLimit = failed
+          ? parseUsageLimitFromText(error, completedAtMs || this.#now())
+          : { isUsageLimit: false, errorCode: null, resetAt: null };
+        const rawCode = failed ? (errorCode?.trim() || null) : null;
+        const resolvedErrorCode = failed ? (rawCode ?? parsedLimit.errorCode) : null;
         const resolvedErrorClass = failed
-          ? isUsageLimitErrorCode(resolvedErrorCode)
+          ? isUsageLimitErrorCode(resolvedErrorCode) || parsedLimit.isUsageLimit
             ? ("usage_limit" as const)
             : ("provider_error" as const)
           : null;
-        const resolvedResetAt = failed ? normalizeIsoDateTime(resetAt) : null;
+        const resolvedResetAt = failed
+          ? (normalizeIsoDateTime(resetAt) ?? (parsedLimit.isUsageLimit ? parsedLimit.resetAt : null))
+          : null;
         this.#setActivity(threadId, {
           turnId,
           status: phase === "done" ? "completed" : phase === "cancelled" ? "interrupted" : "failed",
@@ -1241,6 +1275,7 @@ export class FalqStore {
     this.#visitedAt.delete(id);
     this.#explicitUnread.delete(id);
     this.#lineage.delete(id);
+    this.#limitRecoveries.delete(id);
     this.#guestShares.delete(id);
     this.#selections.delete(id);
     this.#worktreeSetups.delete(id);
@@ -1532,7 +1567,7 @@ export class FalqStore {
   }
 
   threadShell(row: FalqThread): OrchestrationV2ThreadShell {
-    return falqThreadShell(
+    const shell = falqThreadShell(
       row,
       this.projectOf(row),
       this.activity(row.id),
@@ -1542,6 +1577,10 @@ export class FalqStore {
       this.#guestShares.get(row.id),
       this.#extras(row),
     );
+    return {
+      ...shell,
+      limitRecovery: this.#limitRecoveries.get(row.id) ?? null,
+    };
   }
 
   // ---- families ----
@@ -1767,7 +1806,7 @@ export class FalqStore {
   }
 
   #appThread(row: FalqThread) {
-    return falqAppThread(
+    const thread = falqAppThread(
       row,
       this.projectOf(row),
       this.#visitedAt.get(row.id),
@@ -1777,6 +1816,10 @@ export class FalqStore {
       this.#guestShares.get(row.id),
       this.#extras(row),
     );
+    return {
+      ...thread,
+      limitRecovery: this.#limitRecoveries.get(row.id) ?? null,
+    };
   }
 
   #contextWindow(row: FalqThread): number | null {
@@ -2002,6 +2045,21 @@ export class FalqStore {
   /** Shows or takes away a thread's guest link, which its row does not tell of. */
   setGuestShare(threadId: string, share: ThreadGuestShare | null): void {
     this.#guestShares.set(threadId, share);
+    this.#syncModel(threadId);
+    this.#emitThread(threadId);
+  }
+
+  limitRecovery(threadId: string): OrchestrationV2LimitRecovery | null {
+    return this.#limitRecoveries.get(threadId) ?? null;
+  }
+
+  /** Stores or clears a thread's usage-limit recovery state and emits a thread update. */
+  setLimitRecovery(threadId: string, recovery: OrchestrationV2LimitRecovery | null): void {
+    const prev = this.#limitRecoveries.get(threadId) ?? null;
+    if (JSON.stringify(prev) === JSON.stringify(recovery)) return;
+    if (recovery === null) this.#limitRecoveries.delete(threadId);
+    else this.#limitRecoveries.set(threadId, recovery);
+    this.#models.get(threadId)?.setLimitRecovery(recovery);
     this.#syncModel(threadId);
     this.#emitThread(threadId);
   }

@@ -28,6 +28,7 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
   OrchestrationV2FileSearchResult,
+  OrchestrationV2LimitRecovery,
   OrchestrationV2ModelSwitch,
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2PlanArtifact,
@@ -72,6 +73,7 @@ import {
   falqUserMessageId,
   isOpenRun,
   isUsageLimitErrorCode,
+  normalizeIsoDateTime,
 } from "./mapping.ts";
 import type { FalqAnswerInput } from "./client.ts";
 import {
@@ -101,6 +103,7 @@ import {
 import {
   type FalqDeferredTurnWork,
   type FalqEvent,
+  type FalqLimitRecovery,
   type FalqPendingCard,
   type FalqQueue,
   type FalqQueuedMessage,
@@ -110,6 +113,134 @@ import {
   readJsonRecord,
   readJsonStrings,
 } from "./wire.ts";
+
+/** Detail shown when a turn is cancelled/interrupted before provider execution produces output. */
+export const EARLY_INTERRUPT_DETAIL = "Run interrupted before provider start";
+
+export interface ParsedUsageLimitText {
+  readonly isUsageLimit: boolean;
+  readonly errorCode: "usage_limit_reached" | null;
+  readonly resetAt: string | null;
+}
+
+const USAGE_LIMIT_PHRASES: ReadonlyArray<string> = [
+  "you've hit your weekly limit",
+  "hit your weekly limit",
+  "hit your limit",
+  "weekly limit",
+  "5-hour limit",
+  "five-hour limit",
+  "session limit",
+  "plan limit",
+  "usage limit",
+  "usage_limit",
+  "out of usage credits",
+  "usage credits",
+  "rate limit",
+  "rate_limit",
+  "quota exceeded",
+  "resource_exhausted",
+  "resource exhausted",
+  "too many requests",
+  "http 429",
+  "status 429",
+  "error 429",
+  "429 too many requests",
+  "capacity exhausted",
+  "credit balance is too low",
+  "spending cap",
+];
+
+const ISO_TIMESTAMP_RE =
+  /\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})/;
+const RELATIVE_RESET_RE =
+  /(?:resets?\s+in|try\s+again\s+in|retry(?:\s+after|\s+in|-after:?)|available\s+in|wait)\s+((?:\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?|ms)(?:\s*,?\s*(?:and\s+)?)?)+)/i;
+const DURATION_PART_RE = /(\d+)\s*(d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?|ms)/gi;
+const UNIX_RESET_RE = /\b(\d{10}|\d{13})\b/;
+
+/**
+ * Detects usage/rate-limit error text across Claude, Codex, Antigravity, OpenCode, and HTTP 429,
+ * returning `errorCode: "usage_limit_reached"` and canonical ISO `resetAt` when parseable.
+ */
+export function parseUsageLimitFromText(
+  message: string | null | undefined,
+  nowMs: number = Date.now(),
+): ParsedUsageLimitText {
+  if (typeof message !== "string") {
+    return { isUsageLimit: false, errorCode: null, resetAt: null };
+  }
+  const trimmed = message.trim();
+  if (trimmed === "") {
+    return { isUsageLimit: false, errorCode: null, resetAt: null };
+  }
+  const lower = trimmed.toLowerCase();
+  if (!USAGE_LIMIT_PHRASES.some((phrase) => lower.includes(phrase))) {
+    return { isUsageLimit: false, errorCode: null, resetAt: null };
+  }
+
+  let resetAt: string | null = null;
+
+  const isoMatch = ISO_TIMESTAMP_RE.exec(trimmed);
+  if (isoMatch !== null) {
+    resetAt = normalizeIsoDateTime(isoMatch[0]);
+  }
+
+  if (resetAt === null) {
+    const relMatch = RELATIVE_RESET_RE.exec(trimmed);
+    const segment = relMatch?.[1];
+    if (segment !== undefined) {
+      let deltaMs = 0;
+      for (const part of segment.matchAll(DURATION_PART_RE)) {
+        const amount = Number.parseInt(part[1] ?? "", 10);
+        const unit = (part[2] ?? "").toLowerCase();
+        if (!Number.isFinite(amount) || amount <= 0) continue;
+        if (unit.startsWith("d")) deltaMs += amount * 86_400_000;
+        else if (unit.startsWith("h")) deltaMs += amount * 3_600_000;
+        else if (unit === "ms") deltaMs += amount;
+        else if (unit.startsWith("m")) deltaMs += amount * 60_000;
+        else if (unit.startsWith("s")) deltaMs += amount * 1_000;
+      }
+      if (deltaMs > 0 && Number.isFinite(nowMs)) {
+        resetAt = new Date(nowMs + deltaMs).toISOString();
+      }
+    }
+  }
+
+  if (resetAt === null) {
+    const unixMatch = UNIX_RESET_RE.exec(trimmed);
+    if (unixMatch?.[1] !== undefined) {
+      const raw = Number.parseInt(unixMatch[1], 10);
+      const ms = unixMatch[1].length === 13 ? raw : raw * 1_000;
+      if (ms >= 1_000_000_000_000 && ms <= 4_102_444_800_000) {
+        resetAt = new Date(ms).toISOString();
+      }
+    }
+  }
+
+  return {
+    isUsageLimit: true,
+    errorCode: "usage_limit_reached",
+    resetAt,
+  };
+}
+
+/** Converts Falq's wire `ThreadLimitRecovery` into T3's `OrchestrationV2LimitRecovery`. */
+export function falqLimitRecoveryFromWire(
+  recovery: FalqLimitRecovery | null | undefined,
+): OrchestrationV2LimitRecovery | null {
+  if (recovery == null) return null;
+  const runId = recovery.run_id.trim();
+  const resetAt = normalizeIsoDateTime(recovery.reset_at);
+  if (runId === "" || resetAt === null) return null;
+  return {
+    runId: falqRunId(runId),
+    resetAt,
+    autoResume: recovery.auto_resume,
+    snooze: recovery.snooze,
+  };
+}
+
+const compactionKey = (turnId: string, atMs: number) => `${turnId}:${atMs}`;
 
 /** Prefix for Falq deferred-work cursors passed to `view=work`. */
 export const FALQ_DEFERRED_WORK_CURSOR_PREFIX = "falq-work:";
@@ -485,6 +616,7 @@ interface ThreadContext {
   /** How many tokens the thread's model takes, when Falq knows. */
   readonly contextWindow: number | null;
   readonly goal?: OrchestrationV2ProviderGoal | null;
+  readonly interruptedCompactions?: ReadonlySet<string>;
 }
 
 const providerTurnId = (turn: FalqTurnState) => ProviderTurnId.make(turn.id);
@@ -980,21 +1112,29 @@ function modelSwitchOf(
   if (previous === undefined || handoffPartOf(turn) !== undefined) return undefined;
   const differs = (left: string | null, right: string | null) =>
     left !== null && right !== null && left !== right;
+  const hasEffortOrModel =
+    previous.model !== null ||
+    turn.model !== null ||
+    previous.reasoningEffort !== null ||
+    turn.reasoningEffort !== null;
   const switched =
     differs(previous.harness, turn.harness) ||
     differs(previous.model, turn.model) ||
     // Without an effort of its own a turn ran at the model's default.
-    (previous.model !== null &&
-      turn.model !== null &&
-      previous.reasoningEffort !== turn.reasoningEffort);
+    (hasEffortOrModel && previous.reasoningEffort !== turn.reasoningEffort);
   return switched
     ? { from: turnModelSelection(context, previous), to: turnModelSelection(context, turn) }
     : undefined;
 }
 
-/** The newest turn before `index` whose model is known, as merges and lost turns have none. */
+/** The newest turn before `index` whose model or effort is known, as merges and lost turns have none. */
 const turnBefore = (turns: ReadonlyArray<FalqTurnState>, index: number) =>
-  turns.slice(0, index).findLast(({ harness, model }) => harness !== null || model !== null);
+  turns
+    .slice(0, index)
+    .findLast(
+      ({ harness, model, reasoningEffort }) =>
+        harness !== null || model !== null || reasoningEffort !== null,
+    );
 
 const userFields = { createdBy: "user", creationSource: "web" } as const;
 
@@ -1370,15 +1510,18 @@ function partEntities(
       };
     case "compaction": {
       const isOpen = part.open === true;
-      const endMs = part.endedAtMs ?? part.atMs;
+      const isInterrupted =
+        context.interruptedCompactions?.has(compactionKey(turn.id, part.atMs)) === true ||
+        (isOpen && (turn.status === "interrupted" || turn.status === "cancelled"));
+      const endMs = part.endedAtMs ?? turn.completedAtMs ?? part.atMs;
       return {
         item: {
           ...base,
           providerThreadId: falqProviderThreadId(context.thread.id),
-          updatedAt: at(isOpen ? part.atMs : endMs),
+          updatedAt: at(isOpen && !isInterrupted ? part.atMs : endMs),
           type: "compaction",
-          status: isOpen ? "running" : "completed",
-          completedAt: isOpen ? null : at(endMs),
+          status: isInterrupted ? "interrupted" : isOpen ? "running" : "completed",
+          completedAt: isOpen && !isInterrupted ? null : at(endMs),
           driver: driverOf(context.thread.providerInstanceId),
           ...(part.summary === "" ? {} : { summary: part.summary }),
           ...(part.beforeTokens > 0 ? { beforeTokenCount: part.beforeTokens } : {}),
@@ -1582,11 +1725,13 @@ function errorItem(
 ): OrchestrationV2TurnItem | null {
   if (turn.error === null) return null;
   const atMs = turn.completedAtMs ?? turn.startedAtMs;
-  const usageLimit = isUsageLimitErrorCode(turn.errorCode);
-  const code =
+  const parsedLimit = parseUsageLimitFromText(turn.error, atMs);
+  const usageLimit = isUsageLimitErrorCode(turn.errorCode) || parsedLimit.isUsageLimit;
+  const rawCode =
     turn.errorCode !== null && turn.errorCode.trim() !== ""
       ? turn.errorCode.trim().slice(0, 128)
-      : null;
+      : parsedLimit.errorCode;
+  const resetAt = turn.resetAt ?? (parsedLimit.isUsageLimit ? parsedLimit.resetAt : null);
   return {
     ...itemBase(context, turn, `${turn.id}:error`, turnMaxOrdinal(turn, liveFloorSeq) + 2, atMs),
     type: "error",
@@ -1595,9 +1740,9 @@ function errorItem(
     failure: {
       class: usageLimit ? "usage_limit" : "provider_error",
       message: nonEmpty(turn.error.slice(0, 4_096), "The turn failed."),
-      code,
+      code: rawCode,
       retryable: usageLimit ? true : null,
-      ...(turn.resetAt !== null ? { resetAt: turn.resetAt } : {}),
+      ...(resetAt !== null ? { resetAt } : {}),
     },
   };
 }
@@ -1610,6 +1755,15 @@ function interruptItem(
 ): OrchestrationV2TurnItem | null {
   if (turn.status !== "interrupted" && turn.status !== "cancelled") return null;
   const atMs = turn.completedAtMs ?? turn.startedAtMs;
+  const explicitEarly =
+    turn.error !== null &&
+    (turn.error.toLowerCase().includes("before provider start") ||
+      turn.error.toLowerCase().includes("before_provider_start"));
+  const interruptedBeforeProviderStart =
+    explicitEarly || (turn.parts.length === 0 && turn.usage === null && turn.context === null);
+  const message =
+    turn.stopReason ??
+    (interruptedBeforeProviderStart ? EARLY_INTERRUPT_DETAIL : RUN_STOPPED_BY_USER_REASON);
   return {
     ...itemBase(
       context,
@@ -1622,7 +1776,7 @@ function interruptItem(
     // The app takes a cancelled one for a workspace that was never made.
     status: "interrupted",
     completedAt: at(atMs),
-    message: turn.stopReason ?? RUN_STOPPED_BY_USER_REASON,
+    message,
   };
 }
 
@@ -2020,6 +2174,7 @@ export class FalqThreadModel {
   #turns: ReadonlyArray<FalqTurnState> = [];
   #maxKnownSeq = 0;
   #context: ThreadContext;
+  readonly #interruptedCompactions = new Set<string>();
   readonly #options: FalqThreadModelOptions;
   readonly #listeners = new Set<FalqThreadListener>();
   readonly #prompts = new Map<string, FalqPrompt>();
@@ -2058,7 +2213,13 @@ export class FalqThreadModel {
   constructor(options: FalqThreadModelOptions) {
     this.#options = options;
     const { thread, cwd, contextWindow, goal = null } = options;
-    this.#context = { thread, cwd, contextWindow, goal };
+    this.#context = {
+      thread,
+      cwd,
+      contextWindow,
+      goal,
+      interruptedCompactions: this.#interruptedCompactions,
+    };
   }
 
   get loaded(): boolean {
@@ -2105,12 +2266,22 @@ export class FalqThreadModel {
     const request = turn.parts.findLast(
       (part): part is FalqRequestPart => isRequestPart(part) && part.state === "pending",
     );
+    const parsedLimit =
+      turn.status === "failed"
+        ? parseUsageLimitFromText(turn.error, turn.completedAtMs ?? turn.startedAtMs)
+        : { isUsageLimit: false, errorCode: null, resetAt: null };
+    const usageLimit =
+      turn.status === "failed" && (isUsageLimitErrorCode(turn.errorCode) || parsedLimit.isUsageLimit);
     const errorClass =
       turn.status === "failed"
-        ? isUsageLimitErrorCode(turn.errorCode)
+        ? usageLimit
           ? ("usage_limit" as const)
           : ("provider_error" as const)
         : null;
+    const errorCode =
+      turn.status === "failed" ? (turn.errorCode?.trim() || parsedLimit.errorCode) : null;
+    const resetAt =
+      turn.status === "failed" ? (turn.resetAt ?? (usageLimit ? parsedLimit.resetAt : null)) : null;
     return {
       turnId: turn.id,
       status: turn.status,
@@ -2118,8 +2289,8 @@ export class FalqThreadModel {
       completedAtMs: turn.completedAtMs,
       error: turn.error,
       errorClass,
-      errorCode: turn.status === "failed" ? turn.errorCode : null,
-      resetAt: turn.status === "failed" ? turn.resetAt : null,
+      errorCode,
+      resetAt,
       request:
         request === undefined
           ? null
@@ -2555,11 +2726,64 @@ export class FalqThreadModel {
     this.#options.onBtw?.(event, state);
   }
 
+  #closeRunningCompactions(turnId: string, endedAtMs: number): void {
+    this.#update(turnId, (turn) => {
+      let changed = false;
+      const parts = turn.parts.map((part) => {
+        if (part.kind === "compaction" && part.open === true) {
+          changed = true;
+          this.#interruptedCompactions.add(compactionKey(turn.id, part.atMs));
+          return { ...part, open: false, endedAtMs };
+        }
+        return part;
+      });
+      return changed ? { ...turn, parts } : turn;
+    });
+  }
+
+  /** True when any turn currently has an open, running compaction row. */
+  hasRunningCompaction(): boolean {
+    return this.#turns.some((turn) =>
+      turn.parts.some((part) => part.kind === "compaction" && part.open === true),
+    );
+  }
+
+  /** Cleanly closes any running compaction row as `"interrupted"` so the user can resume or send. */
+  interruptCompaction(nowMs: number = this.#options.now()): void {
+    this.#flushPendingDeltas();
+    const before = this.#turns;
+    let touched = false;
+    for (const turn of this.#turns) {
+      if (turn.parts.some((part) => part.kind === "compaction" && part.open === true)) {
+        touched = true;
+        this.#closeRunningCompactions(turn.id, nowMs);
+      }
+    }
+    if (touched) this.#emitChanges(before);
+  }
+
+  /** Updates hydrated `limitRecovery` on the open thread model and emits `thread.updated`. */
+  setLimitRecovery(recovery: OrchestrationV2LimitRecovery | null): void {
+    const prev = this.#context.thread.limitRecovery ?? null;
+    if (JSON.stringify(prev) === JSON.stringify(recovery)) return;
+    this.#context = {
+      ...this.#context,
+      thread: {
+        ...this.#context.thread,
+        limitRecovery: recovery,
+      },
+    };
+    this.#emit([{ type: "thread.metadata-updated", payload: this.#context.thread }]);
+  }
+
   #receive(event: FalqEvent): void {
     const nowMs = this.#options.now();
     if (event.event === "turn_settled") {
       const id = event.data.turn_id;
       this.#adopt(id);
+      if (event.data.phase === "cancelled") {
+        this.#closeRunningCompactions(id, event.data.completed_at || nowMs);
+      }
       this.#update(id, (turn) => applyFalqTurnEvent(turn, event, nowMs));
       this.#options.onSettled(id);
       return;
@@ -2584,7 +2808,15 @@ export class FalqThreadModel {
       event.data.turn_id !== "" &&
       this.#turns.some((turn) => turn.id === event.data.turn_id)
     ) {
-      this.#update(event.data.turn_id, (turn) => applyFalqTurnEvent(turn, event, nowMs));
+      const targetId = event.data.turn_id;
+      const interrupted =
+        event.event === "compaction_completed" &&
+        (event.data.status === "interrupted" || event.data.overridden === true);
+      if (interrupted) {
+        this.#closeRunningCompactions(targetId, nowMs);
+        return;
+      }
+      this.#update(targetId, (turn) => applyFalqTurnEvent(turn, event, nowMs));
       return;
     }
     if (event.event === "context_handoff" && event.data.turn_id !== "") {
@@ -2603,6 +2835,13 @@ export class FalqThreadModel {
         ? this.#turns.at(-1)
         : undefined);
     if (active !== undefined) {
+      const interrupted =
+        event.event === "compaction_completed" &&
+        (event.data.status === "interrupted" || event.data.overridden === true);
+      if (interrupted) {
+        this.#closeRunningCompactions(active.id, nowMs);
+        return;
+      }
       this.#update(active.id, (turn) => applyFalqTurnEvent(turn, event, nowMs));
       return;
     }
@@ -2654,12 +2893,12 @@ export class FalqThreadModel {
   }
 
   /** Shows a message this client is sending as its turn, before Falq reports anything of it. */
-  send(turnId: string, prompt: FalqPrompt): void {
+  send(turnId: string, prompt: FalqPrompt, selection?: ModelSelection): void {
     this.#flushPendingDeltas();
     this.#prompts.set(turnId, prompt);
     if (this.#turns.some((turn) => turn.id === turnId)) return;
     const before = this.#turns;
-    const { modelSelection } = this.#context.thread;
+    const modelSelection = selection ?? this.#context.thread.modelSelection;
     const reasoning = modelSelection.options?.find((option) => option.id === FALQ_REASONING_OPTION);
     this.#turns = [
       ...before,
@@ -3054,7 +3293,13 @@ export class FalqThreadModel {
   ): void {
     const before = this.#context.thread.forkedFrom;
     const goalChanged = JSON.stringify(this.#context.goal ?? null) !== JSON.stringify(goal);
-    this.#context = { thread, cwd, contextWindow, goal };
+    this.#context = {
+      thread,
+      cwd,
+      contextWindow,
+      goal,
+      interruptedCompactions: this.#interruptedCompactions,
+    };
     if (!this.loaded) return;
     // The row that marks a fork is told of only in a snapshot.
     if (!this.#sameForkedFrom(before, thread.forkedFrom)) this.#emitSnapshot();

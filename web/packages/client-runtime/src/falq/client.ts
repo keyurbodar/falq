@@ -507,6 +507,14 @@ export interface FalqBtwInput {
   readonly async_run?: boolean;
 }
 
+export interface FalqLimitRecoverySetInput {
+  readonly run_id?: string;
+  readonly reset_at?: string;
+  readonly auto_resume?: boolean;
+  readonly snooze?: boolean;
+  readonly clear?: boolean;
+}
+
 /** A git checkout of the project to read instead of the project's own folder. */
 interface InFolder {
   readonly cwd?: string | undefined;
@@ -1362,6 +1370,27 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         accepted(Wire.parseFalqCompactReply, thread(id, "/compact"), {
           method: "POST",
           json: { instructions },
+        }),
+      ),
+    overrideCompaction: (id: string) =>
+      optional(
+        "overriding compaction",
+        accepted(Wire.parseFalqCompactionOverrideReply, thread(id, "/compaction/override"), {
+          method: "POST",
+          json: {},
+        }),
+      ),
+    getLimitRecovery: (id: string) =>
+      optional(
+        "reading limit recovery",
+        request(Wire.parseFalqLimitRecoveryReply, thread(id, "/limit-recovery")),
+      ),
+    setLimitRecovery: (id: string, input: FalqLimitRecoverySetInput) =>
+      optional(
+        "updating limit recovery",
+        accepted(Wire.parseFalqLimitRecoveryReply, thread(id, "/limit-recovery"), {
+          method: "POST",
+          json: input,
         }),
       ),
     mergeBack: (id: string, input: { readonly summary: string; readonly apply_patch: boolean }) =>

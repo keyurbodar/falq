@@ -167,5 +167,187 @@ test "review_annotations: full HTTP lifecycle CRUD, replies, reanchor, send-batc
         let saw_ann_event = frames.any({ f => f.event == REVIEW_ANNOTATIONS_EVENT })
         let saw_attr_event = frames.any({ f => f.event == REVIEW_ATTRIBUTION_EVENT })
         assert saw_ann_event && saw_attr_event
+
+        // Verify rows persisted directly in indexed SQLite tables (not falq_meta blobs).
+        let (ann_rows, attr_rows) = std.sync.Shared.with_mutex<store.Store, Result<(u64, u64), bsqlite.Error>>(fx.db) { mut s =>
+            try {
+                let a_rs = s.db.query("SELECT id FROM review_annotations")?
+                let l_rs = s.db.query("SELECT line_start, line_end, author FROM review_line_attributions")?
+                (a_rs.rows.len(), l_rs.rows.len())
+            }
+        }?
+        assert ann_rows == 1u64
+        assert attr_rows == 3u64
+    }
+}
+
+test "review_annotations: parse_unified_diff_hunks parses git diff -U0 headers" {
+    let sample = """
+diff --git a/demo.txt b/demo.txt
+index 1111111..2222222 100644
+--- a/demo.txt
++++ b/demo.txt
+@@ -5,0 +6,3 @@ fn top() {
++new 1
++new 2
++new 3
+@@ -20 +23,0 @@
+-deleted line
+@@ -30,2 +32 @@
+-old a
+-old b
++new single
+"""
+    let hunks = parse_unified_diff_hunks(sample)
+    assert hunks.len() == 3u64
+    assert hunks[0u64] == DiffHunkRange { old_start: 5i64, old_count: 0i64, new_start: 6i64, new_count: 3i64 }
+    assert hunks[1u64] == DiffHunkRange { old_start: 20i64, old_count: 1i64, new_start: 23i64, new_count: 0i64 }
+    assert hunks[2u64] == DiffHunkRange { old_start: 30i64, old_count: 2i64, new_start: 32i64, new_count: 1i64 }
+}
+
+test "review_annotations: legacy falq_meta migration, automatic git-diff reanchor, and send-batch turn dispatch" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-review-git")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let repo = "${td.path()}/repo"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(repo)?
+
+        // Initialize a real git repo and commit a 10-line file, then insert 3 lines at the top.
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["-C", repo.clone(), "init", "-q"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["-C", repo.clone(), "config", "user.email", "test@example.com"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["-C", repo.clone(), "config", "user.name", "Test User"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let demo_path = "${repo}/demo.txt"
+        std.sys.write_text(demo_path, "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\n")?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["-C", repo.clone(), "add", "demo.txt"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["-C", repo.clone(), "commit", "-q", "-m", "initial"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        // Insert 3 lines before L1 so original line 7 shifts to line 10.
+        std.sys.write_text(demo_path, "NEW1\nNEW2\nNEW3\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\n")?
+
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        // Seed legacy falq_meta blobs before any HTTP call to verify transparent migration.
+        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+            try {
+                let legacy_anns: Vec<ReviewAnnotation> = [ReviewAnnotation {
+                    id: "ann-legacy-1",
+                    thread_id: "t-git",
+                    worktree_path: repo.clone(),
+                    file_path: "demo.txt",
+                    start_line: 7i64,
+                    end_line: 8i64,
+                    side: "new",
+                    line_snippet: "L7",
+                    body: "Check legacy line 7",
+                    author: "human",
+                    status: "open",
+                    replies: [],
+                    created_at_ms: 100i64,
+                    updated_at_ms: 100i64,
+                }]
+                s.set_meta(REVIEW_ANNOTATIONS_META_KEY, std.json.encode(legacy_anns))?
+                let legacy_attrs: Vec<FileAttributionRecord> = [FileAttributionRecord {
+                    file_path: "demo.txt",
+                    worktree_path: repo.clone(),
+                    ranges: [LineAttributionRange {
+                        start_line: 1i64,
+                        end_line: 5i64,
+                        origin: "ai",
+                        turn_id: "turn-legacy",
+                        updated_at_ms: 100i64,
+                    }],
+                }]
+                s.set_meta(REVIEW_ATTRIBUTION_META_KEY, std.json.encode(legacy_attrs))?
+            }
+        }?
+
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-review-git")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, [])?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+
+        provide { ReviewAnnotationsTestApp(cell), http.Exchange.FromApp } {
+            let srv = http.TestServer.new()?
+
+            // 1. Legacy annotation + attribution transparently migrated into SQLite tables.
+            let list_res = srv.call(http.TestReq.get("/api/v1/review/annotations?thread_id=t-git"))
+            assert list_res.status == 200u16
+            let listed = std.json.decode<ReviewAnnotationsListReply>(list_res.body_text()?)?
+            assert listed.ok && listed.annotations.len() == 1u64 && listed.annotations[0u64].id == "ann-legacy-1"
+
+            let attr_res = srv.call(http.TestReq.get("/api/v1/review/attribution?file=demo.txt&worktree=${repo}"))
+            assert attr_res.status == 200u16
+            let attrs = std.json.decode<LineAttributionReply>(attr_res.body_text()?)?
+            assert attrs.ok && attrs.ranges.len() == 1u64 && attrs.ranges[0u64].origin == "ai"
+
+            // 2. Automatic git-diff reanchor (no hunks provided in request body).
+            let re_body = "{\"worktree\":${std.json.encode(repo)},\"file_path\":\"demo.txt\"}"
+            let re_res = srv.call(http.TestReq.post("/api/v1/review/annotations/reanchor").body_text(re_body))
+            assert re_res.status == 200u16
+            let re = std.json.decode<ReviewAnnotationReanchorReply>(re_res.body_text()?)?
+            assert re.ok && re.updated_count == 1u64
+            assert re.annotations.len() == 1u64
+            assert re.annotations[0u64].start_line == 10i64 && re.annotations[0u64].end_line == 11i64
+
+            // 3. send-batch with dispatch=true queues a real durable turn.
+            let batch_res = srv.call(http.TestReq.post("/api/v1/review/annotations/send-batch").body_text(
+                "{\"thread_id\":\"t-git\",\"dispatch\":true,\"resolve_after\":true}"
+            ))
+            assert batch_res.status == 200u16
+            let batch = std.json.decode<ReviewAnnotationSendBatchReply>(batch_res.body_text()?)?
+            assert batch.ok && batch.count == 1u64 && batch.dispatched && !batch.turn_id.is_empty()
+            assert batch.prompt.contains("Lines 10-11")
+            assert batch.prompt.contains("Check legacy line 7")
+
+            // Verify durable_turns row was persisted for the dispatched turn.
+            let turn_count = std.sync.Shared.with_mutex<store.Store, Result<u64, bsqlite.Error>>(fx.db) { mut s =>
+                try {
+                    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(batch.turn_id))]
+                    let rs = s.db.query_params("SELECT id, thread_id, phase FROM durable_turns WHERE id = ?1", params.view_of())?
+                    rs.rows.len()
+                }
+            }?
+            assert turn_count == 1u64
+        }
     }
 }

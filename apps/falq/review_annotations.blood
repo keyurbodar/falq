@@ -1,8 +1,8 @@
 /// Line-anchored batched diff annotations and AI vs. human line attribution.
 ///
-/// Persists annotations in SQLite `meta` (`review_annotations_json`) and attribution
-/// ranges in SQLite `meta` (`review_attribution_json`), broadcasting live updates
-/// over `agent.APP_EVENTS_TOPIC`.
+/// Persists annotations in SQLite `review_annotations` and attribution ranges in
+/// SQLite `review_line_attributions` (transparently migrating any legacy `falq_meta`
+/// JSON blobs on first access), broadcasting live updates over `agent.APP_EVENTS_TOPIC`.
 namespace falq
 
 // Disjoint route IDs in 9850..9858.
@@ -90,6 +90,8 @@ pub struct ReviewAnnotationSendBatchReply {
     pub count: u64 = 0u64
     pub annotation_ids: Vec<str> = []
     pub prompt: str = ""
+    pub dispatched: bool = false
+    pub turn_id: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -122,6 +124,8 @@ priv struct ReviewAnnotationPatchReq {
 
 @derive(std.Json, Eq, Show)
 priv struct ReviewAnnotationReanchorReq {
+    pub worktree: str = ""
+    pub worktree_path: str = ""
     pub file_path: str = ""
     pub hunks: Vec<DiffHunkRange> = []
 }
@@ -131,6 +135,8 @@ priv struct ReviewAnnotationSendBatchReq {
     pub thread_id: str = ""
     pub annotation_ids: Vec<str> = []
     pub resolve_after: bool = false
+    pub dispatch: bool = false
+    pub submit: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -174,6 +180,7 @@ priv struct LineAttributionPostReq {
     pub start_line: i64 = 0i64
     pub end_line: i64 = 0i64
     pub origin: str = ""
+    pub thread_id: str = ""
     pub turn_id: str = ""
 }
 
@@ -184,40 +191,249 @@ priv struct ReviewAttributionUpdatedEvent {
     pub ranges: Vec<LineAttributionRange> = []
 }
 
-// ---- Persistence helpers ----
+// ---- Persistence helpers (indexed SQLite tables + transparent legacy migration) ----
+
+priv fn ra_sql_text(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+priv fn ra_val_text(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bs) => std.text.from_utf8_slice(bs.view_of()) ?? ""
+        _ => ""
+    }
+}
+
+priv fn ra_val_int(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        _ => 0i64
+    }
+}
+
+priv const REVIEW_ANNOTATION_SELECT_COLS: str = "id, thread_id, worktree, file_path, line_start, line_end, side, status, body, replies_json, anchor_snippet, created_at_ms, updated_at_ms, author"
+
+priv fn decode_review_annotation_row(vals: Vec<bsqlite.OwnedVal>) -> ReviewAnnotation {
+    let replies_raw = ra_val_text(vals[9])
+    let replies: Vec<ReviewAnnotationReply> = (try std.json.decode<Vec<ReviewAnnotationReply>>(replies_raw)).ok() ?? []
+    let author_raw = ra_val_text(vals[13]).trim()
+    let author = if author_raw.is_empty() { "human" } else { author_raw }
+    ReviewAnnotation {
+        id: ra_val_text(vals[0]),
+        thread_id: ra_val_text(vals[1]),
+        worktree_path: ra_val_text(vals[2]),
+        file_path: ra_val_text(vals[3]),
+        start_line: ra_val_int(vals[4]),
+        end_line: ra_val_int(vals[5]),
+        side: ra_val_text(vals[6]),
+        status: ra_val_text(vals[7]),
+        body: ra_val_text(vals[8]),
+        replies: replies,
+        line_snippet: ra_val_text(vals[10]),
+        created_at_ms: ra_val_int(vals[11]),
+        updated_at_ms: ra_val_int(vals[12]),
+        author: author,
+    }
+}
+
+priv fn upsert_review_annotation_row(mut s: store.Store, ann: ReviewAnnotation) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let replies_json = std.json.encode(ann.replies)
+    let author = if ann.author.trim().is_empty() { "human" } else { ann.author.trim().lower() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        ra_sql_text(ann.id),
+        ra_sql_text(ann.thread_id),
+        ra_sql_text(ann.worktree_path),
+        ra_sql_text(ann.file_path),
+        .Int(ann.start_line),
+        .Int(ann.end_line),
+        ra_sql_text(ann.side),
+        ra_sql_text(ann.status),
+        ra_sql_text(ann.body),
+        ra_sql_text(replies_json),
+        ra_sql_text(ann.line_snippet),
+        .Int(ann.created_at_ms),
+        .Int(ann.updated_at_ms),
+        ra_sql_text(author),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO review_annotations (id, thread_id, worktree, file_path, line_start, line_end, side, status, body, replies_json, anchor_snippet, created_at_ms, updated_at_ms, author) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params.view_of(),
+    )?
+}
+
+priv fn ensure_review_annotations_schema(mut s: store.Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS review_annotations (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '', file_path TEXT NOT NULL DEFAULT '', line_start INTEGER NOT NULL DEFAULT 1, line_end INTEGER NOT NULL DEFAULT 1, side TEXT NOT NULL DEFAULT 'new', status TEXT NOT NULL DEFAULT 'open', body TEXT NOT NULL DEFAULT '', replies_json TEXT NOT NULL DEFAULT '[]', anchor_snippet TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)")?
+    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_review_annotations_scope ON review_annotations(worktree, file_path, updated_at_ms DESC)")?
+    if (try s.db.query("SELECT author FROM review_annotations LIMIT 0")).is_err() {
+        let _ = s.db.exec("ALTER TABLE review_annotations ADD COLUMN author TEXT NOT NULL DEFAULT 'human'")?
+    }
+    let has_rows = !s.db.query("SELECT 1 FROM review_annotations LIMIT 1")?.rows.is_empty()
+    if !has_rows {
+        let raw = s.get_meta(REVIEW_ANNOTATIONS_META_KEY)?
+        if raw is .Some(txt) && !txt.trim().is_empty() {
+            if (try std.json.decode<Vec<ReviewAnnotation>>(txt)) is .Ok(legacy) {
+                for ann in legacy {
+                    upsert_review_annotation_row(mut s, ann)?
+                }
+            }
+            s.set_meta(REVIEW_ANNOTATIONS_META_KEY, "")?
+        }
+    }
+}
+
+priv fn count_review_annotations(mut s: store.Store) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query("SELECT COUNT(*) FROM review_annotations")?
+    if rs.rows.is_empty() {
+        return 0u64
+    }
+    let n = ra_val_int(rs.rows[0].vals[0])
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+priv fn query_review_annotations(
+    mut s: store.Store,
+    thread_filter: str,
+    file_filter: str,
+    status_filter: str,
+) -> Vec<ReviewAnnotation> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_review_annotations_schema(mut s)?
+    let clauses: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if !thread_filter.is_empty() {
+        params.push(ra_sql_text(thread_filter))
+        clauses.push("thread_id = ?${params.len()}")
+    }
+    if !file_filter.is_empty() {
+        params.push(ra_sql_text(file_filter))
+        clauses.push("file_path = ?${params.len()}")
+    }
+    if status_filter != "all" && !status_filter.is_empty() {
+        params.push(ra_sql_text(status_filter))
+        clauses.push("status = ?${params.len()}")
+    }
+    let where_sql = if clauses.is_empty() {
+        ""
+    } else {
+        " WHERE ${std.text.join(clauses, " AND ")}"
+    }
+    let sql = "SELECT ${REVIEW_ANNOTATION_SELECT_COLS} FROM review_annotations${where_sql} ORDER BY file_path ASC, line_start ASC, id ASC"
+    let rs = s.db.query_params(sql, params.view_of())?
+    let out: Vec<ReviewAnnotation> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        out.push(decode_review_annotation_row(row.vals))
+    }
+    out
+}
+
+priv fn get_review_annotation_by_id(mut s: store.Store, id: str) -> Option<ReviewAnnotation> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_review_annotations_schema(mut s)?
+    let params: Vec<bsqlite.OwnedVal> = [ra_sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT ${REVIEW_ANNOTATION_SELECT_COLS} FROM review_annotations WHERE id = ?1 LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    .Some(decode_review_annotation_row(rs.rows[0].vals))
+}
 
 priv fn load_review_annotations(mut s: store.Store) -> Vec<ReviewAnnotation> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let raw = s.get_meta(REVIEW_ANNOTATIONS_META_KEY)?
-    match raw {
-        .Some(txt) if !txt.trim().is_empty() => {
-            match try std.json.decode<Vec<ReviewAnnotation>>(txt) {
-                .Ok(list) => list
-                .Err(_) => []
-            }
-        }
-        _ => []
-    }
+    query_review_annotations(mut s, "", "", "all")?
 }
 
 priv fn save_review_annotations(mut s: store.Store, list: Vec<ReviewAnnotation>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    s.set_meta(REVIEW_ANNOTATIONS_META_KEY, std.json.encode(list))?
-}
-
-priv fn load_attribution_records(mut s: store.Store) -> Vec<FileAttributionRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let raw = s.get_meta(REVIEW_ATTRIBUTION_META_KEY)?
-    match raw {
-        .Some(txt) if !txt.trim().is_empty() => {
-            match try std.json.decode<Vec<FileAttributionRecord>>(txt) {
-                .Ok(list) => list
-                .Err(_) => []
-            }
-        }
-        _ => []
+    ensure_review_annotations_schema(mut s)?
+    let _ = s.db.exec("DELETE FROM review_annotations")?
+    for ann in list {
+        upsert_review_annotation_row(mut s, ann)?
     }
 }
 
-priv fn save_attribution_records(mut s: store.Store, list: Vec<FileAttributionRecord>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    s.set_meta(REVIEW_ATTRIBUTION_META_KEY, std.json.encode(list))?
+priv fn ensure_review_attributions_schema(mut s: store.Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS review_line_attributions (worktree TEXT NOT NULL DEFAULT '', file_path TEXT NOT NULL DEFAULT '', line_start INTEGER NOT NULL DEFAULT 1, line_end INTEGER NOT NULL DEFAULT 1, author TEXT NOT NULL DEFAULT 'ai', thread_id TEXT NOT NULL DEFAULT '', turn_id TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (worktree, file_path, line_start, line_end))")?
+    let has_rows = !s.db.query("SELECT 1 FROM review_line_attributions LIMIT 1")?.rows.is_empty()
+    if !has_rows {
+        let raw = s.get_meta(REVIEW_ATTRIBUTION_META_KEY)?
+        if raw is .Some(txt) && !txt.trim().is_empty() {
+            if (try std.json.decode<Vec<FileAttributionRecord>>(txt)) is .Ok(legacy) {
+                for rec in legacy {
+                    for r in rec.ranges {
+                        let params: Vec<bsqlite.OwnedVal> = [
+                            ra_sql_text(rec.worktree_path),
+                            ra_sql_text(rec.file_path),
+                            .Int(r.start_line),
+                            .Int(r.end_line),
+                            ra_sql_text(r.origin),
+                            ra_sql_text(""),
+                            ra_sql_text(r.turn_id),
+                            .Int(r.updated_at_ms),
+                        ]
+                        let _ = s.db.exec_params(
+                            "INSERT OR REPLACE INTO review_line_attributions (worktree, file_path, line_start, line_end, author, thread_id, turn_id, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params.view_of(),
+                        )?
+                    }
+                }
+            }
+            s.set_meta(REVIEW_ATTRIBUTION_META_KEY, "")?
+        }
+    }
+}
+
+priv fn load_file_attributions(
+    mut s: store.Store,
+    worktree_path: str,
+    file_path: str,
+) -> Vec<LineAttributionRange> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_review_attributions_schema(mut s)?
+    let params: Vec<bsqlite.OwnedVal> = [ra_sql_text(worktree_path), ra_sql_text(file_path)]
+    let rs = s.db.query_params(
+        "SELECT line_start, line_end, author, turn_id, updated_at_ms FROM review_line_attributions WHERE worktree = ?1 AND file_path = ?2 ORDER BY line_start ASC, line_end ASC",
+        params.view_of(),
+    )?
+    let out: Vec<LineAttributionRange> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        out.push(LineAttributionRange {
+            start_line: ra_val_int(row.vals[0]),
+            end_line: ra_val_int(row.vals[1]),
+            origin: ra_val_text(row.vals[2]),
+            turn_id: ra_val_text(row.vals[3]),
+            updated_at_ms: ra_val_int(row.vals[4]),
+        })
+    }
+    out
+}
+
+priv fn replace_file_attributions(
+    mut s: store.Store,
+    worktree_path: str,
+    file_path: str,
+    thread_id: str,
+    ranges: [LineAttributionRange],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_review_attributions_schema(mut s)?
+    let del_params: Vec<bsqlite.OwnedVal> = [ra_sql_text(worktree_path), ra_sql_text(file_path)]
+    let _ = s.db.exec_params(
+        "DELETE FROM review_line_attributions WHERE worktree = ?1 AND file_path = ?2",
+        del_params.view_of(),
+    )?
+    for r in ranges {
+        let params: Vec<bsqlite.OwnedVal> = [
+            ra_sql_text(worktree_path),
+            ra_sql_text(file_path),
+            .Int(r.start_line),
+            .Int(r.end_line),
+            ra_sql_text(r.origin),
+            ra_sql_text(thread_id),
+            ra_sql_text(r.turn_id),
+            .Int(r.updated_at_ms),
+        ]
+        let _ = s.db.exec_params(
+            "INSERT OR REPLACE INTO review_line_attributions (worktree, file_path, line_start, line_end, author, thread_id, turn_id, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params.view_of(),
+        )?
+    }
 }
 
 priv fn publish_annotations_event(
@@ -250,7 +466,106 @@ priv fn publish_attribution_event(
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, REVIEW_ATTRIBUTION_EVENT, payload)
 }
 
-// ---- Pure line-shifting & attribution range algorithms ----
+// ---- Pure line-shifting, unified diff hunk parsing & attribution range algorithms ----
+
+priv fn parse_hunk_coord(tok: str) -> Option<(i64, i64)> {
+    let clean = tok.trim()
+    if clean.is_empty() {
+        return .None
+    }
+    let comma_idx: Option<u64> = try clean.find(",")
+    match comma_idx {
+        .Some(idx) => {
+            let start_s = clean[0u64..idx]
+            let count_s = clean[idx + 1u64..clean.len()]
+            let s_opt: Option<i64> = try std.num.parse_i64(start_s)
+            let c_opt: Option<i64> = try std.num.parse_i64(count_s)
+            if s_opt is .Some(st) && c_opt is .Some(cnt) {
+                .Some((st, cnt))
+            } else {
+                .None
+            }
+        }
+        .None => {
+            let s_opt: Option<i64> = try std.num.parse_i64(clean)
+            if s_opt is .Some(st) { .Some((st, 1i64)) } else { .None }
+        }
+    }
+}
+
+/// Parses `@@ -old[,old_count] +new[,new_count] @@` hunk headers from unified diff output.
+pub fn parse_unified_diff_hunks(diff_text: str) -> Vec<DiffHunkRange> {
+    let hunks: Vec<DiffHunkRange> = []
+    for raw_line in diff_text.lines() {
+        let line = raw_line.trim_end()
+        if !line.starts_with("@@ ") {
+            continue
+        }
+        let after_prefix = line[3u64..line.len()]
+        let end_opt1: Option<u64> = try after_prefix.find(" @@")
+        let end_idx = match end_opt1 {
+            .Some(i) => i
+            .None => {
+                let end_opt2: Option<u64> = try after_prefix.find("@@")
+                match end_opt2 {
+                    .Some(i) => i
+                    .None => continue
+                }
+            }
+        }
+        let header = after_prefix[0u64..end_idx].trim()
+        let parts: Vec<str> = []
+        for p in header.split(" ") {
+            let t = p.trim()
+            if !t.is_empty() {
+                parts.push(t)
+            }
+        }
+        if parts.len() < 2u64 {
+            continue
+        }
+        let old_tok = parts[0u64]
+        let new_tok = parts[1u64]
+        if !old_tok.starts_with("-") || !new_tok.starts_with("+") {
+            continue
+        }
+        let old_res = parse_hunk_coord(old_tok[1u64..old_tok.len()])
+        let new_res = parse_hunk_coord(new_tok[1u64..new_tok.len()])
+        if old_res is .Some((os, oc)) && new_res is .Some((ns, nc)) {
+            hunks.push(DiffHunkRange {
+                old_start: os,
+                old_count: oc,
+                new_start: ns,
+                new_count: nc,
+            })
+        }
+    }
+    hunks
+}
+
+priv fn compute_git_diff_hunks(worktree: str, file_path: str) -> Vec<DiffHunkRange> needs { std.sys.Process } {
+    if worktree.is_empty() || file_path.is_empty() || worktree.contains("\0") || file_path.contains("\0") {
+        return []
+    }
+    let res = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["-C", worktree.clone(), "diff", "-U0", "--", file_path.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    })
+    match res {
+        .Ok(out) => {
+            if out.status is .Code { code } && code == 0u8 {
+                parse_unified_diff_hunks(out.stdout)
+            } else {
+                []
+            }
+        }
+        .Err(_) => []
+    }
+}
 
 /// Computes the shifted 1-based line number after applying a sorted list of unified diff hunks.
 pub fn reanchor_line_for_hunks(line: i64, hunks: [DiffHunkRange]) -> i64 {
@@ -466,38 +781,11 @@ pub fn handle_review_annotations_list(fx: FalqRuntime, req: http.Request) -> htt
     }
 
     let res: Result<Vec<ReviewAnnotation>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<ReviewAnnotation>, bsqlite.Error>>(fx.db) { mut s =>
-        try load_review_annotations(mut s)
+        try query_review_annotations(mut s, thread_filter, file_filter, status_filter)
     }
     match res {
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
-        .Ok(all) => {
-            let filtered: Vec<ReviewAnnotation> = []
-            for a in all {
-                if !thread_filter.is_empty() && a.thread_id != thread_filter {
-                    continue
-                }
-                if !file_filter.is_empty() && a.file_path != file_filter {
-                    continue
-                }
-                if status_filter != "all" && a.status != status_filter {
-                    continue
-                }
-                filtered.push(a.clone())
-            }
-            filtered.sort_by { a, b =>
-                let fc = a.file_path.cmp(b.file_path)
-                if fc != .Equal {
-                    fc
-                } else if a.start_line < b.start_line {
-                    .Less
-                } else if a.start_line > b.start_line {
-                    .Greater
-                } else {
-                    a.id.cmp(b.id)
-                }
-            }
-            http.Response.json(200u16, ReviewAnnotationsListReply { ok: true, annotations: filtered })
-        }
+        .Ok(filtered) => http.Response.json(200u16, ReviewAnnotationsListReply { ok: true, annotations: filtered })
     }
 }
 
@@ -553,11 +841,9 @@ pub fn handle_review_annotations_create(
 
     let saved: Result<u64, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<u64, bsqlite.Error>>(fx.db) { mut s =>
         try {
-            let cur = load_review_annotations(mut s)?
-            cur.push(ann.clone())
-            let count = cur.len()
-            save_review_annotations(mut s, cur)?
-            count
+            ensure_review_annotations_schema(mut s)?
+            upsert_review_annotation_row(mut s, ann.clone())?
+            count_review_annotations(mut s)?
         }
     }
     match saved {
@@ -600,51 +886,38 @@ pub fn handle_review_annotations_patch(
 
     let now = wall_ms()
     let updated_res: Result<Option<(ReviewAnnotation, u64)>, str> = std.sync.Shared.with_mutex<store.Store, Result<Option<(ReviewAnnotation, u64)>, str>>(fx.db) { mut s =>
-        let cur = load_review_annotations(mut s) catch { e => return .Err(std.text.show(e)) }
-        let found: Option<ReviewAnnotation> = .None
-        for i in 0u64..cur.len() {
-            if cur[i].id == clean_id {
-                let item = cur[i].clone()
-                if patch.body is .Some(b) {
-                    let trimmed = b.trim().clone()
-                    if trimmed.is_empty() {
-                        return .Err("invalid:'body' cannot be empty")
-                    }
-                    item.body = trimmed
-                }
-                if patch.status is .Some(st) {
-                    item.status = st.trim().lower()
-                }
-                let next_start = patch.start_line ?? item.start_line
-                let next_end = patch.end_line ?? item.end_line
-                if next_start < 1i64 || next_end < next_start {
-                    return .Err("invalid:invalid line range")
-                }
-                item.start_line = next_start
-                item.end_line = next_end
-                if patch.reply is .Some(rp) {
-                    let rauthor = if rp.author.trim().is_empty() { "human" } else { rp.author.trim().lower() }
-                    item.replies.push(ReviewAnnotationReply {
-                        id: "rep-${now}-${std.sync.next_unique_id()}",
-                        author: rauthor,
-                        body: rp.body.trim().clone(),
-                        created_at_ms: now,
-                    })
-                }
-                item.updated_at_ms = now
-                cur[i] = item.clone()
-                found = .Some(item)
-                break
+        let existing_opt = get_review_annotation_by_id(mut s, clean_id) catch { e => return .Err(std.text.show(e)) }
+        let .Some(item) = existing_opt else { return .Ok(.None) }
+        if patch.body is .Some(b) {
+            let trimmed = b.trim().clone()
+            if trimmed.is_empty() {
+                return .Err("invalid:'body' cannot be empty")
             }
+            item.body = trimmed
         }
-        match found {
-            .None => .Ok(.None)
-            .Some(item) => {
-                let count = cur.len()
-                save_review_annotations(mut s, cur) catch { e => return .Err(std.text.show(e)) }
-                .Ok(.Some((item, count)))
-            }
+        if patch.status is .Some(st) {
+            item.status = st.trim().lower()
         }
+        let next_start = patch.start_line ?? item.start_line
+        let next_end = patch.end_line ?? item.end_line
+        if next_start < 1i64 || next_end < next_start {
+            return .Err("invalid:invalid line range")
+        }
+        item.start_line = next_start
+        item.end_line = next_end
+        if patch.reply is .Some(rp) {
+            let rauthor = if rp.author.trim().is_empty() { "human" } else { rp.author.trim().lower() }
+            item.replies.push(ReviewAnnotationReply {
+                id: "rep-${now}-${std.sync.next_unique_id()}",
+                author: rauthor,
+                body: rp.body.trim().clone(),
+                created_at_ms: now,
+            })
+        }
+        item.updated_at_ms = now
+        upsert_review_annotation_row(mut s, item) catch { e => return .Err(std.text.show(e)) }
+        let count = count_review_annotations(mut s) catch { e => return .Err(std.text.show(e)) }
+        .Ok(.Some((item, count)))
     }
 
     match updated_res {
@@ -674,22 +947,14 @@ pub fn handle_review_annotations_delete(
     }
     let res: Result<Option<(str, str, u64)>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<(str, str, u64)>, bsqlite.Error>>(fx.db) { mut s =>
         try {
-            let cur = load_review_annotations(mut s)?
-            let next: Vec<ReviewAnnotation> = []
-            let removed_info: Option<(str, str)> = .None
-            for a in cur {
-                if a.id == clean_id {
-                    removed_info = .Some((a.thread_id.clone(), a.file_path.clone()))
-                } else {
-                    next.push(a.clone())
-                }
-            }
-            match removed_info {
+            let existing = get_review_annotation_by_id(mut s, clean_id)?
+            match existing {
                 .None => .None
-                .Some((tid, fp)) => {
-                    let count = next.len()
-                    save_review_annotations(mut s, next)?
-                    .Some((tid, fp, count))
+                .Some(ann) => {
+                    let params: Vec<bsqlite.OwnedVal> = [ra_sql_text(clean_id)]
+                    let _ = s.db.exec_params("DELETE FROM review_annotations WHERE id = ?1", params.view_of())?
+                    let count = count_review_annotations(mut s)?
+                    .Some((ann.thread_id, ann.file_path, count))
                 }
             }
         }
@@ -708,7 +973,7 @@ pub fn handle_review_annotations_delete(
 pub fn handle_review_annotations_reanchor(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let body = std.json.decode_bytes<ReviewAnnotationReanchorReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -716,32 +981,50 @@ pub fn handle_review_annotations_reanchor(
     if file_path.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "'file_path' is required")
     }
+    let worktree = if !body.worktree.trim().is_empty() {
+        body.worktree.trim().clone()
+    } else {
+        body.worktree_path.trim().clone()
+    }
+    let hunks = if body.hunks.is_empty() && !worktree.is_empty() {
+        compute_git_diff_hunks(worktree, file_path)
+    } else {
+        body.hunks.clone()
+    }
     let now = wall_ms()
     let res: Result<(u64, Vec<ReviewAnnotation>, u64), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(u64, Vec<ReviewAnnotation>, u64), bsqlite.Error>>(fx.db) { mut s =>
         try {
-            let cur = load_review_annotations(mut s)?
+            let open_for_file = query_review_annotations(mut s, "", file_path, "open")?
             let updated_count = 0u64
             let file_anns: Vec<ReviewAnnotation> = []
-            for i in 0u64..cur.len() {
-                if cur[i].file_path == file_path && cur[i].status == "open" {
-                    let ns = reanchor_line_for_hunks(cur[i].start_line, body.hunks.view_of())
-                    let ne_raw = reanchor_line_for_hunks(cur[i].end_line, body.hunks.view_of())
-                    let ne = if ne_raw < ns { ns } else { ne_raw }
-                    if ns != cur[i].start_line || ne != cur[i].end_line {
-                        let item = cur[i].clone()
-                        item.start_line = ns
-                        item.end_line = ne
-                        item.updated_at_ms = now
-                        cur[i] = item
-                        updated_count += 1u64
-                    }
-                    file_anns.push(cur[i].clone())
+            for a in open_for_file {
+                if !worktree.is_empty() && !a.worktree_path.is_empty() && a.worktree_path != worktree {
+                    continue
                 }
+                let item = a.clone()
+                let ns = reanchor_line_for_hunks(item.start_line, hunks.view_of())
+                let ne_raw = reanchor_line_for_hunks(item.end_line, hunks.view_of())
+                let ne = if ne_raw < ns { ns } else { ne_raw }
+                if ns != item.start_line || ne != item.end_line {
+                    item.start_line = ns
+                    item.end_line = ne
+                    item.updated_at_ms = now
+                    let up_params: Vec<bsqlite.OwnedVal> = [
+                        .Int(ns),
+                        .Int(ne),
+                        .Int(now),
+                        ra_sql_text(item.id),
+                    ]
+                    let _ = s.db.exec_params(
+                        "UPDATE review_annotations SET line_start = ?1, line_end = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                        up_params.view_of(),
+                    )?
+                    updated_count += 1u64
+                }
+                file_anns.push(item)
             }
-            if updated_count > 0u64 {
-                save_review_annotations(mut s, cur)?
-            }
-            (updated_count, file_anns, cur.len())
+            let total = count_review_annotations(mut s)?
+            (updated_count, file_anns, total)
         }
     }
     match res {
@@ -769,37 +1052,28 @@ pub fn handle_review_annotations_send_batch(
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
     let thread_id = body.thread_id.trim().clone()
+    let should_dispatch = body.dispatch || body.submit
     let now = wall_ms()
 
     let res: Result<(Vec<ReviewAnnotation>, u64), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(Vec<ReviewAnnotation>, u64), bsqlite.Error>>(fx.db) { mut s =>
         try {
-            let cur = load_review_annotations(mut s)?
+            let candidates = query_review_annotations(mut s, thread_id, "", "open")?
             let selected: Vec<ReviewAnnotation> = []
-            let changed = false
-            for i in 0u64..cur.len() {
-                let a = cur[i].clone()
-                if a.status != "open" {
-                    continue
-                }
-                if !thread_id.is_empty() && a.thread_id != thread_id {
-                    continue
-                }
+            for a in candidates {
                 if !body.annotation_ids.is_empty() && !body.annotation_ids.contains(a.id) {
                     continue
                 }
                 selected.push(a.clone())
                 if body.resolve_after {
-                    let next = a
-                    next.status = "resolved"
-                    next.updated_at_ms = now
-                    cur[i] = next
-                    changed = true
+                    let up_params: Vec<bsqlite.OwnedVal> = [.Int(now), ra_sql_text(a.id)]
+                    let _ = s.db.exec_params(
+                        "UPDATE review_annotations SET status = 'resolved', updated_at_ms = ?1 WHERE id = ?2",
+                        up_params.view_of(),
+                    )?
                 }
             }
-            if changed {
-                save_review_annotations(mut s, cur)?
-            }
-            (selected, cur.len())
+            let total = count_review_annotations(mut s)?
+            (selected, total)
         }
     }
     match res {
@@ -813,11 +1087,37 @@ pub fn handle_review_annotations_send_batch(
             if body.resolve_after && !ids.is_empty() {
                 publish_annotations_event(fx, "batch_resolved", thread_id, "", total)
             }
+            let dispatched = false
+            let turn_id = ""
+            if should_dispatch && !thread_id.is_empty() && !prompt.is_empty() {
+                let op_id = "review-batch:${now}-${std.sync.next_unique_id()}"
+                let candidate_turn_id = "turn:${thread_id}:${op_id}"
+                match submit_turn(fx, agent.TurnJob {
+                    turn_id: candidate_turn_id.clone(),
+                    thread_id: thread_id.clone(),
+                    op_id: op_id,
+                    prompt: prompt.clone(),
+                }) {
+                    .Queued => {
+                        dispatched = true
+                        turn_id = candidate_turn_id
+                    }
+                    .Duplicate { row } => {
+                        dispatched = true
+                        turn_id = row.id
+                    }
+                    .Rejected { error } => {
+                        return http.Response.error_json(500u16, "turn_dispatch_failed", error)
+                    }
+                }
+            }
             http.Response.json(200u16, ReviewAnnotationSendBatchReply {
                 ok: true,
                 count: ids.len(),
                 annotation_ids: ids,
                 prompt: prompt,
+                dispatched: dispatched,
+                turn_id: turn_id,
             })
         }
     }
@@ -831,17 +1131,7 @@ pub fn handle_review_attribution_get(fx: FalqRuntime, req: http.Request) -> http
         return http.Response.error_json(400u16, "bad_request", "'file' query parameter is required")
     }
     let res: Result<Vec<LineAttributionRange>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<LineAttributionRange>, bsqlite.Error>>(fx.db) { mut s =>
-        try {
-            let records = load_attribution_records(mut s)?
-            let found: Vec<LineAttributionRange> = []
-            for rec in records {
-                if rec.file_path == file_path && rec.worktree_path == worktree_path {
-                    found = rec.ranges.clone()
-                    break
-                }
-            }
-            found
-        }
+        try load_file_attributions(mut s, worktree_path, file_path)
     }
     match res {
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
@@ -864,6 +1154,7 @@ pub fn handle_review_attribution_post(
     }
     let file_path = body.file_path.trim().clone()
     let worktree_path = body.worktree_path.trim().clone()
+    let thread_id = body.thread_id.trim().clone()
     let origin = body.origin.trim().lower()
     if file_path.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "'file_path' is required")
@@ -882,49 +1173,16 @@ pub fn handle_review_attribution_post(
     let now = wall_ms()
     let res: Result<Vec<LineAttributionRange>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<LineAttributionRange>, bsqlite.Error>>(fx.db) { mut s =>
         try {
-            let records = load_attribution_records(mut s)?
-            let found_idx: Option<u64> = .None
-            for i in 0u64..records.len() {
-                if records[i].file_path == file_path && records[i].worktree_path == worktree_path {
-                    found_idx = .Some(i)
-                    break
-                }
-            }
-            let next_ranges = match found_idx {
-                .Some(idx) => {
-                    let merged = apply_line_attribution(
-                        records[idx].ranges.view_of(),
-                        body.start_line,
-                        end_line,
-                        origin,
-                        body.turn_id.trim().clone(),
-                        now,
-                    )
-                    records[idx] = FileAttributionRecord {
-                        file_path: file_path.clone(),
-                        worktree_path: worktree_path.clone(),
-                        ranges: merged.clone(),
-                    }
-                    merged
-                }
-                .None => {
-                    let merged = apply_line_attribution(
-                        [],
-                        body.start_line,
-                        end_line,
-                        origin,
-                        body.turn_id.trim().clone(),
-                        now,
-                    )
-                    records.push(FileAttributionRecord {
-                        file_path: file_path.clone(),
-                        worktree_path: worktree_path.clone(),
-                        ranges: merged.clone(),
-                    })
-                    merged
-                }
-            }
-            save_attribution_records(mut s, records)?
+            let existing = load_file_attributions(mut s, worktree_path, file_path)?
+            let next_ranges = apply_line_attribution(
+                existing.view_of(),
+                body.start_line,
+                end_line,
+                origin,
+                body.turn_id.trim().clone(),
+                now,
+            )
+            replace_file_attributions(mut s, worktree_path, file_path, thread_id, next_ranges.view_of())?
             next_ranges
         }
     }
@@ -961,7 +1219,7 @@ pub fn dispatch_review_annotation_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_REVIEW_ANNOTATIONS_LIST => .Some(handle_review_annotations_list(fx, req))
         ROUTE_REVIEW_ANNOTATIONS_CREATE => .Some(handle_review_annotations_create(fx, req))

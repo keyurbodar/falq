@@ -1,0 +1,791 @@
+/// Upgraded routine scheduler, circuit breaker, guard command runner, stateful
+/// notification bridge, and full T3 webhook trigger gate (filter/replay/coalesce/age/HMAC).
+namespace falq
+
+/// Minimum allowed interval for `"interval"` routines (1 minute).
+priv const MIN_ROUTINE_INTERVAL_MS: i64 = 60_000i64
+priv const MINUTE_MS: i64 = 60_000i64
+priv const HOUR_MS: i64 = 3_600_000i64
+priv const DAY_MS: i64 = 86_400_000i64
+/// Maximum forward cron search horizon (~366 days in minutes).
+priv const CRON_SEARCH_MAX_MINUTES: i64 = 527_040i64
+/// Guard command execution timeout (10 seconds).
+priv const ROUTINE_GUARD_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// Default replay deduplication TTL (24 hours).
+priv const WEBHOOK_REPLAY_TTL_MS: i64 = 86_400_000i64
+/// Maximum number of declarative webhook filters evaluated per delivery.
+priv const MAX_WEBHOOK_FILTERS: u64 = 16u64
+
+/// Declarative payload/header/query filter rule for incoming webhooks.
+@derive(std.Json, Eq, Show)
+pub struct WebhookFilterRule {
+    pub path: str
+    /// `"equals" | "notEquals" | "startsWith" | "in" | "exists"`
+    pub op: str
+    pub value: str = ""
+    pub values: Vec<str> = []
+}
+
+/// Result of running the full webhook trigger gate before queueing a turn.
+@derive(std.Json, Eq, Show)
+pub struct WebhookGateVerdict {
+    pub allowed: bool
+    pub http_status: u16 = 200u16
+    /// `"ok" | "filtered_out" | "duplicate_replay" | "coalesced" | "delivery_too_old"`
+    pub reason: str = ""
+    pub dedupe_key: str = ""
+}
+
+@derive(std.Json)
+priv struct RoutineAlertEvent {
+    pub routine_id: str
+    pub run_id: i64
+    pub status: str
+    pub notified: bool
+    pub breaker_open: bool
+    pub consecutive_failures: i64
+    pub summary: str
+}
+
+// ---- Schedule calculation helpers ----
+
+/// Floor division of `a` by positive `b` (handles negative `a` accurately).
+priv fn floor_div_pos(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Non-negative modulo of `a` by positive `b`.
+priv fn floor_mod_pos(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+/// Parses `"HH:MM"` into `(hour, minute)` with `0 <= hour <= 23` and `0 <= minute <= 59`.
+priv fn parse_time_of_day(raw: str) -> Option<(i64, i64)> {
+    let s = raw.trim()
+    let colon = s.find(":") ?? return .None
+    if colon == 0u64 || colon + 1u64 >= s.len() {
+        return .None
+    }
+    let h = std.num.parse_i64(s[0u64..colon].trim()) ?? return .None
+    let m = std.num.parse_i64(s[colon + 1u64..s.len()].trim()) ?? return .None
+    if h < 0i64 || h > 23i64 || m < 0i64 || m > 59i64 {
+        return .None
+    }
+    .Some((h, m))
+}
+
+/// Parses a JSON array of weekday numbers (`0` = Sun .. `6` = Sat).
+/// Empty or invalid JSON yields an empty `Vec` (meaning every day of the week).
+priv fn parse_weekdays_json(raw: str) -> Vec<i64> {
+    let s = raw.trim()
+    if s.is_empty() || s == "[]" {
+        return []
+    }
+    let parsed = (try std.json.Value.parse(s)).ok() ?? return []
+    if !parsed.is_array() {
+        return []
+    }
+    let out: Vec<i64> = []
+    for i in 0u64..parsed.len() {
+        if parsed.at_view(i) is .Some(item) && item.as_i64() is .Some(d) && d >= 0i64 && d <= 6i64 {
+            if !out.contains(d) {
+                out.push(d)
+            }
+        }
+    }
+    out
+}
+
+priv fn next_cron_run_ms(base_schedule: str, tz_offset_min: i64, now_ms: i64) -> i64 {
+    if now_ms < 0i64 {
+        return 0i64
+    }
+    match agent.parse_routine_schedule(base_schedule, tz_offset_min) {
+        .Never => 0i64
+        .Once { at_ms } => {
+            let at = at_ms.to_i64()
+            if at > now_ms { at } else { 0i64 }
+        }
+        .Every { period_ms } => {
+            let p = period_ms.to_i64()
+            if p <= 0i64 { 0i64 } else { ((now_ms / p) + 1i64) * p }
+        }
+        .Cron { expr } => {
+            let start_min = (now_ms / MINUTE_MS) + 1i64
+            let tz_ms = tz_offset_min * MINUTE_MS
+            for offset in 0i64..CRON_SEARCH_MAX_MINUTES {
+                let cand_utc = (start_min + offset) * MINUTE_MS
+                let shifted = cand_utc + tz_ms
+                if shifted < 0i64 {
+                    continue
+                }
+                if durable.cron_matches(expr, agent.utc_cron_time_from_ms(shifted.to_u64())) {
+                    return cand_utc
+                }
+            }
+            0i64
+        }
+    }
+}
+
+priv fn next_interval_run_ms(ext: store.RoutineScheduleExtRow, now_ms: i64) -> i64 {
+    if ext.interval_ms < MIN_ROUTINE_INTERVAL_MS {
+        return 0i64
+    }
+    if ext.last_run_at_ms <= 0i64 {
+        return if ext.next_run_at_ms > now_ms { ext.next_run_at_ms } else { now_ms + ext.interval_ms }
+    }
+    let candidate = ext.last_run_at_ms + ext.interval_ms
+    if candidate > now_ms {
+        return candidate
+    }
+    let policy = ext.missed_policy.trim().lower()
+    if policy == "run_once" {
+        return now_ms
+    }
+    let elapsed = now_ms - ext.last_run_at_ms
+    let steps = (elapsed / ext.interval_ms) + 1i64
+    ext.last_run_at_ms + steps * ext.interval_ms
+}
+
+priv fn next_fixed_time_run_ms(ext: store.RoutineScheduleExtRow, tz_offset_min: i64, now_ms: i64) -> i64 {
+    let .Some((hour, minute)) = parse_time_of_day(ext.time_of_day) else {
+        return 0i64
+    }
+    let weekdays = parse_weekdays_json(ext.weekdays_json)
+    let tz_ms = tz_offset_min * MINUTE_MS
+    let local_now = now_ms + tz_ms
+    let local_day = floor_div_pos(local_now, DAY_MS)
+    let target_tod_ms = hour * HOUR_MS + minute * MINUTE_MS
+    for offset in 0i64..=7i64 {
+        let cand_day = local_day + offset
+        let cand_utc = cand_day * DAY_MS + target_tod_ms - tz_ms
+        if cand_utc <= now_ms {
+            continue
+        }
+        // 1970-01-01 (day 0) was Thursday (4); Sunday = 0 .. Saturday = 6.
+        let dow = floor_mod_pos(cand_day + 4i64, 7i64)
+        if weekdays.is_empty() || weekdays.contains(dow) {
+            return cand_utc
+        }
+    }
+    0i64
+}
+
+/// Computes the next due UTC timestamp in milliseconds across all 4 schedule kinds:
+/// `"cron"`, `"interval"`, `"fixed_time"`, and `"once"`. Returns `0` when no future run exists.
+pub fn compute_next_routine_run_ms(
+    ext: store.RoutineScheduleExtRow,
+    base_schedule: str,
+    tz_offset_min: i64,
+    now_ms: i64,
+) -> i64 {
+    match ext.schedule_kind.trim().lower() {
+        "interval" => next_interval_run_ms(ext, now_ms)
+        "fixed_time" => next_fixed_time_run_ms(ext, tz_offset_min, now_ms)
+        "once" => {
+            if ext.run_at_ms <= 0i64 || ext.last_run_at_ms > 0i64 {
+                0i64
+            } else {
+                ext.run_at_ms
+            }
+        }
+        _ => next_cron_run_ms(base_schedule, tz_offset_min, now_ms)
+    }
+}
+
+priv fn is_interval_due(ext: store.RoutineScheduleExtRow, last_tick_ms: u64, now_ms: i64) -> bool {
+    if ext.interval_ms < MIN_ROUTINE_INTERVAL_MS {
+        return false
+    }
+    let target = if ext.next_run_at_ms > 0i64 {
+        ext.next_run_at_ms
+    } else if ext.last_run_at_ms > 0i64 {
+        ext.last_run_at_ms + ext.interval_ms
+    } else {
+        0i64
+    }
+    if target <= 0i64 {
+        return true
+    }
+    if now_ms < target {
+        return false
+    }
+    if ext.missed_policy.trim().lower() == "run_once" {
+        return ext.last_run_at_ms < target
+    }
+    // `"skip"`: fire only within the current slot if not already ticked past `target`.
+    let already_ticked = last_tick_ms > 0u64 && last_tick_ms.to_i64() >= target
+    !already_ticked && (now_ms - target) < ext.interval_ms
+}
+
+priv fn is_fixed_time_due(
+    ext: store.RoutineScheduleExtRow,
+    tz_offset_min: i64,
+    last_tick_ms: u64,
+    now_ms: i64,
+) -> bool {
+    let .Some((hour, minute)) = parse_time_of_day(ext.time_of_day) else {
+        return false
+    }
+    let weekdays = parse_weekdays_json(ext.weekdays_json)
+    if ext.next_run_at_ms > 0i64 {
+        if now_ms < ext.next_run_at_ms {
+            return false
+        }
+        if ext.missed_policy.trim().lower() == "run_once" {
+            return ext.last_run_at_ms < ext.next_run_at_ms
+        }
+        let already_ticked = last_tick_ms > 0u64 && last_tick_ms.to_i64() >= ext.next_run_at_ms
+        return !already_ticked && (now_ms - ext.next_run_at_ms) < MINUTE_MS
+    }
+    if last_tick_ms > 0u64 && last_tick_ms.to_i64() / MINUTE_MS == now_ms / MINUTE_MS {
+        return false
+    }
+    let local_now = now_ms + tz_offset_min * MINUTE_MS
+    let local_day = floor_div_pos(local_now, DAY_MS)
+    let dow = floor_mod_pos(local_day + 4i64, 7i64)
+    if !weekdays.is_empty() && !weekdays.contains(dow) {
+        return false
+    }
+    let tod_min = floor_mod_pos(local_now, DAY_MS) / MINUTE_MS
+    tod_min == hour * 60i64 + minute
+}
+
+/// Returns whether an extended routine is due to run at `now_ms`.
+/// Honors `breaker_open`, `missed_policy` (`"skip"` vs `"run_once"`), and all 4 schedule kinds.
+pub fn is_ext_routine_due(
+    ext: store.RoutineScheduleExtRow,
+    base_schedule: str,
+    tz_offset_min: i64,
+    last_tick_ms: u64,
+    now_ms: i64,
+) -> bool {
+    if ext.breaker_open || now_ms < 0i64 {
+        return false
+    }
+    match ext.schedule_kind.trim().lower() {
+        "interval" => is_interval_due(ext, last_tick_ms, now_ms)
+        "fixed_time" => is_fixed_time_due(ext, tz_offset_min, last_tick_ms, now_ms)
+        "once" => ext.run_at_ms > 0i64 && ext.last_run_at_ms <= 0i64 && now_ms >= ext.run_at_ms
+        _ => agent.routine_is_due(base_schedule, now_ms.to_u64(), tz_offset_min, last_tick_ms)
+    }
+}
+
+/// Atomically disables a `"once"` routine in `routines` and stamps `last_run_at_ms`
+/// in `routine_schedule_ext` before dispatch so a crash never double-fires it.
+pub fn disable_once_routine_before_dispatch(
+    mut s: store.Store,
+    routine_id: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let ext_opt = s.get_routine_schedule_ext(routine_id)?
+    let .Some(ext) = ext_opt else {
+        return false
+    }
+    if ext.last_run_at_ms > 0i64 {
+        return false
+    }
+    let updated_ext = store.RoutineScheduleExtRow { last_run_at_ms: now_ms, next_run_at_ms: 0i64, ..ext }
+    s.set_routine_schedule_ext(updated_ext)?
+    for r in s.list_routines()? {
+        if r.id == routine_id {
+            s.upsert_routine(store.RoutineRow { enabled: false, ..r.clone() })?
+            break
+        }
+    }
+    true
+}
+
+// ---- Guard command, circuit breaker, stateful notify & thread resolution ----
+
+/// Runs a routine's `guard_command` with a 10s timeout and sanitized `fx.base_child_env`.
+/// Returns `(passed, exit_code, stdout_trimmed)`. Empty guard commands pass immediately.
+pub fn evaluate_routine_guard(
+    fx: FalqRuntime,
+    guard_command: str,
+    cwd: str,
+) -> (bool, i64, str) needs { std.sys.Process } {
+    let cmd = guard_command.trim()
+    if cmd.is_empty() {
+        return (true, 0i64, "")
+    }
+    let verdict = agent.classify_bash_command(cmd)
+    if verdict.risk == .Destructive {
+        return (false, -1i64, "blocked by bash_guard: ${verdict.reason}")
+    }
+    let out = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/sh",
+            args: ["-c", cmd.clone()],
+            cwd: cwd.clone(),
+            env: .Some(agent.merge_child_env(fx.base_child_env.view_of(), [])),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: ROUTINE_GUARD_TIMEOUT_NS,
+        })?
+    } catch {
+        e => return (false, -1i64, std.text.show(e))
+    }
+    if out.timed_out {
+        return (false, -1i64, "guard command timed out")
+    }
+    let code: i64 = match out.status {
+        .Code { code } => code.to_i64()
+        _ => -1i64
+    }
+    (code == 0i64, code, out.stdout.trim().clone())
+}
+
+/// Applies `durable.RoutineState` circuit-breaker rules to `routine_schedule_ext`.
+/// Opening at `consecutive_failures >= max_failures`, resetting to `0` and closed on success.
+/// Returns `(breaker_open, consecutive_failures)`.
+pub fn check_and_update_routine_breaker(
+    mut s: store.Store,
+    routine_id: str,
+    succeeded: bool,
+    now_ms: i64,
+) -> (bool, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ext = (s.get_routine_schedule_ext(routine_id)?) ?? store.RoutineScheduleExtRow { routine_id: routine_id.clone() }
+    let max_f = if ext.max_failures > 0i64 { ext.max_failures.to_u64() } else { 5u64 }
+    let st = durable.RoutineState.new(max_f)
+    st.consecutive_failures = if ext.consecutive_failures > 0i64 { ext.consecutive_failures.to_u64() } else { 0u64 }
+    st.breaker_open = ext.breaker_open
+    if succeeded {
+        st.record_success()
+    } else {
+        st.record_failure()
+    }
+    let next_ext = store.RoutineScheduleExtRow {
+        consecutive_failures: st.consecutive_failures.to_i64(),
+        breaker_open: st.breaker_open,
+        last_run_at_ms: now_ms,
+        ..ext
+    }
+    s.set_routine_schedule_ext(next_ext)?
+    (st.breaker_open, st.consecutive_failures.to_i64())
+}
+
+/// Evaluates `store.should_notify_routine`, records bounded 20-run history via `store.record_routine_run`,
+/// updates circuit-breaker state, and publishes `"routine_alert"` on `agent.APP_EVENTS_TOPIC` when
+/// `notified == true` or the circuit breaker opens. Returns `(run_id, notified)`.
+pub fn record_stateful_routine_outcome(
+    fx: FalqRuntime,
+    routine_id: str,
+    started_ms: i64,
+    finished_ms: i64,
+    status: str,
+    next_state_json: str,
+    condition_met: bool,
+    summary: str,
+) -> (i64, bool) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let norm_status = status.trim().lower()
+    let succeeded = norm_status == "succeeded" || norm_status == "ok" || norm_status == "completed"
+    let (run_id, notified, breaker_open, failures) = std.sync.Shared.with_mutex<store.Store, (i64, bool, bool, i64)>(fx.db) { mut s =>
+        let cfg = (try s.get_routine_state_config(routine_id)).ok() ?? .None
+        let policy = if cfg is .Some(c) { c.notify_policy.clone() } else { "always" }
+        let prev_state = if cfg is .Some(c) { c.last_state_json.clone() } else { "{}" }
+        let should_notify = store.should_notify_routine(policy, prev_state, next_state_json, condition_met)
+        let rec = store.RoutineRunRecord {
+            routine_id: routine_id.clone(),
+            started_at_ms: started_ms,
+            finished_at_ms: finished_ms,
+            status: status.clone(),
+            notified: should_notify,
+            state_json: next_state_json.clone(),
+            summary: summary.clone(),
+        }
+        let rid = (try s.record_routine_run(rec, store.ROUTINE_RUN_HISTORY_LIMIT)).ok() ?? 0i64
+        let (is_open, consec) = (try check_and_update_routine_breaker(mut s, routine_id, succeeded, finished_ms)).ok() ?? (false, 0i64)
+        (rid, should_notify, is_open, consec)
+    }
+    if notified || breaker_open {
+        let ev = RoutineAlertEvent {
+            routine_id: routine_id.clone(),
+            run_id: run_id,
+            status: status.clone(),
+            notified: notified,
+            breaker_open: breaker_open,
+            consecutive_failures: failures,
+            summary: summary.clone(),
+        }
+        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "routine_alert", std.json.encode(ev))
+    }
+    (run_id, notified)
+}
+
+/// Resolves the target thread ID for a routine execution:
+/// `"fresh"` spawns `"routine:${routine_id}:${now_ms}"`, `"reuse"` uses `base_thread_id`.
+pub fn resolve_routine_target_thread(
+    ext: store.RoutineScheduleExtRow,
+    routine_id: str,
+    base_thread_id: str,
+    now_ms: i64,
+) -> str {
+    if ext.session_mode.trim().lower() == "fresh" {
+        return "routine:${routine_id}:${now_ms}"
+    }
+    if !base_thread_id.is_empty() {
+        base_thread_id.clone()
+    } else {
+        "routine:${routine_id}"
+    }
+}
+
+// ---- Webhook trigger gate (JSON-path, templates, filters, replay, coalesce, age, HMAC) ----
+
+priv fn json_leaf_to_str(v: std.json.Value) -> Option<str> {
+    if v.is_null() {
+        return .None
+    }
+    if v.as_str() is .Some(s) {
+        return .Some(s)
+    }
+    .Some(v.encode())
+}
+
+priv fn resolve_json_segments(root: std.json.Value, dotted: str) -> Option<str> {
+    let cur = root.clone()
+    if dotted.is_empty() {
+        return json_leaf_to_str(cur)
+    }
+    for seg in dotted.split(".") {
+        if seg.is_empty() {
+            return .None
+        }
+        if cur.is_object() {
+            let .Some(next) = cur.get_view(seg) else { return .None }
+            cur = next.to_owned()
+        } else if cur.is_array() {
+            let .Some(idx) = (try std.num.parse_u64(seg)).ok() else { return .None }
+            let .Some(next) = cur.at_view(idx) else { return .None }
+            cur = next.to_owned()
+        } else {
+            return .None
+        }
+    }
+    json_leaf_to_str(cur)
+}
+
+priv fn lookup_header_ci(headers: Map<str, str>, name: str) -> Option<str> {
+    if headers.get_cloned(name) is .Some(v) {
+        return .Some(v)
+    }
+    let lower = std.text.ascii_lower_str(name)
+    if headers.get_cloned(lower) is .Some(v) {
+        return .Some(v)
+    }
+    for k in headers.keys() {
+        if std.text.ascii_lower_str(k) == lower {
+            return headers.get_cloned(k)
+        }
+    }
+    .None
+}
+
+/// Resolves dotted webhook paths across `body.*`, `headers.*`, and `query.*`.
+pub fn resolve_webhook_path(
+    path: str,
+    body: std.json.Value,
+    headers: Map<str, str>,
+    query: Map<str, str>,
+) -> Option<str> {
+    let p = path.trim()
+    if p == "body" {
+        return json_leaf_to_str(body)
+    }
+    if p.starts_with("body.") {
+        return resolve_json_segments(body, p[5u64..p.len()])
+    }
+    if p.starts_with("headers.") {
+        return lookup_header_ci(headers, p[8u64..p.len()])
+    }
+    if p.starts_with("query.") {
+        return query.get_cloned(p[6u64..p.len()])
+    }
+    .None
+}
+
+/// Expands `{{body.x}}`, `{{headers.x}}`, `{{query.x}}`, `{{request}}`, and `{{payload}}`
+/// in a single linear pass so substituted user content is never re-evaluated.
+pub fn render_webhook_template(
+    tpl: str,
+    body: std.json.Value,
+    headers: Map<str, str>,
+    query: Map<str, str>,
+    raw_body: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(tpl.len())
+    let raw: [u8] = tpl
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        if i + 1u64 < n && raw[i] == '{' && raw[i + 1u64] == '{' {
+            let start = i + 2u64
+            let j = start
+            let found = false
+            while j + 1u64 < n {
+                if raw[j] == '}' && raw[j + 1u64] == '}' {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                let expr = tpl[start..j].trim()
+                if expr == "request" || expr == "payload" {
+                    out.push_str(raw_body)
+                } else if resolve_webhook_path(expr, body, headers, query) is .Some(val) {
+                    out.push_str(val)
+                }
+                i = j + 2u64
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? tpl.clone()
+}
+
+/// Evaluates up to 16 declarative webhook filter rules (`equals`, `notEquals`, `startsWith`, `in`, `exists`).
+pub fn evaluate_webhook_filters(
+    rules: [WebhookFilterRule],
+    body: std.json.Value,
+    headers: Map<str, str>,
+    query: Map<str, str>,
+) -> bool {
+    let count = std.num.min(rules.len(), MAX_WEBHOOK_FILTERS)
+    for i in 0u64..count {
+        let rule = rules[i]
+        let val = resolve_webhook_path(rule.path, body, headers, query)
+        let ok = match rule.op.trim() {
+            "equals" => val is .Some(v) && v == rule.value
+            "notEquals" => match val {
+                .Some(v) => v != rule.value
+                .None => true
+            }
+            "startsWith" => val is .Some(v) && v.starts_with(rule.value)
+            "in" => val is .Some(v) && rule.values.contains(v)
+            "exists" => val is .Some(_)
+            _ => false
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts all headers from an `http.Request` into a lowercase-keyed map.
+pub fn extract_webhook_headers(req: http.Request) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let rx = req.rx.view_of()
+    let at = req.head.headers.off.to_u64()
+    let end = at + req.head.headers.len.to_u64()
+    while at < end {
+        let eol = std.bytes.find_byte(rx, at, end, '\n')
+        let colon = std.bytes.find_byte(rx, at, eol, ':')
+        if colon < eol {
+            let name = std.text.from_utf8_slice(std.bytes.trim_ascii(rx[at..colon])) ?? ""
+            let value = std.text.from_utf8_slice(std.bytes.trim_ascii(rx[colon + 1u64..eol])) ?? ""
+            if !name.is_empty() {
+                out.insert(std.text.ascii_lower_str(name), value)
+            }
+        }
+        at = eol + 1u64
+    }
+    out
+}
+
+priv fn decode_query_piece(raw: str) -> str {
+    let with_spaces = raw.replace("+", " ")
+    let decoded = ""
+    if (try std.url.decode_segment(with_spaces, mut decoded)).is_ok() {
+        decoded
+    } else {
+        with_spaces
+    }
+}
+
+/// Extracts query parameters from an `http.Request` into a key-value map.
+pub fn extract_webhook_query(req: http.Request) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let raw_q = std.text.from_utf8_slice(req.query()) ?? ""
+    if raw_q.is_empty() {
+        return out
+    }
+    for part in raw_q.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        if (try part.find("=")).ok() is .Some(eq) {
+            let k = decode_query_piece(part[0u64..eq].clone())
+            let v = decode_query_piece(part[eq + 1u64..part.len()].clone())
+            if !k.is_empty() {
+                out.insert(k, v)
+            }
+        } else {
+            out.insert(decode_query_piece(part), "")
+        }
+    }
+    out
+}
+
+/// Parses a delivery timestamp header in Unix seconds, Unix milliseconds, or RFC 3339 into UTC ms.
+priv fn parse_delivery_timestamp_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if (try std.num.parse_i64(s)).ok() is .Some(n) {
+        if n <= 0i64 {
+            return .None
+        }
+        // Values >= 10^11 are already milliseconds; smaller values are Unix seconds.
+        return .Some(if n >= 100_000_000_000i64 { n } else { n * 1000i64 })
+    }
+    if (try std.time.parse_rfc3339(s)) is .Ok(ts) {
+        return .Some(ts.ns / 1_000_000i64)
+    }
+    .None
+}
+
+/// Evaluates the full T3 webhook trigger gate for `webhook_id`:
+/// 1. `max_delivery_age_min` against `X-Falq-Timestamp` / `X-Webhook-Timestamp`
+/// 2. Declarative filters (`webhook_filters_json`)
+/// 3. 24h replay idempotency (`replay_key_tpl`)
+/// 4. Coalescing debounce window (`coalesce_key_tpl` + `coalesce_window_sec`)
+pub fn evaluate_webhook_gate(
+    fx: FalqRuntime,
+    webhook_id: str,
+    req: http.Request,
+    now_ms: i64,
+) -> WebhookGateVerdict needs { std.sys.Fs } {
+    let ext_opt = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
+        (try s.get_routine_schedule_ext(webhook_id)).ok() ?? .None
+    }
+    let .Some(ext) = ext_opt else {
+        return WebhookGateVerdict { allowed: true, http_status: 200u16, reason: "ok" }
+    }
+    let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let body_val: std.json.Value = (try std.json.Value.parse(raw_body)).ok() ?? .Null
+    let headers = extract_webhook_headers(req)
+    let query = extract_webhook_query(req)
+
+    // 1. Max delivery age check.
+    if ext.max_delivery_age_min > 0i64 {
+        let ts_hdr: Option<str> = if headers.get_cloned("x-falq-timestamp") is .Some(v) {
+            .Some(v)
+        } else {
+            headers.get_cloned("x-webhook-timestamp")
+        }
+        if ts_hdr is .Some(raw_ts) {
+            let max_age_ms = ext.max_delivery_age_min * MINUTE_MS
+            match parse_delivery_timestamp_ms(raw_ts) {
+                .Some(ts_ms) => {
+                    if now_ms - ts_ms > max_age_ms {
+                        return WebhookGateVerdict {
+                            allowed: false,
+                            http_status: 202u16,
+                            reason: "delivery_too_old",
+                        }
+                    }
+                }
+                .None => {
+                    return WebhookGateVerdict {
+                        allowed: false,
+                        http_status: 202u16,
+                        reason: "delivery_too_old",
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Declarative filters check.
+    let filters_raw = ext.webhook_filters_json.trim()
+    if !filters_raw.is_empty() && filters_raw != "[]" {
+        let rules = (try std.json.decode<Vec<WebhookFilterRule>>(filters_raw)).ok() ?? []
+        if !evaluate_webhook_filters(rules.view_of(), body_val, headers, query) {
+            return WebhookGateVerdict {
+                allowed: false,
+                http_status: 202u16,
+                reason: "filtered_out",
+            }
+        }
+    }
+
+    // 3. 24h replay idempotency dedup.
+    if !ext.replay_key_tpl.trim().is_empty() {
+        let key = render_webhook_template(ext.replay_key_tpl, body_val, headers, query, raw_body).trim().clone()
+        if !key.is_empty() {
+            let fresh = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.check_and_record_webhook_dedupe(webhook_id, "replay", key, now_ms, WEBHOOK_REPLAY_TTL_MS)).ok() ?? true
+            }
+            if !fresh {
+                return WebhookGateVerdict {
+                    allowed: false,
+                    http_status: 202u16,
+                    reason: "duplicate_replay",
+                    dedupe_key: key,
+                }
+            }
+        }
+    }
+
+    // 4. Coalescing debounce window.
+    if !ext.coalesce_key_tpl.trim().is_empty() && ext.coalesce_window_sec > 0i64 {
+        let key = render_webhook_template(ext.coalesce_key_tpl, body_val, headers, query, raw_body).trim().clone()
+        if !key.is_empty() {
+            let window_ms = ext.coalesce_window_sec * 1000i64
+            let fresh = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.check_and_record_webhook_dedupe(webhook_id, "coalesce", key, now_ms, window_ms)).ok() ?? true
+            }
+            if !fresh {
+                return WebhookGateVerdict {
+                    allowed: false,
+                    http_status: 202u16,
+                    reason: "coalesced",
+                    dedupe_key: key,
+                }
+            }
+        }
+    }
+
+    WebhookGateVerdict { allowed: true, http_status: 200u16, reason: "ok" }
+}
+
+/// Constant-time HMAC-SHA256 verification supporting custom `sig_prefix` and `sig_encoding` (`"hex"` | `"base64"`).
+pub fn verify_webhook_signature_with_ext(
+    secret: str,
+    payload: [u8],
+    signature_header: str,
+    sig_prefix: str,
+    sig_encoding: str,
+) -> bool {
+    if secret.is_empty() {
+        return false
+    }
+    let trimmed = signature_header.trim()
+    let body_sig = if !sig_prefix.is_empty() {
+        if trimmed.starts_with(sig_prefix) {
+            trimmed[sig_prefix.len()..trimmed.len()].clone()
+        } else {
+            return false
+        }
+    } else {
+        trimmed.clone()
+    }
+    let enc = sig_encoding.trim().lower()
+    if enc == "base64" {
+        let .Ok(tag) = try store.base64_decode(body_sig) else { return false }
+        return std.crypto.hmac_sha256_verify(std.bytes.of_str(secret).view_of(), payload, tag.view_of())
+    }
+    let .Ok(tag) = try std.enc.hex_decode_vec(body_sig.lower()) else { return false }
+    std.crypto.hmac_sha256_verify(std.bytes.of_str(secret).view_of(), payload, tag.view_of())
+}

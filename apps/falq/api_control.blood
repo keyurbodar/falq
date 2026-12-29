@@ -768,11 +768,24 @@ priv fn stripe_signature_ok(secret: str, payload: [u8], header: str, now_sec: i6
 
 /// Whether a delivery carries a valid HMAC-SHA256 of its body under `secret`, in the header its provider uses.
 ///
-/// `X-Falq-Timestamp` is checked when present. The body signature does not cover it, so it stops stale
-/// retries and plain replays, not an attacker who rewrites headers.
-priv fn delivery_is_authentic(secret: str, req: http.Request, now_sec: i64) -> bool {
-    if req.header("X-Falq-Timestamp") is .Some(stamp) && !is_fresh_timestamp(stamp, now_sec) {
+/// Honors custom `sig_header` / `sig_prefix` / `sig_encoding` from `routine_schedule_ext` when configured.
+/// `X-Falq-Timestamp` is checked for replay skew when `max_delivery_age_min` is not configured on `ext`.
+priv fn delivery_is_authentic(
+    secret: str,
+    req: http.Request,
+    now_sec: i64,
+    ext: Option<store.RoutineScheduleExtRow> = .None,
+) -> bool {
+    let custom_age = ext is .Some(e) && e.max_delivery_age_min > 0i64
+    if !custom_age && req.header("X-Falq-Timestamp") is .Some(stamp) && !is_fresh_timestamp(stamp, now_sec) {
         return false
+    }
+    if ext is .Some(e) && !e.sig_header.trim().is_empty() {
+        return if req.header(e.sig_header.trim()) is .Some(sig) {
+            verify_webhook_signature_with_ext(secret, req.body_bytes(), sig, e.sig_prefix, e.sig_encoding)
+        } else {
+            false
+        }
     }
     if req.header("Stripe-Signature") is .Some(sig) {
         return stripe_signature_ok(secret, req.body_bytes(), sig, now_sec)
@@ -833,8 +846,17 @@ priv fn record_webhook_delivery_event(
 }
 
 /// Queues the turn a verified delivery asks for.
-priv fn submit_webhook_turn(fx: FalqRuntime, wh: store.WebhookRow, payload: str, event_id: str, parent: Option<otel.TraceContext> = .None) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } {
-    let prompt = if wh.prompt_template.contains("{{payload}}") {
+priv fn submit_webhook_turn(
+    fx: FalqRuntime,
+    wh: store.WebhookRow,
+    payload: str,
+    event_id: str,
+    parent: Option<otel.TraceContext> = .None,
+    rendered_prompt: str = "",
+) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } {
+    let prompt = if !rendered_prompt.is_empty() {
+        rendered_prompt.clone()
+    } else if wh.prompt_template.contains("{{payload}}") {
         wh.prompt_template.replace("{{payload}}", payload)
     } else if wh.prompt_template.is_empty() {
         payload.clone()
@@ -897,14 +919,15 @@ priv fn save_webhook(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, body:
     OkReply { ok: err_msg.is_empty(), error: err_msg }
 }
 
-/// Queues the turn of a delivery whose signature holds.
+/// Queues the turn of a delivery whose signature and trigger gate pass.
 priv fn accept_delivery(fx: FalqRuntime, id: str, req: http.Request) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
-    let row = std.sync.Shared.with_mutex<store.Store, Option<store.WebhookRow>>(fx.db, { mut s =>
-        s.get_webhook(id) ?? .None
+    let (row, ext) = std.sync.Shared.with_mutex<store.Store, (Option<store.WebhookRow>, Option<store.RoutineScheduleExtRow>)>(fx.db, { mut s =>
+        (s.get_webhook(id) ?? .None, (try s.get_routine_schedule_ext(id)).ok() ?? .None)
     })
+    let now_ms = wall_ms()
     // An unknown id answers like a bad signature, so callers cannot probe for webhooks.
     let secret = if row is .Some(known) { known.secret.clone() } else { "" }
-    if !delivery_is_authentic(secret, req, wall_ms() / 1000i64) {
+    if !delivery_is_authentic(secret, req, now_ms / 1000i64, ext) {
         if row is .Some(known) {
             record_webhook_delivery_event(fx, known.id, delivery_event_id(req), "unauthorized", 401i64, "invalid or missing webhook signature", "")
         }
@@ -923,7 +946,21 @@ priv fn accept_delivery(fx: FalqRuntime, id: str, req: http.Request) -> WebhookT
             fail http.Answered { answer: http.Response.error_json(400u16, "bad_request", "payload is not UTF-8") }
         }
     }
-    let reply = submit_webhook_turn(fx, wh, payload, delivery_event_id(req), trace_parent(req.header("traceparent"), req.header("tracestate")))
+    let verdict = evaluate_webhook_gate(fx, wh.id, req, now_ms)
+    if !verdict.allowed {
+        record_webhook_delivery_event(fx, wh.id, delivery_event_id(req), verdict.reason, verdict.http_status.to_i64(), verdict.dedupe_key, payload)
+        fail http.Answered { answer: http.Response.json(verdict.http_status, verdict) }
+    }
+    let rendered = if wh.prompt_template.contains("{{body.")
+        || wh.prompt_template.contains("{{headers.")
+        || wh.prompt_template.contains("{{query.")
+        || wh.prompt_template.contains("{{request}}") {
+        let body_val: std.json.Value = (try std.json.Value.parse(payload)).ok() ?? .Null
+        render_webhook_template(wh.prompt_template, body_val, extract_webhook_headers(req), extract_webhook_query(req), payload)
+    } else {
+        ""
+    }
+    let reply = submit_webhook_turn(fx, wh, payload, delivery_event_id(req), trace_parent(req.header("traceparent"), req.header("tracestate")), rendered)
     if !reply.ok {
         // A 5xx makes the provider deliver again later.
         fail http.Answered { answer: http.Response.error_json(503u16, "not_queued", reply.error) }

@@ -1,8 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { Component, type ReactNode, useState, useSyncExternalStore } from "react";
-import { Text, View } from "nitro-ui-renderer";
+import { ScrollView, Text, View } from "nitro-ui-renderer";
 
 import { Pressable } from "../ui/Pressable.tsx";
+import { DeclarativePanelView, isDeclarativePanelDocument } from "./DeclarativePanelView.tsx";
 import {
   activeModeIdAtom,
   activeModePathAtom,
@@ -138,27 +139,39 @@ export function ModeHost({ host = mobileExtensionHost, children }: ModeHostProps
 
   // Re-render when extensions hot-swap, quarantine, or register/unregister routes.
   useSyncExternalStore(host.registry.subscribe, host.registry.getVersion, host.registry.getVersion);
+  const declarativeTopicKey = activeModeId ? `panel_ui:${activeModeId}` : "panel_ui:";
+  const declarativeModeDoc = useSyncExternalStore(
+    (cb) => host.topics.subscribe(declarativeTopicKey, cb),
+    () => (activeModeId ? host.topics.get(declarativeTopicKey) : undefined),
+    () => (activeModeId ? host.topics.get(declarativeTopicKey) : undefined),
+  );
 
   if (activeModeId === null) {
     return <>{children}</>;
   }
 
   const matched = host.resolveFullModeRoute(activeModeId, activeModePath ?? undefined);
-  if (matched === null || host.registry.isQuarantined(matched.route.extId)) {
+  const hasDeclarativeMode =
+    !host.registry.isQuarantined(activeModeId) && isDeclarativePanelDocument(declarativeModeDoc);
+  if (
+    (matched === null || host.registry.isQuarantined(matched.route.extId)) &&
+    !hasDeclarativeMode
+  ) {
     // Quarantined or missing Mode falls back cleanly to Falq Code (`<BuiltIn />`).
     return <>{children}</>;
   }
 
-  const { route, params } = matched;
-  const ModeComponent = route.component;
-  const resetKey = host.registry.getResetKey(route.extId);
+  const route = matched?.route ?? null;
+  const params = matched?.params ?? {};
+  const ModeComponent = route?.component ?? null;
+  const resetKey = host.registry.getResetKey(route?.extId ?? activeModeId);
   const fullModes = host.getFullModes();
 
   return (
     <View layout={{ flex: 1 }}>
       <ModeErrorBoundary
-        extId={route.extId}
-        versionHash={route.versionHash}
+        extId={route?.extId ?? activeModeId}
+        versionHash={route?.versionHash ?? "declarative"}
         resetKey={resetKey}
         host={host}
         onExit={() => {
@@ -166,10 +179,22 @@ export function ModeHost({ host = mobileExtensionHost, children }: ModeHostProps
           exitActiveMode();
         }}
       >
-        <ModeComponent
-          path={activeModePath ? `/app/${activeModeId}/${activeModePath}` : route.path}
-          params={params}
-        />
+        {ModeComponent !== null && route !== null ? (
+          <ModeComponent
+            path={activeModePath ? `/app/${activeModeId}/${activeModePath}` : route.path}
+            params={params}
+          />
+        ) : hasDeclarativeMode ? (
+          <ScrollView layout={{ flex: 1 }}>
+            <View layout={{ padding: 16, paddingTop: 56 }}>
+              <DeclarativePanelView
+                document={declarativeModeDoc}
+                extId={activeModeId}
+                connection={host.getLastConnection()}
+              />
+            </View>
+          </ScrollView>
+        ) : null}
       </ModeErrorBoundary>
 
       {/* Subtle kernel escape hatch: 0% Falq Code chrome, always reachable to exit or switch Modes. */}
@@ -236,7 +261,9 @@ export function ModeHost({ host = mobileExtensionHost, children }: ModeHostProps
                 layout={{ paddingHorizontal: 10, paddingVertical: 7 }}
                 style={{
                   background:
-                    mode.extId === route.extId ? "rgba(59, 130, 246, 0.25)" : "transparent",
+                    mode.extId === (route?.extId ?? activeModeId)
+                      ? "rgba(59, 130, 246, 0.25)"
+                      : "transparent",
                   cornerRadius: 6,
                 }}
                 onPress={() => {

@@ -23,6 +23,11 @@ import {
   parseMobileExtensionEvent,
   setActiveMode,
 } from "../falq/mobileExtensions.ts";
+import {
+  applyReviewAnnotationsEvent,
+  applyReviewAttributionEvent,
+} from "../falq/MobileDiffReview.tsx";
+import { applyWorktreeCheckpointEvent } from "../falq/MobileWorkspaceExtras.tsx";
 import { handlePhoneRpcRequest, layerPhoneRpcBridge } from "../falq/phoneRpcBridge.ts";
 import { mergeSyncedPreferences } from "../state/preferences.ts";
 import * as Crypto from "../platform/crypto.ts";
@@ -177,7 +182,10 @@ function findServerEventEnvelope(
         candidate === "phone_rpc_request" ||
         candidate === "theme_updated" ||
         candidate === "settings_updated" ||
-        candidate === "mode_open"
+        candidate === "mode_open" ||
+        candidate === "review_annotations_updated" ||
+        candidate === "review_attribution_updated" ||
+        candidate === "worktree_checkpoint_updated"
       ) {
         return { name: candidate, payload: value.data ?? value.payload ?? value.params ?? value };
       }
@@ -190,7 +198,7 @@ function findServerEventEnvelope(
   return null;
 }
 
-function dispatchLiveFalqWsEvent(
+export function dispatchLiveFalqWsEvent(
   rawData: unknown,
   httpBaseUrl: string,
   bearerToken: string | null,
@@ -222,7 +230,10 @@ function dispatchLiveFalqWsEvent(
       !rawData.includes("phone_rpc_request") &&
       !rawData.includes("theme_updated") &&
       !rawData.includes("settings_updated") &&
-      !rawData.includes("mode_open")
+      !rawData.includes("mode_open") &&
+      !rawData.includes("review_annotations_updated") &&
+      !rawData.includes("review_attribution_updated") &&
+      !rawData.includes("worktree_checkpoint_updated")
     ) {
       return;
     }
@@ -273,6 +284,18 @@ function dispatchLiveFalqWsEvent(
         "";
       const path = typeof rec?.path === "string" ? rec.path : undefined;
       setActiveMode(modeId || null, path);
+      break;
+    }
+    case "review_annotations_updated": {
+      applyReviewAnnotationsEvent(envelope.payload);
+      break;
+    }
+    case "review_attribution_updated": {
+      applyReviewAttributionEvent(envelope.payload);
+      break;
+    }
+    case "worktree_checkpoint_updated": {
+      applyWorktreeCheckpointEvent(envelope.payload);
       break;
     }
   }

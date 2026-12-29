@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import { Platform } from "nitro-ui-core";
 import { Text, View } from "nitro-ui-renderer";
 
+import { MobileThemeStudioSection } from "../../falq/MobileCatalogAndTheme.tsx";
 import { type MessageResolver, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import {
   preferencesAtom,
@@ -633,6 +634,7 @@ export function AppearanceScreen() {
 
       {belowFoldReady ? (
         <>
+          <MobileThemeStudioSection key="theme-studio" />
           <View key="tool-calls" layout={{ gap: 8 }}>
             <GroupedSection title={m(msg("Tool calls in chat"))}>
               {TOOL_CALL_VISIBILITY_OPTIONS.map((option) => (

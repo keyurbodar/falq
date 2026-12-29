@@ -12,6 +12,7 @@ import {
   mobileExtensionsMetadataAtom,
   setActiveMode,
 } from "../../falq/mobileExtensions.ts";
+import { MobilePluginCatalogSection } from "../../falq/MobileCatalogAndTheme.tsx";
 import { MobileSlot } from "../../falq/MobileSlot.tsx";
 import { SUPPORTED_LOCALES, useMessages, type MessageResolver } from "../../i18n/messages.ts";
 import {
@@ -783,6 +784,9 @@ export function SettingsScreen() {
             </GroupedSection>
           ))
         )}
+        {query.trim() === "" && !inSidebar ? (
+          <MobilePluginCatalogSection key="plugin-catalogs" />
+        ) : null}
         <MobileSlot key="settings.footer" name="settings.footer" />
       </ScrollPage>
     </View>

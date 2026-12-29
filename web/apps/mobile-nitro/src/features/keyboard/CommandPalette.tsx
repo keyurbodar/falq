@@ -57,7 +57,15 @@ import {
   ViewController,
 } from "nitro-ui-renderer";
 
-import { mobileExtensionsMetadataAtom, setActiveMode } from "../../falq/mobileExtensions.ts";
+import {
+  mobileExtensionHost,
+  mobileExtensionsMetadataAtom,
+  setActiveMode,
+} from "../../falq/mobileExtensions.ts";
+import {
+  type CrossHostSessionHit,
+  MobileSessionSearchHelper,
+} from "../../falq/MobileWorkspaceExtras.tsx";
 import { type MessageResolver, useMessages } from "../../i18n/messages.ts";
 import {
   activeNavigationRouteAtom,
@@ -146,6 +154,7 @@ const ROW_MIN_HEIGHT = 50;
 function itemIcon(item: CommandPaletteItem): string {
   if (item.kind === "thread") return "text.bubble";
   if (item.key.startsWith("mode:")) return "square.grid.2x2";
+  if (item.key.startsWith("session:")) return "magnifyingglass";
   return ACTION_ICONS[item.key] ?? "ellipsis";
 }
 
@@ -366,6 +375,30 @@ function OpenCommandPaletteContent() {
     query.startsWith(">") ? "" : query,
     environmentLabels ? { environmentLabels } : {},
   );
+
+  const [crossHostHits, setCrossHostHits] = useState<readonly CrossHostSessionHit[]>([]);
+  useEffect(() => {
+    const trimmed = query.trim();
+    const conn = mobileExtensionHost.getLastConnection();
+    if (!trimmed || trimmed.startsWith(">") || trimmed.length < 2 || !conn) {
+      setCrossHostHits([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void MobileSessionSearchHelper.search(conn, trimmed)
+        .then((hits) => {
+          if (!cancelled) setCrossHostHits(hits);
+        })
+        .catch(() => {
+          if (!cancelled) setCrossHostHits([]);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [query]);
 
   const draftEnvironmentId = activeRoute.name === "NewChat" ? (draft?.environmentId ?? null) : null;
   const triageEnvironmentId = pickTriageEnvironment({
@@ -672,11 +705,22 @@ function OpenCommandPaletteContent() {
         (right.threadSearch ? threadRecentUse(right.threadSearch) : 0) -
         (left.threadSearch ? threadRecentUse(left.threadSearch) : 0),
     );
-    return [...actions, ...projectItems, ...threadItems];
+    const localThreadIds = new Set(threads.map((t) => String(t.id)));
+    const remoteSessionItems = MobileSessionSearchHelper.toPaletteItems(
+      crossHostHits.filter((hit) => !localThreadIds.has(hit.threadId)),
+      (hit) =>
+        openAppLink({
+          kind: "thread",
+          environmentId: hit.hostId as EnvironmentId,
+          threadId: hit.threadId as import("@falq/contracts/baseSchemas").ThreadId,
+        }),
+    );
+    return [...actions, ...remoteSessionItems, ...projectItems, ...threadItems];
   }, [
     activeThread,
     activeThreadRef,
     boringSidebarEnabled,
+    crossHostHits,
     mobileExtensions,
     canMoveWorkspace,
     shareWithGuestAllowed,

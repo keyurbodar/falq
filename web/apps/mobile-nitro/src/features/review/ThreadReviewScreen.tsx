@@ -22,6 +22,11 @@ import { Platform } from "nitro-ui-core";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
+import {
+  MobileAttributionBadge,
+  MobileDiffAnnotationSheet,
+} from "../../falq/MobileDiffReview.tsx";
+import { MobileWorktreeStatusStrip } from "../../falq/MobileWorkspaceExtras.tsx";
 import { useLocale, useMessages } from "../../i18n/messages.ts";
 import {
   SplitInspector,
@@ -248,6 +253,7 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
 
   const defaultWordWrap = useAtomValue(preferencesAtom, (p) => p.codeWordBreak);
   const [wordWrapOverride, setWordWrapOverride] = useState<boolean | null>(null);
+  const [annotationsOpen, setAnnotationsOpen] = useState(false);
   const wordWrap = wordWrapOverride ?? defaultWordWrap;
   const setWordWrap = (update: (current: boolean) => boolean) =>
     setWordWrapOverride((current) => update(current ?? defaultWordWrap));
@@ -466,8 +472,13 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
           ...(subtitle ? { subtitle } : {}),
         }}
         actions={{
-          items:
-            inspector === undefined
+          items: [
+            {
+              id: "annotations",
+              title: m(msg("Annotations")),
+              systemImage: "text.bubble",
+            },
+            ...(inspector === undefined
               ? [{ id: "files", title: m(msg("Jump to file")), systemImage: "list.bullet" }]
               : [
                   {
@@ -475,9 +486,11 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
                     title: m(msg("Expand")),
                     systemImage: "arrow.up.left.and.arrow.down.right",
                   },
-                ],
+                ]),
+          ],
           onSelect: (id) => {
-            if (id === "maximize") inspector?.onMaximize();
+            if (id === "annotations") setAnnotationsOpen((open) => !open);
+            else if (id === "maximize") inspector?.onMaximize();
             else jumpToFile();
           },
         }}
@@ -513,6 +526,18 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
           },
         }}
       />
+      <View layout={{ paddingHorizontal: 14, paddingTop: 6, gap: 6 }}>
+        <MobileWorktreeStatusStrip {...(cwd ? { workspacePath: cwd } : {})} />
+        <MobileAttributionBadge compact />
+      </View>
+      {annotationsOpen ? (
+        <View layout={{ paddingHorizontal: 14, paddingVertical: 8 }}>
+          <MobileDiffAnnotationSheet
+            threadId={threadId}
+            onClose={() => setAnnotationsOpen(false)}
+          />
+        </View>
+      ) : null}
       {empty ? (
         <ListMessage {...empty} />
       ) : (

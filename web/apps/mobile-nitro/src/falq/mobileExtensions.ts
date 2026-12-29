@@ -850,6 +850,13 @@ export class MobileExtensionHost {
   readonly getStates = (): ReadonlyMap<string, MobileExtensionLoadState> => this.#states;
   readonly getAllMetadata = (): readonly MobileExtensionMetadata[] => this.#allMetadata;
   readonly getActiveTheme = (): MobileThemeSkin | null => this.#activeTheme;
+  readonly getLastConnection = (): MobileServerConnection | null => this.#lastConnection;
+
+  /** Immediately applies or clears the active mobile theme overlay (e.g. from Theme Studio). */
+  setActiveThemeOverlay(skin: MobileThemeSkin | null): void {
+    this.#activeTheme = skin;
+    this.#notify();
+  }
 
   #notify(): void {
     for (const listener of Array.from(this.#listeners)) listener();

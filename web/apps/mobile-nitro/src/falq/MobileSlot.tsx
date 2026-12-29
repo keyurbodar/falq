@@ -1,7 +1,9 @@
+import type { DeclarativePanelDocument } from "@falq/client-runtime/plugins";
 import type { Slot, SlotId } from "@falq/sdk";
 import { Component, type ComponentType, type ReactNode, useSyncExternalStore } from "react";
 import { View } from "nitro-ui-renderer";
 
+import { DeclarativePanelView, isDeclarativePanelDocument } from "./DeclarativePanelView.tsx";
 import { type FalqLuaUiTree, LuaUiTreeView } from "./LuaUiTreeView.tsx";
 import { type MobileExtensionHost, mobileExtensionHost } from "./mobileExtensions.ts";
 
@@ -164,10 +166,41 @@ export function resolveMobileSlotContent(
   return { components, luaTrees };
 }
 
+export interface SlotDeclarativePanelEntry {
+  readonly extId: string;
+  readonly document: DeclarativePanelDocument;
+}
+
+/**
+ * Resolves declarative `ui: "components"` panel cards published for `slotName`
+ * on either `slot_declarative:<slotName>` or `slot_ui:<slotName>`.
+ */
+export function resolveMobileSlotDeclarativePanels(
+  host: MobileExtensionHost,
+  slotName: string,
+): readonly SlotDeclarativePanelEntry[] {
+  const out: SlotDeclarativePanelEntry[] = [];
+  const collect = (raw: unknown) => {
+    const items = Array.isArray(raw) ? raw : raw !== undefined ? [raw] : [];
+    for (const item of items) {
+      if (!isDeclarativePanelDocument(item)) continue;
+      const extId =
+        typeof (item as Record<string, unknown>).ext_id === "string"
+          ? String((item as Record<string, unknown>).ext_id)
+          : item.id ?? "declarative";
+      if (host.registry.isQuarantined(extId)) continue;
+      out.push({ extId, document: item });
+    }
+  };
+  collect(host.topics.get(`slot_declarative:${slotName}`));
+  collect(host.topics.get(`slot_ui:${slotName}`));
+  return out;
+}
+
 /**
  * Declarative extension outlet for mobile screens.
- * Renders both registered `[mobile]` slot components (guarded by `CrashGuard` ErrorBoundary)
- * and `ui.lua` trees via `<LuaUiTreeView />`. Renders `null` with zero layout impact when empty.
+ * Renders registered `[mobile]` slot components, `ui.lua` trees, and declarative `ui: "components"`
+ * cards (all guarded by `CrashGuard` ErrorBoundary). Renders `null` with zero layout impact when empty.
  */
 export function MobileSlot({
   name,
@@ -182,9 +215,15 @@ export function MobileSlot({
     () => host.topics.get(`slot_ui:${name}`),
     () => host.topics.get(`slot_ui:${name}`),
   );
+  useSyncExternalStore(
+    (cb) => host.topics.subscribe(`slot_declarative:${name}`, cb),
+    () => host.topics.get(`slot_declarative:${name}`),
+    () => host.topics.get(`slot_declarative:${name}`),
+  );
 
   const { components, luaTrees } = resolveMobileSlotContent(host, name);
-  if (components.length === 0 && luaTrees.length === 0) {
+  const declarativePanels = resolveMobileSlotDeclarativePanels(host, name);
+  if (components.length === 0 && luaTrees.length === 0 && declarativePanels.length === 0) {
     return null;
   }
 
@@ -200,6 +239,22 @@ export function MobileSlot({
           host={host}
         >
           <SlotComp {...(context ?? {})} />
+        </SlotErrorBoundary>
+      ))}
+      {declarativePanels.map(({ extId, document }, idx) => (
+        <SlotErrorBoundary
+          key={`decl:${extId}:${idx}`}
+          extId={extId}
+          versionHash="declarative"
+          slotName={name}
+          resetKey={host.registry.getResetKey(extId)}
+          host={host}
+        >
+          <DeclarativePanelView
+            document={document}
+            extId={extId}
+            connection={host.getLastConnection()}
+          />
         </SlotErrorBoundary>
       ))}
       {luaTrees.map((tree, idx) => (

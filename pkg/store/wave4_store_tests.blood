@@ -1,0 +1,80 @@
+namespace store
+
+test "is_onepassword_ref validates strict op:// URIs and rejects unsafe inputs" {
+    assert is_onepassword_ref("op://Personal/OpenAI/api_key")
+    assert is_onepassword_ref("op://Work/GitHub/Tokens/pat")
+    assert !is_onepassword_ref("sk-plain-key")
+    assert !is_onepassword_ref("op://")
+    assert !is_onepassword_ref("op://Vault/OnlyTwo")
+    assert !is_onepassword_ref("op://Vault/Item/Sec/Field/Extra")
+    assert !is_onepassword_ref("op://../Item/Field")
+    assert !is_onepassword_ref("op://Vault/-flag/Field")
+    assert !is_onepassword_ref("op://Vault/Item/Field\nwhoami")
+}
+
+test "resolve_secret_value passes through non-op literals untouched" {
+    provide { std.sys.Host } {
+        assert resolve_secret_value("sk-literal-123")? == "sk-literal-123"
+        let bad = try resolve_onepassword_ref("op://bad")
+        assert bad is .Err(OnePasswordError { code: "invalid_ref", .. })
+    }
+}
+
+test "should_notify_routine evaluates always, on_change, and condition_met policies" {
+    assert should_notify_routine("always", "{}", "{}", false)
+    assert !should_notify_routine("on_change", "{\"price\":500}", "{\"price\":500}", false)
+    assert should_notify_routine("on_change", "{\"price\":500}", "{\"price\":440}", false)
+    assert !should_notify_routine("condition_met", "{\"price\":500}", "{\"price\":490}", false)
+    assert should_notify_routine("condition_met", "{\"price\":500}", "{\"price\":440}", true)
+}
+
+test "routine_state and routine_runs persist state across runs and cap history" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer { s.close() }
+
+        s.set_routine_state_config(RoutineStateConfig {
+            routine_id: "r-price",
+            notify_policy: "condition_met",
+            condition_prompt: "Notify only if price dropped > $50",
+            last_state_json: "{\"price\":500}",
+            updated_at_ms: 100i64,
+        })?
+
+        let _ = s.record_routine_run(RoutineRunRecord {
+            routine_id: "r-price",
+            started_at_ms: 200i64,
+            finished_at_ms: 210i64,
+            status: "ok",
+            notified: false,
+            state_json: "{\"price\":490}",
+            summary: "No big drop",
+        }, 2i64)?
+        let _ = s.record_routine_run(RoutineRunRecord {
+            routine_id: "r-price",
+            started_at_ms: 300i64,
+            finished_at_ms: 315i64,
+            status: "ok",
+            notified: true,
+            state_json: "{\"price\":430}",
+            summary: "Dropped $60!",
+        }, 2i64)?
+        let _ = s.record_routine_run(RoutineRunRecord {
+            routine_id: "r-price",
+            started_at_ms: 400i64,
+            finished_at_ms: 410i64,
+            status: "ok",
+            notified: false,
+            state_json: "{\"price\":430}",
+            summary: "Unchanged",
+        }, 2i64)?
+
+        let cfg = s.get_routine_state_config("r-price")?
+        assert cfg is .Some(c) && c.last_state_json == "{\"price\":430}" && c.notify_policy == "condition_met"
+
+        let runs = s.list_routine_runs("r-price", 10i64)?
+        assert runs.len() == 2u64
+        assert runs[0].summary == "Unchanged" && !runs[0].notified
+        assert runs[1].summary == "Dropped $60!" && runs[1].notified
+    }
+}

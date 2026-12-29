@@ -33,6 +33,8 @@
         <action android:name="android.intent.action.VIEW" />
         <category android:name="android.intent.category.DEFAULT" />
         <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="falq" />
+        <data android:scheme="falq-dev" />
         <data android:scheme="t3nitro" />
         <data android:scheme="t3nitro-dev" />
       </intent-filter>

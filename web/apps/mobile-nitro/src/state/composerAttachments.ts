@@ -406,9 +406,7 @@ function createRegistry() {
   const uploads = createAttachmentUploadRegistry<UploadRequest>({
     key: (request) => uploadKey(request.environmentId, request.attachment.id),
     environmentId: (request) => request.environmentId,
-    // Android's uploader waits only 10 seconds for an answer. On a slow line, several photos at
-    // once take longer than that, and none of them ever counts as uploaded.
-    concurrencyPerEnvironment: Platform.OS === "ios" ? ATTACHMENT_UPLOADS_PER_ENVIRONMENT : 1,
+    concurrencyPerEnvironment: ATTACHMENT_UPLOADS_PER_ENVIRONMENT,
     address: ({ environmentId }) =>
       Option.getOrUndefined(
         appAtomRegistry.get(environmentSession.preparedConnectionValueAtom(environmentId)),

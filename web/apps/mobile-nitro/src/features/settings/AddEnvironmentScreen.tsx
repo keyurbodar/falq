@@ -8,11 +8,16 @@ import { useNavigation, useRoute } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
+import { buildFalqPairLink, parseFalqPairUri } from "../../falq/falqBridge.ts";
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { t3Platform } from "../../platform/native.ts";
 import type { SettingsRoutes } from "../../routes.ts";
 import { cloudAccountAtom, cloudAccountLoadedAtom } from "../../state/cloud.ts";
-import { connectPairingUrl, environmentPresentations } from "../../state/environments.ts";
+import {
+  connectFalqPairing,
+  connectPairingUrl,
+  environmentPresentations,
+} from "../../state/environments.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { Button } from "../../ui/Button.tsx";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
@@ -38,6 +43,14 @@ function firstError(cause: Cause.Cause<unknown>): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function parseAnyPairingInput(input: string): { readonly host: string; readonly code: string } {
+  const falq = parseFalqPairUri(input);
+  if (falq !== null) {
+    return { host: falq.server_url, code: falq.token };
+  }
+  return parsePairingUrl(input);
+}
+
 export function AddEnvironmentScreen() {
   const theme = useTheme();
   const m = useMessages();
@@ -49,12 +62,12 @@ export function AddEnvironmentScreen() {
       mountedRef.current = false;
     };
   }, []);
-  // A pairing link (`falq://connections/new?pairingUrl=…`) fills the form; it never connects.
+  // A pairing link (`falq://pair?url=…&token=…` or `falq://connections/new?pairingUrl=…`) fills the form.
   const params = useRoute().params as SettingsRoutes["AddEnvironment"];
   const linkedPairingUrl = params?.pairingUrl ?? "";
   const [prefilledFrom, setPrefilledFrom] = useState(linkedPairingUrl);
-  const [host, setHost] = useState(() => parsePairingUrl(linkedPairingUrl).host);
-  const [code, setCode] = useState(() => parsePairingUrl(linkedPairingUrl).code);
+  const [host, setHost] = useState(() => parseAnyPairingInput(linkedPairingUrl).host);
+  const [code, setCode] = useState(() => parseAnyPairingInput(linkedPairingUrl).code);
   // Remounts the uncontrolled fields when a scan or a pasted link fills them.
   const [fieldsKey, setFieldsKey] = useState(0);
   const [connecting, setConnecting] = useState(false);
@@ -77,7 +90,7 @@ export function AddEnvironmentScreen() {
   if (linkedPairingUrl !== prefilledFrom) {
     setPrefilledFrom(linkedPairingUrl);
     if (linkedPairingUrl !== "") {
-      fill(parsePairingUrl(linkedPairingUrl));
+      fill(parseAnyPairingInput(linkedPairingUrl));
       setError(null);
     }
   }
@@ -85,7 +98,7 @@ export function AddEnvironmentScreen() {
   const onHostChange = (value: string) => {
     // Split a pasted link only: refilling remounts the fields, which would end typing mid-link.
     const pasted = value.length - host.length > 1;
-    const pairing = parsePairingUrl(value);
+    const pairing = parseAnyPairingInput(value);
     if (pasted && pairing.code) fill(pairing);
     else setHost(value);
     setError(null);
@@ -109,7 +122,12 @@ export function AddEnvironmentScreen() {
   const onScan = (data: string) => {
     if (scannerPaused) return;
     try {
-      fill(parsePairingUrl(extractPairingUrlFromQrPayload(data)));
+      const falq = parseFalqPairUri(data);
+      fill(
+        falq !== null
+          ? { host: falq.server_url, code: falq.token }
+          : parseAnyPairingInput(extractPairingUrlFromQrPayload(data)),
+      );
       setScannerPaused(true);
       setError(null);
     } catch (scanError) {
@@ -128,31 +146,37 @@ export function AddEnvironmentScreen() {
     dismissKeyboard();
     setConnecting(true);
     setError(null);
-    void runAtomCommand(appAtomRegistry, connectPairingUrl, buildPairingUrl(host, code)).then(
-      (result) => {
-        if (!mountedRef.current) return;
-        setConnecting(false);
-        if (result._tag !== "Success") {
-          setError(firstError(result.cause));
-          return;
-        }
-        if (!navigation.isFocused()) return;
-        navigation.goBack();
-      },
-    );
+    const trimmedCode = code.trim();
+    const falqLink =
+      parseFalqPairUri(host) ??
+      (trimmedCode.startsWith("fp_") ? buildFalqPairLink(host, trimmedCode) : null);
+    const pending =
+      falqLink !== null
+        ? runAtomCommand(appAtomRegistry, connectFalqPairing, falqLink)
+        : runAtomCommand(appAtomRegistry, connectPairingUrl, buildPairingUrl(host, code));
+    void pending.then((result) => {
+      if (!mountedRef.current) return;
+      setConnecting(false);
+      if (result._tag !== "Success") {
+        setError(firstError(result.cause));
+        return;
+      }
+      if (!navigation.isFocused()) return;
+      navigation.goBack();
+    });
   };
 
   const cameraActive = cameraGranted && !scannerPaused;
   const light = theme.appearance === "light";
   const overlay = light ? "rgba(0, 0, 0, 0.7)" : "rgba(255, 255, 255, 0.8)";
 
-  const scanHint = m(msg`On desktop, open Sharing & access or run ${{ command: "t3 pair" }}.`);
+  const scanHint = m(msg`On desktop, open Sharing & access or run ${{ command: "falq pair" }}.`);
   const signIn = showSignIn ? (
     <View key="sign-in" layout={{ gap: 8 }}>
       <Button
         fullWidth
         tone="primary"
-        label={m(msg`Sign in to ${{ product: "T3 Connect" }}`)}
+        label={m(msg`Sign in to ${{ product: "Falq" }}`)}
         disabled={!loaded}
         onPress={openAccount}
       />

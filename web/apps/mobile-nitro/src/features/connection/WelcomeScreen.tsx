@@ -98,7 +98,7 @@ export function WelcomeScreen(props: {
               textAlign="center"
               layout={{ flexShrink: 1 }}
             >
-              {m(msg`Sign in to ${{ product: "T3 Connect" }}`)}
+              {m(msg`Sign in to ${{ product: "Falq" }}`)}
             </Text>
             <Icon name="arrow.right" size={17} color={colors.background} />
           </Pressable>

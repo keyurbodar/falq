@@ -374,14 +374,14 @@ export function LicenseDetailScreen() {
   );
 }
 
-const LEGAL_URL = "https://t3.codes/legal";
+const LEGAL_URL = "https://falq.sh/legal";
 
-// apps/mobile's legal-document-url allow list: the legal index and the pages it links to.
+// Legal-document-url allow list: the legal index and the pages it links to.
 const LEGAL_DOCUMENT_URLS = [
   LEGAL_URL,
-  "https://t3.codes/privacy-policy",
-  "https://t3.codes/terms-of-service",
-  "https://t3.codes/security-policy",
+  "https://falq.sh/privacy-policy",
+  "https://falq.sh/terms-of-service",
+  "https://falq.sh/security-policy",
 ];
 
 function isLegalDocumentUrl(value: string): boolean {
@@ -565,7 +565,7 @@ export function DiagnosticsScreen() {
         key="connection-traces"
         title={m(msg("Connection diagnostics"))}
         footer={m(
-          msg`When the app connects to a computer through ${{ product: "T3 Connect" }}, it records how long each step took, any error type, an ID for this app session, and the app version. Traces never include your threads, prompts, or code.`,
+          msg`When the app connects to a computer through ${{ product: "Falq" }}, it records how long each step took, any error type, an ID for this app session, and the app version. Traces never include your threads, prompts, or code.`,
         )}
       >
         <ToggleRow
@@ -647,7 +647,7 @@ export function DiagnosticsScreen() {
           onPress={() => {
             setSharingCrash(true);
             const bytes = new TextEncoder().encode(crashReportText());
-            void shareFile(bytes, "t3code-crash-report.txt").finally(() => setSharingCrash(false));
+            void shareFile(bytes, "falq-crash-report.txt").finally(() => setSharingCrash(false));
           }}
         />
         {records.length > 0 ? (

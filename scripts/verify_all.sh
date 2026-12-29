@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Falq 4-stage end-to-end verification gate:
+#   Stage 1: Blood check + lint + libfalq_core.so ELF ABI/symbol audit (when present)
+#   Stage 2: Web monorepo typecheck
+#   Stage 3: Client-runtime Falq test suite + apps/web production build
+#   Stage 4: @falq/mobile-nitro Android release bundle
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+export PATH="$HOME/.bun/bin:$HOME/.blood/bin:$PATH"
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.23}"
+if command -v clang-20 >/dev/null 2>&1; then
+  export BLOOD_CC="${BLOOD_CC:-clang-20}"
+fi
+
+VERIFY_MN_ASSETS="/tmp/verify-mn-assets"
+VERIFY_MN_BUNDLE="/tmp/verify-mn-bundle.js"
+cleanup() {
+  rm -rf "$VERIFY_MN_ASSETS" "$VERIFY_MN_BUNDLE"
+}
+trap cleanup EXIT
+
+echo "==> [Stage 1] Blood check, lint, and libfalq_core.so ELF symbol verification"
+blood check --all-errors
+blood lint pkg/durable pkg/realtime pkg/store pkg/agent apps/falq apps/falq-node
+
+NM_BIN=""
+if command -v llvm-nm >/dev/null 2>&1; then
+  NM_BIN="llvm-nm"
+elif command -v nm >/dev/null 2>&1; then
+  NM_BIN="nm"
+fi
+
+mapfile -t FALQ_CORE_LIBS < <(find "$ROOT_DIR" -name "libfalq_core.so" -not -path "*/.git/*" 2>/dev/null || true)
+if (( ${#FALQ_CORE_LIBS[@]} == 0 )); then
+  echo "    [skip] No libfalq_core.so found in workspace; skipping ELF symbol check."
+else
+  for so_path in "${FALQ_CORE_LIBS[@]}"; do
+    echo "    Checking ELF symbols and dynamic deps: $so_path"
+    if [[ -n "$NM_BIN" ]]; then
+      if ! "$NM_BIN" -D --defined-only "$so_path" | grep -Eq ' [TtWw] falq_'; then
+        echo "FAIL: $so_path does not export any falq_* symbols" >&2
+        exit 1
+      fi
+      if "$NM_BIN" -D --undefined-only "$so_path" | grep -Eq '\b(__errno_location|bcmp)\b'; then
+        echo "FAIL: $so_path has forbidden undefined symbols (__errno_location / bcmp)" >&2
+        exit 1
+      fi
+    else
+      echo "FAIL: neither llvm-nm nor nm is available for ELF symbol check" >&2
+      exit 1
+    fi
+    if command -v readelf >/dev/null 2>&1; then
+      if readelf -d "$so_path" | grep -Fq "libc.so.6"; then
+        echo "FAIL: $so_path depends on glibc (libc.so.6)" >&2
+        exit 1
+      fi
+    else
+      echo "FAIL: readelf is not available for ELF dependency check" >&2
+      exit 1
+    fi
+  done
+  echo "    ELF check passed (${#FALQ_CORE_LIBS[@]} library(ies) verified)."
+fi
+
+echo "==> [Stage 2] Web monorepo typecheck"
+(cd "$ROOT_DIR/web" && bun run typecheck)
+
+echo "==> [Stage 3] Client-runtime Falq tests + apps/web build"
+(cd "$ROOT_DIR/web" && bun run --cwd packages/client-runtime test src/falq/)
+(cd "$ROOT_DIR/web" && bun run --cwd apps/web build)
+
+echo "==> [Stage 4] mobile-nitro Android release bundle"
+rm -rf "$VERIFY_MN_ASSETS" "$VERIFY_MN_BUNDLE"
+PREVIEW_GEN="$ROOT_DIR/web/apps/mobile-nitro/src/features/browser/previewStream.generated.ts"
+DEVICE_GEN="$ROOT_DIR/web/apps/mobile-nitro/src/features/devices/deviceStream.generated.ts"
+[[ -f "$PREVIEW_GEN" ]] || printf 'export default "";\n' > "$PREVIEW_GEN"
+[[ -f "$DEVICE_GEN" ]] || printf 'export default "";\n' > "$DEVICE_GEN"
+(cd "$ROOT_DIR/web/apps/mobile-nitro" && \
+  bunx nitro-ui bundle \
+    --platform android \
+    --release \
+    --android-assets-dir "$VERIFY_MN_ASSETS" \
+    --output "$VERIFY_MN_BUNDLE")
+rm -rf "$VERIFY_MN_ASSETS" "$VERIFY_MN_BUNDLE"
+
+echo "==> ALL 4 VERIFICATION STAGES PASSED"

@@ -7,7 +7,7 @@ import {
   Wakeups,
 } from "@falq/client-runtime/connection";
 import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { ClientCapabilities, PlatformConnectionSource } from "@falq/client-runtime/platform";
+import { ClientCapabilities, Persistence, PlatformConnectionSource } from "@falq/client-runtime/platform";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@falq/client-runtime/relay";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -145,7 +145,7 @@ const layerCapabilities = Layer.succeedContext(
         if (session === null) {
           return yield* new ConnectionBlockedError({
             reason: "authentication",
-            detail: mNow(msg`Sign in to ${{ product: "T3 Connect" }} to connect this environment.`),
+            detail: mNow(msg`Sign in to ${{ product: "Falq" }} to connect this environment.`),
           });
         }
         const token = yield* session.readClerkToken().pipe(
@@ -158,7 +158,7 @@ const layerCapabilities = Layer.succeedContext(
               Effect.fail(
                 new ConnectionTransientError({
                   reason: "timeout",
-                  detail: mNow(msg`The ${{ product: "T3 Connect" }} session is unavailable.`),
+                  detail: mNow(msg`The ${{ product: "Falq" }} session is unavailable.`),
                 }),
               ),
           }),
@@ -166,7 +166,7 @@ const layerCapabilities = Layer.succeedContext(
         if (token === null) {
           return yield* new ConnectionBlockedError({
             reason: "authentication",
-            detail: mNow(msg`The ${{ product: "T3 Connect" }} session is unavailable.`),
+            detail: mNow(msg`The ${{ product: "Falq" }} session is unavailable.`),
           });
         }
         return token;
@@ -211,22 +211,36 @@ const layerCapabilities = Layer.succeedContext(
   ),
 );
 
+declare const __DEV__: boolean | undefined;
+
 const FALQ_LOCAL_HTTP = "http://127.0.0.1:4243";
 const FALQ_LOCAL_WS = "ws://127.0.0.1:4243";
 
-const layerPlatformConnectionSource = Layer.succeed(
+function isDevEnvironment(): boolean {
+  return typeof __DEV__ !== "undefined" && __DEV__ === true;
+}
+
+const layerPlatformConnectionSource = Layer.effect(
   PlatformConnectionSource.PlatformConnectionSource,
-  PlatformConnectionSource.PlatformConnectionSource.of({
-    registrations: Stream.make([
-      new PrimaryConnectionRegistration({
-        target: new PrimaryConnectionTarget({
-          environmentId: EnvironmentId.make("69e90c5e-e76b-43b1-af91-7342515eaaa8"),
-          label: "Falq Local",
-          httpBaseUrl: FALQ_LOCAL_HTTP,
-          wsBaseUrl: FALQ_LOCAL_WS,
-        }),
-      }),
-    ]),
+  Effect.gen(function* () {
+    const targetStore = yield* Persistence.ConnectionTargetStore;
+    const savedTargets = yield* targetStore.list.pipe(Effect.catch(() => Effect.succeed([])));
+    const registrations =
+      isDevEnvironment() && savedTargets.length === 0
+        ? [
+            new PrimaryConnectionRegistration({
+              target: new PrimaryConnectionTarget({
+                environmentId: EnvironmentId.make("69e90c5e-e76b-43b1-af91-7342515eaaa8"),
+                label: "Falq Local",
+                httpBaseUrl: FALQ_LOCAL_HTTP,
+                wsBaseUrl: FALQ_LOCAL_WS,
+              }),
+            }),
+          ]
+        : [];
+    return PlatformConnectionSource.PlatformConnectionSource.of({
+      registrations: Stream.make(registrations),
+    });
   }),
 );
 

@@ -151,8 +151,8 @@ export type SettingsLinkScreen =
       >;
     };
 
-/** Custom schemes (`t3nitro`, `t3nitro-dev`, `t3code`, `t3code-dev`, `t3code-preview`) and hosted universal links. */
-const APP_SCHEME = /^(?:t3nitro(?:-dev)?|t3code(?:-dev|-preview)?):\/*/i;
+/** Custom schemes (`falq`, `falq-dev`, `t3nitro`, `t3nitro-dev`, `t3code`, `t3code-dev`, `t3code-preview`) and hosted universal links. */
+const APP_SCHEME = /^(?:falq(?:-dev)?|t3nitro(?:-dev)?|t3code(?:-dev|-preview)?):\/*/i;
 const HOSTED_UNIVERSAL_LINK = /^https:\/\/app\.t3\.codes(?:\/|$|\?|#)/i;
 const IGNORED_LIFECYCLE_LINK =
   /:\/\/(?:expo-development-client|expo-sharing|incoming-share)(?:\/|$|\?|#)/i;
@@ -353,6 +353,16 @@ export function parseAppLink(href: string): AppLink | null {
         { kind: "issue" as const, environmentId, projectId, tracker, scope, issueKey },
         host,
       );
+    }
+    case "pair": {
+      if (segments.length !== 1) return null;
+      const serverUrl = (query.get("url") ?? query.get("s") ?? "").trim();
+      const token = (query.get("token") ?? query.get("t") ?? "").trim();
+      if (!serverUrl || !token) return null;
+      return {
+        kind: "settings",
+        screen: { name: "AddEnvironment", pairingUrl: trimmed },
+      };
     }
     case "connect-onboarding":
       return segments.length === 1

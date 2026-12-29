@@ -15,6 +15,7 @@ import * as Atom from "effect/reactivity/Atom";
 import { Platform } from "nitro-ui-core";
 
 import { RELAY_URL } from "../cloud/config.ts";
+import { layerFalqDeviceSync } from "../falq/deviceSync.ts";
 import * as Crypto from "../platform/crypto.ts";
 import { platformFetch } from "../platform/globals.ts";
 import { t3Platform } from "../platform/native.ts";
@@ -179,8 +180,7 @@ const layerHost = Layer.mergeAll(
   NitroWebSocket.layer,
   layerRemoteHttpClient(traceStartupFetch),
   Crypto.layer,
-  ConnectionStorage.layer,
-  ConnectionPlatform.layer,
+  ConnectionPlatform.layer.pipe(Layer.provideMerge(ConnectionStorage.layer)),
   layerFalqPrimaryTransport,
 );
 
@@ -205,6 +205,7 @@ const layerConnection = layerClientState.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       BackgroundActivity.layerReporter,
+      layerFalqDeviceSync,
       ShellSnapshotLoader.layer,
       BoundedThreadSnapshotLoader.layer,
       PullRequestDiffLoader.layer,

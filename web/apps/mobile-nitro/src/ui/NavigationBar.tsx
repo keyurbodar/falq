@@ -439,7 +439,7 @@ export function NavigationBar(props: {
       {...(effectiveMenuTitle === undefined ? {} : { menuTitle: effectiveMenuTitle })}
       {...(title === undefined ? {} : { leadingTitle: title.text })}
       {...(title?.subtitle === undefined ? {} : { leadingSubtitle: title.subtitle })}
-      leadingTitleBrand={title?.brand ?? false}
+      leadingTitleBrand={false}
       titleMenu={title?.menu === undefined ? [] : [...title.menu.items]}
       railCompose={props.railCompose ?? false}
       materialBackground={props.materialBackground ?? false}

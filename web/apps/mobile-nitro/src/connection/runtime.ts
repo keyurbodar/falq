@@ -16,6 +16,11 @@ import { Platform } from "nitro-ui-core";
 
 import { RELAY_URL } from "../cloud/config.ts";
 import { layerFalqDeviceSync } from "../falq/deviceSync.ts";
+import {
+  layerMobileExtensions,
+  mobileExtensionHost,
+  parseMobileExtensionEvent,
+} from "../falq/mobileExtensions.ts";
 import * as Crypto from "../platform/crypto.ts";
 import { platformFetch } from "../platform/globals.ts";
 import { t3Platform } from "../platform/native.ts";
@@ -159,8 +164,21 @@ const openFalqSocket = (url: string) => {
     onmessage: null as ((event: { readonly data: unknown }) => void) | null,
     onclose: null as ((event: { readonly code: number; readonly reason: string }) => void) | null,
   };
-  raw.addEventListener("open", (e) => adapter.onopen?.(e as never));
-  raw.addEventListener("message", (e) => adapter.onmessage?.(e as { readonly data: unknown }));
+  let openedOnce = false;
+  raw.addEventListener("open", (e) => {
+    if (openedOnce) {
+      mobileExtensionHost.handleExtensionEvent({ name: "reconnected", data: null });
+    }
+    openedOnce = true;
+    adapter.onopen?.(e as never);
+  });
+  raw.addEventListener("message", (e) => {
+    const extEvent = parseMobileExtensionEvent((e as { readonly data: unknown }).data);
+    if (extEvent !== null) {
+      mobileExtensionHost.handleExtensionEvent(extEvent);
+    }
+    adapter.onmessage?.(e as { readonly data: unknown });
+  });
   raw.addEventListener("close", (e) =>
     adapter.onclose?.(e as unknown as { readonly code: number; readonly reason: string }),
   );
@@ -206,6 +224,7 @@ const layerConnection = layerClientState.pipe(
     Layer.mergeAll(
       BackgroundActivity.layerReporter,
       layerFalqDeviceSync,
+      layerMobileExtensions,
       ShellSnapshotLoader.layer,
       BoundedThreadSnapshotLoader.layer,
       PullRequestDiffLoader.layer,

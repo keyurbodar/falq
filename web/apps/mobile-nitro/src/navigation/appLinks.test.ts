@@ -226,6 +226,29 @@ describe("parseAppLink", () => {
       promptSearch: "prompt=Start+app",
     });
   });
+
+  it("parses falq://mode/<id> and falq://mode/<id>/<path> deep links", () => {
+    expect(parseAppLink("falq://mode/notes")).toEqual({
+      kind: "mode",
+      modeId: "notes",
+    });
+    expect(parseAppLink("falq-dev://mode/notes/inbox/item%201")).toEqual({
+      kind: "mode",
+      modeId: "notes",
+      path: "inbox/item 1",
+    });
+    expect(parseAppLink("https://app.t3.codes/mode/calendar/2026/12")).toEqual({
+      kind: "mode",
+      modeId: "calendar",
+      path: "2026/12",
+    });
+    expect(parseAppLink("/mode/focus")).toEqual({
+      kind: "mode",
+      modeId: "focus",
+    });
+    expect(parseAppLink("falq://mode")).toBeNull();
+    expect(parseAppLink("falq://mode/")).toBeNull();
+  });
 });
 
 describe("notificationLinkFromBody", () => {

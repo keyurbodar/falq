@@ -36,6 +36,8 @@ import { GlobalVoiceInputControl } from "./features/voice/GlobalVoiceInputContro
 import { UsageAccountScreen } from "./features/usage/UsageAccountScreen.tsx";
 import { UsageScreen } from "./features/usage/UsageScreen.tsx";
 import { WrappedScreen } from "./features/wrapped/WrappedScreen.tsx";
+import { installMobileSdkGlobal } from "./falq/mobileSdk.ts";
+import { ModeHost } from "./falq/ModeHost.tsx";
 import { WidgetSyncCoordinator } from "./widgets/WidgetSyncCoordinator.tsx";
 import { useMessages } from "./i18n/messages.ts";
 import { createSheetSplitNavigator } from "./navigation/createSheetSplitNavigator.tsx";
@@ -171,6 +173,7 @@ const ROUTE_FOR_TAB: Readonly<Record<NavigationTab, keyof TabRoutes>> = {
 export function App() {
   // Restore unsent threads once navigation mounts.
   useEffect(() => {
+    installMobileSdkGlobal();
     installAppLinks();
     void restoreUnsentNewChats();
     // iOS can suspend the app before a debounced draft save runs.
@@ -201,25 +204,27 @@ export function App() {
 
   return (
     <RegistryContext.Provider value={appAtomRegistry}>
-      <ConnectDeviceApprovalCoordinator />
-      <WidgetSyncCoordinator />
-      <NavigationContainer
-        ref={attachRootNavigation}
-        onReady={flushRootNavigation}
-        // Compact stacks hide the tab bar over pushed screens; expanded split views keep it beside
-        // the sidebar (hiding on iOS only when the user collapses the sidebar into detail-only).
-        onStateChange={() => {
-          syncComposeTabVisibility();
-          recordRootNavigationState();
-        }}
-      >
-        <RootStack.Navigator initialRouteName="Tabs">
-          <RootStack.Screen name="Tabs" component={TabsScreen} options={{ headerShown: false }} />
-        </RootStack.Navigator>
-      </NavigationContainer>
-      <WelcomeCoordinator />
-      <GlobalVoiceInputControl />
-      <HardwareKeyboardCommandProvider />
+      <ModeHost>
+        <ConnectDeviceApprovalCoordinator />
+        <WidgetSyncCoordinator />
+        <NavigationContainer
+          ref={attachRootNavigation}
+          onReady={flushRootNavigation}
+          // Compact stacks hide the tab bar over pushed screens; expanded split views keep it beside
+          // the sidebar (hiding on iOS only when the user collapses the sidebar into detail-only).
+          onStateChange={() => {
+            syncComposeTabVisibility();
+            recordRootNavigationState();
+          }}
+        >
+          <RootStack.Navigator initialRouteName="Tabs">
+            <RootStack.Screen name="Tabs" component={TabsScreen} options={{ headerShown: false }} />
+          </RootStack.Navigator>
+        </NavigationContainer>
+        <WelcomeCoordinator />
+        <GlobalVoiceInputControl />
+        <HardwareKeyboardCommandProvider />
+      </ModeHost>
     </RegistryContext.Provider>
   );
 }

@@ -83,6 +83,7 @@ export type AppLink =
       readonly issueKey: string;
       readonly host?: string;
     }
+  | { readonly kind: "mode"; readonly modeId: string; readonly path?: string }
   | { readonly kind: "settings"; readonly screen: SettingsLinkScreen };
 
 export type SettingsLinkScreen =
@@ -254,6 +255,16 @@ export function parseAppLink(href: string): AppLink | null {
       }
       const promptSearch = promptLinkSearchFromQuery(query);
       return promptSearch ? { kind: "new-chat", promptSearch } : { kind: "new-chat" };
+    }
+    case "mode": {
+      const modeId = decode(segments[1]);
+      if (!modeId) return null;
+      if (segments.length === 2) {
+        return { kind: "mode", modeId };
+      }
+      const subPath = decodePathSegments(segments.slice(2));
+      if (subPath === null) return null;
+      return { kind: "mode", modeId, path: subPath };
     }
     case "wrapped":
       return segments.length === 1 ? { kind: "wrapped" } : null;

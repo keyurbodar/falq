@@ -23,6 +23,7 @@ import {
   resolvePendingThreadPromptLink,
   takeThreadPromptLink,
 } from "../features/prompt-links/threadPromptLink.ts";
+import { exitActiveMode, setActiveMode } from "../falq/mobileExtensions.ts";
 import { t3Platform } from "../platform/native.ts";
 import { selectForgeList } from "../features/forge/forgeList.tsx";
 import type { TabRoutes } from "../routes.ts";
@@ -400,6 +401,11 @@ function resolveScheduledTaskEnvironmentId(preferred?: string): EnvironmentId | 
 
 /** Opens the screen `link` names, after the navigation tree mounts if it has not yet. */
 export function openAppLink(link: AppLink): void {
+  if (link.kind === "mode") {
+    setActiveMode(link.modeId, link.path);
+    return;
+  }
+  exitActiveMode();
   if (container === null || !container.isReady()) {
     queued = link;
     return;

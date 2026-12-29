@@ -525,29 +525,53 @@ export function githubIssueHandlers(context: {
         .githubRepoLookup({
           provider: input.provider,
           repository: input.repository,
+          query: input.repository,
           ...(input.cwd ? { cwd: input.cwd } : {}),
         })
         .pipe(
           Effect.map((raw): SourceControlRepositoryInfo => {
+            const repos = asArray(raw.repos);
+            const targetLower = input.repository.trim().toLowerCase();
+            const picked =
+              repos.length > 0
+                ? asRecord(
+                    repos.find((entry) => {
+                      const rec = asRecord(entry);
+                      const fullName = asString(rec.full_name ?? rec.nameWithOwner)
+                        .trim()
+                        .toLowerCase();
+                      return fullName === targetLower;
+                    }) ?? repos[0],
+                  )
+                : raw;
             const nameWithOwner =
-              asString(raw.nameWithOwner ?? raw.full_name, input.repository).trim() ||
+              asString(picked.nameWithOwner ?? picked.full_name, input.repository).trim() ||
               input.repository;
             return {
               provider: GITHUB_PROVIDER,
               nameWithOwner,
-              url: asString(raw.url ?? raw.html_url, `https://github.com/${nameWithOwner}`),
-              sshUrl: asString(raw.sshUrl ?? raw.ssh_url, `git@github.com:${nameWithOwner}.git`),
+              url: asString(picked.url ?? picked.html_url, `https://github.com/${nameWithOwner}`),
+              sshUrl: asString(
+                picked.sshUrl ?? picked.ssh_url,
+                `git@github.com:${nameWithOwner}.git`,
+              ),
             };
           }),
           Effect.mapError(repoOpError(input.provider, "lookup")),
         ),
 
-    [WS_METHODS.sourceControlPublishRepository]: (input) =>
-      client
+    [WS_METHODS.sourceControlPublishRepository]: (input) => {
+      const repoTrimmed = input.repository.trim();
+      const slashIdx = repoTrimmed.indexOf("/");
+      const owner = slashIdx > 0 ? repoTrimmed.slice(0, slashIdx).trim() : "";
+      const repoName = slashIdx > 0 ? repoTrimmed.slice(slashIdx + 1).trim() : repoTrimmed;
+      return client
         .githubRepoPublish({
           cwd: input.cwd,
           provider: input.provider,
           repository: input.repository,
+          name: repoName || input.repository,
+          ...(owner !== "" ? { owner } : {}),
           visibility: input.visibility,
           ...(input.expectedHost ? { expectedHost: input.expectedHost } : {}),
           ...(input.remoteName ? { remoteName: input.remoteName } : {}),
@@ -583,7 +607,8 @@ export function githubIssueHandlers(context: {
             };
           }),
           Effect.mapError(repoOpError(input.provider, "publish")),
-        ),
+        );
+    },
 
     [WS_METHODS.sourceControlStarred]: (input) =>
       client
@@ -597,16 +622,23 @@ export function githubIssueHandlers(context: {
           Effect.orElseSucceed(() => false),
         ),
 
-    [WS_METHODS.sourceControlStar]: (input) =>
-      client
+    [WS_METHODS.sourceControlStar]: (input) => {
+      const repoTrimmed = input.repository.trim();
+      const slashIdx = repoTrimmed.indexOf("/");
+      const owner = slashIdx > 0 ? repoTrimmed.slice(0, slashIdx).trim() : "";
+      const repo = slashIdx > 0 ? repoTrimmed.slice(slashIdx + 1).trim() : "";
+      return client
         .githubRepoStar({
           provider: input.provider,
           host: input.host,
           repository: input.repository,
+          ...(owner !== "" && repo !== "" ? { owner, repo } : {}),
+          starred: true,
         })
         .pipe(
           Effect.map((raw) => raw.starred === true || raw.ok === true),
           Effect.orElseSucceed(() => false),
-        ),
+        );
+    },
   };
 }

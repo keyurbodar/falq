@@ -572,7 +572,7 @@ describe("Orca Parity Client-Runtime RPC & HTTP Wiring", () => {
         if (req.method === "GET" && req.pathname === "/api/v1/diagnostics/hangs") {
           return { body: { hangs: [{ id: "h-1", duration_ms: 4200 }] } };
         }
-        if (req.method === "POST" && req.pathname === "/api/v1/diagnostics/hangs") {
+        if (req.method === "POST" && req.pathname === "/api/v1/diagnostics/hangs/record") {
           return { body: { ok: true, id: "h-2" } };
         }
         if (req.method === "GET" && req.pathname === "/api/v1/search/sessions") {
@@ -645,7 +645,7 @@ describe("Orca Parity Client-Runtime RPC & HTTP Wiring", () => {
         "POST /api/v1/hibernation/policy",
         "POST /api/v1/hibernation/sweep",
         "GET /api/v1/diagnostics/hangs",
-        "POST /api/v1/diagnostics/hangs",
+        "POST /api/v1/diagnostics/hangs/record",
         "GET /api/v1/search/sessions",
         "GET /api/v1/hosts/boundary",
         "POST /api/v1/hosts/boundary/check",

@@ -65,6 +65,9 @@ const NON_MUTATING_POST_EXACT = new Set([
   "/api/v1/git/branch-commits",
   "/api/v1/threads/search",
   "/api/v1/source-control/discover",
+  "/api/v1/pull-requests/list",
+  "/api/v1/pull-requests/list-stats",
+  "/api/v1/pull-requests/filter-options",
   "/api/v1/pull-requests/view",
   "/api/v1/pull-requests/summary",
   "/api/v1/pull-requests/detail",
@@ -2812,6 +2815,12 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
       "/api/v1/mcp/icons",
     ),
+    pullRequestsList: (payload: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/pull-requests/list",
+        { method: "POST", json: payload },
+      ),
     prListStats: (payload: Record<string, unknown>) =>
       request(
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
@@ -2928,7 +2937,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     diagnosticsHangReport: (input: Record<string, unknown>) =>
       request(
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
-        "/api/v1/diagnostics/hangs",
+        "/api/v1/diagnostics/hangs/record",
         { method: "POST", json: input },
       ),
     searchSessions: (query?: FalqQuery) =>

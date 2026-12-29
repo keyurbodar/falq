@@ -725,15 +725,19 @@ describe("Wave 3+4B: Server Diagnostics & Cross-Machine peerLinks.*", () => {
         });
         expect(Array.isArray(updatedProvider.providers)).toBe(true);
 
-        const updatedServer = yield* session.client[WS_METHODS.serverUpdateServer]({
-          targetVersion: "1.2.3",
-        });
-        expect(updatedServer.targetVersion).toBe("1.2.3");
+        const updateExit = yield* Effect.exit(
+          session.client[WS_METHODS.serverUpdateServer]({
+            targetVersion: "1.2.3",
+          }),
+        );
+        expect(updateExit._tag).toBe("Failure");
 
-        const progress = yield* session.client[WS_METHODS.serverUpdateServerWithProgress]({
-          targetVersion: "1.2.3",
-        }).pipe(Stream.runCollect);
-        expect(progress.map((p) => p.type)).toEqual(["progress", "progress", "complete"]);
+        const progressExit = yield* Effect.exit(
+          session.client[WS_METHODS.serverUpdateServerWithProgress]({
+            targetVersion: "1.2.3",
+          }).pipe(Stream.runCollect),
+        );
+        expect(progressExit._tag).toBe("Failure");
       }),
     );
   });

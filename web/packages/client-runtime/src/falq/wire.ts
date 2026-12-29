@@ -5093,6 +5093,29 @@ const eventParsers = {
       ...(unlisted !== undefined ? { unlisted } : {}),
     };
   },
+  guest_message_added: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      id: str(o, "id"),
+      share_id: str(o, "share_id") || str(o, "shareId"),
+      thread_id: str(o, "thread_id") || str(o, "threadId"),
+      author_name: str(o, "author_name") || str(o, "authorName"),
+      body: str(o, "body") || str(o, "content"),
+      status: str(o, "status", "pending"),
+      created_at_ms: num(o, "created_at_ms"),
+    };
+  },
+  ext_push_notice: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      ext_id: str(o, "ext_id") || str(o, "extId"),
+      thread_id: str(o, "thread_id") || str(o, "threadId"),
+      kind: str(o, "kind", "ext_notice"),
+      title: str(o, "title"),
+      message: str(o, "message") || str(o, "body"),
+      created_at_ms: num(o, "created_at_ms"),
+    };
+  },
 } as const;
 
 type EventParsers = typeof eventParsers;
@@ -5289,11 +5312,20 @@ export type FalqExtensionEvent = Extract<
       | "ext_ui_updated"
       | "theme_updated"
       | "mode_open"
-      | "extensions_build_error";
+      | "extensions_build_error"
+      | "ext_push_notice";
   }
 >;
 
 export type FalqRoutineAlertEvent = Extract<FalqEvent, { readonly event: "routine_alert" }>["data"];
+export type FalqGuestMessageAddedEvent = Extract<
+  FalqEvent,
+  { readonly event: "guest_message_added" }
+>["data"];
+export type FalqExtPushNoticeEvent = Extract<
+  FalqEvent,
+  { readonly event: "ext_push_notice" }
+>["data"];
 export type FalqWorkflowRunsChangedEvent = Extract<
   FalqEvent,
   { readonly event: "workflow_runs_changed" }

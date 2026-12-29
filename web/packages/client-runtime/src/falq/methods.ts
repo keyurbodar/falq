@@ -30,9 +30,14 @@ import type {
 } from "@falq/contracts/git";
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2CommandOutputFrame,
   OrchestrationV2DispatchCommandError,
   OrchestrationV2ForceStopThreadError,
+  type OrchestrationV2GetNativeChildWorkResult,
   OrchestrationV2GetThreadProjectionError,
+  type OrchestrationV2GetWorkflowScriptResult,
+  type OrchestrationV2NativeChildWork,
+  type OrchestrationV2PromptSuggestion,
   OrchestrationV2SearchThreadError,
   type OrchestrationV2SearchThreadInput,
   type OrchestrationV2SearchThreadResult,
@@ -1266,6 +1271,191 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       );
       return { outcome, sharedWithThreadIds: [] };
     }),
+    [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: Effect.fnUntraced(function* (input) {
+      const cancelled = yield* client
+        .workflowCancel(input.subagentId, { reason: "Stopped from thread" })
+        .pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false)),
+        );
+      if (cancelled) return;
+      const targetThreadId =
+        store.thread(input.subagentId) !== undefined ? input.subagentId : input.threadId;
+      yield* client.forceStop(targetThreadId).pipe(
+        Effect.asVoid,
+        Effect.catchIf(
+          (error) => error._tag === "FalqRequestError" && error.code === "rejected",
+          () => Effect.void,
+        ),
+      );
+    }),
+    [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: Effect.fnUntraced(function* (input) {
+      const defs = yield* client.workflowDefinitions().pipe(
+        Effect.catch(() => Effect.succeed<Record<string, unknown>>({})),
+      );
+      const files = Array.isArray(defs.files) ? defs.files : [];
+      const targetPath = input.scriptPath.trim();
+      const targetBase = targetPath.split(/[\\/]/).at(-1) ?? targetPath;
+      for (const entry of files) {
+        if (entry === null || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        const name = typeof rec.name === "string" ? rec.name.trim() : "";
+        if (
+          name !== "" &&
+          (name === targetPath || name === targetBase || targetPath.endsWith(`/${name}`))
+        ) {
+          const source =
+            typeof rec.source === "string"
+              ? rec.source
+              : typeof rec.content === "string"
+                ? rec.content
+                : "";
+          return {
+            scriptPath: input.scriptPath,
+            contents: source,
+            truncated: false,
+          } satisfies OrchestrationV2GetWorkflowScriptResult;
+        }
+      }
+      const threadRow = store.thread(input.threadId);
+      const projectId = threadRow !== undefined ? projectIdOf(store.projectOf(threadRow)) : null;
+      if (projectId !== null) {
+        const read = yield* client
+          .readFile(projectId, {
+            path: targetPath,
+            ...(threadRow?.cwd ? { cwd: threadRow.cwd } : {}),
+          })
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        if (read !== null && read.ok) {
+          return {
+            scriptPath: input.scriptPath,
+            contents: read.content,
+            truncated: read.truncated,
+          } satisfies OrchestrationV2GetWorkflowScriptResult;
+        }
+      }
+      return {
+        scriptPath: input.scriptPath,
+        contents: "",
+        truncated: false,
+      } satisfies OrchestrationV2GetWorkflowScriptResult;
+    }),
+    [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: Effect.fnUntraced(function* ({ threadId }) {
+      const family = yield* client
+        .threadFamily(threadId)
+        .pipe(Effect.catch(() => Effect.succeed({ threads: [] })));
+      if (family.threads.length > 0) {
+        store.setLineage(family.threads.map(({ lineage }) => lineage));
+      }
+      const seen = new Set<string>();
+      const children: Array<OrchestrationV2NativeChildWork> = [];
+      const addChild = (
+        id: string,
+        title: string,
+        brief: string,
+        roleHint?: string,
+      ) => {
+        if (id === "" || id === threadId || seen.has(id)) return;
+        seen.add(id);
+        const model = store.model(id);
+        const steps =
+          model !== undefined && model.loaded
+            ? model.turns.map((turn, index) => {
+                const promptText = turn.prompt?.text.trim() ?? "";
+                return {
+                  index,
+                  type: "turn",
+                  status: turn.status,
+                  text: promptText === "" ? null : promptText,
+                  toolCalls: [],
+                };
+              })
+            : null;
+        children.push({
+          conversationId: id,
+          role: roleHint?.trim() || title.trim() || "subagent",
+          prompt: brief.trim() || title.trim(),
+          steps,
+          truncated: false,
+        });
+      };
+      for (const entry of family.threads) {
+        if (entry.lineage.parent_thread_id === threadId) {
+          addChild(
+            entry.thread.id,
+            entry.thread.title,
+            entry.thread.brief,
+            entry.lineage.is_side_chat ? "side-chat" : "subagent",
+          );
+        }
+      }
+      for (const row of store.threads()) {
+        const shell = store.threadShell(row);
+        if (shell.lineage?.parentThreadId === threadId) {
+          addChild(row.id, row.title, row.brief, shell.lineage.sideChat ? "side-chat" : "subagent");
+        }
+      }
+      return { children } satisfies OrchestrationV2GetNativeChildWorkResult;
+    }),
+    [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
+      listening<OrchestrationV2CommandOutputFrame>((emit) => {
+        const readFrame = (): { readonly text: string; readonly running: boolean } => {
+          const model = store.model(input.threadId);
+          if (model === undefined) return { text: "", running: false };
+          const proj = model.projection();
+          for (const item of proj.turnItems) {
+            if (item.id !== input.itemId) continue;
+            const rec = item as unknown as Record<string, unknown>;
+            const output =
+              typeof rec.output === "string"
+                ? rec.output
+                : typeof rec.text === "string"
+                  ? rec.text
+                  : typeof rec.detail === "string"
+                    ? rec.detail
+                    : "";
+            const running =
+              rec.status === "inProgress" ||
+              rec.status === "running" ||
+              store.activity(input.threadId) !== undefined;
+            return { text: output, running };
+          }
+          return { text: "", running: false };
+        };
+        let prev = readFrame();
+        emit({
+          kind: "replace",
+          text: prev.text,
+          truncated: false,
+          running: prev.running,
+        });
+        const stop = store.listenEvents(() => {
+          const next = readFrame();
+          if (next.text === prev.text && next.running === prev.running) return;
+          if (next.text.startsWith(prev.text) && next.text.length > prev.text.length) {
+            emit({
+              kind: "append",
+              text: next.text.slice(prev.text.length),
+              truncated: false,
+              running: next.running,
+            });
+          } else {
+            emit({
+              kind: "replace",
+              text: next.text,
+              truncated: false,
+              running: next.running,
+            });
+          }
+          prev = next;
+        });
+        return stop;
+      }),
+    [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: () =>
+      listening<OrchestrationV2PromptSuggestion>((emit) => {
+        emit(null);
+        return () => {};
+      }),
     [WS_METHODS.threadsMoveWorkspace]: Effect.fnUntraced(function* ({ threadId, target }) {
       let cwd: string | undefined;
       if (target.type === "scratch") {

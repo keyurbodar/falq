@@ -1004,7 +1004,11 @@ export class FalqStore {
       case "ext_ui_updated":
       case "theme_updated":
       case "mode_open":
+      case "ext_push_notice":
         for (const listener of this.#extensionEventListeners) listener(event);
+        return;
+      case "guest_message_added":
+        this.#coalescer?.invalidate("/api/v1/threads/");
         return;
       case "extensions_build_error":
         this.recordExtensionBuildError(event.data);

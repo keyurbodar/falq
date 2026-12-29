@@ -479,6 +479,10 @@ function followThreads(context: {
         if (event.event === "goal_updated") {
           store.setThreadGoal(event.data.thread_id || threadId, event.data.goal);
         }
+        if (event.event === "guest_message_added") {
+          reload();
+          return;
+        }
         if (held !== null) {
           held.push(event);
           return;

@@ -294,7 +294,7 @@ export function mapWorkflowDefinitionFiles(raw: Record<string, unknown>): Workfl
     }),
     problems: mapWorkflowProblems(raw.problems),
     revision: asNumber(raw.revision, 1),
-    problem: typeof raw.problem === "string" ? raw.problem : null,
+    problem: typeof raw.problem === "string" && raw.problem.trim() !== "" ? raw.problem : null,
   };
 }
 
@@ -350,7 +350,10 @@ export function workflowHandlers(context: {
         ? {
             definition: {
               revision: asNumber(defRec.revision, 1),
-              problem: typeof defRec.problem === "string" ? defRec.problem : null,
+              problem:
+                typeof defRec.problem === "string" && defRec.problem.trim() !== ""
+                  ? defRec.problem
+                  : null,
             },
           }
         : {}),

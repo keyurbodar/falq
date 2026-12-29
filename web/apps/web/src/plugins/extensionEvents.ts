@@ -12,6 +12,7 @@ export type ExtensionEventName =
   | "mcp_reloaded"
   | "config_reloaded"
   | "extensions_build_error"
+  | "ext_push_notice"
   | "thread_issue_linked"
   /** The socket came back: events may have been missed. */
   | "reconnected";
@@ -34,6 +35,7 @@ const SERVER_EVENTS = [
   "mcp_reloaded",
   "config_reloaded",
   "extensions_build_error",
+  "ext_push_notice",
   "thread_issue_linked",
 ] as const;
 

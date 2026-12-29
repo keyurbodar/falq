@@ -1,5 +1,6 @@
 import type { ExtensionCapability } from "@falq/sdk";
 
+import { toastManager } from "~/components/ui/toast";
 import { consumeFalqPreload, type FalqHotSnapshotExtensions } from "~/connection/falqHotSnapshot";
 
 import { navigateAppPath } from "./coreCommands";
@@ -372,6 +373,23 @@ export function startExtensionSync({
     }
 
     if (name === "routine_alert") {
+      const rec = isRecord(data) ? data : null;
+      const title = text(rec?.title) ?? "Routine alert";
+      const description = text(rec?.message) ?? text(rec?.body) ?? undefined;
+      const rawSeverity = text(rec?.severity)?.toLowerCase();
+      const type =
+        rawSeverity === "error" || rawSeverity === "critical"
+          ? "error"
+          : rawSeverity === "warning" || rawSeverity === "warn"
+            ? "warning"
+            : rawSeverity === "success"
+              ? "success"
+              : "info";
+      toastManager.add({
+        type,
+        title,
+        ...(description !== undefined ? { description } : {}),
+      });
       if (typeof globalThis.window !== "undefined") {
         globalThis.window.dispatchEvent(new CustomEvent("falq:routine-alert", { detail: data }));
       }
@@ -379,9 +397,34 @@ export function startExtensionSync({
     }
 
     if (name === "extensions_build_error") {
+      const rec = isRecord(data) ? data : null;
+      const extId = text(rec?.ext_id) ?? text(rec?.extId) ?? text(rec?.id);
+      const message = text(rec?.message) ?? text(rec?.error) ?? "Extension build failed";
+      toastManager.add({
+        type: "error",
+        title: extId ? `Extension build error (${extId})` : "Extension build error",
+        description: message,
+      });
       if (typeof globalThis.window !== "undefined") {
         globalThis.window.dispatchEvent(
           new CustomEvent("falq:extensions-build-error", { detail: data }),
+        );
+      }
+      return;
+    }
+
+    if (name === "ext_push_notice") {
+      const rec = isRecord(data) ? data : null;
+      const title = text(rec?.title) ?? "Extension notice";
+      const description = text(rec?.message) ?? text(rec?.body) ?? undefined;
+      toastManager.add({
+        type: "info",
+        title,
+        ...(description !== undefined ? { description } : {}),
+      });
+      if (typeof globalThis.window !== "undefined") {
+        globalThis.window.dispatchEvent(
+          new CustomEvent("falq:ext-push-notice", { detail: data }),
         );
       }
       return;

@@ -5,23 +5,44 @@ import type {
   GitResolvePullRequestResult,
   GitResolvedPullRequest,
 } from "@falq/contracts/git";
+import { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import {
   type PullRequestActivity,
+  type PullRequestActor,
   type PullRequestArtifacts,
   type PullRequestChangeBreakdown,
   type PullRequestChecks,
+  type PullRequestChecksState,
   type PullRequestDetail,
+  type PullRequestDiffStat,
   type PullRequestFileViewed,
+  type PullRequestFilterOptions,
+  type PullRequestLabel,
   type PullRequestLabelCandidate,
+  type PullRequestListEntry,
+  type PullRequestListProjectError,
+  type PullRequestListResult,
+  type PullRequestMergeability,
   PullRequestOperationError,
   type PullRequestPreview,
+  type PullRequestProviderSummary,
+  type PullRequestReferenceCandidate,
   type PullRequestRefreshSignal,
+  type PullRequestReviewDecision,
   type PullRequestReviewerCandidate,
   type PullRequestStack,
+  type PullRequestStackMembership,
   type PullRequestSummary,
   type PullRequestThreadCommentsResult,
+  type PullRequestVisibility,
 } from "@falq/contracts/pullRequest";
-import type { PullRequestReviewGuideResult } from "@falq/contracts/pullRequestReviewGuide";
+import type {
+  PullRequestReviewGuide,
+  PullRequestReviewGuideAttention,
+  PullRequestReviewGuideResult,
+  PullRequestReviewGuideRun,
+  PullRequestReviewGuideStop,
+} from "@falq/contracts/pullRequestReviewGuide";
 import { WS_METHODS } from "@falq/contracts/rpc";
 import {
   type SourceControlDiscoveryResult,
@@ -33,12 +54,507 @@ import * as Option from "effect/Option";
 
 import type { FalqClient } from "./client.ts";
 import { falqRejection } from "./errors.ts";
+import { FALQ_BUILTIN_HARNESS, FALQ_DEFAULT_MODEL } from "./mapping.ts";
 import { type Handlers, listening } from "./rpc.ts";
 import type { FalqStore } from "./store.ts";
 import { projectIdOf } from "./store.ts";
 import type { FalqPrViewReply } from "./wire.ts";
 
 const GITHUB_PROVIDER = SourceControlProviderKind.make("github");
+
+const asRecord = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+
+const asArray = (value: unknown): ReadonlyArray<unknown> => (Array.isArray(value) ? value : []);
+
+const asString = (value: unknown, fallback = ""): string =>
+  typeof value === "string" ? value : fallback;
+
+const asNonNegInt = (value: unknown, fallback = 0): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+
+const asPositiveInt = (value: unknown): number | null => {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return parsed >= 1 ? parsed : null;
+  }
+  return null;
+};
+
+const prStateOf = (state: string): "open" | "closed" | "merged" => {
+  const normalized = state.trim().toLowerCase();
+  return normalized === "merged" ? "merged" : normalized === "closed" ? "closed" : "open";
+};
+
+function mapPrActor(raw: unknown): PullRequestActor | null {
+  if (typeof raw === "string") {
+    const login = raw.trim();
+    return login === "" ? null : { login, name: null, avatarUrl: null };
+  }
+  const rec = asRecord(raw);
+  const login = asString(rec.login ?? rec.username).trim();
+  if (login === "") return null;
+  const name = asString(rec.name ?? rec.displayName).trim() || null;
+  const avatarUrl = asString(rec.avatarUrl ?? rec.avatar_url).trim() || null;
+  return {
+    login,
+    name,
+    avatarUrl,
+    ...(typeof (rec.isBot ?? rec.is_bot) === "boolean"
+      ? { isBot: Boolean(rec.isBot ?? rec.is_bot) }
+      : {}),
+  };
+}
+
+function mapPrLabel(raw: unknown): PullRequestLabel | null {
+  if (typeof raw === "string") {
+    const name = raw.trim();
+    return name === "" ? null : { name, color: null };
+  }
+  const rec = asRecord(raw);
+  const name = asString(rec.name).trim();
+  if (name === "") return null;
+  const color = asString(rec.color).trim() || null;
+  return {
+    name,
+    color,
+    ...(typeof rec.description === "string" ? { description: rec.description } : {}),
+  };
+}
+
+function mapPrReferenceCandidate(raw: unknown): PullRequestReferenceCandidate | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "") return null;
+    const match = trimmed.match(/([#!])(\d+)$/);
+    if (!match) return null;
+    const sigil = match[1];
+    const num = Number.parseInt(match[2] ?? "0", 10);
+    if (!Number.isFinite(num) || num < 1) return null;
+    return {
+      reference: `${sigil}${num}`,
+      kind: "change-request",
+      number: num,
+      title: trimmed,
+      state: "open",
+    };
+  }
+  const rec = asRecord(raw);
+  const num = asPositiveInt(rec.number);
+  const reference = asString(rec.reference, num !== null ? `#${num}` : "").trim();
+  if (reference === "" || num === null) return null;
+  return {
+    reference,
+    kind: rec.kind === "issue" ? "issue" : "change-request",
+    number: num,
+    title: asString(rec.title, reference),
+    state: prStateOf(asString(rec.state, "open")),
+  };
+}
+
+function mapMergeability(raw: unknown): PullRequestMergeability {
+  const s = asString(raw).trim().toLowerCase();
+  if (s === "mergeable") return "mergeable";
+  if (s === "conflicting") return "conflicting";
+  return "unknown";
+}
+
+function mapReviewDecision(raw: unknown): PullRequestReviewDecision | undefined {
+  const s = asString(raw).trim().toLowerCase().replace(/_/g, "-");
+  if (s === "approved" || s === "changes-requested" || s === "review-required") return s;
+  return undefined;
+}
+
+function mapChecksState(raw: unknown): PullRequestChecksState | undefined {
+  const s = asString(raw).trim().toLowerCase();
+  if (s === "passing" || s === "failing" || s === "pending") return s;
+  return undefined;
+}
+
+function mapVisibility(raw: unknown): PullRequestVisibility | undefined {
+  const s = asString(raw).trim().toLowerCase();
+  if (s === "public" || s === "private") return s;
+  return undefined;
+}
+
+function mapStackMembership(raw: unknown): PullRequestStackMembership | undefined {
+  const rec = asRecord(raw);
+  const number = asPositiveInt(rec.number);
+  const position = asPositiveInt(rec.position);
+  const size = asPositiveInt(rec.size);
+  const base = asString(rec.base).trim();
+  if (number === null || position === null || size === null || base === "") return undefined;
+  return { number, position, size, base: GitRefName.make(base) };
+}
+
+function mapReviewGuideAttention(raw: unknown): PullRequestReviewGuideAttention | null {
+  const rec = asRecord(raw);
+  const note = asString(rec.note).trim();
+  if (note === "") return null;
+  const kindRaw = asString(rec.kind).trim();
+  const kind: PullRequestReviewGuideAttention["kind"] =
+    kindRaw === "tradeoff" ||
+    kindRaw === "contract" ||
+    kindRaw === "product" ||
+    kindRaw === "accessibility"
+      ? kindRaw
+      : "risk";
+  return { kind, note };
+}
+
+function decodeReviewGuideRun(raw: unknown): PullRequestReviewGuideRun | null {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const rec = asRecord(raw);
+  const headSha = asString(rec.headSha ?? rec.head_sha).trim();
+  if (headSha === "") return null;
+  if (rec._tag === "Running") {
+    const startedAt = asString(rec.startedAt ?? rec.started_at).trim();
+    if (startedAt === "") return null;
+    return { _tag: "Running", headSha, startedAt };
+  }
+  if (rec._tag === "Failed") {
+    const failedAt = asString(rec.failedAt ?? rec.failed_at).trim();
+    const detail = asString(rec.detail).trim() || "Review guide generation failed.";
+    if (failedAt === "") return null;
+    return { _tag: "Failed", headSha, failedAt, detail };
+  }
+  return null;
+}
+
+export function decodePullRequestReviewGuideResult(
+  raw: Record<string, unknown>,
+  nowIso: string,
+): PullRequestReviewGuideResult {
+  const rawHeadSha = asString(
+    raw.currentHeadSha ?? raw.current_head_sha ?? raw.headSha ?? raw.head_sha,
+  ).trim();
+  const currentHeadSha = rawHeadSha === "" ? null : rawHeadSha;
+  const run = decodeReviewGuideRun(raw.run);
+
+  if (raw.guide !== null && raw.guide !== undefined && typeof raw.guide === "object") {
+    const g = asRecord(raw.guide);
+    const guideHeadSha = asString(g.headSha ?? g.head_sha, currentHeadSha ?? "HEAD").trim() || "HEAD";
+    const generatedAt = asString(g.generatedAt ?? g.generated_at, nowIso).trim() || nowIso;
+    const msRec = asRecord(g.modelSelection ?? g.model_selection);
+    const instanceId = asString(msRec.instanceId ?? msRec.instance_id, FALQ_BUILTIN_HARNESS).trim() || FALQ_BUILTIN_HARNESS;
+    const model = asString(msRec.model, FALQ_DEFAULT_MODEL).trim() || FALQ_DEFAULT_MODEL;
+    const stops: Array<PullRequestReviewGuideStop> = asArray(g.stops).flatMap((entry) => {
+      const s = asRecord(entry);
+      const title = asString(s.title).trim();
+      if (title === "") return [];
+      const files = asArray(s.files).flatMap((f) => {
+        const fr = asRecord(f);
+        const path = asString(fr.path);
+        if (path === "") return [];
+        const note = typeof fr.note === "string" ? fr.note : undefined;
+        return [{ path, ...(note !== undefined ? { note } : {}) }];
+      });
+      const excerpts = asArray(s.excerpts).flatMap((ex) => {
+        const er = asRecord(ex);
+        const path = asString(er.path);
+        const start = asPositiveInt(er.start);
+        const end = asPositiveInt(er.end);
+        if (path === "" || start === null || end === null) return [];
+        return [
+          {
+            path,
+            side: er.side === "old" ? ("old" as const) : ("new" as const),
+            start,
+            end,
+            caption: asString(er.caption),
+          },
+        ];
+      });
+      const notes = asArray(s.notes).flatMap((n) => {
+        const nr = asRecord(n);
+        const path = asString(nr.path);
+        const line = asPositiveInt(nr.line);
+        const noteTitle = asString(nr.title).trim();
+        if (path === "" || line === null || noteTitle === "") return [];
+        return [{ path, line, title: noteTitle, body: asString(nr.body) }];
+      });
+      const questions = asArray(s.questions)
+        .map((q) => asString(q).trim())
+        .filter((q) => q !== "");
+      return [
+        {
+          title,
+          summary: asString(s.summary),
+          attention: mapReviewGuideAttention(s.attention),
+          excerpts,
+          files,
+          notes,
+          questions,
+        },
+      ];
+    });
+    const guide: PullRequestReviewGuide = {
+      headSha: guideHeadSha,
+      generatedAt,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make(instanceId),
+        model,
+      },
+      stops,
+    };
+    return { guide, run, currentHeadSha: currentHeadSha ?? guideHeadSha };
+  }
+
+  // Blood `/api/v1/github/prs/{number}/guide` shape: `{ ok, number, head_sha, cached, summary, risk_areas, files }`.
+  const summary = asString(raw.summary).trim();
+  const riskAreas = asArray(raw.risk_areas)
+    .map((r) => asString(r).trim())
+    .filter((r) => r !== "");
+  const files = asArray(raw.files).flatMap((f) => {
+    const fr = asRecord(f);
+    const path = asString(fr.path);
+    if (path === "") return [];
+    const additions = asNonNegInt(fr.additions, 0);
+    const deletions = asNonNegInt(fr.deletions, 0);
+    const group = asString(fr.group).trim();
+    const note =
+      group !== ""
+        ? `+${additions}/-${deletions} (${group})`
+        : additions > 0 || deletions > 0
+          ? `+${additions}/-${deletions}`
+          : undefined;
+    return [{ path, ...(note !== undefined ? { note } : {}) }];
+  });
+
+  if (summary !== "" || riskAreas.length > 0 || files.length > 0) {
+    const guideHeadSha = currentHeadSha ?? "HEAD";
+    const guide: PullRequestReviewGuide = {
+      headSha: guideHeadSha,
+      generatedAt: nowIso,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make(FALQ_BUILTIN_HARNESS),
+        model: FALQ_DEFAULT_MODEL,
+      },
+      stops: [
+        {
+          title: "Review overview",
+          summary: summary || "Pull request review guide",
+          attention:
+            riskAreas[0] !== undefined ? { kind: "risk", note: riskAreas[0] } : null,
+          excerpts: [],
+          files,
+          notes: [],
+          questions: riskAreas.slice(1),
+        },
+      ],
+    };
+    return { guide, run, currentHeadSha };
+  }
+
+  return { guide: null, run, currentHeadSha };
+}
+
+export function decodePullRequestArtifacts(
+  raw: Record<string, unknown>,
+  fallbackHeadSha?: string,
+): PullRequestArtifacts {
+  const nativeItems = raw.items ?? raw.artifacts;
+  if (Array.isArray(nativeItems)) {
+    return {
+      items: nativeItems.map((entry, idx) => {
+        const rec = asRecord(entry);
+        const number = asPositiveInt(rec.number) ?? idx + 1;
+        return {
+          number,
+          name: asString(rec.name, `artifact-${idx + 1}`),
+          author: typeof rec.author === "string" ? rec.author : null,
+          commitSha:
+            typeof (rec.commitSha ?? rec.commit_sha) === "string"
+              ? String(rec.commitSha ?? rec.commit_sha)
+              : null,
+          markdown: typeof rec.markdown === "string" ? rec.markdown : null,
+          ...(typeof (rec.htmlUpdatedAt ?? rec.html_updated_at) === "string"
+            ? { htmlUpdatedAt: String(rec.htmlUpdatedAt ?? rec.html_updated_at) }
+            : {}),
+        };
+      }),
+      hasNextPage: raw.hasNextPage === true || raw.has_next_page === true,
+      ...(typeof raw.html === "string" ? { html: raw.html } : {}),
+    };
+  }
+
+  // Blood `/api/v1/github/prs/{number}/artifacts` shape: `{ ok, number, checks, failed_logs }`.
+  const items: Array<PullRequestArtifacts["items"][number]> = [];
+  let seq = 1;
+  for (const entry of asArray(raw.failed_logs)) {
+    const rec = asRecord(entry);
+    const runId = asString(rec.run_id ?? rec.runId, String(seq)).trim() || String(seq);
+    const log = asString(rec.log);
+    items.push({
+      number: seq++,
+      name: `Failed CI log (run ${runId})`,
+      author: "github-actions",
+      commitSha: fallbackHeadSha ?? null,
+      markdown: log === "" ? null : `\`\`\`text\n${log}\n\`\`\``,
+    });
+  }
+  for (const entry of asArray(raw.checks)) {
+    const rec = asRecord(entry);
+    const name = asString(rec.name, `check-${seq}`).trim() || `check-${seq}`;
+    const state = asString(rec.state).trim();
+    const bucket = asString(rec.bucket).trim();
+    const workflow = asString(rec.workflow).trim();
+    const description = asString(rec.description).trim();
+    const link = asString(rec.link).trim();
+    const updatedAt = asString(rec.completed_at ?? rec.started_at).trim();
+    const lines = [
+      `**Status:** ${state || bucket || "unknown"}`,
+      ...(description !== "" ? [description] : []),
+      ...(link !== "" ? [`[View check](${link})`] : []),
+    ];
+    items.push({
+      number: seq++,
+      name,
+      author: workflow === "" ? null : workflow,
+      commitSha: fallbackHeadSha ?? null,
+      markdown: lines.join("\n\n"),
+      ...(updatedAt !== "" ? { htmlUpdatedAt: updatedAt } : {}),
+    });
+  }
+  return {
+    items,
+    hasNextPage: raw.hasNextPage === true || raw.has_next_page === true,
+    ...(typeof raw.html === "string" ? { html: raw.html } : {}),
+  };
+}
+
+export function decodePullRequestStack(
+  raw: Record<string, unknown>,
+  fallback: { readonly host?: string; readonly repository: string; readonly number: number },
+): PullRequestStack | null {
+  const defaultUrl = `https://${fallback.host ?? "github.com"}/${fallback.repository}/pull/${fallback.number}`;
+  const mapLayer = (item: unknown): PullRequestStack["layers"][number] => {
+    const layer = asRecord(item);
+    const headRaw = asString(
+      layer.headBranch ?? layer.head_branch ?? layer.headRefName ?? layer.head_ref,
+      "HEAD",
+    ).trim();
+    const headSha = asString(layer.headSha ?? layer.head_sha ?? layer.headRefOid).trim();
+    return {
+      number: asPositiveInt(layer.number) ?? fallback.number,
+      ...(typeof layer.title === "string" ? { title: layer.title } : {}),
+      ...(typeof (layer.isDraft ?? layer.is_draft) === "boolean"
+        ? { isDraft: Boolean(layer.isDraft ?? layer.is_draft) }
+        : {}),
+      ...(headSha !== "" ? { headSha } : {}),
+      headBranch: GitRefName.make(headRaw === "" ? "HEAD" : headRaw),
+      state: prStateOf(asString(layer.state, "open")),
+    };
+  };
+
+  // Blood `/api/v1/github/prs/{number}/stack` returns `stack: Array<{ number, title, headRefName, baseRefName, state, url, is_current }>`.
+  if (Array.isArray(raw.stack)) {
+    if (raw.stack.length === 0) return null;
+    const first = asRecord(raw.stack[0]);
+    const current =
+      raw.stack.find((item) => {
+        const rec = asRecord(item);
+        return rec.is_current === true || asPositiveInt(rec.number) === fallback.number;
+      }) ?? raw.stack[0];
+    const currentRec = asRecord(current);
+    const baseRaw = asString(
+      first.baseRefName ?? first.base_ref ?? first.baseBranch ?? first.base_branch,
+      "main",
+    ).trim();
+    const url = asString(currentRec.url, defaultUrl).trim() || defaultUrl;
+    return {
+      id: `stack-${fallback.number}`,
+      number: asPositiveInt(raw.number) ?? fallback.number,
+      url,
+      base: GitRefName.make(baseRaw === "" ? "main" : baseRaw),
+      layers: raw.stack.map(mapLayer),
+    };
+  }
+
+  const stackRec =
+    raw.stack === null
+      ? null
+      : raw.stack && typeof raw.stack === "object"
+        ? asRecord(raw.stack)
+        : Array.isArray(raw.layers)
+          ? raw
+          : null;
+  if (stackRec === null) return null;
+  const layersRaw = asArray(stackRec.layers);
+  const baseRaw = asString(stackRec.base, "main").trim();
+  return {
+    id: asString(stackRec.id, `stack-${fallback.number}`).trim() || `stack-${fallback.number}`,
+    number: asPositiveInt(stackRec.number) ?? fallback.number,
+    url: asString(stackRec.url, defaultUrl).trim() || defaultUrl,
+    base: GitRefName.make(baseRaw === "" ? "main" : baseRaw),
+    layers: layersRaw.map(mapLayer),
+  };
+}
+
+export function decodePullRequestListStats(
+  raw: Record<string, unknown>,
+  refs: ReadonlyArray<{
+    readonly projectId: ProjectId;
+    readonly host?: string | undefined;
+    readonly repository: string;
+    readonly number: number;
+  }>,
+): { readonly stats: Array<PullRequestDiffStat> } {
+  const byRepoNum = new Map<string, (typeof refs)[number]>();
+  for (const ref of refs) {
+    byRepoNum.set(`${ref.repository.toLowerCase()}#${ref.number}`, ref);
+  }
+  const fallbackRef = refs[0];
+  const stats: Array<PullRequestDiffStat> = [];
+  for (const entry of asArray(raw.stats)) {
+    const rec = asRecord(entry);
+    const num = asPositiveInt(rec.number);
+    if (num === null) continue;
+    const repository = asString(rec.repository ?? rec.repo, fallbackRef?.repository ?? "").trim();
+    if (repository === "") continue;
+    const matched = byRepoNum.get(`${repository.toLowerCase()}#${num}`);
+    const pidRaw = asString(rec.projectId ?? rec.project_id).trim();
+    const projectId =
+      pidRaw !== ""
+        ? ProjectId.make(pidRaw)
+        : matched?.projectId ?? fallbackRef?.projectId;
+    if (projectId === undefined) continue;
+    const host = asString(rec.host, matched?.host ?? fallbackRef?.host ?? "").trim();
+    stats.push({
+      projectId,
+      ...(host !== "" ? { host } : {}),
+      repository,
+      number: num,
+      additions: asNonNegInt(rec.additions, 0),
+      deletions: asNonNegInt(rec.deletions, 0),
+    });
+  }
+  return { stats };
+}
+
+export function decodePullRequestFilterOptions(
+  raw: Record<string, unknown>,
+): PullRequestFilterOptions {
+  return {
+    labels: asArray(raw.labels)
+      .map(mapPrLabel)
+      .filter((item): item is PullRequestLabel => item !== null),
+    authors: asArray(raw.authors)
+      .map(mapPrActor)
+      .filter((item): item is PullRequestActor => item !== null),
+    references: asArray(raw.references)
+      .map(mapPrReferenceCandidate)
+      .filter((item): item is PullRequestReferenceCandidate => item !== null),
+    truncated: raw.truncated === true,
+  };
+}
 
 const prOpError =
   (operation: string) => (error: { readonly message: string; readonly reason?: string }) =>
@@ -48,9 +564,6 @@ const prOpError =
       ...(error.reason === "not-found" ? { reason: "not-found" as const } : {}),
       cause: error,
     });
-
-const prStateOf = (state: string): "open" | "closed" | "merged" =>
-  state === "merged" ? "merged" : state === "closed" ? "closed" : "open";
 
 function mapResolvedPr(raw: {
   readonly number: number;
@@ -195,16 +708,215 @@ export function pullRequestHandlers(context: {
   });
 
   return {
-    // ---- list / filter fallbacks ----
-    [WS_METHODS.pullRequestsList]: () =>
-      Effect.succeed({
-        viewers: {},
-        providers: [],
-        entries: [],
-        errors: [],
-        truncated: false,
-        nextCursors: {},
-      }),
+    // ---- list / filter ----
+    [WS_METHODS.pullRequestsList]: (input) => {
+      const requestedProjectIds =
+        input.projectId !== undefined
+          ? new Set<string>([input.projectId])
+          : input.projectIds !== undefined && input.projectIds.length > 0
+            ? new Set<string>(input.projectIds)
+            : null;
+      const activeProjects = store
+        .projects()
+        .filter((project) => requestedProjectIds === null || requestedProjectIds.has(project.id));
+      const repositories = activeProjects.flatMap((project) => {
+        const identity = store.projectIdentity(project.id);
+        const owner = identity?.owner.trim() ?? "";
+        const name = identity?.name.trim() ?? "";
+        if (owner === "" || name === "") return [];
+        const host = identity?.host.trim() || "github.com";
+        return [
+          {
+            projectId: project.id,
+            cwd: project.cwd,
+            host,
+            repository: `${owner}/${name}`,
+          },
+        ];
+      });
+      return client
+        .pullRequestsList({
+          state: input.state,
+          ...(input.involvement !== undefined ? { involvement: input.involvement } : {}),
+          ...(input.filters !== undefined ? { filters: input.filters } : {}),
+          ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+          ...(input.projectIds !== undefined ? { projectIds: input.projectIds } : {}),
+          ...(input.host !== undefined ? { host: input.host } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          ...(input.cursors !== undefined ? { cursors: input.cursors } : {}),
+          ...(input.query !== undefined ? { query: input.query } : {}),
+          projects: activeProjects.map((project) => ({
+            projectId: project.id,
+            cwd: project.cwd,
+            title: project.name.trim() || project.cwd,
+          })),
+          repositories,
+        })
+        .pipe(
+          Effect.map((raw): PullRequestListResult => {
+            const nowIso = new Date(store.now()).toISOString();
+            const fallbackProject = activeProjects[0];
+            const fallbackProjectId =
+              input.projectId ??
+              (fallbackProject !== undefined
+                ? ProjectId.make(fallbackProject.id)
+                : ProjectId.make("default"));
+            const viewers: Record<string, string> = {};
+            for (const [k, v] of Object.entries(asRecord(raw.viewers))) {
+              if (typeof v === "string" && v.trim() !== "") viewers[k] = v.trim();
+            }
+            const nextCursors: Record<string, string> = {};
+            for (const [k, v] of Object.entries(asRecord(raw.nextCursors ?? raw.next_cursors))) {
+              if (typeof v === "string" && v.trim() !== "") nextCursors[k] = v.trim();
+            }
+            const providers: Array<PullRequestProviderSummary> = asArray(raw.providers).flatMap(
+              (item) => {
+                const rec = asRecord(item);
+                const host = asString(rec.host).trim();
+                if (host === "") return [];
+                const kindRaw = asString(rec.kind, "github").trim() || "github";
+                const projectCount = asPositiveInt(rec.projectCount ?? rec.project_count) ?? 1;
+                const detail = asString(rec.detail).trim() || null;
+                const projectIdsRaw = asArray(rec.projectIds ?? rec.project_ids)
+                  .map((id) => asString(id).trim())
+                  .filter((id) => id !== "")
+                  .map((id) => ProjectId.make(id));
+                return [
+                  {
+                    host,
+                    kind: SourceControlProviderKind.make(kindRaw),
+                    searchesOnHost: rec.searchesOnHost === true || rec.searches_on_host === true,
+                    projectCount,
+                    ...(projectIdsRaw.length > 0 ? { projectIds: projectIdsRaw } : {}),
+                    configured: rec.configured !== false,
+                    detail,
+                  },
+                ];
+              },
+            );
+            const entries: Array<PullRequestListEntry> = asArray(
+              raw.entries ?? raw.pullRequests ?? raw.pull_requests ?? raw.prs,
+            ).flatMap((item) => {
+              const rec = asRecord(item);
+              const number = asPositiveInt(rec.number);
+              if (number === null) return [];
+              const host = asString(rec.host, input.host ?? "github.com").trim() || "github.com";
+              const repository =
+                asString(rec.repository ?? rec.repo, repositories[0]?.repository ?? "").trim();
+              if (repository === "") return [];
+              const pidStr = asString(rec.projectId ?? rec.project_id).trim();
+              const matchedRepo = repositories.find(
+                (r) => r.repository.toLowerCase() === repository.toLowerCase(),
+              );
+              const projectId =
+                pidStr !== ""
+                  ? ProjectId.make(pidStr)
+                  : matchedRepo !== undefined
+                    ? ProjectId.make(matchedRepo.projectId)
+                    : fallbackProjectId;
+              const project = store.project(projectId);
+              const projectTitle =
+                asString(
+                  rec.projectTitle ?? rec.project_title,
+                  project?.name.trim() || project?.cwd || projectId,
+                ).trim() || projectId;
+              const title = asString(rec.title, `PR #${number}`).trim() || `PR #${number}`;
+              const url =
+                asString(rec.url ?? rec.html_url, `https://${host}/${repository}/pull/${number}`)
+                  .trim() || `https://${host}/${repository}/pull/${number}`;
+              const headBranch =
+                asString(
+                  rec.headBranch ?? rec.head_branch ?? rec.headRefName ?? rec.head_ref,
+                  "HEAD",
+                ).trim() || "HEAD";
+              const baseBranch =
+                asString(
+                  rec.baseBranch ?? rec.base_branch ?? rec.baseRefName ?? rec.base_ref,
+                  "main",
+                ).trim() || "main";
+              const stack = mapStackMembership(rec.stack);
+              const viewer = asString(rec.viewer).trim();
+              const reviewDecision = mapReviewDecision(rec.reviewDecision ?? rec.review_decision);
+              const checksState = mapChecksState(rec.checksState ?? rec.checks_state);
+              const visibility = mapVisibility(rec.visibility);
+              const providerRaw = asString(rec.provider, "github").trim() || "github";
+              return [
+                {
+                  ...(stack !== undefined ? { stack } : {}),
+                  ...(viewer !== "" ? { viewer } : {}),
+                  provider: SourceControlProviderKind.make(providerRaw),
+                  host,
+                  projectId,
+                  projectTitle,
+                  repository,
+                  number,
+                  title,
+                  url,
+                  author: mapPrActor(rec.author ?? rec.user),
+                  headBranch: GitRefName.make(headBranch),
+                  baseBranch: GitRefName.make(baseBranch),
+                  state: prStateOf(asString(rec.state, "open")),
+                  isDraft: rec.isDraft === true || rec.is_draft === true || rec.draft === true,
+                  mergeability: mapMergeability(rec.mergeability),
+                  ...(typeof (rec.rebaseRequired ?? rec.rebase_required) === "boolean"
+                    ? { rebaseRequired: Boolean(rec.rebaseRequired ?? rec.rebase_required) }
+                    : {}),
+                  additions: asNonNegInt(rec.additions, 0),
+                  deletions: asNonNegInt(rec.deletions, 0),
+                  createdAt: asString(rec.createdAt ?? rec.created_at, nowIso) || nowIso,
+                  updatedAt: asString(rec.updatedAt ?? rec.updated_at, nowIso) || nowIso,
+                  ...(typeof (rec.observedAt ?? rec.observed_at) === "number" &&
+                  Number.isFinite(rec.observedAt ?? rec.observed_at)
+                    ? { observedAt: Number(rec.observedAt ?? rec.observed_at) }
+                    : {}),
+                  viewerReviewRequested:
+                    rec.viewerReviewRequested === true || rec.viewer_review_requested === true,
+                  labels: asArray(rec.labels)
+                    .map(mapPrLabel)
+                    .filter((l): l is PullRequestLabel => l !== null),
+                  ...(reviewDecision !== undefined ? { reviewDecision } : {}),
+                  ...(checksState !== undefined ? { checksState } : {}),
+                  ...(visibility !== undefined ? { visibility } : {}),
+                },
+              ];
+            });
+            const errors: Array<PullRequestListProjectError> = asArray(raw.errors).flatMap(
+              (item) => {
+                const rec = asRecord(item);
+                const message = asString(rec.message).trim();
+                if (message === "") return [];
+                const pidRaw = asString(rec.projectId ?? rec.project_id).trim();
+                const pid = pidRaw !== "" ? ProjectId.make(pidRaw) : fallbackProjectId;
+                const project = store.project(pid);
+                const projectTitle =
+                  asString(
+                    rec.projectTitle ?? rec.project_title,
+                    project?.name.trim() || project?.cwd || pid,
+                  ).trim() || pid;
+                return [{ projectId: pid, projectTitle, message }];
+              },
+            );
+            return {
+              viewers,
+              providers,
+              entries,
+              errors,
+              truncated: raw.truncated === true,
+              nextCursors,
+            };
+          }),
+          Effect.catch(() =>
+            Effect.succeed<PullRequestListResult>({
+              viewers: {},
+              providers: [],
+              entries: [],
+              errors: [],
+              truncated: false,
+              nextCursors: {},
+            }),
+          ),
+        );
+    },
     [WS_METHODS.pullRequestsListStats]: (input) => {
       const first = input.refs[0];
       const cwd = first !== undefined ? store.project(first.projectId)?.cwd : undefined;
@@ -216,11 +928,7 @@ export function pullRequestHandlers(context: {
           ...(first?.host !== undefined ? { host: first.host } : {}),
         })
         .pipe(
-          Effect.map((raw) => ({
-            stats: (Array.isArray(raw.stats) ? raw.stats : []) as Array<
-              import("@falq/contracts/pullRequest").PullRequestDiffStat
-            >,
-          })),
+          Effect.map((raw) => decodePullRequestListStats(raw, input.refs)),
           Effect.catch(() => Effect.succeed({ stats: [] })),
         );
     },
@@ -236,20 +944,14 @@ export function pullRequestHandlers(context: {
           ...(input.sigil !== undefined ? { sigil: input.sigil } : {}),
         })
         .pipe(
-          Effect.map((raw) => ({
-            labels: (Array.isArray(raw.labels) ? raw.labels : []) as Array<
-              import("@falq/contracts/pullRequest").PullRequestLabel
-            >,
-            authors: (Array.isArray(raw.authors) ? raw.authors : []) as Array<
-              import("@falq/contracts/pullRequest").PullRequestActor
-            >,
-            references: (Array.isArray(raw.references) ? raw.references : []) as Array<
-              import("@falq/contracts/pullRequest").PullRequestReferenceCandidate
-            >,
-            truncated: raw.truncated === true,
-          })),
+          Effect.map((raw) => decodePullRequestFilterOptions(raw)),
           Effect.catch(() =>
-            Effect.succeed({ labels: [], authors: [], references: [], truncated: false }),
+            Effect.succeed<PullRequestFilterOptions>({
+              labels: [],
+              authors: [],
+              references: [],
+              truncated: false,
+            }),
           ),
         );
     },
@@ -264,14 +966,9 @@ export function pullRequestHandlers(context: {
             : {}),
         })
         .pipe(
-          Effect.map((raw): PullRequestReviewGuideResult => ({
-            guide: (raw.guide ?? null) as PullRequestReviewGuideResult["guide"],
-            run: (raw.run ?? null) as PullRequestReviewGuideResult["run"],
-            currentHeadSha:
-              typeof (raw.currentHeadSha ?? raw.current_head_sha) === "string"
-                ? String(raw.currentHeadSha ?? raw.current_head_sha)
-                : null,
-          })),
+          Effect.map((raw): PullRequestReviewGuideResult =>
+            decodePullRequestReviewGuideResult(raw, new Date(store.now()).toISOString()),
+          ),
           Effect.catchIf(
             (error) => error.status === 404,
             () =>
@@ -285,14 +982,9 @@ export function pullRequestHandlers(context: {
         ),
     [WS_METHODS.pullRequestsGenerateReviewGuide]: (input) =>
       client.githubPrGenerateGuide(input.number, withCwd(input)).pipe(
-        Effect.map((raw): PullRequestReviewGuideResult => ({
-          guide: (raw.guide ?? null) as PullRequestReviewGuideResult["guide"],
-          run: (raw.run ?? null) as PullRequestReviewGuideResult["run"],
-          currentHeadSha:
-            typeof (raw.currentHeadSha ?? raw.current_head_sha) === "string"
-              ? String(raw.currentHeadSha ?? raw.current_head_sha)
-              : null,
-        })),
+        Effect.map((raw): PullRequestReviewGuideResult =>
+          decodePullRequestReviewGuideResult(raw, new Date(store.now()).toISOString()),
+        ),
         Effect.mapError(prOpError("generateReviewGuide")),
       ),
     [WS_METHODS.pullRequestsArtifacts]: (input) =>
@@ -308,37 +1000,9 @@ export function pullRequestHandlers(context: {
             : {}),
         })
         .pipe(
-          Effect.map((raw): PullRequestArtifacts => {
-            const rawItems = Array.isArray(raw.items ?? raw.artifacts)
-              ? ((raw.items ?? raw.artifacts) as ReadonlyArray<unknown>)
-              : [];
-            return {
-              items: rawItems.map((entry, idx) => {
-                const rec =
-                  entry !== null && typeof entry === "object"
-                    ? (entry as Record<string, unknown>)
-                    : {};
-                return {
-                  number:
-                    typeof rec.number === "number" && rec.number >= 1
-                      ? Math.floor(rec.number)
-                      : idx + 1,
-                  name: typeof rec.name === "string" ? rec.name : `artifact-${idx + 1}`,
-                  author: typeof rec.author === "string" ? rec.author : null,
-                  commitSha:
-                    typeof (rec.commitSha ?? rec.commit_sha) === "string"
-                      ? String(rec.commitSha ?? rec.commit_sha)
-                      : null,
-                  markdown: typeof rec.markdown === "string" ? rec.markdown : null,
-                  ...(typeof (rec.htmlUpdatedAt ?? rec.html_updated_at) === "string"
-                    ? { htmlUpdatedAt: String(rec.htmlUpdatedAt ?? rec.html_updated_at) }
-                    : {}),
-                };
-              }),
-              hasNextPage: raw.hasNextPage === true || raw.has_next_page === true,
-              ...(typeof raw.html === "string" ? { html: raw.html } : {}),
-            };
-          }),
+          Effect.map((raw): PullRequestArtifacts =>
+            decodePullRequestArtifacts(raw, input.headSha),
+          ),
           Effect.mapError(prOpError("artifacts")),
         ),
 
@@ -375,60 +1039,13 @@ export function pullRequestHandlers(context: {
             : {}),
         })
         .pipe(
-          Effect.map((raw): PullRequestStack | null => {
-            const stackRec =
-              raw.stack === null
-                ? null
-                : raw.stack && typeof raw.stack === "object"
-                  ? (raw.stack as Record<string, unknown>)
-                  : Array.isArray(raw.layers)
-                    ? raw
-                    : null;
-            if (stackRec === null) return null;
-            const layersRaw = Array.isArray(stackRec.layers) ? stackRec.layers : [];
-            return {
-              id: typeof stackRec.id === "string" && stackRec.id.trim() !== ""
-                ? stackRec.id
-                : `stack-${input.number}`,
-              number:
-                typeof stackRec.number === "number" && stackRec.number >= 1
-                  ? Math.floor(stackRec.number)
-                  : input.number,
-              url:
-                typeof stackRec.url === "string" && stackRec.url.trim() !== ""
-                  ? stackRec.url
-                  : `https://${input.host ?? "github.com"}/${input.repository}/pull/${input.number}`,
-              base: GitRefName.make(
-                typeof stackRec.base === "string" && stackRec.base.trim() !== ""
-                  ? stackRec.base
-                  : "main",
-              ),
-              layers: layersRaw.map((item) => {
-                const layer =
-                  item !== null && typeof item === "object"
-                    ? (item as Record<string, unknown>)
-                    : {};
-                return {
-                  number:
-                    typeof layer.number === "number" && layer.number >= 1
-                      ? Math.floor(layer.number)
-                      : input.number,
-                  ...(typeof layer.title === "string" ? { title: layer.title } : {}),
-                  ...(typeof layer.isDraft === "boolean" ? { isDraft: layer.isDraft } : {}),
-                  ...(typeof (layer.headSha ?? layer.head_sha) === "string"
-                    ? { headSha: String(layer.headSha ?? layer.head_sha) }
-                    : {}),
-                  headBranch: GitRefName.make(
-                    typeof (layer.headBranch ?? layer.head_branch) === "string" &&
-                      String(layer.headBranch ?? layer.head_branch).trim() !== ""
-                      ? String(layer.headBranch ?? layer.head_branch)
-                      : "HEAD",
-                  ),
-                  state: prStateOf(typeof layer.state === "string" ? layer.state : "open"),
-                };
-              }),
-            };
-          }),
+          Effect.map((raw): PullRequestStack | null =>
+            decodePullRequestStack(raw, {
+              ...(input.host !== undefined ? { host: input.host } : {}),
+              repository: input.repository,
+              number: input.number,
+            }),
+          ),
           Effect.mapError(prOpError("stack")),
         ),
 

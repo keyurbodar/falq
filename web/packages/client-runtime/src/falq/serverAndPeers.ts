@@ -39,9 +39,6 @@ import {
   type ServerProcessResourceHistoryResult,
   type ServerProcessResourceHistorySummary,
   ServerProviderUpdateError,
-  ServerSelfUpdateError,
-  type ServerSelfUpdateProgressEvent,
-  type ServerSelfUpdateResult,
   type ServerSignalProcessResult,
   type ServerTelemetryStatus,
 } from "@falq/contracts/server";
@@ -61,6 +58,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
 import type { FalqClient } from "./client.ts";
+import { FalqUnsupportedError } from "./errors.ts";
 import { falqMachineEnvironmentId, falqMachineIdOf } from "./machines.ts";
 import { at, falqAppThread, falqFolderProject } from "./mapping.ts";
 import { type Handlers, messageOf, rereading } from "./rpc.ts";
@@ -647,48 +645,11 @@ export function serverAndPeerHandlers(context: {
         ),
       ),
 
-    [WS_METHODS.serverUpdateServer]: (input) =>
-      client.serverProbe().pipe(
-        Effect.map(
-          (): ServerSelfUpdateResult => ({
-            targetVersion: input.targetVersion,
-            method: "respawn",
-          }),
-        ),
-        Effect.mapError(
-          (cause) =>
-            new ServerSelfUpdateError({
-              reason: messageOf(cause),
-              cause,
-            }),
-        ),
-      ),
+    [WS_METHODS.serverUpdateServer]: () =>
+      Effect.fail(new FalqUnsupportedError({ method: WS_METHODS.serverUpdateServer })),
 
-    [WS_METHODS.serverUpdateServerWithProgress]: (input) =>
-      Stream.unwrap(
-        client.serverProbe().pipe(
-          Effect.map(() =>
-            Stream.fromIterable<ServerSelfUpdateProgressEvent>([
-              { type: "progress", stage: "downloading" },
-              { type: "progress", stage: "installing" },
-              {
-                type: "complete",
-                result: {
-                  targetVersion: input.targetVersion,
-                  method: "respawn",
-                },
-              },
-            ]),
-          ),
-          Effect.mapError(
-            (cause) =>
-              new ServerSelfUpdateError({
-                reason: messageOf(cause),
-                cause,
-              }),
-          ),
-        ),
-      ),
+    [WS_METHODS.serverUpdateServerWithProgress]: () =>
+      Stream.fail(new FalqUnsupportedError({ method: WS_METHODS.serverUpdateServerWithProgress })),
 
     // ---- Cross-Machine peerLinks.* ----
     [WS_METHODS.peerLinksLink]: (input) =>

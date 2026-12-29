@@ -5,7 +5,10 @@ import { commandDisplayText } from "@falq/client-runtime/work-log/command-label"
 import { formatSubagentDisplayTitle } from "@falq/client-runtime/state/subagent-display";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@falq/contracts/baseSchemas";
 import type { OrchestrationV2PendingBackgroundTask } from "@falq/contracts/orchestrationV2";
-import { backgroundWorkHoldsCompletion } from "@falq/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  isPullRequestWatchTask,
+} from "@falq/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import { T, useGT, useMessages } from "gt-react";
 import { useId, useState, type ComponentProps } from "react";
@@ -24,6 +27,7 @@ import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { useThreadNowDisclosure } from "./ThreadNow";
 import { threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { SubagentTurnItemLink } from "./V2LifecycleRow";
+import { WatchedPullRequests } from "./WatchedPullRequests";
 
 interface BackgroundWorkCommonProps {
   readonly environmentId: EnvironmentId;
@@ -250,8 +254,13 @@ function BackgroundWorkDetailsContent(
       return { ...row, action };
     })
     .sort((a, b) => Number(!!b.action) - Number(!!a.action));
-  const other = sections.filter((row) => row.task.kind !== "subagent");
-  const showSubagentsHeading = other.length > 0;
+  const watchedPrTasks = sections
+    .filter((row) => isPullRequestWatchTask(row.task))
+    .map((row) => row.task);
+  const other = sections.filter(
+    (row) => row.task.kind !== "subagent" && !isPullRequestWatchTask(row.task),
+  );
+  const showSubagentsHeading = other.length > 0 || watchedPrTasks.length > 0;
   return (
     <div
       id={props.panelId}
@@ -301,6 +310,9 @@ function BackgroundWorkDetailsContent(
                 );
               })}
             </section>
+          ) : null}
+          {watchedPrTasks.length > 0 ? (
+            <WatchedPullRequests threadRef={parentRef} tasks={watchedPrTasks} />
           ) : null}
           {other.length > 0 ? (
             <section

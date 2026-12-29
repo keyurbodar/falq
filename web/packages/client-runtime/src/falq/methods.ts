@@ -58,6 +58,9 @@ import {
 } from "./client.ts";
 import { agentHandlers } from "./agents.ts";
 import { cloneHandlers } from "./clones.ts";
+import { diagnosticsHandlers } from "./diagnostics.ts";
+import { githubIssueHandlers } from "./githubIssues.ts";
+import { workflowHandlers } from "./workflows.ts";
 import {
   createFalqWorktree,
   dispatchFalqCommand,
@@ -1072,6 +1075,9 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     ...cloneHandlers(context),
     ...worktreeSetupHandlers(context),
     ...pullRequestHandlers(context),
+    ...diagnosticsHandlers(context),
+    ...githubIssueHandlers(context),
+    ...workflowHandlers(context),
 
     // ---- server ----
     [WS_METHODS.serverGetConfig]: () => Effect.sync(() => store.config()),

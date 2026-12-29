@@ -1,5 +1,5 @@
 /** Full GitHub PR RPC handlers over Falq's pure-Blood `/api/v1/pull-requests/*` & `/api/v1/git/pr/*` routes. */
-import { ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import { GitRefName, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
 import type {
   GitPreparePullRequestThreadResult,
   GitResolvePullRequestResult,
@@ -7,6 +7,7 @@ import type {
 } from "@falq/contracts/git";
 import {
   type PullRequestActivity,
+  type PullRequestArtifacts,
   type PullRequestChangeBreakdown,
   type PullRequestChecks,
   type PullRequestDetail,
@@ -16,9 +17,11 @@ import {
   type PullRequestPreview,
   type PullRequestRefreshSignal,
   type PullRequestReviewerCandidate,
+  type PullRequestStack,
   type PullRequestSummary,
   type PullRequestThreadCommentsResult,
 } from "@falq/contracts/pullRequest";
+import type { PullRequestReviewGuideResult } from "@falq/contracts/pullRequestReviewGuide";
 import { WS_METHODS } from "@falq/contracts/rpc";
 import {
   type SourceControlDiscoveryResult,
@@ -205,8 +208,85 @@ export function pullRequestHandlers(context: {
     [WS_METHODS.pullRequestsListStats]: () => Effect.succeed({ stats: [] }),
     [WS_METHODS.pullRequestsFilterOptions]: () =>
       Effect.succeed({ labels: [], authors: [], references: [], truncated: false }),
-    [WS_METHODS.pullRequestsReviewGuide]: () =>
-      Effect.succeed({ guide: null, run: null, currentHeadSha: null }),
+    [WS_METHODS.pullRequestsReviewGuide]: (input) =>
+      client
+        .githubPrGuide(input.number, {
+          projectId: input.projectId,
+          repository: input.repository,
+          ...(input.host ? { host: input.host } : {}),
+          ...(store.project(input.projectId)?.cwd
+            ? { cwd: store.project(input.projectId)?.cwd }
+            : {}),
+        })
+        .pipe(
+          Effect.map((raw): PullRequestReviewGuideResult => ({
+            guide: (raw.guide ?? null) as PullRequestReviewGuideResult["guide"],
+            run: (raw.run ?? null) as PullRequestReviewGuideResult["run"],
+            currentHeadSha:
+              typeof (raw.currentHeadSha ?? raw.current_head_sha) === "string"
+                ? String(raw.currentHeadSha ?? raw.current_head_sha)
+                : null,
+          })),
+          Effect.mapError(prOpError("reviewGuide")),
+        ),
+    [WS_METHODS.pullRequestsGenerateReviewGuide]: (input) =>
+      client.githubPrGenerateGuide(input.number, withCwd(input)).pipe(
+        Effect.map((raw): PullRequestReviewGuideResult => ({
+          guide: (raw.guide ?? null) as PullRequestReviewGuideResult["guide"],
+          run: (raw.run ?? null) as PullRequestReviewGuideResult["run"],
+          currentHeadSha:
+            typeof (raw.currentHeadSha ?? raw.current_head_sha) === "string"
+              ? String(raw.currentHeadSha ?? raw.current_head_sha)
+              : null,
+        })),
+        Effect.mapError(prOpError("generateReviewGuide")),
+      ),
+    [WS_METHODS.pullRequestsArtifacts]: (input) =>
+      client
+        .githubPrArtifacts(input.number, {
+          projectId: input.projectId,
+          repository: input.repository,
+          page: input.page,
+          ...(input.host ? { host: input.host } : {}),
+          ...(input.headSha ? { headSha: input.headSha } : {}),
+          ...(store.project(input.projectId)?.cwd
+            ? { cwd: store.project(input.projectId)?.cwd }
+            : {}),
+        })
+        .pipe(
+          Effect.map((raw): PullRequestArtifacts => {
+            const rawItems = Array.isArray(raw.items ?? raw.artifacts)
+              ? ((raw.items ?? raw.artifacts) as ReadonlyArray<unknown>)
+              : [];
+            return {
+              items: rawItems.map((entry, idx) => {
+                const rec =
+                  entry !== null && typeof entry === "object"
+                    ? (entry as Record<string, unknown>)
+                    : {};
+                return {
+                  number:
+                    typeof rec.number === "number" && rec.number >= 1
+                      ? Math.floor(rec.number)
+                      : idx + 1,
+                  name: typeof rec.name === "string" ? rec.name : `artifact-${idx + 1}`,
+                  author: typeof rec.author === "string" ? rec.author : null,
+                  commitSha:
+                    typeof (rec.commitSha ?? rec.commit_sha) === "string"
+                      ? String(rec.commitSha ?? rec.commit_sha)
+                      : null,
+                  markdown: typeof rec.markdown === "string" ? rec.markdown : null,
+                  ...(typeof (rec.htmlUpdatedAt ?? rec.html_updated_at) === "string"
+                    ? { htmlUpdatedAt: String(rec.htmlUpdatedAt ?? rec.html_updated_at) }
+                    : {}),
+                };
+              }),
+              hasNextPage: raw.hasNextPage === true || raw.has_next_page === true,
+              ...(typeof raw.html === "string" ? { html: raw.html } : {}),
+            };
+          }),
+          Effect.mapError(prOpError("artifacts")),
+        ),
 
     // ---- routing & stack ----
     [WS_METHODS.pullRequestsRouting]: (input) =>
@@ -230,7 +310,73 @@ export function pullRequestHandlers(context: {
         provider: GITHUB_PROVIDER,
         viewer: resolveViewer(input.host),
       })),
-    [WS_METHODS.pullRequestsStack]: () => Effect.succeed(null),
+    [WS_METHODS.pullRequestsStack]: (input) =>
+      client
+        .githubPrStack(input.number, {
+          projectId: input.projectId,
+          repository: input.repository,
+          ...(input.host ? { host: input.host } : {}),
+          ...(store.project(input.projectId)?.cwd
+            ? { cwd: store.project(input.projectId)?.cwd }
+            : {}),
+        })
+        .pipe(
+          Effect.map((raw): PullRequestStack | null => {
+            const stackRec =
+              raw.stack === null
+                ? null
+                : raw.stack && typeof raw.stack === "object"
+                  ? (raw.stack as Record<string, unknown>)
+                  : Array.isArray(raw.layers)
+                    ? raw
+                    : null;
+            if (stackRec === null) return null;
+            const layersRaw = Array.isArray(stackRec.layers) ? stackRec.layers : [];
+            return {
+              id: typeof stackRec.id === "string" && stackRec.id.trim() !== ""
+                ? stackRec.id
+                : `stack-${input.number}`,
+              number:
+                typeof stackRec.number === "number" && stackRec.number >= 1
+                  ? Math.floor(stackRec.number)
+                  : input.number,
+              url:
+                typeof stackRec.url === "string" && stackRec.url.trim() !== ""
+                  ? stackRec.url
+                  : `https://${input.host ?? "github.com"}/${input.repository}/pull/${input.number}`,
+              base: GitRefName.make(
+                typeof stackRec.base === "string" && stackRec.base.trim() !== ""
+                  ? stackRec.base
+                  : "main",
+              ),
+              layers: layersRaw.map((item) => {
+                const layer =
+                  item !== null && typeof item === "object"
+                    ? (item as Record<string, unknown>)
+                    : {};
+                return {
+                  number:
+                    typeof layer.number === "number" && layer.number >= 1
+                      ? Math.floor(layer.number)
+                      : input.number,
+                  ...(typeof layer.title === "string" ? { title: layer.title } : {}),
+                  ...(typeof layer.isDraft === "boolean" ? { isDraft: layer.isDraft } : {}),
+                  ...(typeof (layer.headSha ?? layer.head_sha) === "string"
+                    ? { headSha: String(layer.headSha ?? layer.head_sha) }
+                    : {}),
+                  headBranch: GitRefName.make(
+                    typeof (layer.headBranch ?? layer.head_branch) === "string" &&
+                      String(layer.headBranch ?? layer.head_branch).trim() !== ""
+                      ? String(layer.headBranch ?? layer.head_branch)
+                      : "HEAD",
+                  ),
+                  state: prStateOf(typeof layer.state === "string" ? layer.state : "open"),
+                };
+              }),
+            };
+          }),
+          Effect.mapError(prOpError("stack")),
+        ),
 
     // ---- reads ----
     [WS_METHODS.pullRequestsSummary]: (input) =>

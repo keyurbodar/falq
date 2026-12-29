@@ -2127,6 +2127,378 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       ),
     getSettingsSchema: () =>
       request((raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}), "/api/v1/settings/schema"),
+
+    // ---- Usage & Billing ----
+    usage: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/usage",
+      ),
+
+    // ---- Diagnostics, System Pressure, Metrics, Traces, Logs, Extension Errors ----
+    systemPressure: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/system/pressure",
+      ).pipe(
+        Effect.catchIf(
+          (error) => isMissingRoute(error),
+          () =>
+            request(
+              (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+              "/system/pressure",
+            ),
+        ),
+      ),
+    metricsText: () =>
+      send("/metrics").pipe(
+        Effect.flatMap((response) => Effect.promise(() => response.text())),
+      ),
+    traces: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/traces",
+      ).pipe(
+        Effect.catchIf(
+          (error) => isMissingRoute(error),
+          () =>
+            request(
+              (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+              "/traces",
+            ),
+        ),
+      ),
+    logs: (limit?: number) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/logs",
+        limit === undefined ? undefined : { query: { limit } },
+      ).pipe(
+        Effect.catchIf(
+          (error) => isMissingRoute(error),
+          () =>
+            request(
+              (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+              "/logs",
+              limit === undefined ? undefined : { query: { limit } },
+            ),
+        ),
+      ),
+    extensionErrors: (query?: { readonly ext_id?: string; readonly limit?: number }) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/extensions/errors",
+        query === undefined ? undefined : { query },
+      ),
+
+    // ---- Attachments (JSON blob upload) & Guest Shares ----
+    uploadBlobJson: (input: {
+      readonly mime_type: string;
+      readonly filename?: string;
+      readonly base64_data: string;
+    }) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/blobs",
+        { method: "POST", json: input },
+      ),
+    listGuestShares: (threadId?: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        threadId ? `/api/v1/threads/${segment(threadId)}/guest-shares` : "/api/v1/guest-shares",
+      ),
+    revokeGuestShare: (shareId: string, threadId?: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        threadId
+          ? `/api/v1/threads/${segment(threadId)}/guest-share/${segment(shareId)}`
+          : `/api/v1/guest-shares/${segment(shareId)}`,
+        { method: "DELETE" },
+      ),
+
+    // ---- MCP Apps (ui:// resources & tools) ----
+    mcpResources: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/mcp/resources",
+      ),
+    mcpReadResource: (input: { readonly server: string; readonly uri: string }) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/mcp/resources/read",
+        { method: "POST", json: input },
+      ),
+    mcpCallTool: (input: {
+      readonly server?: string;
+      readonly name: string;
+      readonly arguments: Readonly<Record<string, unknown>>;
+    }) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/mcp/tools/call",
+        { method: "POST", json: input },
+      ).pipe(
+        Effect.catchIf(
+          (error) => isMissingRoute(error),
+          () =>
+            request(
+              (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+              "/api/v1/mcp/tools",
+              { method: "POST", json: input },
+            ),
+        ),
+      ),
+
+    // ---- Secrets Check & Theme ----
+    checkSecretSource: (query: { readonly provider: string; readonly reference: string }) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/secrets/check",
+        { query },
+      ),
+    setTheme: (theme: string, appearance?: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/theme",
+        {
+          method: "POST",
+          json: appearance === undefined ? { theme } : { theme, appearance },
+        },
+      ),
+
+    // ---- Pure Full GitHub (/api/v1/github/*) ----
+    githubIssuesList: (query: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/issues",
+        { query },
+      ),
+    githubIssueGet: (number: string, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/issues/${segment(number)}`,
+        query === undefined ? undefined : { query },
+      ),
+    githubIssueCreate: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/issues",
+        { method: "POST", json: input },
+      ),
+    githubIssueUpdate: (number: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/issues/${segment(number)}`,
+        { method: "PATCH", json: input },
+      ),
+    githubIssueComments: (number: string, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/issues/${segment(number)}/comments`,
+        query === undefined ? undefined : { query },
+      ),
+    githubIssueComment: (number: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/issues/${segment(number)}/comments`,
+        { method: "POST", json: input },
+      ),
+    githubIssueReact: (number: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/issues/${segment(number)}/reactions`,
+        { method: "POST", json: input },
+      ),
+    githubIssueSetState: (number: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/issues/${segment(number)}/state`,
+        { method: "PATCH", json: input },
+      ),
+    githubIssueTemplates: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/issues/templates",
+        query === undefined ? undefined : { query },
+      ),
+    githubIssueCandidates: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/issues/candidates",
+        query === undefined ? undefined : { query },
+      ),
+    githubIssueSummaries: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/issues/summaries",
+        { method: "POST", json: input },
+      ),
+    githubIssueLinkedThreads: (number: string, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/issues/${segment(number)}/linked-threads`,
+        query === undefined ? undefined : { query },
+      ),
+    githubPrGuide: (number: number, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/prs/${segment(String(number))}/guide`,
+        query === undefined ? undefined : { query },
+      ),
+    githubPrGenerateGuide: (number: number, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/prs/${segment(String(number))}/guide`,
+        { method: "POST", json: input },
+      ),
+    githubPrArtifacts: (number: number, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/prs/${segment(String(number))}/artifacts`,
+        query === undefined ? undefined : { query },
+      ),
+    githubPrStack: (number: number, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/github/prs/${segment(String(number))}/stack`,
+        query === undefined ? undefined : { query },
+      ),
+    githubRepoLookup: (query: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/repos/lookup",
+        { query },
+      ),
+    githubRepoPublish: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/repos/publish",
+        { method: "POST", json: input },
+      ),
+    githubRepoStarred: (query: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/repos/star",
+        { query },
+      ),
+    githubRepoStar: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/github/repos/star",
+        { method: "POST", json: input },
+      ),
+
+    // ---- Workflows (/api/v1/workflows*) ----
+    workflowsList: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/workflows",
+      ),
+    workflowsCounts: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/workflows/counts",
+      ),
+    workflowGet: (runId: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/workflows/${segment(runId)}`,
+      ),
+    workflowsAbout: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/workflows/about",
+        { method: "POST", json: input },
+      ),
+    workflowCreate: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/workflows",
+        { method: "POST", json: input },
+      ),
+    workflowStart: (id: string, input?: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/workflows/${segment(id)}/start`,
+        { method: "POST", json: input ?? {} },
+      ),
+    workflowResume: (runId: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/workflows/${segment(runId)}/resume`,
+        { method: "POST", json: {} },
+      ),
+    workflowAnswer: (runId: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/workflows/${segment(runId)}/answer`,
+        { method: "POST", json: input },
+      ),
+    workflowCancel: (runId: string, input?: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/workflows/${segment(runId)}/cancel`,
+        { method: "POST", json: input ?? {} },
+      ),
+    workflowDelete: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/workflows/${segment(id)}`,
+        { method: "DELETE" },
+      ),
+    workflowDefinitions: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/workflows/definitions",
+      ),
+    workflowSaveDefinition: (input: { readonly name: string; readonly source: string }) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/workflows/definitions",
+        { method: "POST", json: input },
+      ),
+    workflowDeleteDefinition: (name: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/workflows/definitions/${segment(name)}`,
+        { method: "DELETE" },
+      ),
+
+    // ---- Home Widgets, Triage & Storage Cleanup ----
+    homeWidgetsList: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/home-widgets",
+      ),
+    homeWidgetsApplyEdits: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/home-widgets",
+        { method: "POST", json: input },
+      ),
+    homeWidgetsDelete: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/home-widgets/${segment(id)}`,
+        { method: "DELETE" },
+      ),
+    triage: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/triage",
+        query === undefined ? undefined : { query },
+      ),
+    storageCleanupReport: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/storage/cleanup",
+      ),
+    storageCleanupRun: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/storage/cleanup",
+        { method: "POST", json: {} },
+      ),
   };
 }
 

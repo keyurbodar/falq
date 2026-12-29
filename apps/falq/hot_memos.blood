@@ -84,11 +84,12 @@ priv fn look_for_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> nee
             let _ = seen.insert(id.clone())
             out.push(agent.probe_harness_on_path(id, if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }, h.command))
         }
-        let custom_raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
-            (s.get_meta("custom_harnesses_json") ?? .None) ?? ""
+        let (custom_raw, acp_state_raw) = std.sync.Shared.with_mutex<store.Store, (str, str)>(fx.db) { mut s =>
+            ((s.get_meta("custom_harnesses_json") ?? .None) ?? "", (s.get_meta("acp_registry_state_json") ?? .None) ?? "")
         }
-        if !custom_raw.trim().is_empty() {
-            if (try std.json.Value.parse(custom_raw)) is .Ok(.Object { keys, values }) {
+        for meta_raw in [custom_raw, acp_state_raw] {
+            if meta_raw.trim().is_empty() { continue }
+            if (try std.json.Value.parse(meta_raw)) is .Ok(.Object { keys, values }) {
                 for i in 0u64..keys.len() {
                     let cid_str = keys[i].clone()
                     let cv = values[i]

@@ -1695,66 +1695,80 @@ priv fn handle_w3_server_runtime_mode_limits(fx: FalqRuntime) -> http.Response {
     })
 }
 
+priv fn query_wrapped_history_from_store(
+    mut s: store.Store,
+    now_ms: i64,
+) -> Result<Wave3WrappedHistoryReply, bsqlite.Error> needs { std.sys.Fs } {
+    try {
+        let th_rs = s.db.query("SELECT COUNT(*) FROM threads")?
+        let total_threads = if th_rs.rows.is_empty() { 0i64 } else { w3_val_int(th_rs.rows[0u64].vals[0u64]) }
+
+        let pr_rs = s.db.query("SELECT COUNT(*) FROM projects")?
+        let total_projects = if pr_rs.rows.is_empty() { 0i64 } else { w3_val_int(pr_rs.rows[0u64].vals[0u64]) }
+
+        let msg_rs = s.db.query("SELECT COUNT(*) FROM session_events")?
+        let total_messages = if msg_rs.rows.is_empty() { 0i64 } else { w3_val_int(msg_rs.rows[0u64].vals[0u64]) }
+
+        let usage = s.total_usage_summary()?
+
+        let by_provider: Map<str, Wave3WrappedProviderStat> = Map.new()
+        let th_by_h = s.db.query("SELECT harness, COUNT(*) FROM threads GROUP BY harness")?
+        for r in th_by_h.rows {
+            let raw_h = w3_val_text(r.vals[0u64]).trim()
+            let h = if raw_h.is_empty() { "adk" } else { raw_h }
+            let cnt = w3_val_int(r.vals[1u64])
+            let cur = (try by_provider.get(h)).ok() ?? Wave3WrappedProviderStat { provider: h.clone() }
+            cur.threads += cnt
+            by_provider.insert(h, cur)
+        }
+
+        let total_cost_micro_usd = 0i64
+        let u_by_h = s.db.query("SELECT COALESCE(NULLIF(t.harness, ''), 'adk'), COALESCE(SUM(u.input_tokens), 0), COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(u.cache_read_tokens), 0), COALESCE(SUM(u.cost_micro_usd), 0) FROM usage_events u LEFT JOIN threads t ON t.id = u.thread_id GROUP BY COALESCE(NULLIF(t.harness, ''), 'adk')")?
+        for r in u_by_h.rows {
+            let h = w3_val_text(r.vals[0u64]).trim()
+            let key = if h.is_empty() { "adk" } else { h }
+            let cur = (try by_provider.get(key)).ok() ?? Wave3WrappedProviderStat { provider: key.clone() }
+            let cost_micro = w3_val_int(r.vals[4u64])
+            cur.input_tokens += w3_val_int(r.vals[1u64])
+            cur.output_tokens += w3_val_int(r.vals[2u64])
+            cur.cache_read_tokens += w3_val_int(r.vals[3u64])
+            cur.cost_micro_usd += cost_micro
+            total_cost_micro_usd += cost_micro
+            by_provider.insert(key, cur)
+        }
+
+        let providers: Vec<Wave3WrappedProviderStat> = []
+        for (_, stat) in by_provider.entries() {
+            providers.push(stat.clone())
+        }
+
+        Wave3WrappedHistoryReply {
+            ok: true,
+            total_threads: total_threads,
+            total_projects: total_projects,
+            total_messages: total_messages,
+            total_input_tokens: usage.input_tokens,
+            total_output_tokens: usage.output_tokens,
+            total_cache_read_tokens: usage.cache_read_tokens,
+            total_cost_micro_usd: total_cost_micro_usd,
+            generated_at_ms: now_ms,
+            providers: providers,
+        }
+    }
+}
+
 priv fn handle_w3_server_wrapped_history(
     fx: FalqRuntime,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
-    let res: Result<Wave3WrappedHistoryReply, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Wave3WrappedHistoryReply, bsqlite.Error>>(fx.db) { mut s =>
-        try {
-            let th_rs = s.db.query("SELECT COUNT(*) FROM threads")?
-            let total_threads = if th_rs.rows.is_empty() { 0i64 } else { w3_val_int(th_rs.rows[0u64].vals[0u64]) }
-
-            let pr_rs = s.db.query("SELECT COUNT(*) FROM projects")?
-            let total_projects = if pr_rs.rows.is_empty() { 0i64 } else { w3_val_int(pr_rs.rows[0u64].vals[0u64]) }
-
-            let msg_rs = s.db.query("SELECT COUNT(*) FROM session_events")?
-            let total_messages = if msg_rs.rows.is_empty() { 0i64 } else { w3_val_int(msg_rs.rows[0u64].vals[0u64]) }
-
-            let usage = s.total_usage_summary()?
-
-            let by_provider: Map<str, Wave3WrappedProviderStat> = Map.new()
-            let th_by_h = s.db.query("SELECT harness, COUNT(*) FROM threads GROUP BY harness")?
-            for r in th_by_h.rows {
-                let raw_h = w3_val_text(r.vals[0u64]).trim()
-                let h = if raw_h.is_empty() { "adk" } else { raw_h }
-                let cnt = w3_val_int(r.vals[1u64])
-                let cur = (try by_provider.get(h)).ok() ?? Wave3WrappedProviderStat { provider: h.clone() }
-                cur.threads += cnt
-                by_provider.insert(h, cur)
-            }
-
-            let total_cost_micro_usd = 0i64
-            let u_by_h = s.db.query("SELECT COALESCE(NULLIF(t.harness, ''), 'adk'), COALESCE(SUM(u.input_tokens), 0), COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(u.cache_read_tokens), 0), COALESCE(SUM(u.cost_micro_usd), 0) FROM usage_events u LEFT JOIN threads t ON t.id = u.thread_id GROUP BY COALESCE(NULLIF(t.harness, ''), 'adk')")?
-            for r in u_by_h.rows {
-                let h = w3_val_text(r.vals[0u64]).trim()
-                let key = if h.is_empty() { "adk" } else { h }
-                let cur = (try by_provider.get(key)).ok() ?? Wave3WrappedProviderStat { provider: key.clone() }
-                let cost_micro = w3_val_int(r.vals[4u64])
-                cur.input_tokens += w3_val_int(r.vals[1u64])
-                cur.output_tokens += w3_val_int(r.vals[2u64])
-                cur.cache_read_tokens += w3_val_int(r.vals[3u64])
-                cur.cost_micro_usd += cost_micro
-                total_cost_micro_usd += cost_micro
-                by_provider.insert(key, cur)
-            }
-
-            let providers: Vec<Wave3WrappedProviderStat> = []
-            for (_, stat) in by_provider.entries() {
-                providers.push(stat.clone())
-            }
-
-            Wave3WrappedHistoryReply {
-                ok: true,
-                total_threads: total_threads,
-                total_projects: total_projects,
-                total_messages: total_messages,
-                total_input_tokens: usage.input_tokens,
-                total_output_tokens: usage.output_tokens,
-                total_cache_read_tokens: usage.cache_read_tokens,
-                total_cost_micro_usd: total_cost_micro_usd,
-                generated_at_ms: now_ms,
-                providers: providers,
-            }
+    // Prefer dedicated read-only `snapshot_db` so analytics aggregates never contend with turn writes on `fx.db`.
+    let res: Result<Wave3WrappedHistoryReply, bsqlite.Error> = if fx.snapshot_db is .Some(sdb) {
+        std.sync.Shared.with_mutex<store.Store, Result<Wave3WrappedHistoryReply, bsqlite.Error>>(sdb) { mut s =>
+            query_wrapped_history_from_store(mut s, now_ms)
+        }
+    } else {
+        std.sync.Shared.with_mutex<store.Store, Result<Wave3WrappedHistoryReply, bsqlite.Error>>(fx.db) { mut s =>
+            query_wrapped_history_from_store(mut s, now_ms)
         }
     }
     match res {

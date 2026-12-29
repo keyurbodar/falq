@@ -202,9 +202,11 @@ priv fn routine_loop(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let last_tick = std.sync.Atomic.new<u64>(0u64)
     let last_prune = std.sync.Atomic.new<u64>(0u64)
+    let last_hib = std.sync.Atomic.new<u64>(0u64)
     while !stop.wait_timeout(ROUTINE_POLL_NS) {
         let now = wall_ms().to_u64()
         run_routine_tick(fx, last_tick, now)
+        maybe_hibernation_sweep(fx, last_hib, now)
         maybe_prune_storage(fx, last_prune, now)
     }
 }

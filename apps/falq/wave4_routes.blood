@@ -257,6 +257,7 @@ priv struct Wave4StoredPeerLink {
     pub url: str = ""
     pub machine_id: str = ""
     pub token: str = ""
+    pub has_token: bool = false
     pub status: str = "linked"
     pub paired_at_ms: i64 = 0i64
     pub expires_at_ms: i64 = 0i64
@@ -489,12 +490,20 @@ priv fn handle_w4_peer_links_link(
 
     let id = if raw_id.is_empty() { w4_random_id("peer") } else { raw_id }
     let now_ms = wall_ms()
+    let has_tok = !token.is_empty()
+    let stored_tok = if has_tok && !fx.vault_key.is_empty() {
+        let _ = seal_secret(fx.db, fx.vault_key.view_of(), "peer_link_token:${id}", token)
+        ""
+    } else {
+        token
+    }
     let entry = Wave4StoredPeerLink {
         id: id.clone(),
         name: name,
         url: url,
         machine_id: machine_id,
-        token: token,
+        token: stored_tok,
+        has_token: has_tok,
         status: "linked",
         paired_at_ms: now_ms,
         expires_at_ms: 0i64,
@@ -640,12 +649,20 @@ priv fn handle_w4_peer_links_pair_link(
     }
 
     let id = w4_random_id("peer")
+    let has_tok = !token.is_empty()
+    let stored_tok = if has_tok && !fx.vault_key.is_empty() {
+        let _ = seal_secret(fx.db, fx.vault_key.view_of(), "peer_link_token:${id}", token)
+        ""
+    } else {
+        token
+    }
     let entry = Wave4StoredPeerLink {
         id: id.clone(),
         name: name,
         url: url,
         machine_id: machine_id,
-        token: token,
+        token: stored_tok,
+        has_token: has_tok,
         status: "paired",
         paired_at_ms: now_ms,
         expires_at_ms: 0i64,
@@ -696,11 +713,69 @@ priv fn w4_query_turn_item_by_id(
     }
 }
 
+priv fn w4_resolve_peer_token(fx: FalqRuntime, p: Wave4StoredPeerLink) -> str needs { std.sys.Fs } {
+    if !fx.vault_key.is_empty() {
+        let opened = open_secret(fx.db, fx.vault_key.view_of(), "peer_link_token:${p.id}")
+        if opened.found && !opened.value.is_empty() {
+            return opened.value
+        }
+    }
+    p.token.clone()
+}
+
+priv fn w4_fetch_remote_peer_json(
+    fx: FalqRuntime,
+    base_url: str,
+    path: str,
+    token: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = base_url.trim().clone()
+    while trimmed.ends_with("/") && trimmed.len() > 1u64 {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    if !w4_is_valid_http_url(trimmed) {
+        return .None
+    }
+    let full_url = "${trimmed}${path}"
+    let args: Vec<str> = ["-fsSL", "--max-time", "5"]
+    let tmp_cfg = ""
+    if !token.is_empty() {
+        let hdr_dir = std.path.join(if fx.home_dir.is_empty() { "/tmp" } else { fx.home_dir }, ".falq")
+        let _ = (try std.sys.Fs.make_dir_all(hdr_dir)).is_ok()
+        tmp_cfg = std.path.join(hdr_dir, "peer-hdr-${std.sync.next_unique_id()}.cfg")
+        if (try std.sys.write_text(tmp_cfg, "header = \"Authorization: Bearer ${token}\"\n")).is_ok() {
+            args.push("-K")
+            args.push(tmp_cfg.clone())
+        } else {
+            tmp_cfg = ""
+        }
+    }
+    defer {
+        if !tmp_cfg.is_empty() {
+            let _ = (try std.sys.Fs.remove(tmp_cfg)).is_ok()
+        }
+    }
+    args.push(full_url)
+    let ran = try std.sys.Process.run_status(std.sys.Command {
+        program: "curl",
+        args: args,
+        cwd: "",
+        env: .Some(fx.base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 6_000_000_000u64,
+    })
+    match ran {
+        .Ok(out) if (out.status is .Code { code: 0u8 }) && !out.stdout.trim().is_empty() => .Some(out.stdout)
+        _ => .None
+    }
+}
+
 priv fn handle_w4_peer_thread_history(
     fx: FalqRuntime,
     raw_peer_id: str,
     raw_thread_id: str,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, std.sys.Process } {
     let peer_id = raw_peer_id.trim()
     let thread_id = raw_thread_id.trim()
     if !w4_is_safe_id(peer_id) || !w4_is_safe_id(thread_id) {
@@ -736,6 +811,27 @@ priv fn handle_w4_peer_thread_history(
     let stored = w4_load_peer_links(fx)
     for p in stored {
         if p.id == peer_id || p.machine_id == peer_id {
+            let tok = w4_resolve_peer_token(fx, p)
+            if !p.url.is_empty() {
+                if w4_fetch_remote_peer_json(fx, p.url, "/api/v1/threads/${thread_id}/history", tok) is .Some(raw) {
+                    if (try std.json.decode<ThreadHistoryReply>(raw)) is .Ok(rh) {
+                        return http.Response.json(200u16, Wave4PeerThreadHistoryReply {
+                            ok: true,
+                            peer_id: peer_id,
+                            thread_id: thread_id,
+                            source: "remote_live",
+                            peer_name: p.name.clone(),
+                            peer_url: p.url.clone(),
+                            has_token: p.has_token || !tok.is_empty(),
+                            status: "ok",
+                            items: rh.items,
+                            has_more: rh.has_more,
+                            oldest_seq: rh.oldest_seq,
+                            newest_seq: rh.newest_seq,
+                        })
+                    }
+                }
+            }
             return http.Response.json(200u16, Wave4PeerThreadHistoryReply {
                 ok: true,
                 peer_id: peer_id,
@@ -743,9 +839,9 @@ priv fn handle_w4_peer_thread_history(
                 source: "remote_proxy",
                 peer_name: p.name.clone(),
                 peer_url: p.url.clone(),
-                has_token: !p.token.is_empty(),
+                has_token: p.has_token || !tok.is_empty(),
                 status: p.status.clone(),
-                detail: "remote peer history proxy metadata",
+                detail: "remote peer unreachable or history unavailable",
                 items: [],
                 has_more: false,
                 oldest_seq: 0i64,
@@ -757,6 +853,26 @@ priv fn handle_w4_peer_thread_history(
     for m in w4_list_machines(fx) {
         if m.id == peer_id {
             let display_name = if m.name.trim().is_empty() { m.id.clone() } else { m.name.clone() }
+            if m.enabled && !m.endpoint.is_empty() {
+                if w4_fetch_remote_peer_json(fx, m.endpoint, "/api/v1/threads/${thread_id}/history", "") is .Some(raw) {
+                    if (try std.json.decode<ThreadHistoryReply>(raw)) is .Ok(rh) {
+                        return http.Response.json(200u16, Wave4PeerThreadHistoryReply {
+                            ok: true,
+                            peer_id: peer_id,
+                            thread_id: thread_id,
+                            source: "remote_live",
+                            peer_name: display_name,
+                            peer_url: m.endpoint.clone(),
+                            has_token: false,
+                            status: "ok",
+                            items: rh.items,
+                            has_more: rh.has_more,
+                            oldest_seq: rh.oldest_seq,
+                            newest_seq: rh.newest_seq,
+                        })
+                    }
+                }
+            }
             return http.Response.json(200u16, Wave4PeerThreadHistoryReply {
                 ok: true,
                 peer_id: peer_id,
@@ -766,7 +882,7 @@ priv fn handle_w4_peer_thread_history(
                 peer_url: m.endpoint.clone(),
                 has_token: false,
                 status: if m.enabled { m.status.clone() } else { "disabled" },
-                detail: "remote machine history proxy metadata",
+                detail: "remote machine unreachable or history unavailable",
                 items: [],
                 has_more: false,
                 oldest_seq: 0i64,
@@ -783,12 +899,29 @@ priv fn handle_w4_peer_thread_item(
     raw_peer_id: str,
     raw_thread_id: str,
     raw_item_id: str,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, std.sys.Process } {
     let peer_id = raw_peer_id.trim()
     let thread_id = raw_thread_id.trim()
     let item_id = raw_item_id.trim()
     if !w4_is_safe_id(peer_id) || !w4_is_safe_id(thread_id) || !w4_is_safe_id(item_id) {
         return http.Response.error_json(400u16, "bad_request", "valid peer_id, thread_id, and item_id are required")
+    }
+    if peer_id != "local" {
+        for p in w4_load_peer_links(fx) {
+            if (p.id == peer_id || p.machine_id == peer_id) && !p.url.is_empty() {
+                let tok = w4_resolve_peer_token(fx, p)
+                if w4_fetch_remote_peer_json(fx, p.url, "/api/v1/peer-links/local/threads/${thread_id}/items/${item_id}", tok) is .Some(raw) {
+                    if (try std.json.decode<Wave4PeerThreadItemReply>(raw)) is .Ok(rep) {
+                        return http.Response.json(200u16, Wave4PeerThreadItemReply {
+                            ok: true,
+                            peer_id: peer_id,
+                            thread_id: thread_id,
+                            item: rep.item,
+                        })
+                    }
+                }
+            }
+        }
     }
     match w4_query_turn_item_by_id(fx, thread_id, item_id) {
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
@@ -875,6 +1008,9 @@ pub struct Wave4DeviceActionReply {
     pub device_id: str
     pub action: str
     pub output: str = ""
+    pub blob_id: str = ""
+    pub url: str = ""
+    pub bytes: u64 = 0u64
 }
 
 @derive(std.Json, Eq, Show)
@@ -1341,7 +1477,7 @@ priv fn handle_w4_devices_action(
     fx: FalqRuntime,
     raw_id: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Process } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !w4_is_valid_device_id(raw_id) {
         return http.Response.error_json(400u16, "invalid_device_id", "device id contains invalid characters")
     }
@@ -1354,20 +1490,66 @@ priv fn handle_w4_devices_action(
         .Err(resp) => return resp
     }
 
+    // Binary-safe screenshot capture via device tmp file + `adb pull` -> content-addressed `Store.put_blob("image/png", ...)`.
+    if action == "screenshot" {
+        let remote_tmp = "/data/local/tmp/falq_shot_${std.sync.next_unique_id()}.png"
+        let local_dir = std.path.join(if fx.home_dir.is_empty() { "/tmp" } else { fx.home_dir }, ".falq")
+        let _ = (try std.sys.Fs.make_dir_all(local_dir)).is_ok()
+        let local_tmp = std.path.join(local_dir, "adb-shot-${std.sync.next_unique_id()}.png")
+        defer {
+            let _ = (try std.sys.Fs.remove(local_tmp)).is_ok()
+        }
+        let cap_res = w4_run_adb(fx, ["-s", raw_id.clone(), "shell", "screencap", "-p", remote_tmp.clone()])
+        match cap_res {
+            .Err(_) => return http.Response.error_json(503u16, "adb_unavailable", "adb is not installed or unavailable")
+            .Ok(cap_out) => {
+                if !(cap_out.status is .Code { code: 0u8 }) {
+                    let detail = cap_out.stderr.trim()
+                    return http.Response.error_json(502u16, "adb_error", if detail.is_empty() { "adb screencap failed" } else { detail })
+                }
+            }
+        }
+        let pull_res = w4_run_adb(fx, ["-s", raw_id.clone(), "pull", remote_tmp.clone(), local_tmp.clone()])
+        let _ = w4_run_adb(fx, ["-s", raw_id.clone(), "shell", "rm", "-f", remote_tmp])
+        match pull_res {
+            .Err(_) => return http.Response.error_json(503u16, "adb_unavailable", "adb pull failed")
+            .Ok(pull_out) => {
+                if !(pull_out.status is .Code { code: 0u8 }) {
+                    let detail = pull_out.stderr.trim()
+                    return http.Response.error_json(502u16, "adb_error", if detail.is_empty() { "adb pull screenshot failed" } else { detail })
+                }
+            }
+        }
+        let png_bytes = std.sys.Fs.read(local_tmp) catch {
+            err => return http.Response.error_json(500u16, "io_error", std.text.show(err))
+        }
+        let now_ms = wall_ms()
+        let saved: Result<store.BlobMeta, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, bsqlite.Error>>(fx.db) { mut s =>
+            try s.put_blob("image/png", "device-${raw_id}.png", png_bytes.view_of(), now_ms)
+        }
+        return match saved {
+            .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+            .Ok(meta) => http.Response.json(200u16, Wave4DeviceActionReply {
+                ok: true,
+                device_id: raw_id.clone(),
+                action: action,
+                output: "${png_bytes.len()} bytes",
+                blob_id: meta.id.clone(),
+                url: "/api/v1/blobs/${meta.id}/raw",
+                bytes: png_bytes.len(),
+            })
+        }
+    }
+
     match w4_run_adb(fx, args) {
         .Err(_) => http.Response.error_json(503u16, "adb_unavailable", "adb is not installed or unavailable")
         .Ok(out) => {
             if out.status is .Code { code: 0u8 } {
-                let output = if action == "screenshot" {
-                    "${out.stdout.len()} bytes"
-                } else {
-                    out.stdout.trim()
-                }
                 http.Response.json(200u16, Wave4DeviceActionReply {
                     ok: true,
                     device_id: raw_id.clone(),
                     action: action,
-                    output: output,
+                    output: out.stdout.trim(),
                 })
             } else {
                 let detail = out.stderr.trim()

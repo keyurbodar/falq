@@ -576,13 +576,8 @@ priv fn rel_save_hangs_meta(fx: FalqRuntime, incidents: Vec<HangIncident>) -> Re
 priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs, std.sys.Clock } {
     let data_dir = rel_data_dir(fx)
     if !data_dir.is_empty() {
-        if (try std.sys.Fs.make_dir_all(data_dir)).is_ok() {
-            let db_path = std.path.join(data_dir, "telemetry.db")
-            if (try store.TelemetryStore.open(db_path)) is .Ok(ts) {
-                defer store.TelemetryStore.close(move ts)
-                let rows = (try ts.list_hangs(HANG_RING_BUFFER_MAX.to_i64())).ok() ?? []
-                return [hang_row_to_incident(r) for r in rows]
-            }
+        if telemetry_list_hangs_live(fx, data_dir, HANG_RING_BUFFER_MAX.to_i64()) is .Ok(rows) {
+            return [hang_row_to_incident(r) for r in rows]
         }
     }
     rel_load_hangs_meta(fx)
@@ -591,20 +586,7 @@ priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs,
 priv fn rel_record_hang(fx: FalqRuntime, inc: HangIncident) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
     let data_dir = rel_data_dir(fx)
     if !data_dir.is_empty() {
-        if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(e) {
-            return .Err("failed to create telemetry data_dir: ${std.text.show(e)}")
-        }
-        let db_path = std.path.join(data_dir, "telemetry.db")
-        let ts = match try store.TelemetryStore.open(db_path) {
-            .Ok(t) => t
-            .Err(e) => return .Err("failed to open telemetry.db: ${std.text.show(e)}")
-        }
-        defer store.TelemetryStore.close(move ts)
-        if (try ts.record_hang(hang_incident_to_row(inc))) is .Err(e) {
-            return .Err("failed to record hang in telemetry.db: ${std.text.show(e)}")
-        }
-        let rows = (try ts.list_hangs(HANG_RING_BUFFER_MAX.to_i64())).ok() ?? []
-        return .Ok(rows.len())
+        return telemetry_record_hang_live(fx, data_dir, hang_incident_to_row(inc), HANG_RING_BUFFER_MAX.to_i64())
     }
     let incidents = rel_load_hangs_meta(fx)
     incidents.push(inc.clone())

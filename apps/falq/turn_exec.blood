@@ -91,6 +91,8 @@ pub linear struct FalqRuntime {
     pub listen_port: std.sync.Shared<std.sync.Atomic<u64>>
     /// Canonical extension host state (UI build hashes, lifecycles, reload epoch) shared across HTTP, watcher, and `ext_apply`.
     pub ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>
+    /// Lazily opened persistent WAL `telemetry.db` handle (eliminates per-request DB open/close churn).
+    pub telemetry_db: std.sync.Shared<std.sync.Mutex<Option<store.TelemetryStore>>>
     /// Names the database for good; see `store.Store.get_or_create_environment_id`.
     pub environment_id: str
     /// Only for the handle [[FalqRuntime.open]] made, whose close ends the runtime and so the children left in `processes`.
@@ -201,6 +203,7 @@ pub fn FalqRuntime.open(
         orchestrator_secret: orchestrator_secret(jwt_secret),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
         ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir))),
+        telemetry_db: std.sync.Shared.new_mutex<Option<store.TelemetryStore>>(.None),
         environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,
     }
@@ -259,6 +262,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         orchestrator_secret: fx.orchestrator_secret.clone(),
         listen_port: fx.listen_port.share(),
         ext_host: fx.ext_host.share(),
+        telemetry_db: fx.telemetry_db.share(),
         environment_id: fx.environment_id.clone(),
         is_owner: false,
     }
@@ -292,6 +296,155 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
     std.sync.Shared.release_mutex_with<FalqRuntime>(move cell) { move fx => FalqRuntime.close(move fx) }
 }
 
+priv fn ensure_telemetry_slot(
+    move slot: Option<store.TelemetryStore>,
+    data_dir: str,
+) -> Result<Option<store.TelemetryStore>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = data_dir.trim()
+    if dir.is_empty() {
+        if move slot is .Some(old) { store.TelemetryStore.close(move old) }
+        return .Err("empty telemetry data_dir")
+    }
+    let tel_path = std.path.join(dir, "telemetry.db")
+    match move slot {
+        .Some(existing) => {
+            if existing.db_path == tel_path {
+                return .Ok(.Some(move existing))
+            }
+            store.TelemetryStore.close(move existing)
+        }
+        .None => ()
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        return .Err("failed to create telemetry dir: ${std.text.show(e)}")
+    }
+    let opened = match try store.TelemetryStore.open(tel_path) {
+        .Ok(ts) => ts
+        .Err(e) => return .Err("failed to open telemetry.db: ${std.text.show(e)}")
+    }
+    .Ok(.Some(move opened))
+}
+
+pub fn telemetry_record_latency_batch(
+    fx: FalqRuntime,
+    data_dir: str,
+    samples: [store.LatencySampleRow],
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<Option<store.TelemetryStore>, u64>(fx.telemetry_db) { mut slot =>
+        match ensure_telemetry_slot(move slot, data_dir) {
+            .Ok(.Some(ts)) => {
+                let count = 0u64
+                for s in samples {
+                    if (try ts.record_latency(s.route, s.status, s.duration_ms, s.timestamp_ms)).is_ok() {
+                        count += 1u64
+                    }
+                }
+                slot = .Some(move ts)
+                count
+            }
+            .Ok(.None) => { slot = .None; 0u64 }
+            .Err(_) => { slot = .None; 0u64 }
+        }
+    }
+}
+
+pub fn telemetry_record_ext_error_live(
+    fx: FalqRuntime,
+    data_dir: str,
+    row: store.ExtErrorEventRow,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<Option<store.TelemetryStore>, Result<(), str>>(fx.telemetry_db) { mut slot =>
+        match ensure_telemetry_slot(move slot, data_dir) {
+            .Ok(.Some(ts)) => {
+                let res = match try ts.record_ext_error(row) {
+                    .Ok(()) => .Ok(())
+                    .Err(e) => .Err(std.text.show(e))
+                }
+                slot = .Some(move ts)
+                res
+            }
+            .Ok(.None) => { slot = .None; .Err("telemetry.db unavailable") }
+            .Err(msg) => { slot = .None; .Err(msg) }
+        }
+    }
+}
+
+pub fn telemetry_summary_and_hangs_live(
+    fx: FalqRuntime,
+    data_dir: str,
+    limit: i64,
+) -> (store.LatencySummary, Vec<store.HangEventRow>) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<Option<store.TelemetryStore>, (store.LatencySummary, Vec<store.HangEventRow>)>(fx.telemetry_db) { mut slot =>
+        match ensure_telemetry_slot(move slot, data_dir) {
+            .Ok(.Some(ts)) => {
+                let lat = (try ts.latency_summary("")).ok() ?? store.LatencySummary {}
+                let hangs = (try ts.list_hangs(limit)).ok() ?? []
+                slot = .Some(move ts)
+                (lat, hangs)
+            }
+            .Ok(.None) => { slot = .None; (store.LatencySummary {}, []) }
+            .Err(_) => { slot = .None; (store.LatencySummary {}, []) }
+        }
+    }
+}
+
+pub fn telemetry_list_hangs_live(
+    fx: FalqRuntime,
+    data_dir: str,
+    limit: i64,
+) -> Result<Vec<store.HangEventRow>, str> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<Option<store.TelemetryStore>, Result<Vec<store.HangEventRow>, str>>(fx.telemetry_db) { mut slot =>
+        match ensure_telemetry_slot(move slot, data_dir) {
+            .Ok(.Some(ts)) => {
+                let rows = (try ts.list_hangs(limit)).ok() ?? []
+                slot = .Some(move ts)
+                .Ok(rows)
+            }
+            .Ok(.None) => { slot = .None; .Err("telemetry.db unavailable") }
+            .Err(msg) => { slot = .None; .Err(msg) }
+        }
+    }
+}
+
+pub fn telemetry_record_hang_live(
+    fx: FalqRuntime,
+    data_dir: str,
+    row: store.HangEventRow,
+    limit: i64,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<Option<store.TelemetryStore>, Result<u64, str>>(fx.telemetry_db) { mut slot =>
+        match ensure_telemetry_slot(move slot, data_dir) {
+            .Ok(.Some(ts)) => {
+                let res = match try ts.record_hang(row) {
+                    .Ok(()) => {
+                        let rows = (try ts.list_hangs(limit)).ok() ?? []
+                        .Ok(rows.len())
+                    }
+                    .Err(e) => .Err("failed to record hang in telemetry.db: ${std.text.show(e)}")
+                }
+                slot = .Some(move ts)
+                res
+            }
+            .Ok(.None) => { slot = .None; .Err("telemetry.db unavailable") }
+            .Err(msg) => { slot = .None; .Err(msg) }
+        }
+    }
+}
+
+pub fn telemetry_compact_live(fx: FalqRuntime, data_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<Option<store.TelemetryStore>, bool>(fx.telemetry_db) { mut slot =>
+        match ensure_telemetry_slot(move slot, data_dir) {
+            .Ok(.Some(ts)) => {
+                let ok = (try ts.compact()).is_ok()
+                slot = .Some(move ts)
+                ok
+            }
+            .Ok(.None) => { slot = .None; false }
+            .Err(_) => { slot = .None; false }
+        }
+    }
+}
+
 /// How long children get between `SIGTERM` and `SIGKILL`.
 priv const CHILD_GRACE_MS: u64 = 200u64
 
@@ -301,7 +454,10 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, telemetry_db, .. } = move fx
+    std.sync.Shared.release_mutex_with<Option<store.TelemetryStore>>(move telemetry_db) { move opt =>
+        if move opt is .Some(ts) { store.TelemetryStore.close(move ts) }
+    }
     store.GitStatusCache.close(move git_status)
     SessionVerifier.close(move sessions)
     if move snapshot_db is .Some(s) { std.sync.Shared.release_mutex_with<store.Store>(move s) { move s => s.close() } }

@@ -341,21 +341,15 @@ priv fn handle_wave1_otlp_traces(fx: FalqRuntime, req: http.Request) -> http.Res
         return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
     }
     let data_dir = wave1_data_dir(fx)
-    if (try std.sys.Fs.make_dir_all(data_dir)).is_err() {
-        return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
-    }
-    let telemetry_path = std.path.join(data_dir, "telemetry.db")
-    let ts = match try store.TelemetryStore.open(telemetry_path) {
-        .Ok(t) => t
-        .Err(_) => return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
-    }
-    defer store.TelemetryStore.close(move ts)
-    let accepted = 0u64
-    for s in samples {
-        if (try ts.record_latency(s.route, s.status, s.duration_ms, s.timestamp_ms)).is_ok() {
-            accepted += 1u64
-        }
-    }
+    let rows: Vec<store.LatencySampleRow> = [
+        store.LatencySampleRow {
+            route: s.route.clone(),
+            status: s.status,
+            duration_ms: s.duration_ms,
+            timestamp_ms: s.timestamp_ms,
+        } for s in samples
+    ]
+    let accepted = telemetry_record_latency_batch(fx, data_dir, rows.view_of())
     http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: accepted })
 }
 

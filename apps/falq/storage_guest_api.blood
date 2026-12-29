@@ -615,13 +615,7 @@ priv fn maybe_prune_storage(fx: FalqRuntime, last_prune: std.sync.Atomic<u64>, n
     if !tel_dir.is_empty() {
         let tel_path = std.path.join(tel_dir, "telemetry.db")
         if std.sys.Fs.exists(tel_path) ?? false {
-            match try store.TelemetryStore.open(tel_path) {
-                .Ok(ts) => {
-                    let _ = (try ts.compact()).is_ok()
-                    store.TelemetryStore.close(move ts)
-                }
-                .Err(_) => ()
-            }
+            let _ = telemetry_compact_live(fx, tel_dir)
         }
     }
 }

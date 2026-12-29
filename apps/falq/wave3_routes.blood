@@ -1476,26 +1476,17 @@ priv fn handle_w3_server_client_error(
     }
     let now_ms = wall_ms()
     let data_dir = w3_data_dir(fx)
-    if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(e) {
-        return http.Response.error_json(500u16, "fs_error", std.text.show(e))
-    }
-    let telemetry_path = std.path.join(data_dir, "telemetry.db")
-    let ts = match try store.TelemetryStore.open(telemetry_path) {
-        .Ok(t) => t
-        .Err(e) => return http.Response.error_json(500u16, "telemetry_db_error", std.text.show(e))
-    }
-    defer store.TelemetryStore.close(move ts)
-    let rec = try ts.record_ext_error(store.ExtErrorEventRow {
-        ext_id: ext_id,
-        surface: surface,
-        message: message,
-        stack: stack,
+    let rec_res = telemetry_record_ext_error_live(fx, data_dir, store.ExtErrorEventRow {
+        ext_id: ext_id.clone(),
+        surface: surface.clone(),
+        message: message.clone(),
+        stack: stack.clone(),
         timestamp_ms: now_ms,
     })
-    if rec is .Err(e) {
-        return http.Response.error_json(500u16, "telemetry_db_error", std.text.show(e))
+    match rec_res {
+        .Err(msg) => http.Response.error_json(500u16, "telemetry_db_error", msg)
+        .Ok(()) => http.Response.json(200u16, Wave3ClientErrorReply { ok: true, recorded: true, timestamp_ms: now_ms })
     }
-    http.Response.json(200u16, Wave3ClientErrorReply { ok: true, recorded: true, timestamp_ms: now_ms })
 }
 
 priv fn handle_w3_server_processes_history(
@@ -1511,11 +1502,9 @@ priv fn handle_w3_server_processes_history(
     let hangs: Vec<store.HangEventRow> = []
     let telemetry_path = std.path.join(data_dir, "telemetry.db")
     if std.sys.Fs.exists(telemetry_path) ?? false {
-        if (try store.TelemetryStore.open(telemetry_path)) is .Ok(ts) {
-            defer store.TelemetryStore.close(move ts)
-            latency = (try ts.latency_summary("")).ok() ?? store.LatencySummary {}
-            hangs = (try ts.list_hangs(20i64)).ok() ?? []
-        }
+        let (lat, hs) = telemetry_summary_and_hangs_live(fx, data_dir, 20i64)
+        latency = lat
+        hangs = hs
     }
     http.Response.json(200u16, Wave3ProcessesHistoryReply {
         ok: true,

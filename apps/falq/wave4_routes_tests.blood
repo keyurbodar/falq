@@ -1,0 +1,312 @@
+/// Unit and HTTP tests for Wave 4A routes (`wave4_routes.blood`).
+namespace falq
+
+priv layer Wave4TestApp(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy = http.RoutePolicy { body_plan: .Buffer }
+        add_wave4_routes(mut b, policy)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if dispatch_wave4_route(req.route_id, fx, req) is .Some(res) {
+            return res
+        }
+        http.unmatched_response(req) ?? http.Response.error_json(404u16, "not_found", "not found")
+    }
+}
+
+test "wave4: peer-links CRUD, tunnel machine merge, pairing flow, and peer_links_updated events" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-wave4-peers")?
+        defer { td.close() ?? () }
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w4-peers")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+
+        // Seed a connected tunnel machine in fx.db
+        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+            try s.upsert_machine(store.MachineRow {
+                id: "m-gpu-box",
+                name: "GPU Box",
+                endpoint: "https://gpu.example.test",
+                status: "online",
+                enabled: true,
+                updated_at: 1000i64,
+            })
+        }?
+
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+
+        provide { Wave4TestApp(cell), http.Exchange.FromApp } {
+            let srv = http.TestServer.new()?
+
+            // GET /api/v1/peer-links returns merged tunnel machine
+            let r1 = srv.call(http.TestReq.get("/api/v1/peer-links"))
+            assert r1.status == 200u16
+            let list1 = std.json.decode<Wave4PeerLinksListReply>(r1.body_text()?)?
+            assert list1.ok && list1.links.len() == 1u64 && list1.links[0u64].id == "m-gpu-box"
+            assert list1.names.len() == 1u64 && list1.names[0u64] == "GPU Box"
+
+            // POST /api/v1/peer-links/link persists peer link & does not leak token
+            let r2 = srv.call(http.TestReq.post("/api/v1/peer-links/link").body_text("{\"id\":\"peer-mac\",\"name\":\"Mac Studio\",\"url\":\"https://mac.example.test\",\"token\":\"secret-tok\"}"))
+            assert r2.status == 200u16
+            let r2_body = r2.body_text()?
+            assert !r2_body.contains("secret-tok")
+            let linked = std.json.decode<Wave4PeerLinkReply>(r2_body)?
+            assert linked.ok && linked.link.id == "peer-mac" && linked.link.name == "Mac Studio" && linked.link.status == "linked"
+
+            // Reject invalid URL
+            let bad_url = srv.call(http.TestReq.post("/api/v1/peer-links/link").body_text("{\"name\":\"Bad\",\"url\":\"file:///etc/passwd\"}"))
+            assert bad_url.status == 400u16
+
+            // Pair client -> redeem via pair-link -> replay fails with 401
+            let pc = srv.call(http.TestReq.post("/api/v1/peer-links/pair-client").body_text("{}"))
+            assert pc.status == 200u16
+            let pc_rep = std.json.decode<Wave4PairClientReply>(pc.body_text()?)?
+            assert pc_rep.ok && pc_rep.code.len() == 19u64 && pc_rep.expires_at_ms > 0i64
+
+            let pl = srv.call(http.TestReq.post("/api/v1/peer-links/pair-link").body_text("{\"code\":\"${pc_rep.code}\",\"name\":\"Remote Linux\",\"url\":\"https://linux.example.test\"}"))
+            assert pl.status == 200u16
+            let pl_rep = std.json.decode<Wave4PeerLinkReply>(pl.body_text()?)?
+            assert pl_rep.ok && pl_rep.link.name == "Remote Linux" && pl_rep.link.status == "paired"
+
+            let replay = srv.call(http.TestReq.post("/api/v1/peer-links/pair-link").body_text("{\"code\":\"${pc_rep.code}\",\"name\":\"Replay\"}"))
+            assert replay.status == 401u16
+
+            // GET /api/v1/peer-links now has 3 links
+            let r3 = srv.call(http.TestReq.get("/api/v1/peer-links"))
+            let list2 = std.json.decode<Wave4PeerLinksListReply>(r3.body_text()?)?
+            assert list2.links.len() == 3u64 && list2.names.len() == 3u64
+
+            // POST /api/v1/peer-links/unlink removes peer-mac
+            let ul = srv.call(http.TestReq.post("/api/v1/peer-links/unlink").body_text("{\"id\":\"peer-mac\"}"))
+            assert ul.status == 200u16
+            let ul_rep = std.json.decode<Wave4PeerUnlinkReply>(ul.body_text()?)?
+            assert ul_rep.ok && ul_rep.removed
+
+            // Verify peer_links_updated events broadcast
+            let frames = std.sync.Shared.with_mutex<agent.EventHubState, Vec<agent.LiveFrame>>(hub) { mut h =>
+                h.catch_up(agent.APP_EVENTS_TOPIC, 0u64, "").frames
+            }
+            let seen = false
+            for f in frames {
+                if f.event == "peer_links_updated" { seen = true }
+            }
+            assert seen
+        }
+    }
+}
+
+test "wave4: peer-links thread history and single-item lookup (local + remote proxy + 404)" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-wave4-history")?
+        defer { td.close() ?? () }
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w4-hist")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+
+        // Seed a local thread and turn item
+        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+            try {
+                s.upsert_thread(store.ThreadRow {
+                    id: "th-local-1",
+                    title: "Local Thread",
+                    cwd: td.path(),
+                    model: "default",
+                    harness: "adk",
+                    machine_id: "local",
+                    interaction_mode: "default",
+                    runtime_mode: "auto",
+                    status: "idle",
+                    brief: "",
+                    provider_session_ids_json: "{}",
+                    created_at: 100i64,
+                    updated_at: 100i64,
+                })?
+                let _ = s.append_turn_item(store.TurnItemRow {
+                    id: "item-1",
+                    thread_id: "th-local-1",
+                    turn_id: "turn-1",
+                    kind: "user",
+                    content: "hello wave4",
+                    created_at: 101i64,
+                })?
+            }
+        }?
+
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+
+        provide { Wave4TestApp(cell), http.Exchange.FromApp } {
+            let srv = http.TestServer.new()?
+
+            // Link a remote peer
+            let _ = srv.call(http.TestReq.post("/api/v1/peer-links/link").body_text("{\"id\":\"peer-remote\",\"name\":\"Remote Peer\",\"url\":\"https://remote.example.test\",\"token\":\"tok-123\"}"))
+
+            // Local thread history via peer_id="local"
+            let h1 = srv.call(http.TestReq.get("/api/v1/peer-links/local/threads/th-local-1/history"))
+            assert h1.status == 200u16
+            let h1_rep = std.json.decode<Wave4PeerThreadHistoryReply>(h1.body_text()?)?
+            assert h1_rep.ok && h1_rep.source == "local" && h1_rep.items.len() == 1u64
+            assert h1_rep.items[0u64].id == "item-1" && h1_rep.items[0u64].content == "hello wave4"
+
+            // Remote peer thread history returns clean proxy metadata without hanging
+            let h2 = srv.call(http.TestReq.get("/api/v1/peer-links/peer-remote/threads/th-remote-99/history"))
+            assert h2.status == 200u16
+            let h2_rep = std.json.decode<Wave4PeerThreadHistoryReply>(h2.body_text()?)?
+            assert h2_rep.ok && h2_rep.source == "remote_proxy" && h2_rep.peer_name == "Remote Peer" && h2_rep.has_token
+
+            // Unknown peer -> 404
+            let h3 = srv.call(http.TestReq.get("/api/v1/peer-links/unknown-peer/threads/th-99/history"))
+            assert h3.status == 404u16
+
+            // Single item lookup -> 200 when found, 404 when missing
+            let i1 = srv.call(http.TestReq.get("/api/v1/peer-links/local/threads/th-local-1/items/item-1"))
+            assert i1.status == 200u16
+            let i1_rep = std.json.decode<Wave4PeerThreadItemReply>(i1.body_text()?)?
+            assert i1_rep.ok && i1_rep.item.id == "item-1" && i1_rep.item.content == "hello wave4"
+
+            let i2 = srv.call(http.TestReq.get("/api/v1/peer-links/local/threads/th-local-1/items/missing-item"))
+            assert i2.status == 404u16
+        }
+    }
+}
+
+test "wave4: device ID and action security validators and adb devices -l parser" {
+    // Device ID validation
+    assert w4_is_valid_device_id("emulator-5554")
+    assert w4_is_valid_device_id("192.168.1.50:5555")
+    assert w4_is_valid_device_id("R58M_12345.AB")
+    assert !w4_is_valid_device_id("")
+    assert !w4_is_valid_device_id("-s")
+    assert !w4_is_valid_device_id("emulator-5554; rm -rf /")
+    assert !w4_is_valid_device_id("emu 5554")
+    assert !w4_is_valid_device_id("emu$(id)")
+    assert !w4_is_valid_device_id("emu|cat")
+    assert !w4_is_valid_device_id("../etc")
+
+    // Package name & keycode & text validation
+    assert w4_is_valid_package_name("com.example.app_1")
+    assert !w4_is_valid_package_name("-p")
+    assert !w4_is_valid_package_name("com.example;id")
+    assert w4_is_valid_keycode("66")
+    assert w4_is_valid_keycode("KEYCODE_HOME")
+    assert !w4_is_valid_keycode("KEYCODE_HOME;id")
+    assert w4_sanitize_adb_text("hello world") == .Some("hello%sworld")
+    assert w4_sanitize_adb_text("hello;rm -rf /") is .None
+    assert w4_sanitize_adb_text("$(whoami)") is .None
+
+    // Parser for `adb devices -l`
+    let sample = "List of devices attached\n* daemon started successfully\nemulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_8 device:emu64xa transport_id:1\n192.168.1.50:5555\toffline usb:1-1\nbad;serial device\n"
+    let open_set: Set<str> = Set.new()
+    let _ = open_set.insert("emulator-5554")
+    let parsed = w4_parse_adb_devices_output(sample, open_set)
+    assert parsed.len() == 2u64
+    assert parsed[0u64].id == "emulator-5554" && parsed[0u64].state == "device" && parsed[0u64].model == "Pixel_8" && parsed[0u64].open
+    assert parsed[1u64].id == "192.168.1.50:5555" && parsed[1u64].state == "offline" && !parsed[1u64].open
+}
+
+test "wave4: device panel controller endpoints, graceful adb fallback, and strict security rejection" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-wave4-dev")?
+        defer { td.close() ?? () }
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w4-dev")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+
+        provide { Wave4TestApp(cell), http.Exchange.FromApp } {
+            let srv = http.TestServer.new()?
+
+            // POST /api/v1/devices/configure saves hosts
+            let cfg = srv.call(http.TestReq.post("/api/v1/devices/configure").body_text("{\"hosts\":[{\"id\":\"local\",\"name\":\"Local ADB\",\"kind\":\"local\",\"enabled\":true}]}"))
+            assert cfg.status == 200u16
+            let cfg_rep = std.json.decode<Wave4DevicesConfigureReply>(cfg.body_text()?)?
+            assert cfg_rep.ok && cfg_rep.hosts.len() == 1u64 && cfg_rep.hosts[0u64].id == "local"
+
+            // GET /api/v1/devices returns 200 gracefully even if adb is absent
+            let list = srv.call(http.TestReq.get("/api/v1/devices"))
+            assert list.status == 200u16
+            let list_rep = std.json.decode<Wave4DevicesListReply>(list.body_text()?)?
+            assert list_rep.ok && list_rep.hosts.len() == 1u64
+
+            // POST /api/v1/devices/test-host returns 200 gracefully
+            let th = srv.call(http.TestReq.post("/api/v1/devices/test-host").body_text("{\"host_id\":\"local\"}"))
+            assert th.status == 200u16
+            let th_rep = std.json.decode<Wave4DeviceTestHostReply>(th.body_text()?)?
+            assert th_rep.ok && !th_rep.detail.is_empty()
+
+            // POST /api/v1/devices/{id}/open, close, shutdown
+            let op = srv.call(http.TestReq.post("/api/v1/devices/emulator-5554/open").body_text("{}"))
+            assert op.status == 200u16
+            let op_rep = std.json.decode<Wave4DeviceSessionReply>(op.body_text()?)?
+            assert op_rep.ok && op_rep.device_id == "emulator-5554" && op_rep.open
+
+            let cl = srv.call(http.TestReq.post("/api/v1/devices/emulator-5554/close").body_text("{}"))
+            assert cl.status == 200u16
+            let cl_rep = std.json.decode<Wave4DeviceSessionReply>(cl.body_text()?)?
+            assert cl_rep.ok && !cl_rep.open
+
+            let sd = srv.call(http.TestReq.post("/api/v1/devices/R58M12345/shutdown").body_text("{}"))
+            assert sd.status == 200u16
+            let sd_rep = std.json.decode<Wave4DeviceShutdownReply>(sd.body_text()?)?
+            assert sd_rep.ok && !sd_rep.emulator_killed
+
+            // GET /api/v1/devices/{id}/detail returns graceful 200 fallback
+            let det = srv.call(http.TestReq.get("/api/v1/devices/emulator-5554/detail"))
+            assert det.status == 200u16
+            let det_rep = std.json.decode<Wave4DeviceDetailReply>(det.body_text()?)?
+            assert det_rep.ok && det_rep.device_id == "emulator-5554"
+
+            // Security: reject shell metacharacters in device ID across endpoints
+            let bad_open = srv.call(http.TestReq.post("/api/v1/devices/bad%3Bid/open").body_text("{}"))
+            assert bad_open.status == 400u16
+            let bad_det = srv.call(http.TestReq.get("/api/v1/devices/-s/detail"))
+            assert bad_det.status == 400u16
+
+            // Security: reject invalid actions and injection payloads on /action
+            let bad_act = srv.call(http.TestReq.post("/api/v1/devices/emulator-5554/action").body_text("{\"action\":\"shell_exec\"}"))
+            assert bad_act.status == 400u16
+            let bad_txt = srv.call(http.TestReq.post("/api/v1/devices/emulator-5554/action").body_text("{\"action\":\"text\",\"text\":\"hi;id\"}"))
+            assert bad_txt.status == 400u16
+            let bad_pkg = srv.call(http.TestReq.post("/api/v1/devices/emulator-5554/action").body_text("{\"action\":\"launch_app\",\"package\":\"com.foo;id\"}"))
+            assert bad_pkg.status == 400u16
+
+            // Valid action returns structured error (503/502) when adb/device unavailable, never 500
+            let ok_act = srv.call(http.TestReq.post("/api/v1/devices/emulator-5554/action").body_text("{\"action\":\"tap\",\"x\":100,\"y\":200}"))
+            assert ok_act.status == 503u16 || ok_act.status == 502u16 || ok_act.status == 200u16
+
+            // Verify device_state_updated events broadcast
+            let frames = std.sync.Shared.with_mutex<agent.EventHubState, Vec<agent.LiveFrame>>(hub) { mut h =>
+                h.catch_up(agent.APP_EVENTS_TOPIC, 0u64, "").frames
+            }
+            let seen = false
+            for f in frames {
+                if f.event == "device_state_updated" { seen = true }
+            }
+            assert seen
+        }
+    }
+}

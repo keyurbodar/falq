@@ -1225,7 +1225,7 @@ priv fn check_plan_mode(job: agent.TurnJob, call: agent.ToolCall) fails { agent.
     if job.options.interaction_mode != "plan" {
         return
     }
-    if call.name == "thread_interrupt" || agent.is_blocked_in_plan_mode(call) || is_mutating_deferred_tool(call.name) {
+    if call.name == "thread_interrupt" || agent.is_blocked_in_plan_mode(call) || is_mutating_deferred_tool(call.name) || is_mutating_phone_tool(call.name) {
         fail tool_error(call.name, "'${call.name}' is not available in plan mode")
     }
 }
@@ -1802,6 +1802,7 @@ priv fn orchestrator_access(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool
     let port = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fx.listen_port) { p => p.load(std.sync.Ordering.Acquire) }
     let usable = agent.orchestrator_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
         || agent.ext_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
+        || agent.phone_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
         || orchestrator_catalog_eager_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
         || [HTML_RENDER_TOOL, EXT_DOCS_TOOL].any({ n => agent.is_tool_allowed_by_list(n, job.options.allowed_tools.view_of()) })
         || card_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
@@ -1849,7 +1850,7 @@ priv fn approval_wait_key(turn_id: str, call_id: str) -> str { "approval:${card_
 /// Whether a tool changes anything, so that a turn which asks about its tools has to ask about it.
 priv fn is_mutating_orchestrator_tool(name: str) -> bool {
     match name {
-        "delegate_task" | "delegate_batch" | "task_cancel" | "send_to_thread" | "thread_interrupt" | "ext_new" | "ext_apply" | "ext_verify" => true
+        "delegate_task" | "delegate_batch" | "task_cancel" | "send_to_thread" | "thread_interrupt" | "ext_new" | "ext_apply" | "ext_verify" | "phone_act" | "phone_overlay" | "phone_pin_shortcut" => true
         _ => is_mutating_deferred_tool(name)
     }
 }
@@ -1930,6 +1931,7 @@ pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRunt
         specs.push(ext_docs_spec())
         specs.push(html_render_spec())
         specs.append_move(orchestrator_catalog_eager_specs())
+        specs.append_move(advertised_phone_tool_specs(fx))
         // Nobody is there to answer when nobody is ever asked.
         let is_interactive = fx.current_config().agent.approval_mode != "never"
         specs.append_move([s.clone() for s in card_tool_specs() if is_interactive || s.name.starts_with("todo_") || s.name == "propose_plan" || s.name == "send_to_user"])
@@ -1953,6 +1955,8 @@ pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRunt
             approve_mcp_call(fx, job, call)?
             if run_mcp_card_tool(fx, cell, job, call)? is .Some(answer) {
                 redact_json(fx, answer)
+            } else if agent.is_phone_tool(call.name) {
+                redact_json(fx, run_phone_mcp_tool(fx, job, call)?)
             } else if run_ext_agent_tool(fx, thread_cwd, call)? is .Some(ext_out) {
                 redact_json(fx, ext_out)
             } else if run_orchestrator_catalog_tool(fx, job, thread_cwd, call)? is .Some(cat_out) {

@@ -398,6 +398,16 @@ priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
                 params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"output_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"url\",\"output_path\"]}",
             },
         },
+        DeferredToolEntry {
+            category: "phone",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "phone_bridge",
+                description: "Manage connected mobile device capability registration and reverse RPC queue operations (register, disconnect, poll, reply).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"register\",\"disconnect\",\"poll\",\"reply\"]},\"device_id\":{\"type\":\"string\"},\"platform\":{\"type\":\"string\"},\"capabilities\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"request_id\":{\"type\":\"string\"},\"ok\":{\"type\":\"boolean\"},\"result_json\":{\"type\":\"string\"},\"error\":{\"type\":\"string\"}},\"required\":[\"op\",\"device_id\"]}",
+            },
+        },
     ]
 }
 
@@ -555,6 +565,7 @@ priv fn execute_deferred_entry(
         "preview_status" => run_deferred_preview_status(fx)
         "preview_snapshot" => run_deferred_preview_snapshot(fx, call)?
         "preview_screenshot" => run_deferred_preview_screenshot(fx, call)?
+        "phone_bridge" => run_deferred_phone_bridge(fx, call)?
         _ => fail tool_error(name, "deferred tool '${name}' is not implemented")
     }
 }
@@ -1250,4 +1261,442 @@ priv fn run_deferred_preview_screenshot(fx: FalqRuntime, call: agent.ToolCall) -
         _ => fail tool_error(call.name, "headless browser terminated abnormally")
     }
     "{\"ok\":true,\"url\":${std.json.encode(url)},\"path\":${std.json.encode(out_path)}}"
+}
+
+// ---- Dynamic Bidirectional `phone_*` MCP Bridge & Reverse RPC Queue ----
+
+priv const PHONE_CAPS_META_KEY: str = "phone_capabilities_v1"
+priv const PHONE_CAP_TTL_MS: i64 = 60_000i64
+priv const PHONE_RPC_DEFAULT_TIMEOUT_MS: u64 = 15_000u64
+priv const PHONE_RPC_MAX_TIMEOUT_MS: u64 = 30_000u64
+priv const PHONE_RPC_POLL_NS: u64 = 250_000_000u64
+priv const PHONE_RPC_REQ_TOPIC: str = "phone_rpc_req"
+priv const PHONE_RPC_RES_TOPIC: str = "phone_rpc_res"
+
+@derive(std.Json, Eq, Show)
+pub struct PhoneDeviceCapability {
+    pub device_id: str
+    pub platform: str = "android"
+    pub capabilities: Vec<str> = []
+    pub last_seen_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PhoneRpcRequest {
+    pub request_id: str
+    pub device_id: str
+    pub tool: str
+    pub args_json: str
+    pub created_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PhoneRpcResponse {
+    pub request_id: str
+    pub device_id: str
+    pub ok: bool
+    pub result_json: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct PhoneRpcErrorWire {
+    pub ok: bool = false
+    pub error_code: str
+    pub tool: str
+    pub device_id: str = ""
+    pub message: str
+}
+
+priv fn phone_rpc_wait_key(request_id: str) -> str { "phone_rpc:${request_id}" }
+priv fn phone_req_wait_key(device_id: str) -> str { "phone_req_wait:${device_id}" }
+priv fn phone_req_workflow(device_id: str) -> str { "phone:req:${device_id}" }
+priv fn phone_res_workflow(request_id: str) -> str { "phone:res:${request_id}" }
+
+priv fn is_mutating_phone_tool(name: str) -> bool {
+    match name {
+        "phone_act" | "phone_overlay" | "phone_pin_shortcut" => true
+        _ => false
+    }
+}
+
+priv fn phone_error_json(err: PhoneRpcErrorWire) -> str {
+    std.json.encode(err)
+}
+
+priv fn run_deferred_phone_bridge(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let op = agent.arg_req_str(a, "op")?.trim()
+    let device_id = agent.arg_req_str(a, "device_id")?.trim()
+    match op {
+        "register" => {
+            let platform = agent.arg_str(a, "platform", "android")?
+            let caps = agent.arg_str_vec(a, "capabilities")?
+            let ok = register_phone_capabilities(fx, device_id, platform, caps)
+            "{\"ok\":${ok},\"device_id\":${std.json.encode(device_id)}}"
+        }
+        "disconnect" => {
+            let ok = disconnect_phone_device(fx, device_id)
+            "{\"ok\":${ok},\"device_id\":${std.json.encode(device_id)}}"
+        }
+        "poll" => {
+            let reqs = dequeue_phone_rpc_requests(fx, device_id)
+            "{\"ok\":true,\"requests\":${std.json.encode(reqs)}}"
+        }
+        "reply" => {
+            let req_id = agent.arg_req_str(a, "request_id")?.trim()
+            let ok_flag = agent.arg_bool(a, "ok", true)?
+            let res_json = agent.arg_str(a, "result_json")?
+            let err_msg = agent.arg_str(a, "error")?
+            let saved = complete_phone_rpc(fx, PhoneRpcResponse {
+                request_id: req_id,
+                device_id: device_id,
+                ok: ok_flag,
+                result_json: res_json,
+                error: err_msg,
+            })
+            "{\"ok\":${saved}}"
+        }
+        _ => fail tool_error(call.name, "unknown phone_bridge op '${op}'")
+    }
+}
+
+priv fn load_phone_caps_locked(mut s: store.Store, now_ms: i64) -> Vec<PhoneDeviceCapability> needs { std.sys.Fs } {
+    let raw = (try s.get_meta(PHONE_CAPS_META_KEY)).ok() ?? .None
+    let .Some(json_str) = raw else { return [] }
+    let parsed = (try std.json.decode<Vec<PhoneDeviceCapability>>(json_str)).ok() ?? []
+    let live: Vec<PhoneDeviceCapability> = []
+    for d in parsed {
+        if !d.device_id.is_empty() && now_ms - d.last_seen_ms <= PHONE_CAP_TTL_MS {
+            live.push(d.clone())
+        }
+    }
+    live
+}
+
+priv fn save_phone_caps_locked(mut s: store.Store, caps: Vec<PhoneDeviceCapability>) -> bool needs { std.sys.Fs } {
+    (try s.set_meta(PHONE_CAPS_META_KEY, std.json.encode(caps))).is_ok()
+}
+
+/// Announces or refreshes a connected mobile device's `phone_*` capabilities so `/mcp/orchestrator`
+/// dynamically advertises only the supported tools while the device is online.
+pub fn register_phone_capabilities(
+    fx: FalqRuntime,
+    device_id: str,
+    platform: str,
+    capabilities: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let dev = device_id.trim()
+    if dev.is_empty() { return false }
+    let clean_caps: Vec<str> = []
+    for c in capabilities {
+        let trimmed = c.trim()
+        if agent.is_phone_tool(trimmed) && !clean_caps.contains(trimmed) {
+            clean_caps.push(trimmed)
+        }
+    }
+    let now_ms = wall_ms()
+    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let live = load_phone_caps_locked(mut s, now_ms)
+        live.retain({ d => d.device_id != dev })
+        if !clean_caps.is_empty() {
+            live.push(PhoneDeviceCapability {
+                device_id: dev.clone(),
+                platform: protocol.normalize_platform(platform),
+                capabilities: clean_caps,
+                last_seen_ms: now_ms,
+            })
+        }
+        save_phone_caps_locked(mut s, live)
+    }
+}
+
+/// Removes a disconnected mobile device and wakes any pending `phone_*` reverse RPC calls waiting on it.
+pub fn disconnect_phone_device(fx: FalqRuntime, device_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let dev = device_id.trim()
+    if dev.is_empty() { return false }
+    let now_ms = wall_ms()
+    let pending_req_ids: Vec<str> = []
+    let removed = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let live = load_phone_caps_locked(mut s, now_ms)
+        let before = live.len()
+        live.retain({ d => d.device_id != dev })
+        let saved = save_phone_caps_locked(mut s, live)
+        let mail = s.pending_workflow_mail(phone_req_workflow(dev), PHONE_RPC_REQ_TOPIC) ?? []
+        for m in mail {
+            if (try std.json.decode<PhoneRpcRequest>(m.payload_json)) is .Ok(req) {
+                pending_req_ids.push(req.request_id.clone())
+            }
+        }
+        saved && live.len() < before
+    }
+    for rid in pending_req_ids {
+        notify_waits(fx, phone_rpc_wait_key(rid))
+    }
+    removed
+}
+
+/// Lists live mobile devices that have announced at least one `phone_*` capability.
+pub fn connected_phone_capabilities(fx: FalqRuntime) -> Vec<PhoneDeviceCapability> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    std.sync.Shared.with_mutex<store.Store, Vec<PhoneDeviceCapability>>(fx.db) { mut s =>
+        load_phone_caps_locked(mut s, now_ms)
+    }
+}
+
+/// Returns only the `phone_*` tool specs supported by at least one live connected mobile device.
+/// Returns an empty list (0 wasted prompt tokens) when no phone is connected.
+pub fn advertised_phone_tool_specs(fx: FalqRuntime) -> Vec<agent.ToolSpec> needs { std.sys.Fs, std.sys.Clock } {
+    let devices = connected_phone_capabilities(fx)
+    if devices.is_empty() {
+        return []
+    }
+    let out: Vec<agent.ToolSpec> = []
+    for spec in agent.phone_tool_specs() {
+        if devices.any({ d => d.capabilities.contains(spec.name) }) {
+            out.push(spec.clone())
+        }
+    }
+    out
+}
+
+/// Returns pending reverse RPC requests queued for `device_id` (consumed once dequeued).
+pub fn dequeue_phone_rpc_requests(fx: FalqRuntime, device_id: str) -> Vec<PhoneRpcRequest> needs { std.sys.Fs } {
+    let dev = device_id.trim()
+    if dev.is_empty() { return [] }
+    let wf = phone_req_workflow(dev)
+    std.sync.Shared.with_mutex<store.Store, Vec<PhoneRpcRequest>>(fx.db) { mut s =>
+        let rows = s.pending_workflow_mail(wf, PHONE_RPC_REQ_TOPIC) ?? []
+        let out: Vec<PhoneRpcRequest> = []
+        for r in rows {
+            if (try std.json.decode<PhoneRpcRequest>(r.payload_json)) is .Ok(req) {
+                out.push(req)
+            }
+            let mark: Vec<bsqlite.OwnedVal> = [.Int(r.id)]
+            let _ = (try s.db.exec_params("UPDATE workflow_mail SET consumed = 1 WHERE id = ?", mark.view_of())).is_ok()
+        }
+        out
+    }
+}
+
+/// Records the connected phone's reverse RPC response and wakes the waiting MCP tool call.
+pub fn complete_phone_rpc(fx: FalqRuntime, reply: PhoneRpcResponse) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if reply.request_id.trim().is_empty() { return false }
+    let now_ms = wall_ms()
+    let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        (try s.send_workflow_mail(phone_res_workflow(reply.request_id), PHONE_RPC_RES_TOPIC, std.json.encode(reply), now_ms)).is_ok()
+    }
+    if saved {
+        notify_waits(fx, phone_rpc_wait_key(reply.request_id))
+    }
+    saved
+}
+
+priv fn take_phone_rpc_reply(fx: FalqRuntime, request_id: str) -> Option<PhoneRpcResponse> needs { std.sys.Fs } {
+    let wf = phone_res_workflow(request_id)
+    std.sync.Shared.with_mutex<store.Store, Option<PhoneRpcResponse>>(fx.db) { mut s =>
+        let rows = s.pending_workflow_mail(wf, PHONE_RPC_RES_TOPIC) ?? []
+        if rows.is_empty() { return .None }
+        let last = rows[rows.len() - 1u64].clone()
+        let mark: Vec<bsqlite.OwnedVal> = [.Int(last.id)]
+        let _ = (try s.db.exec_params("UPDATE workflow_mail SET consumed = 1 WHERE id = ?", mark.view_of())).is_ok()
+        (try std.json.decode<PhoneRpcResponse>(last.payload_json)).ok()
+    }
+}
+
+priv fn find_phone_target(
+    fx: FalqRuntime,
+    requested_device_id: str,
+    tool_name: str,
+) -> Option<PhoneDeviceCapability> needs { std.sys.Fs, std.sys.Clock } {
+    let live = connected_phone_capabilities(fx)
+    for d in live {
+        if !requested_device_id.is_empty() && d.device_id != requested_device_id {
+            continue
+        }
+        if d.capabilities.contains(tool_name) {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+/// Routes a `phone_*` MCP tool call to the connected mobile device's reverse RPC queue,
+/// returning a clean structured error if no phone is connected or if the phone disconnects.
+priv fn run_phone_mcp_tool(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    call: agent.ToolCall,
+) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let req_dev = agent.arg_str(a, "device_id")?.trim()
+    let raw_timeout = agent.arg_u64(a, "timeout_ms", PHONE_RPC_DEFAULT_TIMEOUT_MS)?
+    let timeout_ms = if raw_timeout == 0u64 {
+        PHONE_RPC_DEFAULT_TIMEOUT_MS
+    } else {
+        std.num.min(raw_timeout, PHONE_RPC_MAX_TIMEOUT_MS)
+    }
+
+    let .Some(target) = find_phone_target(fx, req_dev, call.name) else {
+        let msg = if req_dev.is_empty() {
+            "no connected mobile device announces capability '${call.name}'"
+        } else {
+            "mobile device '${req_dev}' is disconnected or does not announce '${call.name}'"
+        }
+        fail tool_error(call.name, phone_error_json(PhoneRpcErrorWire { error_code: "phone_disconnected", tool: call.name.clone(), device_id: req_dev.clone(), message: msg }))
+    }
+
+    let now_ms = wall_ms()
+    let req_id = "prpc-${now_ms}-${std.sync.next_unique_id()}"
+    let rpc_req = PhoneRpcRequest {
+        request_id: req_id.clone(),
+        device_id: target.device_id.clone(),
+        tool: call.name.clone(),
+        args_json: call.args_json.clone(),
+        created_at_ms: now_ms,
+    }
+    let payload = std.json.encode(rpc_req)
+    let enqueued = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        (try s.send_workflow_mail(phone_req_workflow(target.device_id), PHONE_RPC_REQ_TOPIC, payload.clone(), now_ms)).is_ok()
+    }
+    if !enqueued {
+        fail tool_error(call.name, phone_error_json(PhoneRpcErrorWire { error_code: "phone_queue_error", tool: call.name.clone(), device_id: target.device_id.clone(), message: "failed to enqueue reverse RPC request for connected phone" }))
+    }
+    notify_waits(fx, phone_req_wait_key(target.device_id))
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "phone_rpc_request", payload)
+
+    let wait_id = match begin_wait(fx, CallWait { owner: job.thread_id.clone(), key: phone_rpc_wait_key(req_id), over_mcp: true }) {
+        .Ok(id) => id
+        .Err(why) => fail tool_error(call.name, phone_error_json(PhoneRpcErrorWire { error_code: "phone_wait_unavailable", tool: call.name.clone(), device_id: target.device_id.clone(), message: why }))
+    }
+    defer end_wait(fx, wait_id)
+
+    let started = std.sys.Clock.now()
+    let budget_ns = timeout_ms * 1_000_000u64
+    loop {
+        let flag = arm_wait(fx, wait_id)
+        if take_phone_rpc_reply(fx, req_id) is .Some(reply) {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            if reply.ok {
+                return if reply.result_json.trim().is_empty() { "{\"ok\":true}" } else { reply.result_json.clone() }
+            }
+            let err_msg = if reply.error.is_empty() { "phone rejected '${call.name}'" } else { reply.error.clone() }
+            fail tool_error(call.name, phone_error_json(PhoneRpcErrorWire { error_code: "phone_rpc_error", tool: call.name.clone(), device_id: target.device_id.clone(), message: err_msg }))
+        }
+        if find_phone_target(fx, target.device_id, call.name) is .None {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            fail tool_error(call.name, phone_error_json(PhoneRpcErrorWire { error_code: "phone_disconnected", tool: call.name.clone(), device_id: target.device_id.clone(), message: "mobile device '${target.device_id}' disconnected while awaiting '${call.name}'" }))
+        }
+        if !is_caller_live(fx, job) {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            fail tool_error(call.name, phone_error_json(PhoneRpcErrorWire { error_code: "call_cancelled", tool: call.name.clone(), device_id: target.device_id.clone(), message: agent.CANCELLED_TOOL_OUTPUT }))
+        }
+        let spent = std.sys.Clock.now() - started
+        if spent >= budget_ns {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            fail tool_error(call.name, phone_error_json(PhoneRpcErrorWire { error_code: "phone_timeout", tool: call.name.clone(), device_id: target.device_id.clone(), message: "mobile device '${target.device_id}' did not respond to '${call.name}' within ${timeout_ms}ms" }))
+        }
+        let _ = agent.wait_turn_flag(move flag, .Some(std.num.min(budget_ns - spent, PHONE_RPC_POLL_NS)))
+    }
+}
+
+test "orchestrator phone_* MCP tools are dynamically gated on connected phone capabilities and route via reverse RPC" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        provide { OrchestratorDispatchLive(cell) } {
+            // 1. Zero prompt tokens when no phone is connected.
+            let initial_names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for pt in ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"] {
+                assert !initial_names.contains(pt)
+            }
+
+            // Calling phone_screen while disconnected yields a clean structured phone_disconnected error.
+            let disc = OrchestratorDispatch.call_tool(claims, "phone_screen", "{}")
+            assert disc.is_error && disc.text.contains("phone_disconnected")
+
+            // 2. Register a connected Android phone announcing a subset of capabilities.
+            assert register_phone_capabilities(fx, "pixel-9", "android", ["phone_screen", "phone_act", "phone_data"])
+            let subset_names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            assert subset_names.contains("phone_screen")
+            assert subset_names.contains("phone_act")
+            assert subset_names.contains("phone_data")
+            assert !subset_names.contains("phone_overlay")
+            assert !subset_names.contains("phone_pin_shortcut")
+
+            // Register all 5 capabilities.
+            assert register_phone_capabilities(fx, "pixel-9", "android", ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"])
+            let full_names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for pt in ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"] {
+                assert full_names.contains(pt)
+            }
+
+            // 3. Disconnect removes all phone_* tools again (0 wasted prompt tokens).
+            assert disconnect_phone_device(fx, "pixel-9")
+            let after_disc = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for pt in ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"] {
+                assert !after_disc.contains(pt)
+            }
+        }
+    }
+}
+
+test "orchestrator phone_* MCP tools enforce plan mode and complete reverse RPC round-trips" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        assert register_phone_capabilities(fx, "pixel-9", "android", ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"])
+
+        // Plan mode blocks mutating phone_* tools.
+        let plan_claims = card_claims(fx, agent.TurnOptions { interaction_mode: "plan" })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let blocked_act = OrchestratorDispatch.call_tool(plan_claims, "phone_act", "{\"action\":\"tap\",\"x\":100,\"y\":200}")
+            assert blocked_act.is_error && blocked_act.text.contains("plan mode")
+            let blocked_overlay = OrchestratorDispatch.call_tool(plan_claims, "phone_overlay", "{\"id\":\"ov-1\",\"visible\":true}")
+            assert blocked_overlay.is_error && blocked_overlay.text.contains("plan mode")
+            let blocked_pin = OrchestratorDispatch.call_tool(plan_claims, "phone_pin_shortcut", "{\"id\":\"sc-1\",\"short_label\":\"Agent\",\"route\":\"/mode/personal-agent\"}")
+            assert blocked_pin.is_error && blocked_pin.text.contains("plan mode")
+        }
+
+        // Reverse RPC round-trip via structured fork responder waiting on event flag (no sleep).
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        scope {
+            let responder = fork {
+                let fx_bg = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx_bg)
+                let handled = false
+                if begin_wait(fx_bg, CallWait { owner: "phone-responder", key: phone_req_wait_key("pixel-9") }) is .Ok(wid) {
+                    defer end_wait(fx_bg, wid)
+                    for _ in 0u64..10u64 {
+                        let flag = arm_wait(fx_bg, wid)
+                        let reqs = dequeue_phone_rpc_requests(fx_bg, "pixel-9")
+                        if !reqs.is_empty() {
+                            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                            let r = reqs[0].clone()
+                            let _ = complete_phone_rpc(fx_bg, PhoneRpcResponse {
+                                request_id: r.request_id.clone(),
+                                device_id: "pixel-9",
+                                ok: true,
+                                result_json: "{\"ok\":true,\"package\":\"com.falq.mobile\",\"tool\":\"phone_screen\"}",
+                            })
+                            handled = true
+                            break
+                        }
+                        let _ = agent.wait_turn_flag(move flag, .Some(500_000_000u64))
+                    }
+                }
+                handled
+            }
+            provide { OrchestratorDispatchLive(cell) } {
+                let res = OrchestratorDispatch.call_tool(claims, "phone_screen", "{\"device_id\":\"pixel-9\",\"timeout_ms\":3000}")
+                assert !res.is_error && res.text.contains("com.falq.mobile")
+            }
+            assert std.tasks.Task.join_ok(move responder)
+        }
+    }
 }

@@ -1,0 +1,24 @@
+id = "grok-workspace"
+name = "Grok Workspace"
+version = "0.1.0"
+api_version = "1.0"
+entrypoint = "backend.lua"
+ui_surfaces = ["web", "mobile"]
+backend_scope = "server"
+chrome = "full"
+storage = "auto"
+
+[ui]
+entry = "ui/index.tsx"
+activation = "startup"
+
+[theme]
+file = "theme.json"
+id = "grok-workspace-obsidian"
+label = "Grok Obsidian"
+appearance = "dark"
+
+[caps]
+kv = true
+commands = true
+ui_slots = true

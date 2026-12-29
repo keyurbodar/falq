@@ -1,0 +1,24 @@
+id = "personal-agent"
+name = "Personal Agent"
+version = "0.1.0"
+api_version = "1.0"
+entrypoint = "backend.lua"
+ui_surfaces = ["mobile"]
+backend_scope = "both"
+chrome = "full"
+storage = "auto"
+
+[ui]
+entry = "mobile/index.tsx"
+activation = "startup"
+
+[theme]
+file = "theme.json"
+id = "personal-agent-dark"
+label = "Personal Agent"
+appearance = "dark"
+
+[caps]
+kv = true
+commands = true
+ui_slots = true

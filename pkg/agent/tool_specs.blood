@@ -83,6 +83,46 @@ pub fn ext_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// Dynamic bidirectional `phone_*` MCP tools advertised on `/mcp/orchestrator` only while a connected mobile device
+/// announces matching capabilities (0 prompt tokens when no phone is connected).
+pub fn phone_tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "phone_screen",
+            description: "Capture the connected mobile device's current UI accessibility tree and optional screenshot.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"device_id\":{\"type\":\"string\"},\"include_screenshot\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"}}}",
+        },
+        ToolSpec {
+            name: "phone_act",
+            description: "Perform a UI action on the connected mobile device (tap, tap_node, type, swipe, back, home, or open_app).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"tap\",\"tap_node\",\"type\",\"swipe\",\"back\",\"home\",\"open_app\"]},\"device_id\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"node_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"from_x\":{\"type\":\"integer\"},\"from_y\":{\"type\":\"integer\"},\"to_x\":{\"type\":\"integer\"},\"to_y\":{\"type\":\"integer\"},\"duration_ms\":{\"type\":\"integer\"},\"package_name\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"action\"]}",
+        },
+        ToolSpec {
+            name: "phone_data",
+            description: "Query structured on-device data (notifications, contacts, calendar, sms, clipboard, battery, location) from the connected mobile device.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"notifications\",\"contacts\",\"calendar\",\"sms\",\"clipboard\",\"battery\",\"location\"]},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"device_id\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"kind\"]}",
+        },
+        ToolSpec {
+            name: "phone_overlay",
+            description: "Show, update, or dismiss a floating overlay card on the connected mobile device.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"visible\":{\"type\":\"boolean\"},\"anchor\":{\"type\":\"string\",\"enum\":[\"top\",\"bottom\",\"floating\"]},\"payload\":{\"type\":\"object\"},\"device_id\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"id\",\"visible\"]}",
+        },
+        ToolSpec {
+            name: "phone_pin_shortcut",
+            description: "Pin a home-screen shortcut on the connected mobile device pointing to a Falq mode or route.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"short_label\":{\"type\":\"string\"},\"long_label\":{\"type\":\"string\"},\"route\":{\"type\":\"string\"},\"icon\":{\"type\":\"string\"},\"device_id\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"id\",\"short_label\",\"route\"]}",
+        },
+    ]
+}
+
+/// Whether `name` is one of the dynamic `phone_*` mobile bridge tools.
+pub fn is_phone_tool(name: str) -> bool {
+    match name {
+        "phone_screen" | "phone_act" | "phone_data" | "phone_overlay" | "phone_pin_shortcut" => true
+        _ => false
+    }
+}
+
 /// Tools for files and the shell, and `tool_load`.
 priv fn workspace_tool_specs() -> Vec<ToolSpec> {
     [

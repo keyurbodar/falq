@@ -13,6 +13,12 @@ pub struct ScmState {
     pub pr_dirs: Vec<str> = []
     /// The GitHub CLI: a name on `PATH` or a path.
     pub gh_program: str = "gh"
+    /// Cached GitHub REST API token for `github.com` direct HTTPS fast path.
+    pub github_token: str = ""
+    /// When `github_token` was last resolved, in Unix milliseconds.
+    pub github_token_checked_at_ms: i64 = 0i64
+    /// Program used for direct HTTPS REST requests with `If-None-Match` (`curl` in production; overridable in tests).
+    pub github_rest_program: str = "curl"
     /// Pull requests that are being read, by [[read_key]].
     pub reading: Vec<str> = []
     pub jobs: Vec<PrJob> = []
@@ -152,6 +158,346 @@ priv fn gh_rest(fx: FalqRuntime, host: str, method: str, path: str, move fields:
 
 priv fn gh_rest_json(fx: FalqRuntime, host: str, path: str) -> std.json.Value needs { std.sys.Process } fails { GhError } {
     let body = gh_rest(fx, host, "GET", path)?
+    std.json.Value.parse(body) catch { _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" } }
+}
+
+// ---- REST ETag / If-None-Match conditional cache + direct github.com fast path ----
+
+/// Maximum number of REST ETag cache entries retained in SQLite `falq_meta`.
+pub const GH_ETAG_CACHE_MAX_KEYS: u64 = 64u64
+pub const GH_ETAG_INDEX_META_KEY: str = "github_etag_cache_index_v1"
+priv const GH_TOKEN_CACHE_TTL_MS: i64 = 300_000i64
+priv const GH_DIRECT_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+@derive(Eq, Show)
+pub struct GhEtagCacheEntry {
+    pub etag: str
+    pub body_json: str
+    pub updated_at_ms: i64
+}
+
+/// Returns `true` when the direct HTTPS `curl` fast path should be used for `host` and `token`.
+/// Only `github.com` with a non-empty token uses the direct fast path; GitHub Enterprise / custom hosts
+/// and unauthenticated calls fall back automatically to `gh api`.
+pub fn should_use_github_direct_fast_path(host: str, token: str) -> bool {
+    host.trim().lower() == "github.com" && !token.trim().is_empty()
+}
+
+/// Builds the SQLite `falq_meta` key for a cached GitHub REST ETag entry.
+pub fn gh_etag_meta_key(host: str, path: str) -> str {
+    "github_etag:${host.trim().lower()}:${path.trim()}"
+}
+
+priv fn find_header_body_split(raw: str, from: u64) -> Option<(u64, u64)> {
+    let bytes: [u8] = raw
+    let n = raw.len()
+    let i = from
+    while i < n {
+        if i + 3u64 < n && bytes[i] == '\r' && bytes[i + 1u64] == '\n' && bytes[i + 2u64] == '\r' && bytes[i + 3u64] == '\n' {
+            return .Some((i, i + 4u64))
+        }
+        if i + 1u64 < n && bytes[i] == '\n' && bytes[i + 1u64] == '\n' {
+            return .Some((i, i + 2u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_http_status_line(line: str) -> u16 {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("HTTP/") {
+        return 0u16
+    }
+    let sp = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), ' ')
+    if sp >= trimmed.len() {
+        return 0u16
+    }
+    let rest = trimmed[(sp + 1u64)..trimmed.len()].trim_start()
+    let code_end = 0u64
+    let rbytes: [u8] = rest
+    while code_end < rest.len() && rbytes[code_end] >= '0' && rbytes[code_end] <= '9' {
+        code_end += 1u64
+    }
+    if code_end == 0u64 {
+        return 0u16
+    }
+    let code_u64 = (try std.num.parse_u64(rest[0u64..code_end])).ok() ?? 0u64
+    if code_u64 > 599u64 { 0u16 } else { code_u64.to_u16() }
+}
+
+/// Pure helper extracting `(http_status, etag, body)` from a raw HTTP response (`curl -i` output).
+/// Handles `\r\n` and `\n` separators, case-insensitive `ETag` headers, `304 Not Modified` with empty body,
+/// and intermediate `1xx` / proxy header blocks.
+pub fn parse_http_etag_response(raw_headers_and_body: str) -> (u16, str, str) {
+    if raw_headers_and_body.is_empty() {
+        return (0u16, "", "")
+    }
+    let start = 0u64
+    let headers_block = raw_headers_and_body.clone()
+    let body = ""
+
+    while true {
+        if find_header_body_split(raw_headers_and_body, start) is .Some((sep, next_start)) {
+            let block = raw_headers_and_body[start..sep]
+            let rest = raw_headers_and_body[next_start..raw_headers_and_body.len()]
+            let first_nl = std.bytes.find_byte(block, 0u64, block.len(), '\n')
+            let first_line = block[0u64..first_nl].trim()
+            let st = parse_http_status_line(first_line)
+            // Skip intermediate 1xx or proxy CONNECT header blocks when another HTTP/ block follows.
+            if (st >= 100u16 && st < 200u16 || (st == 200u16 && first_line.lower().contains("connection established"))) && rest.starts_with("HTTP/") {
+                start = next_start
+                continue
+            }
+            headers_block = block.clone()
+            body = rest.clone()
+            break
+        } else {
+            headers_block = raw_headers_and_body[start..raw_headers_and_body.len()].clone()
+            body = ""
+            break
+        }
+    }
+
+    let status = 0u16
+    let etag = ""
+    let first = true
+    for raw_line in headers_block.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if first {
+            first = false
+            status = parse_http_status_line(line)
+            continue
+        }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon < line.len() {
+            let name = line[0u64..colon].trim().lower()
+            if name == "etag" {
+                etag = line[(colon + 1u64)..line.len()].trim().clone()
+            }
+        }
+    }
+    (status, etag, body)
+}
+
+priv fn gh_etag_cache_load(fx: FalqRuntime, host: str, path: str) -> Option<GhEtagCacheEntry> needs { std.sys.Fs } {
+    let key = gh_etag_meta_key(host, path)
+    let raw = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        (try s.get_meta(key)).ok() ?? .None
+    }
+    let .Some(text) = raw else { return .None }
+    if text.is_empty() { return .None }
+    let doc = (try std.json.Value.parse(text)).ok() ?? return .None
+    if !doc.is_object() { return .None }
+    let etag = dig_raw(doc, "etag")
+    let body_json = dig_raw(doc, "body_json")
+    let updated_at_ms = dig_int(doc, "updated_at_ms")
+    if etag.is_empty() { return .None }
+    .Some(GhEtagCacheEntry { etag: etag, body_json: body_json, updated_at_ms: updated_at_ms })
+}
+
+priv fn gh_etag_cache_store(
+    fx: FalqRuntime,
+    host: str,
+    path: str,
+    entry: GhEtagCacheEntry,
+) needs { std.sys.Fs } {
+    if entry.etag.is_empty() { return }
+    let key = gh_etag_meta_key(host, path)
+    let entry_obj = JsonObj {}
+    entry_obj.str("etag", entry.etag)
+    entry_obj.str("body_json", entry.body_json)
+    entry_obj.int("updated_at_ms", entry.updated_at_ms)
+    let entry_json = entry_obj.end()
+
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        let _ = (try s.set_meta(key, entry_json)).is_ok()
+        let keys: Vec<str> = []
+        if ((try s.get_meta(GH_ETAG_INDEX_META_KEY)).ok() ?? .None) is .Some(idx_raw) && !idx_raw.is_empty() {
+            if (try std.json.Value.parse(idx_raw)) is .Ok(arr) && arr.is_array() {
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(v) && v.as_str() is .Some(k) && k != key && !k.is_empty() {
+                        keys.push(k)
+                    }
+                }
+            }
+        }
+        keys.push(key.clone())
+        let evict_count = if keys.len() > GH_ETAG_CACHE_MAX_KEYS { keys.len() - GH_ETAG_CACHE_MAX_KEYS } else { 0u64 }
+        for i in 0u64..evict_count {
+            let _ = (try s.set_meta(keys[i], "")).is_ok()
+        }
+        let kept: Vec<str> = []
+        for i in evict_count..keys.len() {
+            kept.push(keys[i].clone())
+        }
+        let _ = (try s.set_meta(GH_ETAG_INDEX_META_KEY, json_strings(kept.view_of()))).is_ok()
+    }
+}
+
+priv fn resolve_github_rest_token(fx: FalqRuntime) -> str needs { std.sys.Clock, std.sys.Process } {
+    let now_ms = wall_ms()
+    let (cached_tok, checked_at, gh_prog) = std.sync.Shared.with_mutex<ScmState, (str, i64, str)>(fx.scm) { mut st =>
+        (st.github_token.clone(), st.github_token_checked_at_ms, st.gh_program.clone())
+    }
+    if !cached_tok.is_empty() && (checked_at == 0i64 || now_ms - checked_at < GH_TOKEN_CACHE_TTL_MS) {
+        return cached_tok
+    }
+    for kv in fx.base_child_env {
+        if kv.starts_with("GITHUB_TOKEN=") {
+            let tok = kv[13u64..kv.len()].trim().clone()
+            if !tok.is_empty() {
+                std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st =>
+                    st.github_token = tok.clone()
+                    st.github_token_checked_at_ms = now_ms
+                }
+                return tok
+            }
+        }
+        if kv.starts_with("GH_TOKEN=") {
+            let tok = kv[9u64..kv.len()].trim().clone()
+            if !tok.is_empty() {
+                std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st =>
+                    st.github_token = tok.clone()
+                    st.github_token_checked_at_ms = now_ms
+                }
+                return tok
+            }
+        }
+    }
+    if checked_at > 0i64 && now_ms - checked_at < GH_TOKEN_CACHE_TTL_MS {
+        return ""
+    }
+    let resolved = ""
+    if gh_prog == "gh" {
+        if (try run_gh(fx, ["auth", "token"], "", 5_000_000_000u64)) is .Ok((stdout, _, true)) {
+            resolved = stdout.trim().clone()
+        }
+    }
+    std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st =>
+        st.github_token = resolved.clone()
+        st.github_token_checked_at_ms = now_ms
+    }
+    resolved
+}
+
+priv struct GhDirectGetReq {
+    pub path: str
+    pub token: str
+    pub cached_etag: str = ""
+    pub accept: str = "application/vnd.github+json"
+}
+
+priv fn gh_rest_direct_get(
+    fx: FalqRuntime,
+    req: GhDirectGetReq,
+) -> Result<(u16, str, str), GhError> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let raw_rand = std.sys.Random.bytes(12u64) catch {
+        _ => return .Err(GhError { reason: "invalid", detail: "random failed" })
+    }
+    let cfg_path = "/tmp/falq-gh-${std.enc.hex_str(raw_rand.view_of())}.cfg"
+    let clean_tok = req.token.replace("\r", "").replace("\n", "").replace("\"", "")
+    let clean_accept = req.accept.replace("\r", "").replace("\n", "").replace("\"", "")
+    let cfg_lines: Vec<str> = [
+        "header = \"Authorization: Bearer ${clean_tok}\"",
+        "header = \"Accept: ${clean_accept}\"",
+        "header = \"X-GitHub-Api-Version: 2022-11-28\"",
+        "header = \"User-Agent: falq\"",
+    ]
+    if !req.cached_etag.is_empty() {
+        let clean_etag = req.cached_etag.replace("\r", "").replace("\n", "").replace("\"", "\\\"")
+        cfg_lines.push("header = \"If-None-Match: ${clean_etag}\"")
+    }
+    if !write_private(cfg_path, std.text.join(cfg_lines, "\n")) {
+        return .Err(GhError { reason: "invalid", detail: "failed to write private curl header config" })
+    }
+    defer { let _ = (try std.sys.Fs.remove(cfg_path)).is_ok() }
+
+    let clean_path = if req.path.starts_with("/") { req.path[1u64..req.path.len()].clone() } else { req.path.clone() }
+    let url = "https://api.github.com/${clean_path}"
+    let program = std.sync.Shared.with_mutex<ScmState, str>(fx.scm) { mut st => st.github_rest_program.clone() }
+    let ran = std.sys.Process.run_status(std.sys.Command {
+        program: program,
+        args: ["-sS", "-i", "--compressed", "--max-time", "15", "-K", cfg_path.clone(), url],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: GH_DIRECT_TIMEOUT_NS,
+    }) catch {
+        std.sys.IoError { .. } => return .Err(GhError { reason: "unreachable", detail: "direct GitHub REST curl failed" })
+    }
+    if ran.timed_out {
+        return .Err(GhError { reason: "unreachable", detail: "GitHub REST request timed out" })
+    }
+    let (status, etag, body) = parse_http_etag_response(ran.stdout)
+    if status == 0u16 {
+        return .Err(GhError { reason: "unreachable", detail: if ran.stderr.trim().is_empty() { "unparseable HTTP response" } else { ran.stderr.trim().clone() } })
+    }
+    .Ok((status, etag, body))
+}
+
+/// Performs a conditional GitHub REST `GET` using `If-None-Match` (`ETag` -> `304 Not Modified`)
+/// persisted in SQLite `falq_meta` (bounded to 64 keys).
+///
+/// - For `github.com` with a cached token (from `GITHUB_TOKEN` / `GH_TOKEN` / `gh auth token`),
+///   uses the direct HTTPS `curl` fast path with a private `0600` header config and `--compressed`.
+/// - On HTTP `304 Not Modified`, immediately returns cached `body_json` with 0 GitHub API rate-limit cost.
+/// - Automatically falls back to `gh api` for GitHub Enterprise / custom hosts or when no token is available.
+pub fn github_rest_get_cached(
+    fx: FalqRuntime,
+    host: str,
+    path: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { GhError } {
+    let norm_host = host.trim().lower()
+    let cached = gh_etag_cache_load(fx, norm_host, path)
+    let cached_etag = if cached is .Some(c) { c.etag.clone() } else { "" }
+
+    let (gh_prog, rest_prog) = std.sync.Shared.with_mutex<ScmState, (str, str)>(fx.scm) { mut st =>
+        (st.gh_program.clone(), st.github_rest_program.clone())
+    }
+    let allow_direct = gh_prog == "gh" || rest_prog != "curl"
+    if allow_direct {
+        let token = resolve_github_rest_token(fx)
+        if should_use_github_direct_fast_path(norm_host, token) {
+            if gh_rest_direct_get(fx, GhDirectGetReq { path: path.clone(), token: token, cached_etag: cached_etag }) is .Ok((status, etag, body)) {
+                if status == 304u16 && cached is .Some(hit) {
+                    gh_etag_cache_store(fx, norm_host, path, GhEtagCacheEntry {
+                        etag: if etag.is_empty() { hit.etag.clone() } else { etag },
+                        body_json: hit.body_json.clone(),
+                        updated_at_ms: wall_ms(),
+                    })
+                    return hit.body_json
+                }
+                if status >= 200u16 && status < 300u16 {
+                    if !etag.is_empty() {
+                        gh_etag_cache_store(fx, norm_host, path, GhEtagCacheEntry {
+                            etag: etag,
+                            body_json: body.clone(),
+                            updated_at_ms: wall_ms(),
+                        })
+                    }
+                    return body
+                }
+                if status == 401u16 {
+                    std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st =>
+                        st.github_token = ""
+                        st.github_token_checked_at_ms = 0i64
+                    }
+                }
+            }
+        }
+    }
+
+    gh_rest(fx, norm_host, "GET", path)?
+}
+
+priv fn github_rest_get_cached_json(
+    fx: FalqRuntime,
+    host: str,
+    path: str,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { GhError } {
+    let body = github_rest_get_cached(fx, host, path)?
     std.json.Value.parse(body) catch { _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" } }
 }
 

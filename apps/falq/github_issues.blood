@@ -50,12 +50,12 @@ pub fn add_github_ext_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy
     b.add(.Post, "/api/v1/github/repos/star", ROUTE_GH_REPOS_STAR_POST, policy)?
 }
 
-/// Dispatches a matched GitHub REST route (`9920u32`..`9934u32`), or returns `.None` for other route IDs.
+/// Dispatches a matched GitHub REST route (`9820u32`..`9834u32`), or returns `.None` for other route IDs.
 pub fn dispatch_github_ext_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     match route_id {
         ROUTE_GH_ISSUES_LIST => .Some(gh_ext_reply(try handle_gh_issues_list(fx, req)))
         ROUTE_GH_ISSUES_TEMPLATES => .Some(gh_ext_reply(try handle_gh_issues_templates(req)))
@@ -322,7 +322,7 @@ priv fn parse_issues_list_json(repo: str, raw: std.json.Value, is_search: bool) 
 
 // ---- 1. GitHub Issues handlers ----
 
-priv fn handle_gh_issues_list(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_list(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let state_raw = query_value(req, "state").trim().lower()
     let state = if state_raw.is_empty() { "open" } else { state_raw }
@@ -340,20 +340,20 @@ priv fn handle_gh_issues_list(fx: FalqRuntime, req: http.Request) -> str needs {
     }
     let q = query_value(req, "query").trim().clone()
     if q.is_empty() {
-        let reply = gh_rest_json(fx, t.host, "repos/${t.repository}/issues?state=${state}&per_page=${limit}")?
+        let reply = github_rest_get_cached_json(fx, t.host, "repos/${t.repository}/issues?state=${state}&per_page=${limit}")?
         return parse_issues_list_json(t.repository, reply, false)
     }
     let state_filter = if state == "all" { "" } else { " is:${state}" }
     let search_q = "repo:${t.repository} is:issue${state_filter} ${q}"
-    let reply = gh_rest_json(fx, t.host, "search/issues?q=${url_encode_value(search_q)}&per_page=${limit}")?
+    let reply = github_rest_get_cached_json(fx, t.host, "search/issues?q=${url_encode_value(search_q)}&per_page=${limit}")?
     parse_issues_list_json(t.repository, reply, true)
 }
 
-priv fn handle_gh_issues_get(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_get(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let number = need_route_number(req)?
-    let issue = gh_rest_json(fx, t.host, "repos/${t.repository}/issues/${number}")?
-    let comments = gh_rest_json(fx, t.host, "repos/${t.repository}/issues/${number}/comments?per_page=100")?
+    let issue = github_rest_get_cached_json(fx, t.host, "repos/${t.repository}/issues/${number}")?
+    let comments = github_rest_get_cached_json(fx, t.host, "repos/${t.repository}/issues/${number}/comments?per_page=100")?
     let o = JsonObj {}
     o.flag("ok", true)
     o.put("issue", format_issue_detail_json(issue, comments))
@@ -700,9 +700,109 @@ priv fn mark_cached_guide_json(raw: str) -> str {
     o.end()
 }
 
+priv fn fetch_batched_pr_detail(
+    fx: FalqRuntime,
+    t: GhRepoTarget,
+    number: i64,
+) -> Option<BatchedPrDetail> needs { std.sys.Process } {
+    let vars: Vec<(str, GhVar)> = [
+        ("owner", .Text { value: t.owner.clone() }),
+        ("name", .Text { value: t.name.clone() }),
+        ("number", .Plain { value: "${number}" }),
+    ]
+    let data = (try gh_graphql(fx, t.host, build_batched_pr_graphql_query(), vars, "repository.pullRequest")).ok() ?? return .None
+    (parse_batched_pr_graphql_json(data.encode())).ok()
+}
+
+priv fn build_pr_guide_json_from_batched(detail: BatchedPrDetail, cached: bool) -> str {
+    let total_add = 0i64
+    let total_del = 0i64
+    let file_items: Vec<str> = []
+    let code_count = 0u64
+    let test_count = 0u64
+    let has_sensitive = false
+    let has_workflow = false
+    let large_files: Vec<str> = []
+    let groups_seen: Vec<str> = []
+
+    for f in detail.files {
+        if f.path.is_empty() { continue }
+        total_add += f.additions
+        total_del += f.deletions
+        let group = change_category(f.path)
+        if !groups_seen.contains(group) { groups_seen.push(group.clone()) }
+        if group == "code" { code_count += 1u64 }
+        if group == "tests" { test_count += 1u64 }
+        if is_sensitive_path(f.path) { has_sensitive = true }
+        if f.path.lower().starts_with(".github/workflows/") { has_workflow = true }
+        if f.additions + f.deletions >= 200i64 && large_files.len() < 5u64 {
+            large_files.push(f.path.clone())
+        }
+        let fo = JsonObj {}
+        fo.str("path", f.path)
+        fo.int("additions", f.additions)
+        fo.int("deletions", f.deletions)
+        fo.str("group", group)
+        file_items.push(fo.end())
+    }
+    if total_add == 0i64 && total_del == 0i64 {
+        total_add = detail.additions
+        total_del = detail.deletions
+    }
+
+    let risks: Vec<str> = []
+    if total_add + total_del >= 500i64 {
+        risks.push("Large diff (+${total_add}/-${total_del} lines); review in smaller file groups.")
+    }
+    if has_sensitive {
+        risks.push("Touches auth, security, schema, or migration files.")
+    }
+    if has_workflow {
+        risks.push("Modifies CI/CD workflow definitions under .github/workflows/.")
+    }
+    if code_count > 0u64 && test_count == 0u64 {
+        risks.push("Changes ${code_count} code file(s) without accompanying test changes.")
+    }
+    for lf in large_files {
+        risks.push("High churn in ${lf} (>=200 lines changed).")
+    }
+
+    let group_desc = if groups_seen.is_empty() { "no files" } else { std.text.join(groups_seen, ", ") }
+    let summary_head = if detail.title.is_empty() { "PR #${detail.number}" } else { detail.title }
+    let summary = "${summary_head} — ${file_items.len()} file(s) (+${total_add}/-${total_del}) across ${group_desc}"
+
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.int("number", detail.number)
+    o.str("head_sha", detail.head_ref_oid)
+    o.flag("cached", cached)
+    o.str("summary", summary)
+    o.put("risk_areas", json_strings(risks.view_of()))
+    o.put("files", json_list(file_items.view_of()))
+    o.end()
+}
+
 priv fn handle_gh_pr_guide(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let number = need_route_number(req)?
+    if fetch_batched_pr_detail(fx, t, number) is .Some(detail) {
+        if !detail.head_ref_oid.is_empty() {
+            let key = pr_guide_cache_key(t.repository, number, detail.head_ref_oid)
+            let hit: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+                (try s.get_meta(key)).ok() ?? .None
+            }
+            if hit is .Some(saved) && !saved.is_empty() {
+                return mark_cached_guide_json(saved)
+            }
+            let fresh = build_pr_guide_json_from_batched(detail, false)
+            std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+                let _ = (try s.set_meta(key, fresh)).is_ok()
+            }
+            return fresh
+        }
+        return build_pr_guide_json_from_batched(detail, false)
+    }
+
     let args: Vec<str> = [
         "pr", "view", "${number}",
         "--repo=${t.host}/${t.repository}",
@@ -757,39 +857,61 @@ priv fn truncate_log(text: str, max_bytes: u64) -> str {
 priv fn handle_gh_pr_artifacts(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let number = need_route_number(req)?
-    let args: Vec<str> = [
-        "pr", "checks", "${number}",
-        "--repo=${t.host}/${t.repository}",
-        "--json", "name,state,bucket,link,workflow,description,startedAt,completedAt",
-    ]
-    let (stdout, stderr, ok) = run_gh(fx, args)?
-    // `gh pr checks` returns non-zero when checks fail or are pending even though stdout holds valid JSON.
-    let parsed_opt = (try std.json.Value.parse(stdout)).ok()
-    let .Some(checks_val) = parsed_opt else {
-        if !ok { fail gh_failure(stdout, stderr) }
-        fail GhError { reason: "invalid", detail: "GitHub's PR checks cannot be read" }
-    }
     let check_items: Vec<str> = []
     let failed_run_ids: Vec<str> = []
-    if checks_val.is_array() {
-        for i in 0u64..checks_val.len() {
-            let .Some(c) = checks_val.at_view(i) else { continue }
-            let bucket = dig_str(c, "bucket").lower()
-            let state = dig_str(c, "state").lower()
-            let link = dig_str(c, "link")
+
+    if fetch_batched_pr_detail(fx, t, number) is .Some(detail) {
+        for c in detail.checks {
+            let state = if !c.conclusion.is_empty() { c.conclusion.clone() } else { c.status.clone() }
             let co = JsonObj {}
-            co.str("name", dig_str(c, "name"))
+            co.str("name", c.name)
             co.str("state", state)
-            co.str("bucket", bucket)
-            co.str("link", link)
-            co.str("workflow", dig_str(c, "workflow"))
-            co.str("description", dig_str(c, "description"))
-            co.str("started_at", dig_str(c, "startedAt"))
-            co.str("completed_at", dig_str(c, "completedAt"))
+            co.str("bucket", c.bucket)
+            co.str("link", c.details_url)
+            co.str("workflow", c.workflow)
+            co.str("description", c.description)
+            co.str("started_at", c.started_at)
+            co.str("completed_at", c.completed_at)
             check_items.push(co.end())
-            if (bucket == "fail" || state == "failure" || state == "error") && failed_run_ids.len() < GH_FAILED_LOGS_MAX_RUNS {
-                if extract_actions_run_id(link) is .Some(rid) && !failed_run_ids.contains(rid) {
+            if (c.bucket == "fail" || state == "failure" || state == "error") && failed_run_ids.len() < GH_FAILED_LOGS_MAX_RUNS {
+                if extract_actions_run_id(c.details_url) is .Some(rid) && !failed_run_ids.contains(rid) {
                     failed_run_ids.push(rid)
+                }
+            }
+        }
+    } else {
+        let args: Vec<str> = [
+            "pr", "checks", "${number}",
+            "--repo=${t.host}/${t.repository}",
+            "--json", "name,state,bucket,link,workflow,description,startedAt,completedAt",
+        ]
+        let (stdout, stderr, ok) = run_gh(fx, args)?
+        // `gh pr checks` returns non-zero when checks fail or are pending even though stdout holds valid JSON.
+        let parsed_opt = (try std.json.Value.parse(stdout)).ok()
+        let .Some(checks_val) = parsed_opt else {
+            if !ok { fail gh_failure(stdout, stderr) }
+            fail GhError { reason: "invalid", detail: "GitHub's PR checks cannot be read" }
+        }
+        if checks_val.is_array() {
+            for i in 0u64..checks_val.len() {
+                let .Some(c) = checks_val.at_view(i) else { continue }
+                let bucket = dig_str(c, "bucket").lower()
+                let state = dig_str(c, "state").lower()
+                let link = dig_str(c, "link")
+                let co = JsonObj {}
+                co.str("name", dig_str(c, "name"))
+                co.str("state", state)
+                co.str("bucket", bucket)
+                co.str("link", link)
+                co.str("workflow", dig_str(c, "workflow"))
+                co.str("description", dig_str(c, "description"))
+                co.str("started_at", dig_str(c, "startedAt"))
+                co.str("completed_at", dig_str(c, "completedAt"))
+                check_items.push(co.end())
+                if (bucket == "fail" || state == "failure" || state == "error") && failed_run_ids.len() < GH_FAILED_LOGS_MAX_RUNS {
+                    if extract_actions_run_id(link) is .Some(rid) && !failed_run_ids.contains(rid) {
+                        failed_run_ids.push(rid)
+                    }
                 }
             }
         }
@@ -941,7 +1063,7 @@ priv fn parse_repo_lookup_json(reply: std.json.Value) -> str {
     o.end()
 }
 
-priv fn handle_gh_repos_lookup(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_repos_lookup(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let q = query_value(req, "query").trim().clone()
     if q.is_empty() {
         fail GhError { reason: "invalid", detail: "'query' is required" }
@@ -961,7 +1083,7 @@ priv fn handle_gh_repos_lookup(fx: FalqRuntime, req: http.Request) -> str needs 
         }
         std.num.min(n, 30i64)
     }
-    let reply = gh_rest_json(fx, host, "search/repositories?q=${url_encode_value(q)}&per_page=${limit}")?
+    let reply = github_rest_get_cached_json(fx, host, "search/repositories?q=${url_encode_value(q)}&per_page=${limit}")?
     parse_repo_lookup_json(reply)
 }
 

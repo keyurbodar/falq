@@ -2,7 +2,7 @@
 /// Zero network calls: all `gh` commands run against a temporary fake `gh` script.
 namespace falq
 
-priv layer GithubExtTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv layer GithubExtTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_github_ext_routes(mut b, http.RoutePolicy { body_plan: .Buffer })?
     }
@@ -353,4 +353,209 @@ test "github_issues: repo lookup, publish, star GET/POST, and unknown route pass
             assert srv.get("/api/v1/github/nonexistent").status == 404u16
         }
     }
+}
+
+priv const FAKE_CURL_ETAG: str = r##"#!/bin/sh
+d=$(dirname "$0")
+cfg=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-K" ]; then
+    cfg="$a"
+  fi
+  prev="$a"
+done
+printf '%s ' "$@" >> "$d/curl_log"
+echo >> "$d/curl_log"
+if [ -n "$cfg" ] && grep -q 'If-None-Match: \\"etag-v1\\"' "$cfg"; then
+  printf 'HTTP/2 304\r\netag: "etag-v1"\r\n\r\n'
+  exit 0
+fi
+printf 'HTTP/2 200\r\netag: "etag-v1"\r\ncontent-type: application/json\r\n\r\n[{"number":42,"title":"Cached ETag Issue","state":"open"}]'
+"##
+
+test "github_issues: ETag 200 store -> 304 Not Modified cache hit without data loss and enterprise gh fallback" {
+    // 1. Pure parse_http_etag_response tests.
+    let (st200, et200, b200) = parse_http_etag_response("HTTP/2 200\r\nETag: \"abc123\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}")
+    assert st200 == 200u16 && et200 == "\"abc123\"" && b200 == "{\"ok\":true}"
+
+    let (st304, et304, b304) = parse_http_etag_response("HTTP/2 304\r\netag: W/\"xyz\"\r\n\r\n")
+    assert st304 == 304u16 && et304 == "W/\"xyz\"" && b304.is_empty()
+
+    let (st_proxy, et_proxy, b_proxy) = parse_http_etag_response("HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 200\r\nETag: \"p1\"\r\n\r\n[1,2]")
+    assert st_proxy == 200u16 && et_proxy == "\"p1\"" && b_proxy == "[1,2]"
+
+    // 2. Direct fast-path routing predicate: github.com + token only; Enterprise falls back to gh.
+    assert should_use_github_direct_fast_path("github.com", "gho_token")
+    assert should_use_github_direct_fast_path("GITHUB.COM", "gho_token")
+    assert !should_use_github_direct_fast_path("github.com", "")
+    assert !should_use_github_direct_fast_path("ghe.corp.internal", "gho_token")
+
+    // 3. End-to-end ETag 200 -> 304 hit via fake curl + Enterprise fallback to fake gh.
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-gh-etag")?
+        defer { let _ = try td.close() }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        setup_fake_gh_issues(fx, td.path())?
+
+        let fake_curl = "${td.path()}/fake_curl"
+        std.sys.write_text(fake_curl, FAKE_CURL_ETAG)?
+        std.sys.write_text("${td.path()}/curl_log", "")?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "chmod",
+            args: ["755", fake_curl.clone()],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+
+        std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st =>
+            st.github_token = "gho_test_token"
+            st.github_token_checked_at_ms = wall_ms()
+            st.github_rest_program = fake_curl.clone()
+        }
+
+        // First call: HTTP 200 -> stores ETag + body in SQLite falq_meta.
+        let body1 = github_rest_get_cached(fx, "github.com", "repos/acme/app/issues?state=open")?
+        assert body1.contains("Cached ETag Issue")
+        let meta_entry = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+            (try s.get_meta(gh_etag_meta_key("github.com", "repos/acme/app/issues?state=open"))).ok() ?? .None
+        }
+        assert meta_entry.is_some()
+
+        // Second call: sends If-None-Match -> fake curl returns 304 -> cached body returned intact!
+        let body2 = github_rest_get_cached(fx, "github.com", "repos/acme/app/issues?state=open")?
+        assert body2 == body1
+
+        // Verify curl received --compressed and gh was NOT invoked for github.com fast path.
+        let curl_log = std.sys.Fs.read_text("${td.path()}/curl_log")?
+        assert curl_log.contains("--compressed")
+        assert asked_gh(td.path())?.is_empty()
+
+        // Enterprise host MUST fall back to `gh` CLI (never calling fake_curl).
+        let ghe_body = github_rest_get_cached(fx, "ghe.corp.internal", "repos/acme/app/issues")?
+        assert ghe_body.contains("Fix crash")
+        let gh_calls = asked_gh(td.path())?
+        assert !gh_calls.is_empty() && gh_calls[0].contains("--hostname ghe.corp.internal")
+    }
+}
+
+test "github_issues: batched GraphQL query builder and pure response parser" {
+    let q = build_batched_pr_graphql_query()
+    assert q.contains("headRefOid")
+    assert q.contains("mergeable")
+    assert q.contains("statusCheckRollup")
+    assert q.contains("reviewThreads(first: 50)")
+    assert q.contains("comments(first: 50)")
+    assert q.contains("closingIssuesReferences")
+
+    let sample = r##"{
+      "data": {
+        "repository": {
+          "pullRequest": {
+            "id": "PR_kwDO123",
+            "number": 77,
+            "title": "Hybrid GraphQL + ETag acceleration",
+            "body": "Reduces GitHub latency.",
+            "url": "https://github.com/acme/app/pull/77",
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feat/fast-gh",
+            "baseRefName": "main",
+            "headRefOid": "deadbeef1234",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "additions": 120,
+            "deletions": 15,
+            "changedFiles": 2,
+            "author": { "login": "alice" },
+            "files": {
+              "nodes": [
+                { "path": "apps/falq/github_pr.blood", "additions": 100, "deletions": 10 },
+                { "path": "apps/falq/github_queries.blood", "additions": 20, "deletions": 5 }
+              ]
+            },
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS",
+                      "contexts": {
+                        "nodes": [
+                          {
+                            "__typename": "CheckRun",
+                            "name": "blood test",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "detailsUrl": "https://github.com/acme/app/actions/runs/9991/job/1",
+                            "startedAt": "2026-12-29T10:00:00Z",
+                            "completedAt": "2026-12-29T10:01:00Z",
+                            "checkSuite": { "workflowRun": { "workflow": { "name": "CI" } } }
+                          },
+                          {
+                            "__typename": "StatusContext",
+                            "context": "lint/check",
+                            "state": "FAILURE",
+                            "targetUrl": "https://ci.example/lint",
+                            "description": "1 lint error",
+                            "createdAt": "2026-12-29T10:00:30Z"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "reviewThreads": {
+              "nodes": [
+                {
+                  "id": "RT_1",
+                  "isResolved": false,
+                  "isOutdated": false,
+                  "path": "apps/falq/github_pr.blood",
+                  "line": 42,
+                  "comments": {
+                    "nodes": [
+                      { "id": "RC_1", "body": "Nice ETag parser!", "createdAt": "2026-12-29T10:02:00Z", "url": "https://github.com/acme/app/pull/77#discussion_r1", "author": { "login": "bob" } }
+                    ]
+                  }
+                }
+              ]
+            },
+            "comments": {
+              "nodes": [
+                { "id": "IC_1", "body": "LGTM", "createdAt": "2026-12-29T10:03:00Z", "url": "https://github.com/acme/app/pull/77#issuecomment-1", "author": { "login": "carol" } }
+              ]
+            },
+            "closingIssuesReferences": {
+              "nodes": [
+                { "number": 42, "title": "Speed up GitHub PR panel", "state": "OPEN", "url": "https://github.com/acme/app/issues/42" }
+              ]
+            }
+          }
+        }
+      }
+    }"##
+
+    let parsed = parse_batched_pr_graphql_json(sample)
+    assert parsed.is_ok()
+    if parsed is .Ok(d) {
+        assert d.number == 77i64 && d.head_ref_oid == "deadbeef1234"
+        assert d.mergeable == "mergeable" && d.review_decision == "approved" && d.author == "alice"
+        assert d.rollup_state == "success" && d.checks.len() == 2u64
+        assert d.checks[0].name == "blood test" && d.checks[0].bucket == "pass" && d.checks[0].workflow == "CI"
+        assert d.checks[1].name == "lint/check" && d.checks[1].bucket == "fail"
+        assert d.review_threads.len() == 1u64 && d.review_threads[0].path == "apps/falq/github_pr.blood" && d.review_threads[0].comments.len() == 1u64 && d.review_threads[0].comments[0].author == "bob"
+        assert d.comments.len() == 1u64 && d.comments[0].author == "carol" && d.comments[0].body == "LGTM"
+        assert d.closing_issues.len() == 1u64 && d.closing_issues[0].number == 42i64
+        assert d.files.len() == 2u64
+    }
+
+    assert parse_batched_pr_graphql_json("not json").is_err()
+    assert parse_batched_pr_graphql_json("{\"data\":{}}").is_err()
 }

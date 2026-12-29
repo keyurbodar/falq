@@ -26,6 +26,8 @@ pub const USAGE_LIMITS_EVENT_NAME: str = "provider_usage_limits_updated"
 
 /// Default cache freshness TTL (60s).
 pub const USAGE_LIMITS_CACHE_TTL_MS: i64 = 60_000i64
+/// Default stale threshold for provider usage snapshots (5 min).
+pub const USAGE_LIMITS_STALE_AFTER_MS: i64 = 300_000i64
 
 priv const UL_AGY_TIMEOUT_NS: u64 = 12_000_000_000u64
 priv const UL_GH_TIMEOUT_NS: u64 = 5_000_000_000u64
@@ -46,6 +48,9 @@ pub struct UsageWindowWire {
     pub label: str
     pub used_percent: f64
     pub resets_at: str = ""
+    pub resets_in_seconds: i64 = 0i64
+    pub source: str = "cached"
+    pub stale_after_ms: i64 = 300_000i64
     pub overage_allowed: Option<bool> = .None
     pub window_duration_mins: Option<u64> = .None
     pub model_ids: Vec<str> = []
@@ -65,6 +70,13 @@ pub struct ExternalUsageLinkWire {
 pub struct ProviderUsageLimitsWire {
     pub checked_at: str
     pub windows: Vec<UsageWindowWire> = []
+    pub source: str = "cached"
+    pub stale_after_ms: i64 = 300_000i64
+    pub stale: bool = false
+    pub last_error: str = ""
+    pub session_input_tokens: i64 = 0i64
+    pub session_output_tokens: i64 = 0i64
+    pub session_turns: i64 = 0i64
     pub zero_spend_cap: Option<bool> = .None
     pub credential_fingerprint: str = ""
     pub external_usage: Option<ExternalUsageLinkWire> = .None
@@ -235,6 +247,56 @@ priv fn ul_now_rfc3339() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
 }
 
+/// Computes seconds remaining until `resets_at` (RFC3339) relative to `now_ms`, clamped to `>= 0`.
+pub fn compute_resets_in_seconds(resets_at: str, now_ms: i64) -> i64 {
+    if resets_at.trim().is_empty() { return 0i64 }
+    let parsed = (try std.time.parse_rfc3339(resets_at.trim())).ok() ?? return 0i64
+    let resets_at_ms = parsed.ns / 1_000_000i64
+    let diff_ms = resets_at_ms - now_ms
+    if diff_ms <= 0i64 { 0i64 } else { diff_ms / 1_000i64 }
+}
+
+priv fn ul_valid_source(source: str) -> str {
+    match source {
+        "live_turn" | "oauth_probe" | "cli_probe" | "cached" => source.clone()
+        _ => "cached"
+    }
+}
+
+priv fn ul_stamp_window(win: UsageWindowWire, now_ms: i64, source: str = "") -> UsageWindowWire {
+    let eff_source = if source.is_empty() { ul_valid_source(win.source) } else { ul_valid_source(source) }
+    let resets_in = if !win.resets_at.is_empty() { compute_resets_in_seconds(win.resets_at, now_ms) } else { if win.resets_in_seconds > 0i64 { win.resets_in_seconds } else { 0i64 } }
+    UsageWindowWire {
+        source: eff_source,
+        resets_in_seconds: resets_in,
+        ..win.clone()
+    }
+}
+
+priv fn ul_stamp_provider(p: ProviderUsageLimitsWire, now_ms: i64, source: str) -> ProviderUsageLimitsWire {
+    let eff_source = ul_valid_source(source)
+    let stamped_windows: Vec<UsageWindowWire> = [ul_stamp_window(w, now_ms, eff_source) for w in p.windows]
+    ProviderUsageLimitsWire {
+        source: eff_source,
+        windows: stamped_windows,
+        ..p.clone()
+    }
+}
+
+/// Normalizes a harness or provider identifier to its canonical usage-limits provider key.
+pub fn normalize_usage_provider_id(harness_id: str) -> str {
+    let low = std.text.ascii_lower_str(harness_id.trim())
+    match low {
+        "claude" | "claude-code" | "claude_code" | "anthropic" => "claude"
+        "antigravity" | "agy" | "gemini" => "antigravity"
+        "codex" | "openai" => "codex"
+        "opencode" | "opencode-go" | "opencode_go" => "opencode"
+        "copilot" | "github-copilot" | "github_copilot" => "copilot"
+        "cursor" => "cursor"
+        _ => low
+    }
+}
+
 // ---- wire serialization (exact camelCase schema) ----
 
 priv fn ul_write_window(mut w: std.json.Writer, win: UsageWindowWire) {
@@ -258,6 +320,9 @@ priv fn ul_write_window(mut w: std.json.Writer, win: UsageWindowWire) {
     if !win.resets_at.is_empty() {
         w.key("resetsAt"); w.str(win.resets_at)
     }
+    w.key("resetsInSeconds"); w.i64(if win.resets_in_seconds > 0i64 { win.resets_in_seconds } else { 0i64 })
+    w.key("source"); w.str(ul_valid_source(win.source))
+    w.key("staleAfterMs"); w.i64(if win.stale_after_ms > 0i64 { win.stale_after_ms } else { USAGE_LIMITS_STALE_AFTER_MS })
     if win.overage_allowed is .Some(ov) {
         w.key("overageAllowed"); w.bool(ov)
     }
@@ -270,6 +335,19 @@ priv fn ul_write_window(mut w: std.json.Writer, win: UsageWindowWire) {
 priv fn ul_write_provider(mut w: std.json.Writer, p: ProviderUsageLimitsWire) {
     w.begin_object()
     w.key("checkedAt"); w.str(p.checked_at)
+    w.key("source"); w.str(ul_valid_source(p.source))
+    w.key("staleAfterMs"); w.i64(if p.stale_after_ms > 0i64 { p.stale_after_ms } else { USAGE_LIMITS_STALE_AFTER_MS })
+    if p.stale {
+        w.key("stale"); w.bool(true)
+    }
+    if !p.last_error.is_empty() {
+        w.key("lastError"); w.str(p.last_error)
+    }
+    if p.session_turns > 0i64 || p.session_input_tokens > 0i64 || p.session_output_tokens > 0i64 {
+        w.key("sessionInputTokens"); w.i64(p.session_input_tokens)
+        w.key("sessionOutputTokens"); w.i64(p.session_output_tokens)
+        w.key("sessionTurns"); w.i64(p.session_turns)
+    }
     w.key("windows")
     w.begin_array()
     for win in p.windows {
@@ -386,6 +464,9 @@ priv fn ul_parse_window_value(v: std.json.Value) -> Option<UsageWindowWire> {
     let label = if label_raw.is_empty() { id.clone() } else { label_raw }
     let used = ul_first_f64(v, ["usedPercent", "used_percent", "utilization"]) ?? return .None
     let resets_at = ul_first_timestamp(v, ["resetsAt", "resets_at", "reset_time"])
+    let resets_in = ul_get_i64(v, "resetsInSeconds") ?? ul_get_i64(v, "resets_in_seconds") ?? 0i64
+    let source = ul_valid_source(ul_get_str(v, "source"))
+    let stale_after_ms = ul_get_i64(v, "staleAfterMs") ?? ul_get_i64(v, "stale_after_ms") ?? USAGE_LIMITS_STALE_AFTER_MS
     let overage_allowed: Option<bool> = if ul_get_bool(v, "overageAllowed") is .Some(b) { .Some(b) } else { ul_get_bool(v, "overage_allowed") }
     let duration: Option<u64> = if ul_get_u64(v, "windowDurationMins") is .Some(d) { .Some(d) } else { ul_get_u64(v, "window_duration_mins") }
     let model_ids = ul_get_str_list(v, "modelIds")
@@ -396,6 +477,9 @@ priv fn ul_parse_window_value(v: std.json.Value) -> Option<UsageWindowWire> {
         label: label,
         used_percent: ul_clamp_pct(used),
         resets_at: resets_at,
+        resets_in_seconds: if resets_in > 0i64 { resets_in } else { 0i64 },
+        source: source,
+        stale_after_ms: if stale_after_ms > 0i64 { stale_after_ms } else { USAGE_LIMITS_STALE_AFTER_MS },
         overage_allowed: overage_allowed,
         window_duration_mins: duration,
         model_ids: model_ids,
@@ -406,6 +490,14 @@ priv fn ul_parse_window_value(v: std.json.Value) -> Option<UsageWindowWire> {
 priv fn ul_parse_provider_value(v: std.json.Value) -> Option<ProviderUsageLimitsWire> {
     if !v.is_object() { return .None }
     let checked_at = ul_get_str(v, "checkedAt")
+    let source = ul_valid_source(ul_get_str(v, "source"))
+    let stale_after_ms = ul_get_i64(v, "staleAfterMs") ?? ul_get_i64(v, "stale_after_ms") ?? USAGE_LIMITS_STALE_AFTER_MS
+    let stale = ul_get_bool(v, "stale") ?? false
+    let last_error = ul_get_str(v, "lastError")
+    if last_error.is_empty() { last_error = ul_get_str(v, "last_error") }
+    let session_input_tokens = ul_get_i64(v, "sessionInputTokens") ?? ul_get_i64(v, "session_input_tokens") ?? 0i64
+    let session_output_tokens = ul_get_i64(v, "sessionOutputTokens") ?? ul_get_i64(v, "session_output_tokens") ?? 0i64
+    let session_turns = ul_get_i64(v, "sessionTurns") ?? ul_get_i64(v, "session_turns") ?? 0i64
     let windows: Vec<UsageWindowWire> = []
     if v.get_view("windows") is .Some(arr) && arr.is_array() {
         for i in 0u64..arr.len() {
@@ -441,6 +533,13 @@ priv fn ul_parse_provider_value(v: std.json.Value) -> Option<ProviderUsageLimits
     .Some(ProviderUsageLimitsWire {
         checked_at: checked_at,
         windows: windows,
+        source: source,
+        stale_after_ms: if stale_after_ms > 0i64 { stale_after_ms } else { USAGE_LIMITS_STALE_AFTER_MS },
+        stale: stale,
+        last_error: last_error,
+        session_input_tokens: session_input_tokens,
+        session_output_tokens: session_output_tokens,
+        session_turns: session_turns,
         zero_spend_cap: zero_spend_cap,
         credential_fingerprint: fingerprint,
         external_usage: ext_usage,
@@ -554,9 +653,9 @@ pub fn merge_windows_by_id(existing: [UsageWindowWire], updates: [UsageWindowWir
 }
 
 /// Merges a fresh probe result with a previously cached entry:
-/// - On success (or when `fresh.windows` is non-empty), replaces with `fresh`.
-/// - On transient `probeFailed`, preserves last-good `windows`, `zero_spend_cap`, and `external_usage`
-///   from `prev` while recording the new `checked_at` and `unavailable` status.
+/// - On success (or when `fresh.windows` is non-empty), replaces with `fresh` while preserving session token counters.
+/// - On transient `probeFailed`, NEVER overwrites last-known-good percentage bars: preserves `old.windows`,
+///   `zero_spend_cap`, and `external_usage` with `stale: true` and `last_error` transparently.
 /// - On `unsupported` (e.g. unauthenticated), clears bars.
 pub fn merge_provider_probe_result(
     prev: Option<ProviderUsageLimitsWire>,
@@ -564,9 +663,17 @@ pub fn merge_provider_probe_result(
 ) -> ProviderUsageLimitsWire {
     if fresh.unavailable is .Some(un) && un.reason == "probeFailed" && fresh.windows.is_empty() {
         if prev is .Some(old) && !old.windows.is_empty() {
+            let err_msg = if !un.message.is_empty() { un.message.clone() } else if !fresh.last_error.is_empty() { fresh.last_error.clone() } else { "probeFailed" }
             return ProviderUsageLimitsWire {
                 checked_at: fresh.checked_at.clone(),
                 windows: old.windows.clone(),
+                source: ul_valid_source(old.source),
+                stale_after_ms: old.stale_after_ms,
+                stale: true,
+                last_error: err_msg,
+                session_input_tokens: old.session_input_tokens,
+                session_output_tokens: old.session_output_tokens,
+                session_turns: old.session_turns,
                 zero_spend_cap: old.zero_spend_cap,
                 credential_fingerprint: old.credential_fingerprint.clone(),
                 external_usage: old.external_usage.clone(),
@@ -575,7 +682,21 @@ pub fn merge_provider_probe_result(
             }
         }
     }
-    fresh.clone()
+    if prev is .Some(old) && fresh.session_turns == 0i64 && (old.session_turns > 0i64 || old.session_input_tokens > 0i64 || old.session_output_tokens > 0i64) {
+        return ProviderUsageLimitsWire {
+            stale: false,
+            last_error: "",
+            session_input_tokens: old.session_input_tokens,
+            session_output_tokens: old.session_output_tokens,
+            session_turns: old.session_turns,
+            ..fresh.clone()
+        }
+    }
+    ProviderUsageLimitsWire {
+        stale: false,
+        last_error: "",
+        ..fresh.clone()
+    }
 }
 
 // ---- 1. Antigravity (`agy usage --json`) parser ----
@@ -1097,13 +1218,14 @@ priv fn ul_unavailable(checked_at: str, reason: str, message: str = "") -> Provi
     ProviderUsageLimitsWire {
         checked_at: checked_at.clone(),
         windows: [],
+        last_error: message.clone(),
         unavailable: .Some(UsageUnavailableWire { reason: reason.clone(), message: message.clone() }),
     }
 }
 
 // ---- live probes ----
 
-priv fn ul_probe_antigravity(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process } {
+priv fn ul_probe_antigravity(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process } {
     let .Some(bin) = ul_find_binary(env, "agy", home_dir, [".local/bin"]) else {
         return ul_unavailable(checked_at, "unsupported")
     }
@@ -1125,8 +1247,11 @@ priv fn ul_probe_antigravity(home_dir: str, env: [str], checked_at: str) -> Prov
                 let err_msg = out.stderr.trim().clone()
                 return ul_unavailable(checked_at, "probeFailed", if err_msg.is_empty() { "agy usage exited non-zero" } else { err_msg })
             }
-            parse_antigravity_usage_json(out.stdout, checked_at)
-                ?? ul_unavailable(checked_at, "probeFailed", "failed to parse agy usage JSON")
+            if parse_antigravity_usage_json(out.stdout, checked_at) is .Some(parsed) {
+                ul_stamp_provider(parsed, now_ms, "cli_probe")
+            } else {
+                ul_unavailable(checked_at, "probeFailed", "failed to parse agy usage JSON")
+            }
         }
         .Err(e) => {
             if e.kind is .NotFound {
@@ -1155,7 +1280,7 @@ priv fn ul_read_claude_token(home_dir: str, env: [str]) -> str needs { std.sys.F
     ul_env_var(env, "CLAUDE_CODE_OAUTH_TOKEN")
 }
 
-priv fn ul_decode_claude_http(res: Result<(u16, str), str>, checked_at: str) -> ProviderUsageLimitsWire {
+priv fn ul_decode_claude_http(res: Result<(u16, str), str>, checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire {
     match res {
         .Ok((status, body)) => {
             if status == 401u16 || status == 403u16 {
@@ -1164,25 +1289,28 @@ priv fn ul_decode_claude_http(res: Result<(u16, str), str>, checked_at: str) -> 
             if status < 200u16 || status >= 300u16 {
                 return ul_unavailable(checked_at, "probeFailed", "Claude usage API returned HTTP ${status}")
             }
-            parse_claude_usage_json(body, checked_at)
-                ?? ul_unavailable(checked_at, "probeFailed", "failed to parse Claude usage JSON")
+            if parse_claude_usage_json(body, checked_at) is .Some(parsed) {
+                ul_stamp_provider(parsed, now_ms, "oauth_probe")
+            } else {
+                ul_unavailable(checked_at, "probeFailed", "failed to parse Claude usage JSON")
+            }
         }
         .Err(msg) => ul_unavailable(checked_at, "probeFailed", msg)
     }
 }
 
-priv fn ul_probe_claude(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
+priv fn ul_probe_claude(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
     let token = ul_read_claude_token(home_dir, env)
     if token.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("anthropic-beta", "oauth-2025-04-20"), ("User-Agent", "falq")]
-    ul_decode_claude_http(ul_http_get_client(UL_CLAUDE_USAGE_URL, headers.view_of()), checked_at)
+    ul_decode_claude_http(ul_http_get_client(UL_CLAUDE_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
-priv fn ul_probe_claude_live(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn ul_probe_claude_live(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let token = ul_read_claude_token(home_dir, env)
     if token.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("anthropic-beta", "oauth-2025-04-20"), ("User-Agent", "falq")]
-    ul_decode_claude_http(ul_http_get_curl(UL_CLAUDE_USAGE_URL, headers.view_of()), checked_at)
+    ul_decode_claude_http(ul_http_get_curl(UL_CLAUDE_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
 priv fn ul_extract_opencode_key_value(raw: str) -> str {
@@ -1237,7 +1365,7 @@ priv fn ul_resolve_opencode_key(home_dir: str, env: [str]) -> str needs { std.sy
     ul_env_var(env, "OPENCODE_API_KEY")
 }
 
-priv fn ul_decode_opencode_http(res: Result<(u16, str), str>, checked_at: str) -> ProviderUsageLimitsWire {
+priv fn ul_decode_opencode_http(res: Result<(u16, str), str>, checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire {
     match res {
         .Ok((status, body)) => {
             if status == 401u16 || status == 403u16 {
@@ -1246,25 +1374,28 @@ priv fn ul_decode_opencode_http(res: Result<(u16, str), str>, checked_at: str) -
             if status < 200u16 || status >= 300u16 {
                 return ul_unavailable(checked_at, "probeFailed", "OpenCode usage API returned HTTP ${status}")
             }
-            parse_opencode_usage_json(body, checked_at)
-                ?? ul_unavailable(checked_at, "probeFailed", "failed to parse OpenCode usage JSON")
+            if parse_opencode_usage_json(body, checked_at) is .Some(parsed) {
+                ul_stamp_provider(parsed, now_ms, "oauth_probe")
+            } else {
+                ul_unavailable(checked_at, "probeFailed", "failed to parse OpenCode usage JSON")
+            }
         }
         .Err(msg) => ul_unavailable(checked_at, "probeFailed", msg)
     }
 }
 
-priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
+priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
     let key = ul_resolve_opencode_key(home_dir, env)
     if key.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${key}"), ("User-Agent", "falq")]
-    ul_decode_opencode_http(ul_http_get_client(UL_OPENCODE_USAGE_URL, headers.view_of()), checked_at)
+    ul_decode_opencode_http(ul_http_get_client(UL_OPENCODE_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
-priv fn ul_probe_opencode_live(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn ul_probe_opencode_live(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let key = ul_resolve_opencode_key(home_dir, env)
     if key.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${key}"), ("User-Agent", "falq")]
-    ul_decode_opencode_http(ul_http_get_curl(UL_OPENCODE_USAGE_URL, headers.view_of()), checked_at)
+    ul_decode_opencode_http(ul_http_get_curl(UL_OPENCODE_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
 priv fn ul_resolve_github_token(home_dir: str, env: [str]) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -1288,7 +1419,7 @@ priv fn ul_resolve_github_token(home_dir: str, env: [str]) -> str needs { std.sy
     ul_env_var(env, "GITHUB_TOKEN")
 }
 
-priv fn ul_decode_copilot_http(res: Result<(u16, str), str>, checked_at: str) -> ProviderUsageLimitsWire {
+priv fn ul_decode_copilot_http(res: Result<(u16, str), str>, checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire {
     match res {
         .Ok((status, body)) => {
             if status == 401u16 || status == 403u16 || status == 404u16 {
@@ -1297,25 +1428,28 @@ priv fn ul_decode_copilot_http(res: Result<(u16, str), str>, checked_at: str) ->
             if status < 200u16 || status >= 300u16 {
                 return ul_unavailable(checked_at, "probeFailed", "GitHub Copilot API returned HTTP ${status}")
             }
-            parse_copilot_usage_json(body, checked_at)
-                ?? ul_unavailable(checked_at, "probeFailed", "failed to parse Copilot usage JSON")
+            if parse_copilot_usage_json(body, checked_at) is .Some(parsed) {
+                ul_stamp_provider(parsed, now_ms, "oauth_probe")
+            } else {
+                ul_unavailable(checked_at, "probeFailed", "failed to parse Copilot usage JSON")
+            }
         }
         .Err(msg) => ul_unavailable(checked_at, "probeFailed", msg)
     }
 }
 
-priv fn ul_probe_copilot(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, http.Client } {
+priv fn ul_probe_copilot(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, http.Client } {
     let token = ul_resolve_github_token(home_dir, env)
     if token.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("User-Agent", "falq"), ("Accept", "application/json")]
-    ul_decode_copilot_http(ul_http_get_client(UL_COPILOT_USAGE_URL, headers.view_of()), checked_at)
+    ul_decode_copilot_http(ul_http_get_client(UL_COPILOT_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
-priv fn ul_probe_copilot_live(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn ul_probe_copilot_live(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let token = ul_resolve_github_token(home_dir, env)
     if token.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("User-Agent", "falq"), ("Accept", "application/json")]
-    ul_decode_copilot_http(ul_http_get_curl(UL_COPILOT_USAGE_URL, headers.view_of()), checked_at)
+    ul_decode_copilot_http(ul_http_get_curl(UL_COPILOT_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
 priv fn ul_probe_codex(
@@ -1482,6 +1616,7 @@ priv fn ul_refresh_all(
     provider_filter: str = "",
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     let checked_at = ul_now_rfc3339()
+    let now_ms = wall_ms()
     let prev_snap = ul_load_cached_snapshot(fx)
     let prev_providers: Map<str, ProviderUsageLimitsWire> = if prev_snap is .Some(ps) { ps.providers } else { Map.new() }
     let prev_sources: Vec<UsageLimitSourceSnapshotWire> = if prev_snap is .Some(ps) { ps.sources } else { [] }
@@ -1492,10 +1627,10 @@ priv fn ul_refresh_all(
     if !provider_filter.is_empty() {
         let prev_one = prev_providers.lookup_str(provider_filter)
         let fresh_one = match provider_filter {
-            "antigravity" => ul_probe_antigravity(home, env.view_of(), checked_at)
-            "claude" => ul_probe_claude(home, env.view_of(), checked_at)
-            "opencode" => ul_probe_opencode(home, env.view_of(), checked_at)
-            "copilot" => ul_probe_copilot(home, env.view_of(), checked_at)
+            "antigravity" => ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+            "claude" => ul_probe_claude(home, env.view_of(), checked_at, now_ms)
+            "opencode" => ul_probe_opencode(home, env.view_of(), checked_at, now_ms)
+            "copilot" => ul_probe_copilot(home, env.view_of(), checked_at, now_ms)
             "codex" => ul_probe_codex(home, env.view_of(), prev_one, checked_at)
             "cursor" => ul_probe_cursor(env.view_of(), prev_one, checked_at)
             _ => ul_unavailable(checked_at, "unsupported")
@@ -1514,10 +1649,10 @@ priv fn ul_refresh_all(
     let prev_cursor = prev_providers.lookup_str("cursor")
     let source_specs = ul_parse_configured_sources(env.view_of())
 
-    let agy_res = ul_probe_antigravity(home, env.view_of(), checked_at)
-    let claude_res = ul_probe_claude(home, env.view_of(), checked_at)
-    let opencode_res = ul_probe_opencode(home, env.view_of(), checked_at)
-    let copilot_res = ul_probe_copilot(home, env.view_of(), checked_at)
+    let agy_res = ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+    let claude_res = ul_probe_claude(home, env.view_of(), checked_at, now_ms)
+    let opencode_res = ul_probe_opencode(home, env.view_of(), checked_at, now_ms)
+    let copilot_res = ul_probe_copilot(home, env.view_of(), checked_at, now_ms)
     let codex_res = ul_probe_codex(home, env.view_of(), prev_codex, checked_at)
     let cursor_res = ul_probe_cursor(env.view_of(), prev_cursor, checked_at)
     let sources_res: Vec<UsageLimitSourceSnapshotWire> = []
@@ -1541,30 +1676,15 @@ priv fn ul_refresh_all(
     })
 }
 
-// ---- 0ms mid-turn live window merge ----
+// ---- 0ms mid-turn live window merge & turn telemetry ingestion ----
 
-/// Merges a mid-turn live usage update (e.g. `rate_limit_event` or `account/rateLimits/updated`)
-/// into the cached snapshot for `provider_id`, persists to SQLite `falq_meta`, and broadcasts
-/// `provider_usage_limits_updated` over `agent.APP_EVENTS_TOPIC`.
-///
-/// Accepts:
-/// - a single window JSON object (`{ id, kind, label, usedPercent, ... }`),
-/// - a `{ "windows": [...] }` update object, or
-/// - a Codex `rateLimits` payload (`{ primary, secondary, ... }`) when `provider_id == "codex"`.
-pub fn merge_live_usage_window(
-    fx: FalqRuntime,
-    provider_id: str,
-    window_json: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let pid = provider_id.trim().clone()
-    if pid.is_empty() || window_json.trim().is_empty() {
-        return false
-    }
-    let checked_at = ul_now_rfc3339()
+priv fn ul_extract_live_updates(pid: str, window_json: str, checked_at: str) -> Vec<UsageWindowWire> {
     let updates: Vec<UsageWindowWire> = []
-
-    let doc = (try std.json.Value.parse(window_json)).ok() ?? return false
-    if !doc.is_object() { return false }
+    if window_json.trim().is_empty() {
+        return updates
+    }
+    let doc = (try std.json.Value.parse(window_json)).ok() ?? return updates
+    if !doc.is_object() { return updates }
 
     if doc.get_view("windows") is .Some(arr) && arr.is_array() {
         for i in 0u64..arr.len() {
@@ -1578,30 +1698,137 @@ pub fn merge_live_usage_window(
         updates = codex_wire.windows
     } else if pid == "cursor" && parse_cursor_usage_json(window_json, checked_at) is .Some(cursor_wire) {
         updates = cursor_wire.windows
+    } else if pid == "claude" && parse_claude_usage_json(window_json, checked_at) is .Some(claude_wire) {
+        updates = claude_wire.windows
     }
+    updates
+}
 
-    if updates.is_empty() {
+/// Merges a mid-turn live usage update (e.g. `rate_limit_event` or `account/rateLimits/updated`)
+/// into the cached snapshot for `provider_id`, preserves all existing non-overlapping windows,
+/// marks `source = "live_turn"`, updates `resets_in_seconds`, persists to SQLite `falq_meta`,
+/// and broadcasts `provider_usage_limits_updated` over `agent.APP_EVENTS_TOPIC`.
+pub fn merge_live_usage_window(
+    fx: FalqRuntime,
+    provider_id: str,
+    window_json: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let pid = normalize_usage_provider_id(provider_id)
+    if pid.is_empty() || window_json.trim().is_empty() {
         return false
+    }
+    let checked_at = ul_now_rfc3339()
+    let now_ms = wall_ms()
+    let raw_updates = ul_extract_live_updates(pid, window_json, checked_at)
+    if raw_updates.is_empty() {
+        return false
+    }
+    let updates: Vec<UsageWindowWire> = [ul_stamp_window(w, now_ms, "live_turn") for w in raw_updates]
+
+    let snap = ul_load_cached_snapshot(fx) ?? UsageLimitsSnapshotWire {
+        ok: true,
+        checked_at: checked_at.clone(),
+    }
+    let prev_opt = snap.providers.lookup_str(pid)
+    let existing_windows: Vec<UsageWindowWire> = if prev_opt is .Some(p) {
+        [ul_stamp_window(w, now_ms) for w in p.windows]
+    } else {
+        []
+    }
+    let merged_windows = merge_windows_by_id(existing_windows.view_of(), updates.view_of())
+    let prev_in = if prev_opt is .Some(p) { p.session_input_tokens } else { 0i64 }
+    let prev_out = if prev_opt is .Some(p) { p.session_output_tokens } else { 0i64 }
+    let prev_turns = if prev_opt is .Some(p) { p.session_turns } else { 0i64 }
+    let _ = snap.providers.insert(pid, ProviderUsageLimitsWire {
+        checked_at: checked_at.clone(),
+        windows: merged_windows,
+        source: "live_turn",
+        stale_after_ms: USAGE_LIMITS_STALE_AFTER_MS,
+        stale: false,
+        last_error: "",
+        session_input_tokens: prev_in,
+        session_output_tokens: prev_out,
+        session_turns: prev_turns,
+    })
+    snap.checked_at = checked_at
+    snap.ok = true
+    let _ = ul_save_and_broadcast(fx, snap)
+    true
+}
+
+/// Records completed-turn token telemetry and optional provider rate-limit window updates
+/// directly into the cached usage-limits snapshot in SQLite `falq_meta` and broadcasts
+/// `provider_usage_limits_updated` over `agent.APP_EVENTS_TOPIC`.
+pub fn record_turn_usage_telemetry(
+    fx: FalqRuntime,
+    harness_id: str,
+    input_tokens: i64,
+    output_tokens: i64,
+    rate_limit_json: str,
+) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let pid = normalize_usage_provider_id(harness_id)
+    if pid.is_empty() {
+        return
+    }
+    let in_tok = if input_tokens > 0i64 { input_tokens } else { 0i64 }
+    let out_tok = if output_tokens > 0i64 { output_tokens } else { 0i64 }
+    let checked_at = ul_now_rfc3339()
+    let now_ms = wall_ms()
+    let raw_updates = ul_extract_live_updates(pid, rate_limit_json, checked_at)
+    if raw_updates.is_empty() && (!ul_is_known_provider(pid) || (in_tok == 0i64 && out_tok == 0i64)) {
+        return
     }
 
     let snap = ul_load_cached_snapshot(fx) ?? UsageLimitsSnapshotWire {
         ok: true,
         checked_at: checked_at.clone(),
     }
-    let existing_windows: Vec<UsageWindowWire> = if snap.providers.lookup_str(pid) is .Some(p) {
-        p.windows
+    let prev_opt = snap.providers.lookup_str(pid)
+    let existing_windows: Vec<UsageWindowWire> = if prev_opt is .Some(p) {
+        [ul_stamp_window(w, now_ms) for w in p.windows]
     } else {
         []
     }
-    let merged_windows = merge_windows_by_id(existing_windows.view_of(), updates.view_of())
-    let _ = snap.providers.insert(pid, ProviderUsageLimitsWire {
-        checked_at: checked_at.clone(),
-        windows: merged_windows,
-    })
+    let updates: Vec<UsageWindowWire> = [ul_stamp_window(w, now_ms, "live_turn") for w in raw_updates]
+    let merged_windows = if updates.is_empty() {
+        existing_windows
+    } else {
+        merge_windows_by_id(existing_windows.view_of(), updates.view_of())
+    }
+    let next_provider = if prev_opt is .Some(prev) {
+        ProviderUsageLimitsWire {
+            checked_at: checked_at.clone(),
+            windows: merged_windows,
+            source: "live_turn",
+            stale_after_ms: USAGE_LIMITS_STALE_AFTER_MS,
+            stale: if updates.is_empty() { prev.stale } else { false },
+            last_error: if updates.is_empty() { prev.last_error.clone() } else { "" },
+            session_input_tokens: prev.session_input_tokens + in_tok,
+            session_output_tokens: prev.session_output_tokens + out_tok,
+            session_turns: prev.session_turns + 1i64,
+            zero_spend_cap: prev.zero_spend_cap,
+            credential_fingerprint: prev.credential_fingerprint.clone(),
+            external_usage: prev.external_usage.clone(),
+            needs_usage_access: prev.needs_usage_access,
+            unavailable: if updates.is_empty() { prev.unavailable.clone() } else { .None },
+        }
+    } else {
+        ProviderUsageLimitsWire {
+            checked_at: checked_at.clone(),
+            windows: merged_windows,
+            source: "live_turn",
+            stale_after_ms: USAGE_LIMITS_STALE_AFTER_MS,
+            stale: false,
+            last_error: "",
+            session_input_tokens: in_tok,
+            session_output_tokens: out_tok,
+            session_turns: 1i64,
+        }
+    }
+    let _ = snap.providers.insert(pid, next_provider)
     snap.checked_at = checked_at
     snap.ok = true
     let _ = ul_save_and_broadcast(fx, snap)
-    true
 }
 
 // ---- HTTP router registration & dispatch ----
@@ -1619,6 +1846,7 @@ priv fn ul_refresh_all_live(
     provider_filter: str = "",
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let checked_at = ul_now_rfc3339()
+    let now_ms = wall_ms()
     let prev_snap = ul_load_cached_snapshot(fx)
     let prev_providers: Map<str, ProviderUsageLimitsWire> = if prev_snap is .Some(ps) { ps.providers } else { Map.new() }
     let prev_sources: Vec<UsageLimitSourceSnapshotWire> = if prev_snap is .Some(ps) { ps.sources } else { [] }
@@ -1628,10 +1856,10 @@ priv fn ul_refresh_all_live(
     if !provider_filter.is_empty() {
         let prev_one = prev_providers.lookup_str(provider_filter)
         let fresh_one = match provider_filter {
-            "antigravity" => ul_probe_antigravity(home, env.view_of(), checked_at)
-            "claude" => ul_probe_claude_live(home, env.view_of(), checked_at)
-            "opencode" => ul_probe_opencode_live(home, env.view_of(), checked_at)
-            "copilot" => ul_probe_copilot_live(home, env.view_of(), checked_at)
+            "antigravity" => ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+            "claude" => ul_probe_claude_live(home, env.view_of(), checked_at, now_ms)
+            "opencode" => ul_probe_opencode_live(home, env.view_of(), checked_at, now_ms)
+            "copilot" => ul_probe_copilot_live(home, env.view_of(), checked_at, now_ms)
             "codex" => ul_probe_codex(home, env.view_of(), prev_one, checked_at)
             "cursor" => ul_probe_cursor(env.view_of(), prev_one, checked_at)
             _ => ul_unavailable(checked_at, "unsupported")
@@ -1649,10 +1877,10 @@ priv fn ul_refresh_all_live(
     let prev_codex = prev_providers.lookup_str("codex")
     let prev_cursor = prev_providers.lookup_str("cursor")
     let source_specs = ul_parse_configured_sources(env.view_of())
-    let agy_res = ul_probe_antigravity(home, env.view_of(), checked_at)
-    let claude_res = ul_probe_claude_live(home, env.view_of(), checked_at)
-    let opencode_res = ul_probe_opencode_live(home, env.view_of(), checked_at)
-    let copilot_res = ul_probe_copilot_live(home, env.view_of(), checked_at)
+    let agy_res = ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+    let claude_res = ul_probe_claude_live(home, env.view_of(), checked_at, now_ms)
+    let opencode_res = ul_probe_opencode_live(home, env.view_of(), checked_at, now_ms)
+    let copilot_res = ul_probe_copilot_live(home, env.view_of(), checked_at, now_ms)
     let codex_res = ul_probe_codex(home, env.view_of(), prev_codex, checked_at)
     let cursor_res = ul_probe_cursor(env.view_of(), prev_cursor, checked_at)
     let sources_res: Vec<UsageLimitSourceSnapshotWire> = []

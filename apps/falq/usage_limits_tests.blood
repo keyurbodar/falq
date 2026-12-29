@@ -399,7 +399,84 @@ test "usage_limits: HTTP routes probe all harnesses in parallel, cache in SQLite
             let snap_fail = ul_expect(parse_usage_limits_snapshot_json(r_fail.body_text()?))?
             let claude_fail = ul_expect(snap_fail.providers.lookup_str("claude"))?
             assert claude_fail.windows.len() == 6u64
+            assert claude_fail.stale
+            assert !claude_fail.last_error.is_empty()
             assert claude_fail.unavailable is .Some(UsageUnavailableWire { reason: "probeFailed", .. })
         }
+    }
+}
+
+test "usage_limits: resets_in_seconds calculation, stale-bar preservation, live_turn telemetry, and multi-window merge" {
+    // 1. resets_in_seconds accurate derivation + clamping >= 0.
+    let base_ts = std.time.parse_rfc3339("2026-12-29T10:00:00Z")?
+    let base_ms = base_ts.ns / 1_000_000i64
+    assert compute_resets_in_seconds("2026-12-29T10:05:30Z", base_ms) == 330i64
+    assert compute_resets_in_seconds("2026-12-29T09:59:00Z", base_ms) == 0i64
+    assert compute_resets_in_seconds("", base_ms) == 0i64
+    assert compute_resets_in_seconds("invalid-ts", base_ms) == 0i64
+
+    // 2. Stale-bar preservation on transient probeFailed keeps bars, sets stale=true & last_error, preserves session telemetry.
+    let prev = ProviderUsageLimitsWire {
+        checked_at: "2026-12-29T09:55:00Z",
+        source: "oauth_probe",
+        stale_after_ms: 300_000i64,
+        session_input_tokens: 1200i64,
+        session_output_tokens: 340i64,
+        session_turns: 2i64,
+        windows: [
+            UsageWindowWire { id: "five_hour", kind: "session", label: "Session", used_percent: 42.0, source: "oauth_probe", resets_in_seconds: 1800i64 },
+            UsageWindowWire { id: "seven_day", kind: "weekly", label: "Weekly", used_percent: 15.0, source: "oauth_probe", resets_in_seconds: 86400i64 },
+        ],
+    }
+    let transient = ProviderUsageLimitsWire {
+        checked_at: "2026-12-29T10:00:00Z",
+        windows: [],
+        unavailable: .Some(UsageUnavailableWire { reason: "probeFailed", message: "HTTP 503 upstream timeout" }),
+    }
+    let preserved = merge_provider_probe_result(.Some(prev), transient)
+    assert preserved.windows.len() == 2u64
+    assert preserved.windows[0].used_percent == 42.0
+    assert preserved.stale
+    assert preserved.last_error == "HTTP 503 upstream timeout"
+    assert preserved.source == "oauth_probe"
+    assert preserved.session_input_tokens == 1200i64 && preserved.session_output_tokens == 340i64 && preserved.session_turns == 2i64
+
+    // 3. Live turn ingestion (`merge_live_usage_window` + `record_turn_usage_telemetry`) + multi-window merge + SQLite + broadcast.
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer FalqRuntime.close(move fx)
+
+        // Seed first window via merge_live_usage_window.
+        let future_reset = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns + 120_000_000_000i64 })
+        let w_session = "{\"id\":\"five_hour\",\"kind\":\"session\",\"label\":\"Session\",\"usedPercent\":31.5,\"resetsAt\":\"${future_reset}\"}"
+        assert merge_live_usage_window(fx, "claude", w_session)
+
+        // Merge second non-overlapping window via record_turn_usage_telemetry (normalizing "claude-code" -> "claude").
+        let before_evs = app_events(f.hub, 0u64).len()
+        let w_weekly = "{\"id\":\"seven_day\",\"kind\":\"weekly\",\"label\":\"Weekly\",\"usedPercent\":12.0,\"resetsAt\":\"${future_reset}\"}"
+        record_turn_usage_telemetry(fx, "claude-code", 2500i64, 650i64, w_weekly)
+        let after_evs = app_events(f.hub, 0u64)
+        assert after_evs.len() == before_evs + 1u64
+        assert after_evs[before_evs].event == USAGE_LIMITS_EVENT_NAME
+
+        // Second turn with token usage only (empty rate_limit_json) accumulates counters and keeps both windows.
+        record_turn_usage_telemetry(fx, "claude", 1000i64, 250i64, "")
+
+        let meta_raw = ul_expect(std.sync.Shared.with_mutex<store.Store, Option<str>>(f.db) { mut s =>
+            s.get_meta(USAGE_LIMITS_META_KEY) ?? .None
+        })?
+        let snap = ul_expect(parse_usage_limits_snapshot_json(meta_raw))?
+        let claude = ul_expect(snap.providers.lookup_str("claude"))?
+        assert claude.source == "live_turn"
+        assert claude.stale_after_ms == 300_000i64
+        assert !claude.stale
+        assert claude.session_input_tokens == 3500i64
+        assert claude.session_output_tokens == 900i64
+        assert claude.session_turns == 2i64
+        assert claude.windows.len() == 2u64
+        assert claude.windows[0].id == "five_hour" && claude.windows[0].used_percent == 31.5 && claude.windows[0].source == "live_turn" && claude.windows[0].resets_in_seconds > 0i64
+        assert claude.windows[1].id == "seven_day" && claude.windows[1].used_percent == 12.0 && claude.windows[1].source == "live_turn" && claude.windows[1].resets_in_seconds > 0i64
     }
 }

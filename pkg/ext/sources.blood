@@ -96,21 +96,22 @@ pub fn normalize_git_clone_url(spec: str) -> Result<str, str> {
     .Ok(url)
 }
 
-/// Clones a git plugin repository into `dest_dir` (shallow `--depth 1`, rejecting option injection).
-pub fn clone_git_source(spec: str, dest_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+/// Clones a git plugin repository into `dest_dir` (shallow `--depth 1`, rejecting option injection
+/// and using sanitized `child_env` so server secrets are never inherited by git hooks).
+pub fn clone_git_source(spec: str, dest_dir: str, child_env: Vec<str> = []) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let url = match normalize_git_clone_url(spec) {
         .Ok(u) => u
         .Err(e) => return .Err(e)
     }
     let git_dir = std.path.join(dest_dir, ".git")
     if std.sys.Fs.exists(git_dir) ?? false {
-        return pull_git_source(dest_dir)
+        return pull_git_source(dest_dir, child_env)
     }
     let res = try std.sys.Process.run_status(std.sys.Command {
         program: "git",
         args: ["clone", "--depth", "1", "--", url, dest_dir.clone()],
         cwd: "",
-        env: .None,
+        env: if child_env.is_empty() { .None } else { .Some(child_env.clone()) },
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: 30_000_000_000u64,
@@ -128,7 +129,7 @@ pub fn clone_git_source(spec: str, dest_dir: str) -> Result<str, str> needs { st
 }
 
 /// Fast-forward pulls an installed git plugin repository and returns the updated short HEAD SHA.
-pub fn pull_git_source(dest_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn pull_git_source(dest_dir: str, child_env: Vec<str> = []) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     if !(std.sys.Fs.exists(std.path.join(dest_dir, ".git")) ?? false) {
         return .Ok(resolve_git_head_sha(dest_dir))
     }
@@ -136,7 +137,7 @@ pub fn pull_git_source(dest_dir: str) -> Result<str, str> needs { std.sys.Fs, st
         program: "git",
         args: ["pull", "--ff-only"],
         cwd: dest_dir.clone(),
-        env: .None,
+        env: if child_env.is_empty() { .None } else { .Some(child_env.clone()) },
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: 30_000_000_000u64,
@@ -168,8 +169,9 @@ pub fn normalize_npm_spec(spec: str) -> Result<str, str> {
     .Ok(pkg)
 }
 
-/// Installs an `npm:` plugin package into `dest_dir` using `bun add` and returns the resolved version/spec.
-pub fn install_npm_source(spec: str, dest_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+/// Installs an `npm:` plugin package into `dest_dir` using `bun add --ignore-scripts`
+/// under sanitized `child_env` (never leaking server secrets or running untrusted postinstall scripts).
+pub fn install_npm_source(spec: str, dest_dir: str, child_env: Vec<str> = []) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let pkg = match normalize_npm_spec(spec) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
@@ -181,9 +183,9 @@ pub fn install_npm_source(spec: str, dest_dir: str) -> Result<str, str> needs { 
     }
     let res = try std.sys.Process.run_status(std.sys.Command {
         program: "bun",
-        args: ["add", "--no-progress", "--", pkg.clone()],
+        args: ["add", "--no-progress", "--ignore-scripts", "--", pkg.clone()],
         cwd: dest_dir.clone(),
-        env: .None,
+        env: if child_env.is_empty() { .None } else { .Some(child_env.clone()) },
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: 60_000_000_000u64,
@@ -200,16 +202,16 @@ pub fn install_npm_source(spec: str, dest_dir: str) -> Result<str, str> needs { 
     }
 }
 
-/// Updates an installed `npm:` plugin package in `dest_dir` via `bun update`.
-pub fn update_npm_source(dest_dir: str, fallback_spec: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+/// Updates an installed `npm:` plugin package in `dest_dir` via `bun update --ignore-scripts`.
+pub fn update_npm_source(dest_dir: str, fallback_spec: str, child_env: Vec<str> = []) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     if !(std.sys.Fs.exists(std.path.join(dest_dir, "package.json")) ?? false) {
         return .Ok(fallback_spec.clone())
     }
     let res = try std.sys.Process.run_status(std.sys.Command {
         program: "bun",
-        args: ["update", "--no-progress"],
+        args: ["update", "--no-progress", "--ignore-scripts"],
         cwd: dest_dir.clone(),
-        env: .None,
+        env: if child_env.is_empty() { .None } else { .Some(child_env.clone()) },
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: 60_000_000_000u64,

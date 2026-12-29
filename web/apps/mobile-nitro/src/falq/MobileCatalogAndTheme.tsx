@@ -676,7 +676,7 @@ export function MobilePluginCatalogSection({ connection }: MobilePluginCatalogSe
                 </Text>
                 {pluginPrefs.map((pref) => (
                   <View
-                    key={pref.key}
+                    key={`${selectedPluginId}:${pref.key}`}
                     layout={{
                       flexDirection: "column",
                       gap: 6,

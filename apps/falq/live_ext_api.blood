@@ -1242,12 +1242,12 @@ priv fn handle_ext_sources_install(fx: FalqRuntime, req: http.Request) -> http.R
         return http.Response.error_json(403u16, "untrusted_plugin_path", why)
     }
     let sha = if kind == "git" {
-        match ext.clone_git_source(spec, install_dir) {
+        match ext.clone_git_source(spec, install_dir, fx.base_child_env) {
             .Ok(s) => s
             .Err(err_msg) => return http.Response.error_json(502u16, "git_clone_failed", err_msg)
         }
     } else if kind == "npm" {
-        match ext.install_npm_source(spec, install_dir) {
+        match ext.install_npm_source(spec, install_dir, fx.base_child_env) {
             .Ok(s) => s
             .Err(err_msg) => return http.Response.error_json(502u16, "npm_install_failed", err_msg)
         }
@@ -1303,12 +1303,12 @@ priv fn handle_ext_sources_update(fx: FalqRuntime, raw_id: str) -> http.Response
             found = true
             old_sha = existing.pinned_sha.clone()
             let refreshed_sha = if existing.source_kind == "git" {
-                match ext.pull_git_source(existing.install_dir) {
+                match ext.pull_git_source(existing.install_dir, fx.base_child_env) {
                     .Ok(s) => s
                     .Err(err_msg) => return http.Response.error_json(502u16, "git_pull_failed", err_msg)
                 }
             } else if existing.source_kind == "npm" {
-                match ext.update_npm_source(existing.install_dir, existing.pinned_sha) {
+                match ext.update_npm_source(existing.install_dir, existing.pinned_sha, fx.base_child_env) {
                     .Ok(s) => s
                     .Err(err_msg) => return http.Response.error_json(502u16, "npm_update_failed", err_msg)
                 }

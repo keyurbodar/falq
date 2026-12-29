@@ -300,7 +300,24 @@ priv fn run_git_capture(cwd: str, args: Vec<str>) -> Result<(str, str, bool), st
     }
 }
 
-priv fn detect_default_branch(repo_path: str) -> str needs { std.sys.Process } {
+priv fn detect_default_branch(repo_path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    // Zero-subprocess fast path: read `.git/refs/remotes/origin/HEAD` or `.git/HEAD` directly.
+    let origin_head = std.path.join(std.path.join(repo_path, ".git"), "refs/remotes/origin/HEAD")
+    let raw_ref_opt: Option<str> = try std.sys.Fs.read_text(origin_head)
+    if raw_ref_opt is .Some(raw_ref) {
+        let trimmed = raw_ref.trim()
+        if trimmed.starts_with("ref: refs/remotes/origin/") {
+            return trimmed[25u64..trimmed.len()].clone()
+        }
+    }
+    let local_head = std.path.join(std.path.join(repo_path, ".git"), "HEAD")
+    let raw_head_opt: Option<str> = try std.sys.Fs.read_text(local_head)
+    if raw_head_opt is .Some(raw_head) {
+        let trimmed = raw_head.trim()
+        if trimmed.starts_with("ref: refs/heads/") {
+            return trimmed[16u64..trimmed.len()].clone()
+        }
+    }
     if run_git_capture(repo_path, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) is .Ok((out, _, true)) {
         let trimmed = out.trim().clone()
         if trimmed.starts_with("origin/") {

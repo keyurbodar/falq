@@ -962,6 +962,8 @@ pub struct Wave3GhSigninStartReply {
     pub session_id: str
     pub host: str = "github.com"
     pub status: str = "pending"
+    pub account: str = ""
+    pub verification_uri: str = ""
     pub command: str = "gh auth login --web"
 }
 
@@ -1001,7 +1003,7 @@ priv fn handle_w3_gh_access(fx: FalqRuntime) -> http.Response needs { std.sys.Pr
 priv fn handle_w3_gh_signin_start(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1010,12 +1012,14 @@ priv fn handle_w3_gh_signin_start(
     let host = if raw_host.is_empty() { "github.com" } else { raw_host }
     let now_ms = wall_ms()
     let session_id = w3_random_id("gh-signin")
+    let probe = w3_probe_gh_auth(fx, host)
+    let status = "pending"
     let sessions = w3_load_gh_sessions(fx)
     sessions.insert(session_id.clone(), Wave3GhSigninSession {
         session_id: session_id.clone(),
         host: host.clone(),
-        status: "pending",
-        account: "",
+        status: status.clone(),
+        account: probe.account.clone(),
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     })
@@ -1025,9 +1029,11 @@ priv fn handle_w3_gh_signin_start(
     http.Response.json(200u16, Wave3GhSigninStartReply {
         ok: true,
         session_id: session_id,
-        host: host,
-        status: "pending",
-        command: "gh auth login --web",
+        host: host.clone(),
+        status: status,
+        account: probe.account,
+        verification_uri: if probe.authenticated { "" } else { "https://${host}/login/device" },
+        command: if host == "github.com" { "gh auth login --web" } else { "gh auth login --web --hostname ${host}" },
     })
 }
 
@@ -1347,6 +1353,13 @@ priv fn handle_w3_preview_profiles_clear(
     if w3_set_meta(fx, W3_META_PREVIEW_PROFILES, "{}") is .Err(e) {
         return http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
+    // Remove on-disk preview profile cache directory if present.
+    let data_dir = std.sync.Shared.with_mutex<ExtHostState, str>(fx.ext_host) { mut st => st.data_dir.clone() }
+    let eff_dir = if data_dir.trim().is_empty() { default_ext_data_dir(fx.home_dir) } else { data_dir }
+    let profiles_dir = std.path.join(eff_dir, "preview-profiles")
+    if (std.sys.Fs.exists(profiles_dir) ?? false) {
+        let _ = (try std.sys.Fs.remove_tree(profiles_dir)).is_ok()
+    }
     agent.publish_live(
         fx.hub,
         agent.APP_EVENTS_TOPIC,
@@ -1520,7 +1533,7 @@ priv fn handle_w3_server_processes_history(
     let procs = fx.processes.list_all()
     let data_dir = w3_data_dir(fx)
     let pressure = sample_system_pressure()
-    if sample_disk_space(data_dir) is .Some((total, avail, mount)) {
+    if sample_disk_space_cached(fx, data_dir) is .Some((total, avail, mount)) {
         pressure = with_disk_space(pressure, total, avail, mount)
     }
     let latency = store.LatencySummary {}

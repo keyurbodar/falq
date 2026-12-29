@@ -384,10 +384,10 @@ priv fn handle_ext_lua_ui_action(
 }
 
 /// `GET /api/v1/system/pressure`: returns Linux PSI (`/proc/pressure/*`), `/proc/meminfo`, and portable disk headroom.
-priv fn handle_system_pressure(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+priv fn handle_system_pressure(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let snap = sample_system_pressure()
     let probe_path = if !fx.home_dir.is_empty() { fx.home_dir.clone() } else { "." }
-    let out = if sample_disk_space(probe_path) is .Some((total, avail, mount)) {
+    let out = if sample_disk_space_cached(fx, probe_path) is .Some((total, avail, mount)) {
         with_disk_space(snap, total, avail, mount)
     } else {
         snap

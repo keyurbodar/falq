@@ -7,6 +7,48 @@ pub struct HotMemos {
     pub worktrees: WarmCache<ProvedWorktree> = WarmCache.new<ProvedWorktree>(MAX_MEMOS)
     /// How full the context window of a thread is, by its id.
     pub context: WarmCache<ContextFill> = WarmCache.new<ContextFill>(MAX_MEMOS)
+    /// Cached `df -kP` disk headroom samples (15s TTL) to avoid forking `df` on every pressure/diagnostics request.
+    pub disk_space: WarmCache<DiskSpaceMemo> = WarmCache.new<DiskSpaceMemo>(64u64)
+}
+
+pub struct DiskSpaceMemo {
+    pub sampled_ns: u64
+    pub total_bytes: u64
+    pub avail_bytes: u64
+    pub mount_path: str
+}
+
+priv const DISK_MEMO_TTL_NS: u64 = 15_000_000_000u64
+
+/// Returns cached disk space headroom for `path` (15s TTL) via `HotMemos`, avoiding repeated `df` forks.
+pub fn sample_disk_space_cached(fx: FalqRuntime, path: str) -> Option<(u64, u64, str)> needs { std.sys.Clock, std.sys.Process } {
+    let key = if path.trim().is_empty() { "/" } else { path.trim().clone() }
+    let now_ns = std.sys.Clock.now()
+    let hit = std.sync.Shared.with_mutex<HotMemos, Option<(u64, u64, str)>>(fx.memos) { mut m =>
+        m.disk_space.look(key) { mut entry =>
+            if now_ns >= entry.sampled_ns && (now_ns - entry.sampled_ns) < DISK_MEMO_TTL_NS {
+                .Some((entry.total_bytes, entry.avail_bytes, entry.mount_path.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    if hit.is_some() {
+        return hit
+    }
+    let fresh = sample_disk_space(key)
+    if fresh is .Some((total, avail, mount)) {
+        std.sync.Shared.with_mutex<HotMemos, ()>(fx.memos) { mut m =>
+            m.disk_space.put(key, DiskSpaceMemo {
+                sampled_ns: now_ns,
+                total_bytes: total,
+                avail_bytes: avail,
+                mount_path: mount.clone(),
+            })
+        }
+        return .Some((total, avail, mount))
+    }
+    .None
 }
 
 /// The harnesses found on the `PATH`, and the configuration they were looked for with.

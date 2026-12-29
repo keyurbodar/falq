@@ -1,0 +1,861 @@
+/// Wave D: Reliability, Host Boundary, Hibernation, Stall Watchdog, Cross-Host Session Search (`reliability_api.blood`).
+///
+/// Route IDs: `9890u32..9898u32` (disjoint from all other modules).
+namespace falq
+
+// ---- Route IDs (9890..9898) ----
+
+priv const ROUTE_HIBERNATION_POLICY_GET: u32 = 9890u32
+priv const ROUTE_HIBERNATION_POLICY_POST: u32 = 9891u32
+priv const ROUTE_HIBERNATION_SWEEP: u32 = 9892u32
+priv const ROUTE_DIAGNOSTICS_HANGS_GET: u32 = 9893u32
+priv const ROUTE_DIAGNOSTICS_HANGS_RECORD: u32 = 9894u32
+priv const ROUTE_SEARCH_SESSIONS: u32 = 9895u32
+priv const ROUTE_HOSTS_BOUNDARY_GET: u32 = 9896u32
+priv const ROUTE_HOSTS_BOUNDARY_CHECK: u32 = 9897u32
+
+priv const HIBERNATION_POLICY_META_KEY: str = "hibernation_policy_json"
+priv const HANG_INCIDENTS_META_KEY: str = "hang_incidents_json"
+priv const HANG_RING_BUFFER_MAX: u64 = 50u64
+
+// ---- DTOs ----
+
+@derive(std.Json, Eq, Show)
+pub struct HibernationPolicy {
+    pub enabled: bool = false
+    pub idle_minutes: u64 = 30u64
+}
+
+@derive(std.Json)
+priv struct HibernationPolicyReply {
+    pub ok: bool = true
+    pub enabled: bool
+    pub idle_minutes: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HibernationKeptItem {
+    pub thread_id: str
+    pub reason: str
+}
+
+@derive(std.Json)
+priv struct HibernationSweepReply {
+    pub ok: bool = true
+    pub enabled: bool
+    pub idle_minutes: u64
+    pub hibernated: Vec<str> = []
+    pub kept: Vec<HibernationKeptItem> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HangIncident {
+    pub id: str
+    pub component: str
+    pub duration_ms: i64
+    pub tier: str
+    pub stack_summary: str = ""
+    pub thread_id: str = ""
+    pub timestamp_ms: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct HangDiagnosticsListReply {
+    pub ok: bool = true
+    pub count: u64
+    pub max_entries: u64 = HANG_RING_BUFFER_MAX
+    pub incidents: Vec<HangIncident> = []
+}
+
+@derive(std.Json)
+priv struct HangDiagnosticsRecordReply {
+    pub ok: bool = true
+    pub incident: HangIncident
+    pub total: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionSearchMatch {
+    pub thread_id: str
+    pub title: str
+    pub cwd: str
+    pub harness: str
+    pub model: str
+    pub machine_id: str
+    pub branch: str = ""
+    pub updated_at_ms: i64
+    pub first_prompt: str
+    pub snippet: str
+    pub score: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct SessionSearchReply {
+    pub ok: bool = true
+    pub query: str
+    pub total: u64
+    pub matches: Vec<SessionSearchMatch> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HostBoundaryEntry {
+    pub machine_id: str
+    pub contact_state: str
+    pub liveness_verdict: str
+    pub withdraws_cached_state: bool
+    pub is_local: bool
+}
+
+@derive(std.Json)
+priv struct HostBoundaryStatusReply {
+    pub ok: bool = true
+    pub current_machine: str
+    pub environment_id: str
+    pub liveness_states: Vec<str>
+    pub contact_states: Vec<str>
+    pub hosts: Vec<HostBoundaryEntry> = []
+}
+
+@derive(std.Json)
+priv struct HostBoundaryCheckReply {
+    pub ok: bool = true
+    pub allowed: bool
+    pub verdict: str
+    pub contact_state: str
+    pub withdraws_cached_state: bool
+    pub host_match: bool
+    pub reason: str
+}
+
+// ---- Exported Restart-Safe Hook Endpoint Env Writer ----
+
+priv fn rel_strip_newlines(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s.trim()) {
+        if b != '\n' && b != '\r' {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Atomically writes `<home>/.falq/agent-hooks/endpoint.env` (0600-safe text) so restart-safe
+/// external hooks always discover the live Falq server URL and bearer token.
+pub fn write_hook_endpoint_env(home: str, base_url: str, token: str) -> Result<str, str> needs { std.sys.Fs } {
+    let clean_home = home.trim()
+    let clean_url = rel_strip_newlines(base_url)
+    let clean_token = rel_strip_newlines(token)
+    if clean_home.is_empty() {
+        return .Err("home directory must not be empty")
+    }
+    if clean_url.is_empty() {
+        return .Err("base_url must not be empty")
+    }
+    let hooks_dir = std.path.join(std.path.join(clean_home, ".falq"), "agent-hooks")
+    if (try std.sys.Fs.make_dir_all(hooks_dir)) is .Err(e) {
+        return .Err("failed to create agent-hooks dir: ${std.text.show(e)}")
+    }
+    let final_path = std.path.join(hooks_dir, "endpoint.env")
+    let tmp_path = std.path.join(hooks_dir, ".endpoint.env.tmp")
+    let body = "FALQ_ENDPOINT_URL=${clean_url}\nFALQ_API_TOKEN=${clean_token}\n"
+    if (try std.sys.write_text(tmp_path, body)) is .Err(e) {
+        return .Err("failed to write temp endpoint.env: ${std.text.show(e)}")
+    }
+    if (try std.sys.Fs.rename(tmp_path, final_path)) is .Err(e) {
+        return .Err("failed to atomically rename endpoint.env: ${std.text.show(e)}")
+    }
+    .Ok(final_path)
+}
+
+// ---- Helpers ----
+
+priv fn rel_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn rel_parse_body_json(req: http.Request) -> Result<std.json.Value, http.Response> {
+    let raw = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return .Err(http.Response.error_json(400u16, "bad_request", "request body must be valid UTF-8"))
+    }
+    if raw.trim().is_empty() {
+        return .Ok(std.json.Value.parse("{}") ?? .Null)
+    }
+    match try std.json.Value.parse(raw) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(http.Response.error_json(400u16, "bad_request", "invalid JSON body"))
+    }
+}
+
+priv fn rel_json_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(val) && val.as_str() is .Some(s) {
+        s.trim()
+    } else {
+        ""
+    }
+}
+
+priv fn rel_json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(val) { val.as_bool() } else { .None }
+}
+
+priv fn rel_json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(val) { val.as_i64() } else { .None }
+}
+
+priv fn rel_json_str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(s) && !s.trim().is_empty() {
+                out.push(s.trim())
+            }
+        }
+    }
+    out
+}
+
+priv fn clamp_idle_minutes(mins: u64) -> u64 {
+    if mins < 1u64 { 1u64 } else if mins > 1440u64 { 1440u64 } else { mins }
+}
+
+priv fn is_resumable_harness(harness: str) -> bool {
+    match harness.trim().lower() {
+        "claude" | "codex" | "gemini" | "antigravity" | "opencode" | "pi" | "droid" | "grok" | "devin" => true
+        _ => false
+    }
+}
+
+priv fn rel_load_hibernation_policy(fx: FalqRuntime) -> HibernationPolicy needs { std.sys.Fs } {
+    let raw: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        (try s.get_meta(HIBERNATION_POLICY_META_KEY)).ok() ?? .None
+    }
+    let text = raw ?? ""
+    if text.trim().is_empty() {
+        return HibernationPolicy {}
+    }
+    let decoded = std.json.decode<HibernationPolicy>(text) catch {
+        std.json.Bad { .. } => return HibernationPolicy {}
+    }
+    HibernationPolicy {
+        enabled: decoded.enabled,
+        idle_minutes: clamp_idle_minutes(decoded.idle_minutes),
+    }
+}
+
+priv fn rel_save_hibernation_policy(fx: FalqRuntime, pol: HibernationPolicy) -> Result<(), str> needs { std.sys.Fs } {
+    let encoded = std.json.encode(pol)
+    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+        match try s.set_meta(HIBERNATION_POLICY_META_KEY, encoded) {
+            .Ok(()) => .Ok(())
+            .Err(e) => .Err(std.text.show(e))
+        }
+    }
+}
+
+priv fn rel_normalize_ts_ms(ts: i64) -> i64 {
+    if ts <= 0i64 {
+        0i64
+    } else if ts < 10_000_000_000i64 {
+        ts * 1000i64
+    } else {
+        ts
+    }
+}
+
+priv fn rel_parse_query_params(raw_query: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if raw_query.is_empty() {
+        return out
+    }
+    for part in raw_query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let (k_raw, v_raw): (str, str) = if (try part.split_once("=")) is .Ok(kv) {
+            (kv.before.clone(), kv.after.clone())
+        } else {
+            (part.clone(), "")
+        }
+        let k = decode_query_component(k_raw)
+        let v = decode_query_component(v_raw)
+        if !k.is_empty() {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+priv fn decode_query_component(raw: str) -> str {
+    let replaced: Vec<u8> = []
+    for b in std.bytes.of_str(raw) {
+        replaced.push(if b == '+' { ' ' } else { b })
+    }
+    let decoded = std.enc.percent_decode_bytes(replaced.view_of()) ?? return raw.clone()
+    std.text.from_utf8_slice(decoded.view_of()) ?? raw.clone()
+}
+
+priv fn find_substr_index(haystack_lower: str, needle_lower: str) -> Option<u64> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack_lower.len() {
+        return .None
+    }
+    let hb = std.bytes.of_str(haystack_lower)
+    let nb = std.bytes.of_str(needle_lower)
+    let limit = hb.len() - nb.len()
+    for i in 0u64..=limit {
+        let matched = true
+        for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn make_match_snippet(text: str, query_lower: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let max_len = 180u64
+    if query_lower.is_empty() || trimmed.len() <= max_len {
+        return if trimmed.len() > max_len { "${trimmed[0u64..max_len]}..." } else { trimmed }
+    }
+    let lower = trimmed.lower()
+    if find_substr_index(lower, query_lower) is .Some(idx) {
+        let start = if idx > 40u64 { idx - 40u64 } else { 0u64 }
+        let end = if start + max_len < trimmed.len() { start + max_len } else { trimmed.len() }
+        let prefix = if start > 0u64 { "..." } else { "" }
+        let suffix = if end < trimmed.len() { "..." } else { "" }
+        return "${prefix}${trimmed[start..end]}${suffix}"
+    }
+    "${trimmed[0u64..max_len]}..."
+}
+
+// ---- Handlers: Hibernation Policy & 7-Gate Sweep ----
+
+priv fn handle_hibernation_policy_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let pol = rel_load_hibernation_policy(fx)
+    http.Response.json(200u16, HibernationPolicyReply {
+        ok: true,
+        enabled: pol.enabled,
+        idle_minutes: pol.idle_minutes,
+    })
+}
+
+priv fn handle_hibernation_policy_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body = match rel_parse_body_json(req) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    if !body.is_object() {
+        return http.Response.error_json(400u16, "bad_request", "JSON object body is required")
+    }
+    let cur = rel_load_hibernation_policy(fx)
+    let enabled = rel_json_bool(body, "enabled") ?? cur.enabled
+    let idle_minutes = if rel_json_i64(body, "idle_minutes") is .Some(m) {
+        if m <= 0i64 { 1u64 } else { clamp_idle_minutes(m.to_u64()) }
+    } else {
+        cur.idle_minutes
+    }
+    let next = HibernationPolicy { enabled: enabled, idle_minutes: idle_minutes }
+    if rel_save_hibernation_policy(fx, next) is .Err(e) {
+        return http.Response.error_json(500u16, "db_error", e)
+    }
+    http.Response.json(200u16, HibernationPolicyReply {
+        ok: true,
+        enabled: next.enabled,
+        idle_minutes: next.idle_minutes,
+    })
+}
+
+priv fn handle_hibernation_sweep(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body = match rel_parse_body_json(req) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let pol = rel_load_hibernation_policy(fx)
+    let now_ms = if body.is_object() { rel_json_i64(body, "now_ms") ?? rel_now_ms() } else { rel_now_ms() }
+    let force_enable = if body.is_object() { rel_json_bool(body, "force_enable") ?? false } else { false }
+    let extra_fg = if body.is_object() { rel_json_str_list(body, "foreground_threads") } else { [] }
+    let extra_unsettled = if body.is_object() { rel_json_str_list(body, "unsettled_dispatch_threads") } else { [] }
+    let extra_keystrokes = if body.is_object() { rel_json_str_list(body, "recent_keystroke_threads") } else { [] }
+
+    // Gather foreground threads from live Web & Mobile device presence (60s window).
+    let fg_threads: Vec<str> = extra_fg
+    std.sync.Shared.with_mutex<ExtHostState, ()>(fx.ext_host) { mut st =>
+        for k in st.presences.keys() {
+            if (try st.presences.get(k)) is .Ok(p) {
+                if p.focused && !p.active_thread_id.is_empty() && (now_ms - p.last_seen_ms) <= 60_000i64 {
+                    if !fg_threads.contains(p.active_thread_id) {
+                        fg_threads.push(p.active_thread_id.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let idle_threshold_ms = (pol.idle_minutes * 60_000u64).to_i64()
+    let hibernated: Vec<str> = []
+    let kept: Vec<HibernationKeptItem> = []
+
+    let threads: Vec<store.ThreadRow> = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s =>
+        s.list_threads(500i64) ?? []
+    }
+
+    for t in threads {
+        if !pol.enabled && !force_enable {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "hibernation_disabled" })
+            continue
+        }
+        // Gate 1: session status is `done`
+        if t.status.trim().lower() != "done" {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "status_not_done" })
+            continue
+        }
+        // Gate 2: not visible on any foreground Web or Mobile device
+        if fg_threads.contains(t.id) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "foreground_visible" })
+            continue
+        }
+        // Gate 3: idle duration >= idle_minutes
+        let last_activity_ms = rel_normalize_ts_ms(t.updated_at)
+        let last_done_ms = rel_normalize_ts_ms(t.last_run_completed_at_ms)
+        let ref_ms = if last_done_ms > last_activity_ms { last_done_ms } else { last_activity_ms }
+        let idle_ms = now_ms - ref_ms
+        if idle_ms < idle_threshold_ms {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "idle_below_threshold" })
+            continue
+        }
+        // Gate 4: harness is resumable
+        if !is_resumable_harness(t.harness) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "harness_not_resumable" })
+            continue
+        }
+        // Gate 5 & Gate 6: check active child subagents and unsettled orchestration dispatches
+        let (has_active_child, has_unsettled) = std.sync.Shared.with_mutex<store.Store, (bool, bool)>(fx.db) { mut s =>
+            let subs = s.list_subagents(t.id) ?? []
+            let active_c = false
+            let unsettled_d = false
+            for sub in subs {
+                let st_l = sub.status.trim().lower()
+                if st_l != "completed" && st_l != "failed" && st_l != "cancelled" && st_l != "interrupted" {
+                    active_c = true
+                }
+                let del_l = sub.delivery_state.trim().lower()
+                if del_l == "pending" || del_l == "dispatched" {
+                    unsettled_d = true
+                }
+            }
+            if !unsettled_d {
+                let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(t.id))]
+                if (try s.db.query_params(
+                    "SELECT COUNT(*) FROM durable_turns WHERE thread_id = ? AND phase IN ('queued', 'running', 'waiting_confirm')",
+                    params.view_of(),
+                )) is .Ok(rs) && !rs.rows.is_empty() {
+                    if rs.rows[0].vals[0] is .Int(cnt) && cnt > 0i64 {
+                        unsettled_d = true
+                    }
+                }
+            }
+            (active_c, unsettled_d)
+        }
+        if has_active_child {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "active_child_subagents" })
+            continue
+        }
+        if has_unsettled || extra_unsettled.contains(t.id) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "unsettled_dispatches" })
+            continue
+        }
+        // Gate 7: no recent keystrokes since `done`
+        let done_ref_ms = if last_done_ms > 0i64 { last_done_ms } else { ref_ms }
+        let visited_after_done = done_ref_ms > 0i64 && rel_normalize_ts_ms(t.last_visited_at_ms) > done_ref_ms
+        if visited_after_done || extra_keystrokes.contains(t.id) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "recent_keystrokes" })
+            continue
+        }
+
+        hibernated.push(t.id.clone())
+    }
+
+    http.Response.json(200u16, HibernationSweepReply {
+        ok: true,
+        enabled: pol.enabled || force_enable,
+        idle_minutes: pol.idle_minutes,
+        hibernated: hibernated,
+        kept: kept,
+    })
+}
+
+// ---- Handlers: Stall Watchdog / Hang Diagnostics Ring Buffer ----
+
+priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs } {
+    let raw: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        (try s.get_meta(HANG_INCIDENTS_META_KEY)).ok() ?? .None
+    }
+    let text = raw ?? ""
+    if text.trim().is_empty() {
+        return []
+    }
+    std.json.decode<Vec<HangIncident>>(text) catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+priv fn rel_save_hangs(fx: FalqRuntime, incidents: Vec<HangIncident>) -> Result<(), str> needs { std.sys.Fs } {
+    let encoded = std.json.encode(incidents)
+    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+        match try s.set_meta(HANG_INCIDENTS_META_KEY, encoded) {
+            .Ok(()) => .Ok(())
+            .Err(e) => .Err(std.text.show(e))
+        }
+    }
+}
+
+priv fn handle_diagnostics_hangs_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let incidents = rel_load_hangs(fx)
+    http.Response.json(200u16, HangDiagnosticsListReply {
+        ok: true,
+        count: incidents.len(),
+        max_entries: HANG_RING_BUFFER_MAX,
+        incidents: incidents,
+    })
+}
+
+priv fn handle_diagnostics_hangs_record(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body = match rel_parse_body_json(req) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    if !body.is_object() {
+        return http.Response.error_json(400u16, "bad_request", "JSON object body is required")
+    }
+    let component = rel_json_str(body, "component")
+    if component.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "component is required")
+    }
+    let duration_ms = rel_json_i64(body, "duration_ms") ?? 0i64
+    if duration_ms < 0i64 {
+        return http.Response.error_json(400u16, "bad_request", "duration_ms must be >= 0")
+    }
+    let raw_tier = rel_json_str(body, "tier").lower()
+    let tier = if raw_tier.is_empty() {
+        if duration_ms >= 30_000i64 {
+            "fatal"
+        } else if duration_ms >= 5_000i64 {
+            "stall"
+        } else {
+            "warning"
+        }
+    } else if raw_tier == "warning" || raw_tier == "stall" || raw_tier == "fatal" {
+        raw_tier
+    } else {
+        return http.Response.error_json(400u16, "invalid_tier", "tier must be 'warning', 'stall', or 'fatal'")
+    }
+    let now_ms = rel_json_i64(body, "timestamp_ms") ?? rel_now_ms()
+    let incidents = rel_load_hangs(fx)
+    let id = rel_json_str(body, "id")
+    if id.is_empty() {
+        id = "hang-${now_ms}-${incidents.len() + 1u64}"
+    }
+    let inc = HangIncident {
+        id: id,
+        component: component,
+        duration_ms: duration_ms,
+        tier: tier,
+        stack_summary: rel_json_str(body, "stack_summary"),
+        thread_id: rel_json_str(body, "thread_id"),
+        timestamp_ms: now_ms,
+    }
+    incidents.push(inc.clone())
+    // Enforce bounded ring buffer of last 50 incidents.
+    let bounded: Vec<HangIncident> = if incidents.len() > HANG_RING_BUFFER_MAX {
+        let drop_n = incidents.len() - HANG_RING_BUFFER_MAX
+        [incidents[i].clone() for i in drop_n..incidents.len()]
+    } else {
+        incidents
+    }
+    if rel_save_hangs(fx, bounded.clone()) is .Err(e) {
+        return http.Response.error_json(500u16, "db_error", e)
+    }
+    http.Response.json(200u16, HangDiagnosticsRecordReply {
+        ok: true,
+        incident: inc,
+        total: bounded.len(),
+    })
+}
+
+// ---- Handler: Cross-Host Indexed Session Search ----
+
+priv fn handle_search_sessions(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let raw_query = std.text.from_utf8_slice(req.query()) ?? ""
+    let params = rel_parse_query_params(raw_query)
+    let q = (params.lookup_str("q") ?? "").trim()
+    let q_lower = q.lower()
+    let filter_project = (params.lookup_str("project") ?? "").trim().lower()
+    let filter_harness = (params.lookup_str("harness") ?? "").trim().lower()
+    let filter_branch = (params.lookup_str("branch") ?? "").trim().lower()
+    let limit_u64: u64 = 25u64
+    if params.lookup_str("limit") is .Some(ls) {
+        let parsed_n: Option<i64> = try std.text.parse_i64(ls.trim())
+        if parsed_n is .Some(n) && n > 0i64 {
+            limit_u64 = if n > 100i64 { 100u64 } else { n.to_u64() }
+        }
+    }
+
+    let matches: Vec<SessionSearchMatch> = std.sync.Shared.with_mutex<store.Store, Vec<SessionSearchMatch>>(fx.db) { mut s =>
+        let rows = s.list_threads_with_lineage(false, 500i64) ?? []
+        let child_rows = s.list_threads_with_lineage(true, 200i64) ?? []
+        let all_rows: Vec<(store.ThreadRow, Option<store.ThreadLineage>)> = rows
+        for cr in child_rows {
+            all_rows.push(cr.clone())
+        }
+        let found: Vec<SessionSearchMatch> = []
+        for (t, lin_opt) in all_rows {
+            let branch = if lin_opt is .Some(lin) { lin.worktree_branch.clone() } else { "" }
+            if !filter_project.is_empty() && !t.cwd.lower().contains(filter_project) {
+                continue
+            }
+            if !filter_harness.is_empty() && t.harness.trim().lower() != filter_harness {
+                continue
+            }
+            if !filter_branch.is_empty() && !branch.lower().contains(filter_branch) {
+                continue
+            }
+            let events = s.list_events(t.id, 100i64) ?? []
+            let first_prompt = ""
+            for ev in events {
+                let auth = ev.author.trim().lower()
+                if auth == "user" || auth == "human" {
+                    first_prompt = ev.text.clone()
+                    break
+                }
+            }
+            if first_prompt.is_empty() {
+                first_prompt = if !t.brief.is_empty() { t.brief.clone() } else { t.title.clone() }
+            }
+
+            let score: i64 = 0i64
+            let snippet = ""
+            if q_lower.is_empty() {
+                score = 1i64
+                snippet = make_match_snippet(first_prompt, "")
+            } else {
+                if t.title.lower().contains(q_lower) {
+                    score += 100i64
+                    snippet = make_match_snippet(t.title, q_lower)
+                }
+                if first_prompt.lower().contains(q_lower) {
+                    score += 80i64
+                    if snippet.is_empty() {
+                        snippet = make_match_snippet(first_prompt, q_lower)
+                    }
+                }
+                if t.brief.lower().contains(q_lower) {
+                    score += 50i64
+                    if snippet.is_empty() {
+                        snippet = make_match_snippet(t.brief, q_lower)
+                    }
+                }
+                for ev in events {
+                    if ev.text.lower().contains(q_lower) {
+                        score += 30i64
+                        if snippet.is_empty() {
+                            snippet = make_match_snippet(ev.text, q_lower)
+                        }
+                        break
+                    }
+                }
+                if t.machine_id.lower().contains(q_lower) || t.cwd.lower().contains(q_lower) {
+                    score += 15i64
+                    if snippet.is_empty() {
+                        snippet = make_match_snippet(first_prompt, q_lower)
+                    }
+                }
+                if score == 0i64 {
+                    continue
+                }
+            }
+            found.push(SessionSearchMatch {
+                thread_id: t.id.clone(),
+                title: t.title.clone(),
+                cwd: t.cwd.clone(),
+                harness: t.harness.clone(),
+                model: t.model.clone(),
+                machine_id: if t.machine_id.is_empty() { "local" } else { t.machine_id.clone() },
+                branch: branch,
+                updated_at_ms: rel_normalize_ts_ms(t.updated_at),
+                first_prompt: first_prompt,
+                snippet: snippet,
+                score: score,
+            })
+        }
+        found
+    }
+
+    matches.sort_by({ (a: SessionSearchMatch, b: SessionSearchMatch) -> Ordering =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.updated_at_ms > b.updated_at_ms {
+            .Less
+        } else if a.updated_at_ms < b.updated_at_ms {
+            .Greater
+        } else {
+            a.thread_id.cmp(b.thread_id)
+        }
+    })
+
+    let total = matches.len()
+    let trimmed: Vec<SessionSearchMatch> = if matches.len() > limit_u64 {
+        [matches[i].clone() for i in 0u64..limit_u64]
+    } else {
+        matches
+    }
+
+    http.Response.json(200u16, SessionSearchReply {
+        ok: true,
+        query: q,
+        total: total,
+        matches: trimmed,
+    })
+}
+
+// ---- Handlers: Strict 3-State Execution Host Boundary ----
+
+priv fn handle_hosts_boundary_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let hosts: Vec<HostBoundaryEntry> = [
+        HostBoundaryEntry {
+            machine_id: "local",
+            contact_state: agent.HostContactState.as_str(.Live),
+            liveness_verdict: agent.HostLivenessVerdict.as_str(.Live),
+            withdraws_cached_state: agent.HostContactState.withdraws_cached_state(.Live),
+            is_local: true,
+        },
+    ]
+    let seen: Vec<str> = ["local"]
+    let threads: Vec<store.ThreadRow> = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s =>
+        s.list_threads(500i64) ?? []
+    }
+    for t in threads {
+        let mid = t.machine_id.trim()
+        if !mid.is_empty() && !seen.contains(mid) {
+            seen.push(mid.clone())
+            let contact = agent.HostContactState.Unverifiable
+            let verdict = agent.evaluate_liveness_verdict(contact, false, false, false)
+            hosts.push(HostBoundaryEntry {
+                machine_id: mid,
+                contact_state: agent.HostContactState.as_str(contact),
+                liveness_verdict: agent.HostLivenessVerdict.as_str(verdict),
+                withdraws_cached_state: agent.HostContactState.withdraws_cached_state(contact),
+                is_local: false,
+            })
+        }
+    }
+    http.Response.json(200u16, HostBoundaryStatusReply {
+        ok: true,
+        current_machine: "local",
+        environment_id: fx.environment_id.clone(),
+        liveness_states: ["live", "exited", "unverifiable"],
+        contact_states: ["live", "unverifiable", "refused", "retired"],
+        hosts: hosts,
+    })
+}
+
+priv fn handle_hosts_boundary_check(req: http.Request) -> http.Response {
+    let body = match rel_parse_body_json(req) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    if !body.is_object() {
+        return http.Response.error_json(400u16, "bad_request", "JSON object body is required")
+    }
+    let action = rel_json_str(body, "action")
+    if action.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "action is required (respawn, cleanup, or delete)")
+    }
+    let contact_raw = rel_json_str(body, "contact_state")
+    let contact = if contact_raw.is_empty() { agent.HostContactState.Unverifiable } else { agent.HostContactState.parse(contact_raw) }
+    let verdict_raw = rel_json_str(body, "liveness_verdict")
+    let listing_complete = rel_json_bool(body, "listing_complete") ?? false
+    let present_in_listing = rel_json_bool(body, "present_in_listing") ?? false
+    let explicit_exit_reported = rel_json_bool(body, "explicit_exit_reported") ?? false
+    let force_override = rel_json_bool(body, "force_override") ?? false
+
+    let verdict = if !verdict_raw.is_empty() {
+        agent.HostLivenessVerdict.parse(verdict_raw)
+    } else {
+        agent.evaluate_liveness_verdict(contact, listing_complete, present_in_listing, explicit_exit_reported)
+    }
+
+    let target_machine = rel_json_str(body, "target_machine")
+    let current_machine = rel_json_str(body, "current_machine")
+    if current_machine.is_empty() {
+        current_machine = "local"
+    }
+
+    let host_match = true
+    let decision = agent.check_host_boundary_action(action, verdict, force_override)
+    let allowed = decision.allowed
+    let reason = decision.reason
+
+    if !target_machine.is_empty() {
+        match agent.assert_execution_host_matches(target_machine, current_machine) {
+            .Ok(()) => {}
+            .Err(msg) => {
+                host_match = false
+                allowed = false
+                reason = msg
+            }
+        }
+    }
+
+    http.Response.json(200u16, HostBoundaryCheckReply {
+        ok: true,
+        allowed: allowed,
+        verdict: decision.verdict,
+        contact_state: agent.HostContactState.as_str(contact),
+        withdraws_cached_state: agent.HostContactState.withdraws_cached_state(contact),
+        host_match: host_match,
+        reason: reason,
+    })
+}
+
+// ---- Exported Router Registration & Dispatch ----
+
+/// Registers Reliability, Hibernation, Hang Diagnostics, Session Search, and Host Boundary routes (`9890u32..9897u32`).
+pub fn add_reliability_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/hibernation/policy", ROUTE_HIBERNATION_POLICY_GET, policy)?
+    b.add(.Post, "/api/v1/hibernation/policy", ROUTE_HIBERNATION_POLICY_POST, policy)?
+    b.add(.Post, "/api/v1/hibernation/sweep", ROUTE_HIBERNATION_SWEEP, policy)?
+    b.add(.Get, "/api/v1/diagnostics/hangs", ROUTE_DIAGNOSTICS_HANGS_GET, policy)?
+    b.add(.Post, "/api/v1/diagnostics/hangs/record", ROUTE_DIAGNOSTICS_HANGS_RECORD, policy)?
+    b.add(.Get, "/api/v1/search/sessions", ROUTE_SEARCH_SESSIONS, policy)?
+    b.add(.Get, "/api/v1/hosts/boundary", ROUTE_HOSTS_BOUNDARY_GET, policy)?
+    b.add(.Post, "/api/v1/hosts/boundary/check", ROUTE_HOSTS_BOUNDARY_CHECK, policy)?
+}
+
+/// Dispatches a matched Reliability route (`9890u32..9898u32`), returning `.Some(response)` when matched.
+pub fn dispatch_reliability_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.SseHub, agent.LiveFanout } {
+    match route_id {
+        ROUTE_HIBERNATION_POLICY_GET => .Some(handle_hibernation_policy_get(fx))
+        ROUTE_HIBERNATION_POLICY_POST => .Some(handle_hibernation_policy_post(fx, req))
+        ROUTE_HIBERNATION_SWEEP => .Some(handle_hibernation_sweep(fx, req))
+        ROUTE_DIAGNOSTICS_HANGS_GET => .Some(handle_diagnostics_hangs_get(fx))
+        ROUTE_DIAGNOSTICS_HANGS_RECORD => .Some(handle_diagnostics_hangs_record(fx, req))
+        ROUTE_SEARCH_SESSIONS => .Some(handle_search_sessions(fx, req))
+        ROUTE_HOSTS_BOUNDARY_GET => .Some(handle_hosts_boundary_get(fx))
+        ROUTE_HOSTS_BOUNDARY_CHECK => .Some(handle_hosts_boundary_check(req))
+        _ => .None
+    }
+}

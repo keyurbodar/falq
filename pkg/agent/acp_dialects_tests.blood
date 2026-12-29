@@ -1,0 +1,82 @@
+/// Unit tests for Per-Agent ACP Dialect Adapters (`pkg/agent/acp_dialects.blood`).
+namespace agent
+
+test "acp_dialect resolves tailored capabilities for all known harnesses and safe defaults for custom ACP agents" {
+    let claude = resolve_acp_dialect("claude")
+    assert claude.harness_id == "claude" && claude.nested_subagents && claude.context_window_meter
+    assert claude.mid_turn_steer && claude.background_kill && claude.question_cards && claude.rate_limit_notices && claude.resumable_session
+
+    let codex = resolve_acp_dialect("codex")
+    assert codex.harness_id == "codex" && codex.nested_subagents && codex.rate_limit_notices && codex.resumable_session
+
+    let agy = resolve_acp_dialect("antigravity")
+    assert agy.harness_id == "antigravity" && agy.nested_subagents && agy.question_cards && agy.resumable_session
+
+    let oc = resolve_acp_dialect("opencode")
+    assert oc.harness_id == "opencode" && oc.nested_subagents && !oc.rate_limit_notices && oc.resumable_session
+
+    let cursor = resolve_acp_dialect("cursor")
+    assert cursor.harness_id == "cursor" && !cursor.nested_subagents && cursor.question_cards && cursor.rate_limit_notices
+
+    let gemini = resolve_acp_dialect("gemini")
+    assert gemini.harness_id == "gemini" && !gemini.nested_subagents && !gemini.question_cards && gemini.rate_limit_notices && gemini.resumable_session
+
+    let pi = resolve_acp_dialect("pi")
+    assert pi.harness_id == "pi" && pi.context_window_meter && !pi.rate_limit_notices && pi.resumable_session
+
+    let copilot = resolve_acp_dialect("copilot")
+    assert copilot.harness_id == "copilot" && !copilot.mid_turn_steer && copilot.question_cards && !copilot.resumable_session
+
+    let custom = resolve_acp_dialect("my-custom-acp")
+    assert custom.harness_id == "my-custom-acp"
+    assert !custom.nested_subagents && !custom.context_window_meter && !custom.mid_turn_steer
+    assert custom.background_kill && !custom.question_cards && !custom.rate_limit_notices && !custom.resumable_session
+}
+
+test "acp_dialect normalizes Claude, Codex, Antigravity, OpenCode, Cursor, Gemini, Pi, and Copilot payloads" {
+    // Claude subagent_start & usage
+    let c1 = normalize_acp_dialect_payload("claude", "{\"type\":\"subagent_start\",\"subagent_id\":\"sa-1\",\"message\":\"researcher spawned\"}")
+    assert c1 is .Some(ev1) && ev1.kind == "subagent_start" && ev1.harness_id == "claude" && ev1.subagent_id == "sa-1" && ev1.message == "researcher spawned"
+
+    let c2 = normalize_acp_dialect_payload("claude", "{\"type\":\"usage\",\"usage\":{\"input_tokens\":50000,\"context_window\":200000}}")
+    assert c2 is .Some(ev2) && ev2.kind == "context_usage" && ev2.context_used_pct == 25i64
+
+    // Codex rate_limits & context_usage
+    let x1 = normalize_acp_dialect_payload("codex", "{\"type\":\"rate_limits\",\"rate_limits\":{\"retry_after_sec\":45,\"message\":\"5h window near cap\"}}")
+    assert x1 is .Some(evx1) && evx1.kind == "rate_limit" && evx1.harness_id == "codex" && evx1.rate_limit_reset_ms == 45000i64 && evx1.message == "5h window near cap"
+
+    let x2 = normalize_acp_dialect_payload("codex", "{\"type\":\"context_usage\",\"context_used_pct\":78}")
+    assert x2 is .Some(evx2) && evx2.kind == "context_usage" && evx2.context_used_pct == 78i64
+
+    // Antigravity invoke_subagent & question
+    let a1 = normalize_acp_dialect_payload("antigravity", "{\"method\":\"invoke_subagent\",\"params\":{\"conversation_id\":\"conv-9\",\"prompt\":\"audit tests\"}}")
+    assert a1 is .Some(eva1) && eva1.kind == "subagent_start" && eva1.harness_id == "antigravity" && eva1.subagent_id == "conv-9" && eva1.message == "audit tests"
+
+    let a2 = normalize_acp_dialect_payload("antigravity", "{\"type\":\"question\",\"question_id\":\"q-42\",\"question\":\"Proceed with migration?\"}")
+    assert a2 is .Some(eva2) && eva2.kind == "question" && eva2.question_id == "q-42" && eva2.message == "Proceed with migration?"
+
+    // OpenCode session.status & todo
+    let o1 = normalize_acp_dialect_payload("opencode", "{\"type\":\"session.status\",\"properties\":{\"status\":\"busy\",\"used_pct\":62}}")
+    assert o1 is .Some(evo1) && evo1.kind == "status" && evo1.harness_id == "opencode" && evo1.context_used_pct == 62i64 && evo1.message == "busy"
+
+    let o2 = normalize_acp_dialect_payload("opencode", "{\"type\":\"todo\",\"data\":{\"summary\":\"3 items remaining\"}}")
+    assert o2 is .Some(evo2) && evo2.kind == "todo" && evo2.message == "3 items remaining"
+
+    // Cursor / Gemini / Pi / Copilot status & quota frames
+    let cu = normalize_acp_dialect_payload("cursor", "{\"event\":\"quota\",\"reset_at_ms\":1735000000000,\"message\":\"fast requests low\"}")
+    assert cu is .Some(evcu) && evcu.kind == "rate_limit" && evcu.harness_id == "cursor" && evcu.rate_limit_reset_ms == 1735000000000i64
+
+    let gm = normalize_acp_dialect_payload("gemini", "{\"type\":\"status\",\"message\":\"thinking\"}")
+    assert gm is .Some(evgm) && evgm.kind == "status" && evgm.harness_id == "gemini" && evgm.message == "thinking"
+
+    let pi = normalize_acp_dialect_payload("pi", "{\"type\":\"usage\",\"used_tokens\":3000,\"max_tokens\":10000}")
+    assert pi is .Some(evpi) && evpi.kind == "context_usage" && evpi.context_used_pct == 30i64
+
+    let cp = normalize_acp_dialect_payload("copilot", "{\"type\":\"quota_warning\",\"retry_after_ms\":12000,\"message\":\"throttled\"}")
+    assert cp is .Some(evcp) && evcp.kind == "rate_limit" && evcp.rate_limit_reset_ms == 12000i64
+
+    // Invalid / unrecognized payloads return None
+    assert normalize_acp_dialect_payload("claude", "not-json").is_none()
+    assert normalize_acp_dialect_payload("claude", "[1,2,3]").is_none()
+    assert normalize_acp_dialect_payload("claude", "{\"type\":\"totally_unknown_frame\"}").is_none()
+}

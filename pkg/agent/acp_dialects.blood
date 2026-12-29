@@ -1,0 +1,342 @@
+/// Per-Agent ACP Dialect Adapters.
+///
+/// Maps harness-specific ACP / native-RPC capabilities and telemetry frames (Claude, Codex,
+/// Antigravity, OpenCode, Cursor, Gemini, Pi, Copilot, plus generic custom ACP agents) into a
+/// single canonical capability descriptor and event shape.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct AcpDialectCapabilities {
+    pub harness_id: str
+    pub nested_subagents: bool
+    pub context_window_meter: bool
+    pub mid_turn_steer: bool
+    pub background_kill: bool
+    pub question_cards: bool
+    pub rate_limit_notices: bool
+    pub resumable_session: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NormalizedDialectEvent {
+    pub kind: str
+    pub harness_id: str
+    pub subagent_id: str
+    pub context_used_pct: i64
+    pub rate_limit_reset_ms: i64
+    pub question_id: str
+    pub message: str
+}
+
+priv fn canonical_dialect_id(harness_id: str) -> str {
+    let raw = harness_id.trim().lower()
+    if raw.is_empty() {
+        return "acp"
+    }
+    match raw {
+        "claude" | "claude-code" | "claude_code" | "anthropic" => "claude"
+        "codex" | "codex-cli" | "openai-codex" => "codex"
+        "antigravity" | "agy" => "antigravity"
+        "opencode" | "open-code" => "opencode"
+        "cursor" | "cursor-agent" => "cursor"
+        "gemini" | "gemini-cli" => "gemini"
+        "pi" | "pi-rpc" | "pi-agent" => "pi"
+        "copilot" | "github-copilot" | "gh-copilot" => "copilot"
+        _ => raw
+    }
+}
+
+/// Returns tailored ACP dialect capabilities for known harnesses and safe generic defaults for custom ACP agents.
+pub fn resolve_acp_dialect(harness_id: str) -> AcpDialectCapabilities {
+    let cid = canonical_dialect_id(harness_id)
+    match cid {
+        "claude" => AcpDialectCapabilities {
+            harness_id: "claude",
+            nested_subagents: true,
+            context_window_meter: true,
+            mid_turn_steer: true,
+            background_kill: true,
+            question_cards: true,
+            rate_limit_notices: true,
+            resumable_session: true,
+        }
+        "codex" => AcpDialectCapabilities {
+            harness_id: "codex",
+            nested_subagents: true,
+            context_window_meter: true,
+            mid_turn_steer: true,
+            background_kill: true,
+            question_cards: true,
+            rate_limit_notices: true,
+            resumable_session: true,
+        }
+        "antigravity" => AcpDialectCapabilities {
+            harness_id: "antigravity",
+            nested_subagents: true,
+            context_window_meter: true,
+            mid_turn_steer: true,
+            background_kill: true,
+            question_cards: true,
+            rate_limit_notices: true,
+            resumable_session: true,
+        }
+        "opencode" => AcpDialectCapabilities {
+            harness_id: "opencode",
+            nested_subagents: true,
+            context_window_meter: true,
+            mid_turn_steer: true,
+            background_kill: true,
+            question_cards: true,
+            rate_limit_notices: false,
+            resumable_session: true,
+        }
+        "cursor" => AcpDialectCapabilities {
+            harness_id: "cursor",
+            nested_subagents: false,
+            context_window_meter: true,
+            mid_turn_steer: true,
+            background_kill: true,
+            question_cards: true,
+            rate_limit_notices: true,
+            resumable_session: true,
+        }
+        "gemini" => AcpDialectCapabilities {
+            harness_id: "gemini",
+            nested_subagents: false,
+            context_window_meter: true,
+            mid_turn_steer: true,
+            background_kill: true,
+            question_cards: false,
+            rate_limit_notices: true,
+            resumable_session: true,
+        }
+        "pi" => AcpDialectCapabilities {
+            harness_id: "pi",
+            nested_subagents: false,
+            context_window_meter: true,
+            mid_turn_steer: true,
+            background_kill: true,
+            question_cards: false,
+            rate_limit_notices: false,
+            resumable_session: true,
+        }
+        "copilot" => AcpDialectCapabilities {
+            harness_id: "copilot",
+            nested_subagents: false,
+            context_window_meter: true,
+            mid_turn_steer: false,
+            background_kill: true,
+            question_cards: true,
+            rate_limit_notices: true,
+            resumable_session: false,
+        }
+        _ => AcpDialectCapabilities {
+            harness_id: cid,
+            nested_subagents: false,
+            context_window_meter: false,
+            mid_turn_steer: false,
+            background_kill: true,
+            question_cards: false,
+            rate_limit_notices: false,
+            resumable_session: false,
+        }
+    }
+}
+
+priv fn dialect_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) && v.as_str() is .Some(s) {
+        s.trim()
+    } else {
+        ""
+    }
+}
+
+priv fn dialect_first_str(obj: std.json.Value, keys: [str]) -> str {
+    for k in keys {
+        let s = dialect_str(obj, k)
+        if !s.is_empty() {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn dialect_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return .Some(n)
+        }
+        if v.as_f64() is .Some(f) {
+            return .Some(f.to_i64())
+        }
+    }
+    .None
+}
+
+priv fn dialect_first_i64(obj: std.json.Value, keys: [str]) -> Option<i64> {
+    for k in keys {
+        if dialect_i64(obj, k) is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn clamp_pct(v: i64) -> i64 {
+    if v < 0i64 { 0i64 } else if v > 100i64 { 100i64 } else { v }
+}
+
+priv fn compute_context_pct(root: std.json.Value, payload: std.json.Value) -> i64 {
+    if dialect_first_i64(payload, ["context_used_pct", "used_pct", "percent", "pct", "utilization_pct"]) is .Some(p) {
+        return clamp_pct(p)
+    }
+    if dialect_first_i64(root, ["context_used_pct", "used_pct", "percent", "pct"]) is .Some(p) {
+        return clamp_pct(p)
+    }
+    let used = dialect_first_i64(payload, ["used_tokens", "input_tokens", "total_tokens", "tokens_used"])
+        ?? dialect_first_i64(root, ["used_tokens", "input_tokens", "total_tokens"])
+        ?? 0i64
+    let max_t = dialect_first_i64(payload, ["context_window", "max_tokens", "limit_tokens", "window_tokens"])
+        ?? dialect_first_i64(root, ["context_window", "max_tokens", "limit_tokens"])
+        ?? 0i64
+    if used > 0i64 && max_t > 0i64 {
+        return clamp_pct((used * 100i64) / max_t)
+    }
+    0i64
+}
+
+priv fn extract_reset_ms(root: std.json.Value, payload: std.json.Value) -> i64 {
+    if dialect_first_i64(payload, ["rate_limit_reset_ms", "reset_at_ms", "reset_ms", "retry_after_ms"]) is .Some(ms) {
+        return if ms < 0i64 { 0i64 } else { ms }
+    }
+    if dialect_first_i64(root, ["rate_limit_reset_ms", "reset_at_ms", "reset_ms", "retry_after_ms"]) is .Some(ms) {
+        return if ms < 0i64 { 0i64 } else { ms }
+    }
+    if dialect_first_i64(payload, ["retry_after_sec", "reset_after_sec", "reset_in_seconds"]) is .Some(sec) {
+        return if sec < 0i64 { 0i64 } else { sec * 1000i64 }
+    }
+    if dialect_first_i64(root, ["retry_after_sec", "reset_after_sec", "reset_in_seconds"]) is .Some(sec) {
+        return if sec < 0i64 { 0i64 } else { sec * 1000i64 }
+    }
+    0i64
+}
+
+priv fn pick_payload_node(root: std.json.Value) -> std.json.Value {
+    for k in ["payload", "data", "params", "properties", "usage", "rate_limits", "info"] {
+        if root.get_view(k) is .Some(v) && v.is_object() {
+            return v.to_owned()
+        }
+    }
+    root.clone()
+}
+
+priv fn build_event(
+    kind: str,
+    harness_id: str,
+    subagent_id: str = "",
+    context_used_pct: i64 = 0i64,
+    rate_limit_reset_ms: i64 = 0i64,
+    question_id: str = "",
+    message: str = "",
+) -> NormalizedDialectEvent {
+    NormalizedDialectEvent {
+        kind: kind.clone(),
+        harness_id: harness_id.clone(),
+        subagent_id: subagent_id.clone(),
+        context_used_pct: context_used_pct,
+        rate_limit_reset_ms: rate_limit_reset_ms,
+        question_id: question_id.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Normalizes harness-specific ACP/RPC JSON payloads into a single canonical [[NormalizedDialectEvent]].
+/// Returns `.None` for invalid JSON, non-object payloads, or unrecognized event types.
+pub fn normalize_acp_dialect_payload(harness_id: str, raw_json: str) -> Option<NormalizedDialectEvent> {
+    let parsed = match try std.json.Value.parse(raw_json) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if !parsed.is_object() {
+        return .None
+    }
+    let cid = canonical_dialect_id(harness_id)
+    let payload = pick_payload_node(parsed)
+    let raw_type = dialect_first_str(parsed, ["type", "event", "method", "kind"]).lower()
+    if raw_type.is_empty() {
+        // Infer from well-known envelope keys when `type` is omitted.
+        if parsed.get_view("rate_limits").is_some() {
+            raw_type = "rate_limits"
+        } else if parsed.get_view("usage").is_some() {
+            raw_type = "usage"
+        } else if parsed.get_view("question").is_some() {
+            raw_type = "question"
+        } else {
+            return .None
+        }
+    }
+
+    let subagent_id = dialect_first_str(payload, ["subagent_id", "conversation_id", "agent_id", "task_id", "child_id"])
+    if subagent_id.is_empty() {
+        subagent_id = dialect_first_str(parsed, ["subagent_id", "conversation_id", "agent_id", "task_id", "child_id"])
+    }
+    let question_id = dialect_first_str(payload, ["question_id", "call_id", "request_id", "id"])
+    if question_id.is_empty() {
+        question_id = dialect_first_str(parsed, ["question_id", "call_id", "request_id"])
+    }
+    let msg = dialect_first_str(payload, ["message", "summary", "status", "prompt", "question", "title", "reason"])
+    if msg.is_empty() {
+        msg = dialect_first_str(parsed, ["message", "summary", "status", "prompt", "title", "reason"])
+    }
+
+    // Subagent lifecycle events (Claude `subagent_start`/`subagent_end`, Antigravity `invoke_subagent`, Codex `subagent_spawn`).
+    match raw_type {
+        "subagent_start" | "subagent.start" | "invoke_subagent" | "subagent_spawn" | "agent_spawn" | "task_spawn" => {
+            return .Some(build_event("subagent_start", cid, subagent_id, 0i64, 0i64, "", msg))
+        }
+        "subagent_end" | "subagent_stop" | "subagent.end" | "subagent_complete" | "subagent_done" => {
+            return .Some(build_event("subagent_end", cid, subagent_id, 0i64, 0i64, "", msg))
+        }
+        "usage" | "context_usage" | "context_window" | "token_count" | "session.usage" | "quota_usage" => {
+            let pct = compute_context_pct(parsed, payload)
+            return .Some(build_event("context_usage", cid, subagent_id, pct, 0i64, "", msg))
+        }
+        "rate_limits" | "rate_limit" | "rate_limit_notice" | "quota" | "quota_warning" | "quota_exceeded" => {
+            let reset_ms = extract_reset_ms(parsed, payload)
+            let pct = compute_context_pct(parsed, payload)
+            let note = if msg.is_empty() { "rate limit notice" } else { msg }
+            return .Some(build_event("rate_limit", cid, subagent_id, pct, reset_ms, "", note))
+        }
+        "question" | "ask_question" | "ask_user_question" | "request_user_input" | "question_card" => {
+            return .Some(build_event("question", cid, subagent_id, 0i64, 0i64, question_id, msg))
+        }
+        "session.status" | "status" | "agent_status" | "turn.status" => {
+            let pct = compute_context_pct(parsed, payload)
+            return .Some(build_event("status", cid, subagent_id, pct, 0i64, "", msg))
+        }
+        "todo" | "todo.updated" | "todos" | "plan.updated" => {
+            return .Some(build_event("todo", cid, subagent_id, 0i64, 0i64, "", msg))
+        }
+        _ => {}
+    }
+
+    // Harness-specific prefix/substring fallbacks.
+    if raw_type.contains("subagent") {
+        let kind = if raw_type.contains("end") || raw_type.contains("stop") || raw_type.contains("done") { "subagent_end" } else { "subagent_start" }
+        return .Some(build_event(kind, cid, subagent_id, 0i64, 0i64, "", msg))
+    }
+    if raw_type.contains("rate_limit") || raw_type.contains("quota") {
+        let reset_ms = extract_reset_ms(parsed, payload)
+        return .Some(build_event("rate_limit", cid, subagent_id, compute_context_pct(parsed, payload), reset_ms, "", msg))
+    }
+    if raw_type.contains("context") || raw_type.contains("usage") {
+        return .Some(build_event("context_usage", cid, subagent_id, compute_context_pct(parsed, payload), 0i64, "", msg))
+    }
+    if raw_type.contains("question") {
+        return .Some(build_event("question", cid, subagent_id, 0i64, 0i64, question_id, msg))
+    }
+    if raw_type.contains("status") {
+        return .Some(build_event("status", cid, subagent_id, compute_context_pct(parsed, payload), 0i64, "", msg))
+    }
+    .None
+}

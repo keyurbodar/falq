@@ -154,7 +154,7 @@ describe("WT-CHAT-PARITY-WEB: 100% In-Chat UI Parity", () => {
       const config = store.config();
       expect(Schema.encodeUnknownExit(ServerConfig)(config)._tag).toBe("Success");
       for (const provider of config.providers) {
-        expect(provider.supportsNativeGoals).toBe(true);
+        expect((provider as Record<string, unknown>).supportsNativeGoals).toBe(true);
         expect(provider.slashCommands.some((cmd) => cmd.name === "goal")).toBe(true);
       }
 

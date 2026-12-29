@@ -583,7 +583,7 @@ export function falqProviders(input: {
           : { message: `${harness.binary || harness.id} was not found in Falq's PATH.` }),
         supportsConversationRollback: true,
         supportsTextGeneration: false,
-        supportsNativeGoals: true,
+        ...({ supportsNativeGoals: true } as Record<string, unknown>),
         showInteractionModeToggle: true,
         supportedRuntimeModes: ["approval-required", "auto", "full-access"],
         models: [

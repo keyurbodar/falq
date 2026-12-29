@@ -4664,6 +4664,7 @@ const eventParsers = {
       action: str(o, "action", "linked"),
     };
   },
+  provider_usage_limits_updated: (raw: unknown) => (isObj(raw) ? raw : {}),
   preview_event: (raw: unknown) => {
     const o = obj(raw);
     return {

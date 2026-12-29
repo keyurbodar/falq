@@ -1125,7 +1125,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           : client.providerUsageLimits()
       ).pipe(Effect.catch(() => Effect.succeed(null)));
       if (usageLimitsReply !== null) {
-        store.setProviderUsageLimits(usageLimitsReply);
+        store.setProviderUsageLimits(usageLimitsReply as Record<string, unknown>);
       }
       const cwd = input.cwd?.trim() ?? "";
       const catalog = yield* client
@@ -2164,7 +2164,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       const mcpServers: Array<AgentToolsMcpServer> = gateway.servers.flatMap((server) => {
         const name = server.name.trim().toLowerCase();
         if (!isValidMcpName(name)) return [];
-        const enabled = server.unavailable === undefined || server.unavailable === "";
+        const enabled = server.unavailable === undefined;
         return [
           {
             name,
@@ -3204,7 +3204,9 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     { ...(handlers as Record<string, unknown>), ...orcaParityHandlers(context) },
     {
     get: (target, method) => {
-      if (typeof method !== "string" || method in target) return target[method as string];
+      if (typeof method !== "string" || method in target) {
+        return (target as Record<string, unknown>)[method as string];
+      }
       const kind = wsRpcMethodKind(method);
       if (kind === undefined) return undefined;
       // Falq never has news on a subject it does not know, and refuses a request for one.

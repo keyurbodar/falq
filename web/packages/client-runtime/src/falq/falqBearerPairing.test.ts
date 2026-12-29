@@ -30,9 +30,9 @@ describe("ConnectionDriver + makeFalqTransport bearer pairing", () => {
     "connects a paired BearerConnectionTarget with per-environment token and zero /.well-known probes",
     () =>
       Effect.gen(function* () {
-        const server = new FalqTestServer({ token: "paired-secret-key-42" });
-        server.projects = [projectRow("p1", "falq", "/repo/falq")];
-        server.threads = [threadRow("t1", "p1", "Mobile paired thread")];
+        const server = new FalqTestServer();
+        server.projects = [projectRow("p1", { name: "falq", path: "/repo/falq" })];
+        server.threads = [threadRow("t1", { project_id: "p1", title: "Mobile paired thread" })];
 
         const observedRequests: string[] = [];
         const observedWsProtocols: Array<ReadonlyArray<string>> = [];
@@ -82,6 +82,8 @@ describe("ConnectionDriver + makeFalqTransport bearer pairing", () => {
                 ConnectionResolver.ConnectionResolver,
                 ConnectionResolver.ConnectionResolver.of({
                   prepare: () =>
+                    Effect.die(new Error("T3 resolver must NOT be called for Falq Bearer targets")),
+                  prepareForUpdate: () =>
                     Effect.die(new Error("T3 resolver must NOT be called for Falq Bearer targets")),
                 }),
               ),

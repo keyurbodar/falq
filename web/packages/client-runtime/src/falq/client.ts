@@ -2552,7 +2552,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       request(
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
         "/api/v1/providers/usage-limits",
-        { query: refresh === true ? { refresh: "1" } : undefined },
+        refresh === true ? { query: { refresh: "1" } } : undefined,
       ),
     refreshProviderUsageLimits: (provider?: string) =>
       request(

@@ -310,3 +310,11 @@ test "wave4: device panel controller endpoints, graceful adb fallback, and stric
         }
     }
 }
+
+test "wave4: full FalqRouteTable + FalqExtRouteTable builds with zero duplicate route IDs or path conflicts" {
+    provide { FalqRouteTable } {
+        provide { FalqExtRouteTable, http.Exchange.FromApp } {
+            let _ = http.TestServer.new()?
+        }
+    }
+}

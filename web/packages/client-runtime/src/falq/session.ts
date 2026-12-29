@@ -919,7 +919,9 @@ const connectFalq = Effect.fnUntraced(function* (
         Effect.ignore,
       ),
       client.providerUsageLimits().pipe(
-        Effect.tap((reply) => Effect.sync(() => store.setProviderUsageLimits(reply))),
+        Effect.tap((reply) =>
+          Effect.sync(() => store.setProviderUsageLimits(reply as Record<string, unknown>)),
+        ),
         Effect.ignore,
       ),
     ],
@@ -954,12 +956,14 @@ const connectFalq = Effect.fnUntraced(function* (
         );
       }
       if (event.event === "provider_usage_limits_updated") {
-        if (event.data && typeof event.data === "object") {
+        if (event.data && typeof event.data === "object" && Object.keys(event.data).length > 0) {
           store.setProviderUsageLimits(event.data as Record<string, unknown>);
         } else {
           run(
             client.providerUsageLimits().pipe(
-              Effect.tap((reply) => Effect.sync(() => store.setProviderUsageLimits(reply))),
+              Effect.tap((reply) =>
+                Effect.sync(() => store.setProviderUsageLimits(reply as Record<string, unknown>)),
+              ),
               Effect.ignore,
             ),
           );

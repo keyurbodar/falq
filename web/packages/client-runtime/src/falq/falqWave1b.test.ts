@@ -73,8 +73,8 @@ function makeHarness(responder: MockResponder) {
     parseFalqBootstrap({
       epoch: "ep-1b",
       sequence: 1,
-      projects: [projectRow("proj-1", "/repo")],
-      threads: [threadRow("thr-1", "/repo", { title: "Wave 1B Thread" })],
+      projects: [projectRow("proj-1", { path: "/repo" })],
+      threads: [threadRow("thr-1", { cwd: "/repo", title: "Wave 1B Thread" })],
     }),
   );
   const terminals = new FalqTerminals({
@@ -155,7 +155,7 @@ describe("Wave 1B client-runtime fixes", () => {
         {
           threadId: "thr-1",
           shareId: "sh-active",
-          title: "Thread thr-1",
+          title: "Wave 1B Thread",
           guestName: "Alice",
         },
       ]);
@@ -234,7 +234,7 @@ describe("Wave 1B client-runtime fixes", () => {
     for (const [name, payload] of events) {
       const decoded = decodeFalqEvent(name, payload);
       expect(decoded, `event ${name} should decode`).not.toBeNull();
-      store.applyEvent(decoded!, { epoch: "ep-1b", sequence: store.nextSequence() });
+      store.applyEvent(decoded!, { epoch: "ep-1b", offset: store.nextSequence() });
     }
 
     expect(receivedExtEvents).toEqual([
@@ -297,7 +297,7 @@ describe("Wave 1B client-runtime fixes", () => {
           mem_available_kib: 512_000,
         });
         expect(pushEvent).not.toBeNull();
-        store.applyEvent(pushEvent!, { epoch: "ep-1b", sequence: store.nextSequence() });
+        store.applyEvent(pushEvent!, { epoch: "ep-1b", offset: store.nextSequence() });
 
         const collected = Array.from(yield* Fiber.join(fiber));
         expect(collected).toHaveLength(2);

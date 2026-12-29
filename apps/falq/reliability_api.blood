@@ -20,13 +20,13 @@ priv const HANG_RING_BUFFER_MAX: u64 = 50u64
 
 // ---- DTOs ----
 
-@derive(std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Show)
 pub struct HibernationPolicy {
     pub enabled: bool = false
     pub idle_minutes: u64 = 30u64
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct HibernationPolicyReply {
     pub ok: bool = true
     pub enabled: bool
@@ -302,13 +302,11 @@ priv fn find_substr_index(haystack_lower: str, needle_lower: str) -> Option<u64>
     let nb = std.bytes.of_str(needle_lower)
     let limit = hb.len() - nb.len()
     for i in 0u64..=limit {
-        let matched = true
-        for j in 0u64..nb.len() {
+        let matched = for j in 0u64..nb.len() {
             if hb[i + j] != nb[j] {
-                matched = false
-                break
+                break false
             }
-        }
+        } else { true }
         if matched {
             return .Some(i)
         }
@@ -580,7 +578,7 @@ priv fn handle_diagnostics_hangs_record(fx: FalqRuntime, req: http.Request) -> h
     } else {
         incidents
     }
-    if rel_save_hangs(fx, bounded.clone()) is .Err(e) {
+    if rel_save_hangs(fx, bounded) is .Err(e) {
         return http.Response.error_json(500u16, "db_error", e)
     }
     http.Response.json(200u16, HangDiagnosticsRecordReply {
@@ -748,7 +746,7 @@ priv fn handle_hosts_boundary_get(fx: FalqRuntime) -> http.Response needs { std.
         if !mid.is_empty() && !seen.contains(mid) {
             seen.push(mid.clone())
             let contact = agent.HostContactState.Unverifiable
-            let verdict = agent.evaluate_liveness_verdict(contact, false, false, false)
+            let verdict = agent.evaluate_liveness_verdict(contact, agent.LivenessProbeObservation {})
             hosts.push(HostBoundaryEntry {
                 machine_id: mid,
                 contact_state: agent.HostContactState.as_str(contact),
@@ -791,7 +789,11 @@ priv fn handle_hosts_boundary_check(req: http.Request) -> http.Response {
     let verdict = if !verdict_raw.is_empty() {
         agent.HostLivenessVerdict.parse(verdict_raw)
     } else {
-        agent.evaluate_liveness_verdict(contact, listing_complete, present_in_listing, explicit_exit_reported)
+        agent.evaluate_liveness_verdict(contact, agent.LivenessProbeObservation {
+            listing_complete: listing_complete,
+            present_in_listing: present_in_listing,
+            explicit_exit_reported: explicit_exit_reported,
+        })
     }
 
     let target_machine = rel_json_str(body, "target_machine")
@@ -846,7 +848,7 @@ pub fn dispatch_reliability_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } {
     match route_id {
         ROUTE_HIBERNATION_POLICY_GET => .Some(handle_hibernation_policy_get(fx))
         ROUTE_HIBERNATION_POLICY_POST => .Some(handle_hibernation_policy_post(fx, req))

@@ -20,7 +20,7 @@ pub struct ThemeSeedSpec {
     pub density: str = "comfortable"
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct WcagContrastReport {
     pub text_on_surface: f64
     pub muted_on_surface: f64
@@ -30,6 +30,7 @@ pub struct WcagContrastReport {
     pub aa_passed: bool
 }
 
+@derive(Copy)
 priv struct Rgb {
     pub r: i64
     pub g: i64
@@ -334,7 +335,7 @@ priv fn write_mobile_palette_object(
 }
 
 priv fn te_str(raw: std.json.Value, k: str) -> Option<str> {
-    if raw.get_view(k) is .Some(v) { v.as_str().map({ move s => s.clone() }) } else { .None }
+    if raw.get_view(k) is .Some(v) { v.as_str().map({ move s => s }) } else { .None }
 }
 
 /// Derives a full Web + Android + ANSI theme JSON value with WCAG 4.5:1 contrast enforcement from a
@@ -397,16 +398,16 @@ pub fn derive_theme_from_seed_json(raw: std.json.Value) -> Result<std.json.Value
     w.end_object()
 
     w.key("dark")
-    let dark_report = write_palette_object(mut w, dark_surface, dark_alt, seed_accent, true, spec.clone(), token_ov.clone())
+    let dark_report = write_palette_object(mut w, dark_surface, dark_alt, seed_accent, true, spec.clone(), token_ov)
     w.key("light")
     let light_report = write_palette_object(mut w, light_surface, light_alt, seed_accent, false, spec.clone(), token_ov)
 
     w.key("mobile")
     w.begin_object()
     w.key("dark")
-    write_mobile_palette_object(mut w, dark_surface, dark_alt, seed_accent, true, spec.clone(), mobile_ov.clone())
+    write_mobile_palette_object(mut w, dark_surface, dark_alt, seed_accent, true, spec.clone(), mobile_ov)
     w.key("light")
-    write_mobile_palette_object(mut w, light_surface, light_alt, seed_accent, false, spec.clone(), mobile_ov.clone())
+    write_mobile_palette_object(mut w, light_surface, light_alt, seed_accent, false, spec.clone(), mobile_ov)
     w.end_object()
 
     w.key("tokens")

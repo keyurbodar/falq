@@ -59,7 +59,7 @@ priv fn is_valid_semantic_token(raw: str) -> bool {
 }
 
 priv fn dui_str(node: std.json.Value, k: str) -> Option<str> {
-    if node.get_view(k) is .Some(v) { v.as_str().map({ move s => s.clone() }) } else { .None }
+    if node.get_view(k) is .Some(v) { v.as_str().map({ move s => s }) } else { .None }
 }
 
 priv struct CheckCounters {
@@ -70,16 +70,11 @@ priv struct CheckCounters {
     pub form_fields: Vec<str> = []
 }
 
-priv fn add_diag(mut diags: Vec<PanelCheckDiagnostic>, mut c: CheckCounters, severity: str, path: str, code: str, message: str) {
-    if severity == "error" {
+priv fn push_diag(mut diags: Vec<PanelCheckDiagnostic>, mut c: CheckCounters, diag: PanelCheckDiagnostic) {
+    if diag.severity == "error" {
         c.errors += 1u64
     }
-    diags.push(PanelCheckDiagnostic {
-        severity: severity.clone(),
-        path: path.clone(),
-        code: code.clone(),
-        message: message.clone(),
-    })
+    diags.push(diag.clone())
 }
 
 priv fn check_node(node: std.json.Value, path: str, depth: u64, mut diags: Vec<PanelCheckDiagnostic>, mut c: CheckCounters) {
@@ -89,21 +84,21 @@ priv fn check_node(node: std.json.Value, path: str, depth: u64, mut diags: Vec<P
     }
     if c.nodes > PANEL_MAX_NODES {
         if c.nodes == PANEL_MAX_NODES + 1u64 {
-            add_diag(mut diags, mut c, "error", path, "node_budget_exceeded", "declarative tree exceeds maximum ${PANEL_MAX_NODES} nodes")
+            push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: path.clone(), code: "node_budget_exceeded", message: "declarative tree exceeds maximum ${PANEL_MAX_NODES} nodes" })
         }
         return
     }
     if depth > PANEL_MAX_DEPTH {
-        add_diag(mut diags, mut c, "error", path, "max_depth_exceeded", "declarative tree nesting exceeds depth ${PANEL_MAX_DEPTH}")
+        push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: path.clone(), code: "max_depth_exceeded", message: "declarative tree nesting exceeds depth ${PANEL_MAX_DEPTH}" })
         return
     }
     if !node.is_object() {
-        add_diag(mut diags, mut c, "error", path, "invalid_node", "component node must be a JSON object")
+        push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: path.clone(), code: "invalid_node", message: "component node must be a JSON object" })
         return
     }
     let kind = (dui_str(node, "type") ?? dui_str(node, "kind") ?? "").trim().lower()
     if kind.is_empty() || !is_valid_declarative_kind(kind) {
-        add_diag(mut diags, mut c, "error", path, "unknown_component", "unsupported declarative component type '${kind}'")
+        push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: path.clone(), code: "unknown_component", message: "unsupported declarative component type '${kind}'" })
         return
     }
     if is_interactive_kind(kind) {
@@ -117,18 +112,18 @@ priv fn check_node(node: std.json.Value, path: str, depth: u64, mut diags: Vec<P
                 let k = keys[i]
                 if values[i].as_str() is .Some(sv) {
                     if !is_valid_semantic_token(sv) {
-                        add_diag(mut diags, mut c, "error", "${path}.style.${k}", "unknown_theme_token", "unknown semantic theme token '${sv}'")
+                        push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: "${path}.style.${k}", code: "unknown_theme_token", message: "unknown semantic theme token '${sv}'" })
                     }
                 }
                 if (k == "minWidth" || k == "width") && values[i].as_i64() is .Some(px) && px > 390i64 {
-                    add_diag(mut diags, mut c, "warning", "${path}.style.${k}", "mobile_overflow_risk", "fixed width ${px}dp exceeds standard 390dp phone viewport")
+                    push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "warning", path: "${path}.style.${k}", code: "mobile_overflow_risk", message: "fixed width ${px}dp exceeds standard 390dp phone viewport" })
                 }
                 if k == "minHeight" && is_interactive_kind(kind) && values[i].as_i64() is .Some(h) && h > 0i64 && h < 44i64 {
-                    add_diag(mut diags, mut c, "warning", "${path}.style.${k}", "small_touch_target", "interactive touch target height ${h}dp is below 44dp mobile minimum")
+                    push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "warning", path: "${path}.style.${k}", code: "small_touch_target", message: "interactive touch target height ${h}dp is below 44dp mobile minimum" })
                 }
             }
         } else {
-            add_diag(mut diags, mut c, "error", "${path}.style", "invalid_style", "style must be an object")
+            push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: "${path}.style", code: "invalid_style", message: "style must be an object" })
         }
     }
 
@@ -137,28 +132,28 @@ priv fn check_node(node: std.json.Value, path: str, depth: u64, mut diags: Vec<P
         let label = dui_str(node, "label") ?? ""
         let action = dui_str(node, "action") ?? ""
         if label.trim().is_empty() {
-            add_diag(mut diags, mut c, "error", "${path}.label", "missing_label", "button requires a non-empty label")
+            push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: "${path}.label", code: "missing_label", message: "button requires a non-empty label" })
         }
         if action.trim().is_empty() {
-            add_diag(mut diags, mut c, "error", "${path}.action", "missing_action", "button requires a non-empty action id")
+            push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: "${path}.action", code: "missing_action", message: "button requires a non-empty action id" })
         }
     } else if kind == "input" || kind == "select" || kind == "toggle" {
         let fname = (dui_str(node, "name") ?? "").trim()
         if fname.is_empty() {
-            add_diag(mut diags, mut c, "error", "${path}.name", "missing_field_name", "${kind} requires a non-empty field name")
+            push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: "${path}.name", code: "missing_field_name", message: "${kind} requires a non-empty field name" })
         } else if c.form_fields.contains(fname) {
-            add_diag(mut diags, mut c, "warning", "${path}.name", "duplicate_field_name", "duplicate form field name '${fname}'")
+            push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "warning", path: "${path}.name", code: "duplicate_field_name", message: "duplicate form field name '${fname}'" })
         } else {
             c.form_fields.push(fname.clone())
         }
     } else if kind == "form" {
         let act = dui_str(node, "submitAction") ?? ""
         if act.trim().is_empty() {
-            add_diag(mut diags, mut c, "error", "${path}.submitAction", "missing_submit_action", "form requires submitAction")
+            push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "error", path: "${path}.submitAction", code: "missing_submit_action", message: "form requires submitAction" })
         }
     } else if kind == "grid" {
         if node.get_view("columns") is .Some(cv) && cv.as_i64() is .Some(cols) && (cols < 1i64 || cols > 6i64) {
-            add_diag(mut diags, mut c, "warning", "${path}.columns", "grid_columns_range", "grid columns (${cols}) should be between 1 and 6 for mobile/web legibility")
+            push_diag(mut diags, mut c, PanelCheckDiagnostic { severity: "warning", path: "${path}.columns", code: "grid_columns_range", message: "grid columns (${cols}) should be between 1 and 6 for mobile/web legibility" })
         }
     }
 
@@ -197,7 +192,7 @@ pub fn validate_declarative_panel(raw_json: str) -> PanelCheckResult {
     let parsed = match try std.json.Value.parse(raw_json) {
         .Ok(v) => v
         .Err(_) => {
-            add_diag(mut diags, mut counters, "error", "$", "invalid_json", "panel definition is not valid JSON")
+            push_diag(mut diags, mut counters, PanelCheckDiagnostic { severity: "error", path: "$", code: "invalid_json", message: "panel definition is not valid JSON" })
             return PanelCheckResult {
                 ok: false,
                 node_count: 0u64,
@@ -210,12 +205,12 @@ pub fn validate_declarative_panel(raw_json: str) -> PanelCheckResult {
         }
     }
     if !parsed.is_object() {
-        add_diag(mut diags, mut counters, "error", "$", "root_not_object", "panel root must be a JSON object")
+        push_diag(mut diags, mut counters, PanelCheckDiagnostic { severity: "error", path: "$", code: "root_not_object", message: "panel root must be a JSON object" })
     } else {
         if dui_str(parsed, "placement") is .Some(p) {
             let lp = p.trim().lower()
             if !lp.is_empty() && lp != "panel" && lp != "slot" && lp != "mode" && lp != "drawer" {
-                add_diag(mut diags, mut counters, "error", "$.placement", "invalid_placement", "placement must be panel, slot, mode, or drawer")
+                push_diag(mut diags, mut counters, PanelCheckDiagnostic { severity: "error", path: "$.placement", code: "invalid_placement", message: "placement must be panel, slot, mode, or drawer" })
             }
         }
         if parsed.get_view("body") is .Some(body) {
@@ -225,12 +220,12 @@ pub fn validate_declarative_panel(raw_json: str) -> PanelCheckResult {
                 .List { items } => for i in 0u64..items.len() {
                     check_node(items[i].clone(), "$.children[${i}]", 1u64, mut diags, mut counters)
                 }
-                _ => add_diag(mut diags, mut counters, "error", "$.children", "invalid_children", "children must be an array")
+                _ => push_diag(mut diags, mut counters, PanelCheckDiagnostic { severity: "error", path: "$.children", code: "invalid_children", message: "children must be an array" })
             }
         } else if parsed.get_view("type").is_some() || parsed.get_view("kind").is_some() {
             check_node(parsed.clone(), "$", 1u64, mut diags, mut counters)
         } else {
-            add_diag(mut diags, mut counters, "error", "$", "missing_body", "declarative panel requires a 'body' node or 'children' array")
+            push_diag(mut diags, mut counters, PanelCheckDiagnostic { severity: "error", path: "$", code: "missing_body", message: "declarative panel requires a 'body' node or 'children' array" })
         }
     }
     let has_mobile_warn = false

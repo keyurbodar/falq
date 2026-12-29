@@ -2266,6 +2266,10 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     add_parity_routes(mut b, policy)?
     add_github_ext_routes(mut b, policy)?
     add_usage_limits_routes(mut b, policy)?
+    add_review_annotation_routes(mut b, policy)?
+    add_worktree_ops_routes(mut b, policy)?
+    add_plugin_catalog_routes(mut b, policy)?
+    add_reliability_routes(mut b, policy)?
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
@@ -2296,7 +2300,8 @@ pub layer FalqExtApi(
     }
 }
 
-/// Handles extension, sync, GitHub, workflow, projection, and usage-limits endpoints over the inner `http.App`.
+/// Handles extension, sync, GitHub, workflow, projection, usage-limits, review, worktree-ops,
+/// plugin-catalog, and reliability endpoints over the inner `http.App`.
 pub fn handle_falq_ext_request(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
@@ -2553,7 +2558,7 @@ pub fn handle_falq_ext_request(
                 handle_mobile_latest(fx)
             }
             _ => {
-                if req.route_id >= 9800u32 && req.route_id <= 9849u32 {
+                if req.route_id >= 9800u32 && req.route_id <= 9899u32 {
                     let fx = FalqRuntime.from_cell(cell)
                     defer FalqRuntime.close(move fx)
                     if dispatch_parity_route(req.route_id, fx, ext_host, req) is .Some(resp) {
@@ -2563,6 +2568,18 @@ pub fn handle_falq_ext_request(
                         return resp
                     }
                     if dispatch_usage_limits_route_live(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
+                    if dispatch_review_annotation_route(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
+                    if dispatch_worktree_ops_route(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
+                    if dispatch_plugin_catalog_route(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
+                    if dispatch_reliability_route(req.route_id, fx, req) is .Some(resp) {
                         return resp
                     }
                 }

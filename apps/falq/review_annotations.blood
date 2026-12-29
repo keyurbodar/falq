@@ -68,7 +68,7 @@ pub struct ReviewAnnotationDeleteReply {
     pub id: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Show)
 pub struct DiffHunkRange {
     pub old_start: i64
     pub old_count: i64
@@ -259,7 +259,7 @@ pub fn reanchor_line_for_hunks(line: i64, hunks: [DiffHunkRange]) -> i64 {
     }
     let sorted: Vec<DiffHunkRange> = []
     for h in hunks {
-        sorted.push(h.clone())
+        sorted.push(h)
     }
     sorted.sort_by { a, b =>
         if a.old_start == b.old_start {

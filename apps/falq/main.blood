@@ -64,6 +64,7 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
         let settings = falq_settings(port, cfg, db_path)
         settings.web_dir = web_dir_setting(args)
         settings.cors_origin = cors_origin_setting(args)
+        let _ = write_hook_endpoint_env(cli_home(), "http://127.0.0.1:${port}", settings.access_key)
         let quic_stop = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic<bool>(move quic_stop)
         let served = false
@@ -128,6 +129,15 @@ pub fn main() -> u8 {
             "mcp" => run_cli_mcp(rest.view_of())
             "vault" => run_cli_vault(rest.view_of())
             "pair" => run_cli_pair(rest.view_of())
+            "worktree" => run_cli_worktree(rest.view_of()).to_u8()
+            "thread" => run_cli_thread(rest.view_of()).to_u8()
+            "review" => run_cli_review(rest.view_of()).to_u8()
+            "plugin" => run_cli_plugin(rest.view_of()).to_u8()
+            "theme" => run_cli_theme(rest.view_of()).to_u8()
+            "schedule" => run_cli_schedule(rest.view_of()).to_u8()
+            "search" => run_cli_search(rest.view_of()).to_u8()
+            "hibernation" => run_cli_hibernation(rest.view_of()).to_u8()
+            "computer" => run_cli_computer(rest.view_of()).to_u8()
             "mcp-bridge" => provide { http.DnsLookup } {
                 provide { http.Client.Reactor(provider_client()) } { run_mcp_bridge_cli(rest.view_of()).to_u8() }
             }

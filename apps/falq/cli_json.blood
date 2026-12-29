@@ -647,7 +647,7 @@ pub fn run_cli_plugin(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
             if parsed.json {
                 let _ = cj_print("${cj_pretty_json(std.json.encode(res))}\n")
             } else {
-                let _ = cj_print(cj_render_panel_check(parsed.target, res.clone()))
+                let _ = cj_print(cj_render_panel_check(parsed.target, res))
             }
             if res.ok { 0i32 } else { 1i32 }
         }
@@ -823,7 +823,7 @@ pub fn run_cli_theme(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sy
             cj_emit_http_result(cli_http_json("POST", "/api/v1/theme", w.finish()), parsed.json)
         }
         "derive" => {
-            let seed_text = cj_build_theme_seed_json(parsed.clone())
+            let seed_text = cj_build_theme_seed_json(parsed)
             if !parsed.save.is_empty() || parsed.apply {
                 return cj_emit_http_result(cli_http_json("POST", "/api/v1/theme/derive", seed_text), parsed.json)
             }

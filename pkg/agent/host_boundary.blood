@@ -4,7 +4,7 @@
 /// files, and Git checkouts. Losing contact with a host NEVER proves a process exited.
 namespace agent
 
-@derive(std.Json, Eq)
+@derive(Copy, std.Json, Eq)
 pub enum HostLivenessVerdict {
     /// The owning host positively reports the process/session as running.
     Live
@@ -14,7 +14,7 @@ pub enum HostLivenessVerdict {
     Unverifiable
 }
 
-@derive(std.Json, Eq)
+@derive(Copy, std.Json, Eq)
 pub enum HostContactState {
     /// Host answered health/RPC cleanly.
     Live
@@ -85,23 +85,28 @@ pub fn HostContactState.withdraws_cached_state(c: HostContactState) -> bool {
     c == .Refused || c == .Retired
 }
 
+@derive(Copy, std.Json, Eq)
+pub struct LivenessProbeObservation {
+    pub listing_complete: bool = false
+    pub present_in_listing: bool = false
+    pub explicit_exit_reported: bool = false
+}
+
 /// Computes the liveness verdict from a host contact state and an optional authoritative listing result.
 pub fn evaluate_liveness_verdict(
     contact: HostContactState,
-    listing_complete: bool,
-    present_in_listing: bool,
-    explicit_exit_reported: bool,
+    obs: LivenessProbeObservation,
 ) -> HostLivenessVerdict {
-    if explicit_exit_reported {
+    if obs.explicit_exit_reported {
         return .Exited
     }
     if contact != .Live {
         return .Unverifiable
     }
-    if present_in_listing {
+    if obs.present_in_listing {
         return .Live
     }
-    if listing_complete {
+    if obs.listing_complete {
         return .Exited
     }
     .Unverifiable
@@ -142,10 +147,10 @@ pub fn check_host_boundary_action(
 }
 
 test "execution host boundary never folds unverifiable into exited and blocks silent local fallback" {
-    assert evaluate_liveness_verdict(.Unverifiable, true, false, false) == .Unverifiable
-    assert evaluate_liveness_verdict(.Live, false, false, false) == .Unverifiable
-    assert evaluate_liveness_verdict(.Live, true, false, false) == .Exited
-    assert evaluate_liveness_verdict(.Live, false, true, false) == .Live
+    assert evaluate_liveness_verdict(.Unverifiable, LivenessProbeObservation { listing_complete: true }) == .Unverifiable
+    assert evaluate_liveness_verdict(.Live, LivenessProbeObservation {}) == .Unverifiable
+    assert evaluate_liveness_verdict(.Live, LivenessProbeObservation { listing_complete: true }) == .Exited
+    assert evaluate_liveness_verdict(.Live, LivenessProbeObservation { present_in_listing: true }) == .Live
     assert !HostLivenessVerdict.allows_respawn(.Unverifiable)
     assert HostLivenessVerdict.allows_respawn(.Exited)
     assert !HostLivenessVerdict.allows_cleanup(.Unverifiable, false)

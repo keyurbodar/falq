@@ -541,14 +541,12 @@ pub fn handle_worktree_checkpoints_post(
     let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
         try {
             let cur = load_wt_checkpoints(mut s)?
-            let replaced = false
-            for i in 0u64..cur.len() {
+            let replaced = for i in 0u64..cur.len() {
                 if cur[i].worktree_path == wt {
                     cur[i] = cp.clone()
-                    replaced = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if !replaced {
                 cur.push(cp.clone())
             }
@@ -657,14 +655,12 @@ pub fn handle_worktree_cleanup_run(fx: FalqRuntime, req: http.Request) -> http.R
             try {
                 let cur = load_preserved_branches(mut s)?
                 for rec in newly_preserved {
-                    let exists = false
-                    for j in 0u64..cur.len() {
+                    let exists = for j in 0u64..cur.len() {
                         if cur[j].repo_path == rec.repo_path && cur[j].branch == rec.branch {
                             cur[j] = rec.clone()
-                            exists = true
-                            break
+                            break true
                         }
-                    }
+                    } else { false }
                     if !exists {
                         cur.push(rec.clone())
                     }
@@ -920,6 +916,7 @@ pub fn handle_multi_repo_task_folder(req: http.Request) -> http.Response needs {
         }
         match run_git_capture(repo, args) {
             .Ok((_, _, true)) => {
+                let _ = materialize_worktree_includes(repo, dest, 2_147_483_648u64, 50_000u64)
                 results.push(TaskFolderWorktreeResult {
                     repo_path: repo,
                     worktree_path: dest,

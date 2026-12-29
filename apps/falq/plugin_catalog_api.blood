@@ -333,7 +333,10 @@ priv fn pc_sync_git_catalog(fx: FalqRuntime, mut src: PluginCatalogSource) needs
         return
     }
     let clone_root = std.path.join(std.path.join(pc_data_dir(fx), "catalogs"), src.id)
-    let _ = try std.sys.Fs.make_dir_all(std.path.join(pc_data_dir(fx), "catalogs"))
+    if (try std.sys.Fs.make_dir_all(std.path.join(pc_data_dir(fx), "catalogs"))) is .Err(e) {
+        src.error = "failed to prepare catalogs dir: ${std.text.show(e)}"
+        return
+    }
     let git_dir = std.path.join(clone_root, ".git")
     let sync_ok = if std.sys.Fs.exists(git_dir) ?? false {
         let fetched = try std.sys.Process.run_status(std.sys.Command {
@@ -556,7 +559,7 @@ priv fn handle_catalogs_refresh(fx: FalqRuntime, req: http.Request) -> http.Resp
     if !target_id.is_empty() && refreshed == 0u64 {
         return http.Response.error_json(404u16, "not_found", "catalog '${target_id}' not found")
     }
-    if pc_save_catalogs(fx, updated.clone()) is .Err(e) {
+    if pc_save_catalogs(fx, updated) is .Err(e) {
         return http.Response.error_json(500u16, "db_error", e)
     }
     http.Response.json(200u16, PluginCatalogRefreshReply {
@@ -632,7 +635,9 @@ priv fn handle_catalogs_install(fx: FalqRuntime, req: http.Request) -> http.Resp
         if !pc_is_safe_git_url(git_url) || !pc_is_safe_git_ref(git_ref) {
             return http.Response.error_json(400u16, "invalid_url", "unsafe git_url or git_ref")
         }
-        let _ = try std.sys.Fs.make_dir_all(ext_root)
+        if (try std.sys.Fs.make_dir_all(ext_root)) is .Err(e) {
+            return http.Response.error_json(500u16, "io_error", "failed to prepare extensions dir: ${std.text.show(e)}")
+        }
         let cloned = try std.sys.Process.run_status(std.sys.Command {
             program: "git",
             args: ["clone", "--depth", "1", "--branch", git_ref.clone(), "--", git_url.clone(), dest_dir.clone()],
@@ -956,7 +961,7 @@ pub fn dispatch_plugin_catalog_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_PLUGIN_CATALOGS_LIST => .Some(handle_catalogs_list(fx))
         ROUTE_PLUGIN_CATALOGS_ADD => .Some(handle_catalogs_add(fx, req))

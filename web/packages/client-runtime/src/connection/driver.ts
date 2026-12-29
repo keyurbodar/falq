@@ -11,7 +11,9 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import type { ConnectionCatalogEntry, ConnectionRoute } from "./catalog.ts";
+import * as ConnectionCredentialStore from "./credentialStore.ts";
 import type {
+  BearerConnectionTarget,
   ConnectionAttemptError,
   ConnectionAttemptStage,
   ConnectionTarget,
@@ -19,12 +21,18 @@ import type {
   PrimaryConnectionTarget,
 } from "./model.ts";
 import { ConnectionTransientError } from "./model.ts";
-import { isHostCredentialRefusal, mapRemoteEnvironmentError } from "./errors.ts";
+import {
+  credentialMissingError,
+  isHostCredentialRefusal,
+  mapRemoteEnvironmentError,
+  profileMissingError,
+} from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import {
   connectionRouteId,
   connectionRouteKind,
   connectionRoutes,
+  credentialConnectionId,
   routeEntry,
   routeHttpBaseUrl,
   routeKeepsItsHost,
@@ -75,10 +83,21 @@ export const ConnectionRouteOrder = Context.Reference<RouteOrder>(
   { defaultValue: () => "responsive" },
 );
 
+/** Resolved inputs for preparing a saved `BearerConnectionTarget` over Falq's native transport. */
+export interface PrimaryBearerTarget {
+  readonly target: BearerConnectionTarget;
+  readonly httpBaseUrl: string;
+  readonly wsBaseUrl: string;
+  readonly bearerToken: string | null;
+}
+
 /** How to reach the server that serves this app, when it does not speak T3's RPC protocol. */
 export interface PrimaryTransport {
   readonly prepare: (
     target: PrimaryConnectionTarget,
+  ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
+  readonly prepareBearer?: (
+    input: PrimaryBearerTarget,
   ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
   readonly connect: (
     prepared: PreparedConnection,
@@ -387,6 +406,9 @@ export const make = Effect.gen(function* () {
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
   const routeOrder = yield* ConnectionRouteOrder;
   const primaryTransport = yield* PrimaryConnectionTransport;
+  const credentials = yield* Effect.serviceOption(
+    ConnectionCredentialStore.ConnectionCredentialStore,
+  );
   const httpClient = yield* HttpClient.HttpClient;
 
   // The descriptor is public, so this sends no credential to whatever
@@ -414,10 +436,53 @@ export const make = Effect.gen(function* () {
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
-  const prepareRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) =>
-    primaryTransport !== null && route.target._tag === "PrimaryConnectionTarget"
-      ? primaryTransport.prepare(route.target)
-      : resolver.prepare(routeEntry(entry, route));
+  const isFalqBearerRoute = (route: ConnectionRoute): boolean => {
+    if (primaryTransport?.prepareBearer === undefined) return false;
+    if (route.target._tag !== "BearerConnectionTarget") return false;
+    if (Option.isNone(route.profile) || route.profile.value._tag !== "BearerConnectionProfile") {
+      return false;
+    }
+    return route.profile.value.authorization !== "t3-connect";
+  };
+
+  const prepareFalqBearerRoute = (
+    route: ConnectionRoute,
+  ): Effect.Effect<PreparedConnection, ConnectionAttemptError> =>
+    Effect.gen(function* () {
+      const target = route.target as BearerConnectionTarget;
+      const profile = yield* Effect.fromOption(route.profile, () =>
+        profileMissingError(target.connectionId),
+      );
+      if (profile._tag !== "BearerConnectionProfile") {
+        return yield* profileMissingError(target.connectionId);
+      }
+      let bearerToken: string | null = null;
+      if (Option.isSome(credentials)) {
+        const stored = yield* credentials.value.get(credentialConnectionId(target.connectionId));
+        if (Option.isSome(stored) && stored.value._tag === "BearerConnectionCredential") {
+          bearerToken = stored.value.token;
+        }
+      }
+      if (bearerToken === null && Option.isSome(credentials)) {
+        return yield* credentialMissingError(target.connectionId);
+      }
+      return yield* primaryTransport!.prepareBearer!({
+        target,
+        httpBaseUrl: profile.httpBaseUrl,
+        wsBaseUrl: profile.wsBaseUrl,
+        bearerToken,
+      });
+    });
+
+  const prepareRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) => {
+    if (primaryTransport !== null && route.target._tag === "PrimaryConnectionTarget") {
+      return primaryTransport.prepare(route.target);
+    }
+    if (isFalqBearerRoute(route)) {
+      return prepareFalqBearerRoute(route);
+    }
+    return resolver.prepare(routeEntry(entry, route));
+  };
 
   const checkRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) => {
     if (primaryTransport !== null && route.target._tag === "PrimaryConnectionTarget") {
@@ -425,6 +490,13 @@ export const make = Effect.gen(function* () {
     }
     const httpBaseUrl = routeHttpBaseUrl(route);
     if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
+    if (isFalqBearerRoute(route)) {
+      return primaryTransport!.check({ httpBaseUrl }).pipe(
+        Effect.withSpan("ConnectionDriver.checkRoute", {
+          attributes: { "connection.target.kind": route.target._tag },
+        }),
+      );
+    }
     return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
       Effect.withSpan("ConnectionDriver.checkRoute", {
         attributes: { "connection.target.kind": route.target._tag },
@@ -433,7 +505,8 @@ export const make = Effect.gen(function* () {
   };
 
   const checkHost = (prepared: PreparedConnection) =>
-    (primaryTransport !== null && prepared.target._tag === "PrimaryConnectionTarget"
+    (primaryTransport !== null &&
+    (prepared.transport === "falq" || prepared.target._tag === "PrimaryConnectionTarget")
       ? primaryTransport.check(prepared)
       : checkDescriptor(
           prepared.httpBaseUrl,
@@ -506,7 +579,7 @@ export const make = Effect.gen(function* () {
         const session = yield* Effect.gen(function* () {
           yield* reportProgress({ stage: "opening", prepared });
           const opened = yield* primaryTransport !== null &&
-          prepared.target._tag === "PrimaryConnectionTarget"
+          (prepared.transport === "falq" || prepared.target._tag === "PrimaryConnectionTarget")
             ? primaryTransport.connect(prepared)
             : sessions.connect(prepared);
           yield* reportProgress({ stage: "synchronizing", prepared, session: opened });
@@ -515,6 +588,7 @@ export const make = Effect.gen(function* () {
         }).pipe(
           Effect.catchIf(
             (error) =>
+              prepared.transport !== "falq" &&
               directBearerToken !== undefined &&
               error._tag === "ConnectionTransientError" &&
               error.reason === "transport",

@@ -147,8 +147,22 @@ const traceStartupFetch: typeof platformFetch = (input, init) => {
   );
 };
 
-const openFalqSocket = (url: string) => {
-  const raw = NitroWebSocket.openSocket(url);
+const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>) => {
+  const protocolList =
+    protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols];
+  const bearerProtocol = protocolList.find((p) => p.startsWith("falq.bearer."));
+  const bearerToken = bearerProtocol ? bearerProtocol.slice("falq.bearer.".length).trim() : "";
+  const headers: Record<string, string> = {};
+  if (protocolList.length > 0) {
+    headers["Sec-WebSocket-Protocol"] = protocolList.join(", ");
+  }
+  if (bearerToken.length > 0) {
+    headers["Authorization"] = `Bearer ${bearerToken}`;
+  }
+  const raw =
+    Object.keys(headers).length > 0
+      ? NitroWebSocket.openSocket(url, { headers })
+      : NitroWebSocket.openSocket(url);
   const adapter = {
     binaryType: "arraybuffer",
     get readyState() {

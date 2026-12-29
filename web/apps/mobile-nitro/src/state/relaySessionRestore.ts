@@ -27,31 +27,9 @@ function cancelHandoff(): void {
  * Clerk loads. A saved environment token for that account connects at once; a connect that
  * needs a new token waits until Clerk names the same account and hands over its token reader.
  */
-export function restoreRelaySession(entries: Iterable<ConnectionCatalogEntry>): void {
-  // Launch only: once Clerk has named the account, its own reader is the one to keep.
-  if (restored || clerkLoaded) return;
-  // Only an environment reached through T3 Connect pays for the Keychain read.
-  let usesRelay = false;
-  for (const entry of entries) usesRelay ||= entry.enabled && hasRelayRoute(entry);
-  if (!usesRelay) return;
+export function restoreRelaySession(_entries: Iterable<ConnectionCatalogEntry>): void {
+  // Falq mobile connects directly to self-hosted Falq servers via bearer pairing (no Clerk/T3 Relay).
   restored = true;
-  let accountId: string | undefined;
-  try {
-    accountId = t3Platform().getSecureItem(RELAY_ACCOUNT_KEY);
-  } catch {
-    // A locked Keychain: Clerk activates the account once it loads.
-    return;
-  }
-  if (accountId === undefined || accountId === "") return;
-  const restoredAccountId = accountId;
-  const clerkReader = new Promise<ClerkTokenReader>((resolve) => {
-    pendingHandoff = { accountId: restoredAccountId, resolve };
-  });
-  setManagedRelaySession(appAtomRegistry, {
-    accountId: restoredAccountId,
-    readClerkToken: () => clerkReader.then((read) => read()),
-  });
-  markPerf("relay-session-active");
 }
 
 /** Records the signed-in account for the next launch and hands its reader to waiting reads. */

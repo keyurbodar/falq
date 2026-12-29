@@ -1201,6 +1201,75 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
         descriptor: { ...descriptor, environmentId: target.environmentId },
       } satisfies PreparedConnection;
     }),
+    prepareBearer: Effect.fnUntraced(function* ({
+      target,
+      httpBaseUrl,
+      wsBaseUrl,
+      bearerToken,
+    }) {
+      const normalizedHttp = httpBaseUrl.replace(/\/+$/, "");
+      const normalizedWs = wsBaseUrl.replace(/\/+$/, "");
+      const fallbackToken = yield* savedKey;
+      const token =
+        bearerToken !== null && bearerToken.trim() !== "" ? bearerToken.trim() : fallbackToken;
+      const known = environments.get(target.environmentId);
+      const envId = String(target.environmentId).trim();
+      const hasKnownEnvId =
+        envId !== "" &&
+        envId.toLowerCase() !== "unknown" &&
+        envId.toLowerCase() !== "placeholder" &&
+        envId.toLowerCase() !== "pending" &&
+        envId.toLowerCase() !== "default";
+      if (known !== undefined || hasKnownEnvId) {
+        const descriptor: ExecutionEnvironmentDescriptor =
+          known !== undefined
+            ? { ...known.store.descriptor, environmentId: target.environmentId }
+            : {
+                ...falqDescriptor(normalizedHttp, {
+                  status: "ok",
+                  engine: "blood",
+                  version: "",
+                }),
+                environmentId: target.environmentId,
+                ...(target.label.trim() !== "" ? { label: target.label.trim() } : {}),
+              };
+        return {
+          transport: "falq",
+          environmentId: target.environmentId,
+          label: target.label,
+          httpBaseUrl: normalizedHttp,
+          socketUrl: falqSocketUrl(normalizedWs, "/ws"),
+          httpAuthorization: token === null ? null : { _tag: "Bearer", token },
+          target,
+          descriptor,
+        } satisfies PreparedConnection;
+      }
+      const [descriptor] = yield* Effect.all(
+        [
+          fetchFalqDescriptor(normalizedHttp, fetchOption),
+          makeFalqClient({ httpBaseUrl: normalizedHttp, token, ...fetchOption }).pendingTurns.pipe(
+            Effect.mapError((error) => {
+              const failure = requestFailure(error);
+              if (failure._tag === "ConnectionBlockedError" && failure.reason === "authentication") {
+                options.onAuthRejected?.(token);
+              }
+              return failure;
+            }),
+          ),
+        ],
+        { concurrency: 2 },
+      );
+      return {
+        transport: "falq",
+        environmentId: target.environmentId,
+        label: target.label,
+        httpBaseUrl: normalizedHttp,
+        socketUrl: falqSocketUrl(normalizedWs, "/ws"),
+        httpAuthorization: token === null ? null : { _tag: "Bearer", token },
+        target,
+        descriptor: { ...descriptor, environmentId: target.environmentId },
+      } satisfies PreparedConnection;
+    }),
     connect: (prepared) =>
       Effect.suspend(() =>
         connectFalq(

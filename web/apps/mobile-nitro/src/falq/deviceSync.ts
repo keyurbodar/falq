@@ -94,7 +94,7 @@ export async function registerFalqPushEndpoint(
   const endpoint = params.endpoint.trim();
   if (!base || !endpoint) return false;
   try {
-    const response = await platformFetch(`${base}/api/v1/devices/push-token`, {
+    const response = await platformFetch(`${base}/api/v1/push/register`, {
       method: "POST",
       headers: authHeaders(params.bearerToken),
       body: JSON.stringify({
@@ -127,7 +127,7 @@ export async function sendFalqPresenceHeartbeat(
   const base = normalizedBaseUrl(params.httpBaseUrl);
   if (!base) return false;
   try {
-    const response = await platformFetch(`${base}/api/v1/devices/presence`, {
+    const response = await platformFetch(`${base}/api/v1/presence`, {
       method: "POST",
       headers: authHeaders(params.bearerToken),
       body: JSON.stringify({

@@ -1,0 +1,139 @@
+/// Falq LiveGrid (`pkg/live`): pure, capability-free (`caps: []`, zero `unsafe`)
+/// reactive incremental view engine shared by `bin/falq` and Android `libfalq_core.so`.
+namespace live
+
+/// Up to 64 columns per table encoded as a 1-instruction `u64` bitmask.
+pub const COL_ALL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const COL_NONE: u64 = 0u64
+
+/// Well-known table IDs (extensible: `>= 1000` reserved for plugin declarative tables).
+pub const TABLE_THREADS: u32 = 1u32
+pub const TABLE_PROJECTS: u32 = 2u32
+pub const TABLE_WORKFLOWS: u32 = 3u32
+pub const TABLE_ROUTINES: u32 = 4u32
+pub const TABLE_REVIEWS: u32 = 5u32
+pub const TABLE_PLUGINS: u32 = 6u32
+pub const TABLE_MACHINES: u32 = 7u32
+pub const TABLE_EXT_ROWS: u32 = 8u32
+pub const TABLE_PLUGIN_BASE: u32 = 1000u32
+
+/// Standard thread column bits for 1-instruction bitmask invalidation.
+pub const THREAD_COL_TITLE: u64 = 1u64 << 0u64
+pub const THREAD_COL_STATUS: u64 = 1u64 << 1u64
+pub const THREAD_COL_UNREAD: u64 = 1u64 << 2u64
+pub const THREAD_COL_UPDATED_AT: u64 = 1u64 << 3u64
+pub const THREAD_COL_MODEL: u64 = 1u64 << 4u64
+pub const THREAD_COL_PINNED: u64 = 1u64 << 5u64
+pub const THREAD_COL_ARCHIVED: u64 = 1u64 << 6u64
+pub const THREAD_COL_BRIEF: u64 = 1u64 << 7u64
+pub const THREAD_COL_GOAL: u64 = 1u64 << 8u64
+
+/// Computes a deterministic 64-bit FNV-1a hash for fast scope matching in SoA scans.
+pub fn hash_scope(scope: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for b in std.bytes.of_str(scope) {
+        h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3u64)
+    }
+    h
+}
+
+/// Deterministic table ID for a user/plugin table name (always `>= TABLE_PLUGIN_BASE`).
+pub fn plugin_table_id(plugin_id: str, table_name: str) -> u32 {
+    let h = hash_scope("${plugin_id}:${table_name}")
+    TABLE_PLUGIN_BASE + (h % 0x3FFF_0000u64).to_u32()
+}
+
+@derive(Copy, std.Json, Eq, Ord, Hash, Show)
+pub struct Cursor {
+    pub epoch: u64 = 0u64
+    pub seq: u64 = 0u64
+}
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum ChangeOp {
+    Upsert
+    Delete
+}
+
+pub fn ChangeOp.as_str(op: ChangeOp) -> str {
+    match op {
+        .Upsert => "upsert"
+        .Delete => "delete"
+    }
+}
+
+/// One durable row mutation emitted by `pkg/store` after transaction commit.
+@derive(std.Json, Eq, Hash, Show)
+pub struct CommitRecord {
+    pub epoch: u64 = 1u64
+    pub seq: u64 = 0u64
+    pub table: u32 = 0u32
+    pub scope: str = ""
+    pub row_id: str = ""
+    pub op: ChangeOp = .Upsert
+    pub changed_cols: u64 = COL_ALL
+    pub sort_key: i64 = 0i64
+    pub payload_json: str = "{}"
+}
+
+/// One materialized row inside an ordered `LiveViewWindow`.
+@derive(std.Json, Eq, Hash, Show)
+pub struct WindowRow {
+    pub row_id: str
+    pub sort_key: i64 = 0i64
+    pub payload_json: str = "{}"
+    pub version: u64 = 0u64
+}
+
+/// Keyed incremental splice sent over `/ws` (`live_splice`) or applied to Android `LocalMirror`.
+@derive(std.Json, Eq, Hash, Show)
+pub struct RowSplice {
+    pub view_id: u64
+    pub epoch: u64
+    pub seq: u64
+    /// `"insert"`, `"update"`, `"move"`, `"remove"`, or `"reset"`.
+    pub op: str
+    pub row_id: str
+    pub index: u64 = 0u64
+    pub old_index: i64 = -1i64
+    pub payload_json: str = ""
+    pub total_rows: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct OutboxOp {
+    pub op_id: str
+    pub table: u32
+    pub scope: str = ""
+    pub row_id: str
+    pub op: ChangeOp = .Upsert
+    pub sort_key: i64 = 0i64
+    pub payload_json: str = "{}"
+    pub created_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub enum CatchUpPlan {
+    UpToDate
+    Replay { from_seq: u64, to_seq: u64 }
+    NeedsResync { reason: str }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReplicaApplyOutcome {
+    Applied
+    Ignored
+    NeedsResync
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Stats {
+    pub active_views: u64 = 0u64
+    pub total_commits: u64 = 0u64
+    pub bitmask_skips: u64 = 0u64
+    pub scope_skips: u64 = 0u64
+    pub splices_emitted: u64 = 0u64
+    pub history_len: u64 = 0u64
+    pub epoch: u64 = 1u64
+    pub seq: u64 = 0u64
+}

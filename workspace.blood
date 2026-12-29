@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.25"
-    members: ["pkg/protocol", "pkg/durable", "pkg/realtime", "pkg/store", "pkg/agent", "pkg/title", "pkg/client-core", "pkg/falq-core-cabi", "apps/falq", "apps/falq-node"]
+    members: ["pkg/protocol", "pkg/live", "pkg/durable", "pkg/realtime", "pkg/store", "pkg/agent", "pkg/title", "pkg/client-core", "pkg/falq-core-cabi", "apps/falq", "apps/falq-node"]
 }

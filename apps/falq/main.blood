@@ -44,7 +44,11 @@ priv fn run_status(ran: Result<bool, str>) -> u8 needs { std.sys.Stdio } {
 
 /// `falq serve [port] [--web-dir <path>] [--cors-origin <origin>,...]`
 priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
-    let port: u16 = if args.is_empty() { 4243u16 } else { (std.num.parse_u64(args[0]) ?? 4243u64).to_u16() }
+    let boot = match load_falq_boot_config("${cli_cwd()}/.env") {
+        .Ok((b, _)) => b
+        .Err(_) => FalqBootConfig {}
+    }
+    let port: u16 = if args.is_empty() { boot.port } else { (std.num.parse_u64(args[0]) ?? boot.port.to_u64()).to_u16() }
     let transport = match resolve_tunnel_transport() {
         .Ok(t) => t
         .Err(why) => {
@@ -121,6 +125,7 @@ pub fn main() -> u8 {
             "ask" => run_cli_ask(rest.view_of())
             "bench" => run_bench(if rest.is_empty() { "." } else { rest[0] })
             "doctor" => run_doctor(cli_has_flag(rest.view_of(), "--json"))
+            "openapi" => cli_status(cli_print("${build_openapi_json()}\n"))
             "config" => run_cli_config(rest.view_of())
             "harnesses" => run_cli_harnesses(rest.view_of())
             "skills" => run_cli_skills(rest.view_of())

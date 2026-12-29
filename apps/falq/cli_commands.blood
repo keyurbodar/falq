@@ -176,7 +176,24 @@ pub fn run_cli_config(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             }
             cli_status(cli_print(s))
         }
-        _ => cli_usage("usage: falq config show [--json] | falq config path")
+        "check" => {
+            let report = check_falq_boot_config("${cli_cwd()}/.env")
+            if cli_has_flag(args, "--json") {
+                let _ = cli_print("${cli_pretty_json(std.json.encode(report))}\n")
+                return if report.ok { 0u8 } else { 1u8 }
+            }
+            let s = ""
+            for e in report.entries {
+                let val = if e.value.is_empty() { "-" } else { e.value.clone() }
+                s.push("${e.key}\t${val}\torigin=${e.origin}\n")
+            }
+            for iss in report.issues {
+                s.push("error: ${iss}\n")
+            }
+            let _ = cli_print(s)
+            if report.ok { 0u8 } else { 1u8 }
+        }
+        _ => cli_usage("usage: falq config show [--json] | falq config path | falq config check [--json]")
     }
 }
 

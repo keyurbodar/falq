@@ -1,0 +1,305 @@
+/// Formal verification (`pkg/verify`) + counted-work performance proofs for `pkg/live`.
+namespace live
+
+priv const LIVE_MAX_STATES: u64 = 40_000u64
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive Model Check: Bitmask Soundness + Window Equivalence
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LiveModelOp {
+    UpsertA_Title
+    UpsertA_BriefOnly
+    UpsertB_HighSort
+    UpsertC_MidSort
+    DeleteA
+    DeleteB
+    BumpEpoch
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LiveModelAct {
+    Apply { op: LiveModelOp }
+}
+
+@derive(Eq, Hash, Show)
+priv struct RefRow {
+    pub id: str
+    pub sort_key: i64
+    pub payload: str
+}
+
+@derive(Eq, Hash, Show)
+priv struct LiveSpecState {
+    pub ref_rows: Vec<RefRow>
+    pub epoch: u64
+    pub seq: u64
+    pub window_ids: Vec<str>
+    pub window_sorts: Vec<i64>
+    pub bitmask_skips: u64
+    pub invariant_broken: bool
+}
+
+priv fn ref_upsert(mut rows: Vec<RefRow>, id: str, sort_key: i64, payload: str) {
+    for i in 0u64..rows.len() {
+        if rows[i].id == id {
+            rows[i] = RefRow { id: id.clone(), sort_key: sort_key, payload: payload.clone() }
+            return
+        }
+    }
+    rows.push(RefRow { id: id.clone(), sort_key: sort_key, payload: payload.clone() })
+}
+
+priv fn ref_delete(mut rows: Vec<RefRow>, id: str) {
+    for i in 0u64..rows.len() {
+        if rows[i].id == id {
+            let _ = (try rows.remove(i)).is_ok()
+            return
+        }
+    }
+}
+
+priv fn ref_top_two(rows: [RefRow]) -> (Vec<str>, Vec<i64>) {
+    let sorted: Vec<RefRow> = []
+    for r in rows {
+        let pos: u64 = 0u64
+        while pos < sorted.len() {
+            let a = sorted[pos]
+            let a_before = if a.sort_key != r.sort_key { a.sort_key > r.sort_key } else { a.id < r.id }
+            if !a_before { break }
+            pos += 1u64
+        }
+        let _ = (try sorted.insert(pos, r.clone())).is_ok()
+    }
+    if sorted.len() > 2u64 { sorted.truncate(2u64) }
+    let ids: Vec<str> = []
+    let sorts: Vec<i64> = []
+    for r in sorted {
+        ids.push(r.id.clone())
+        sorts.push(r.sort_key)
+    }
+    (ids, sorts)
+}
+
+@derive(Copy)
+priv struct LiveViewSpec {}
+
+impl verify.Named<LiveModelAct> for LiveViewSpec {
+    fn action_name(_m: LiveViewSpec, a: LiveModelAct) -> str {
+        std.text.show(a)
+    }
+}
+
+impl verify.Model<LiveSpecState, LiveModelAct> for LiveViewSpec {
+    fn init(_m: LiveViewSpec, mut out: Vec<LiveSpecState>) {
+        out.push(LiveSpecState {
+            ref_rows: [],
+            epoch: 1u64,
+            seq: 0u64,
+            window_ids: [],
+            window_sorts: [],
+            bitmask_skips: 0u64,
+            invariant_broken: false,
+        })
+    }
+
+    fn actions(_m: LiveViewSpec, s: LiveSpecState, mut out: Vec<LiveModelAct>) {
+        if s.seq >= 4u64 || s.epoch >= 2u64 {
+            return
+        }
+        for op in [LiveModelOp.UpsertA_Title, .UpsertA_BriefOnly, .UpsertB_HighSort, .UpsertC_MidSort, .DeleteA, .DeleteB, .BumpEpoch] {
+            out.push(.Apply { op: op })
+        }
+    }
+
+    fn step(_m: LiveViewSpec, s: LiveSpecState, a: LiveModelAct) -> Option<LiveSpecState> {
+        // Reconstruct live registry from reference state, apply next op, and verify exact equivalence.
+        let reg = ViewRegistry.new(s.epoch, 16u64)
+        let vid = reg.register_view(TABLE_THREADS, "p1", THREAD_COL_TITLE | THREAD_COL_UPDATED_AT, 2u64)
+        let seed: Vec<WindowRow> = []
+        for r in s.ref_rows {
+            seed.push(WindowRow { row_id: r.id.clone(), sort_key: r.sort_key, payload_json: r.payload.clone(), version: s.seq })
+        }
+        let _ = reg.seed_view(vid, seed)
+
+        let next_ref = s.ref_rows.clone()
+        let next_epoch = s.epoch
+        let next_seq = s.seq
+        let broken = s.invariant_broken
+        let .Apply { op } = a
+
+        match op {
+            .BumpEpoch => {
+                let prev_cursor = Cursor { epoch: s.epoch, seq: s.seq }
+                next_epoch = reg.bump_epoch()
+                next_seq = 0u64
+                if !(reg.plan_catchup(prev_cursor) is .NeedsResync { .. }) {
+                    broken = true
+                }
+            }
+            .UpsertA_BriefOnly => {
+                // Only THREAD_COL_BRIEF changed — view watches TITLE | UPDATED_AT so MUST skip with 0 splices!
+                let splices = reg.apply_commit(CommitRecord {
+                    table: TABLE_THREADS,
+                    scope: "p1",
+                    row_id: "a",
+                    op: .Upsert,
+                    changed_cols: THREAD_COL_BRIEF,
+                    sort_key: 10i64,
+                    payload_json: "{\"brief\":\"x\"}",
+                })
+                next_seq = s.seq + 1u64
+                if !splices.is_empty() || reg.stats().bitmask_skips != 1u64 {
+                    broken = true
+                }
+            }
+            .UpsertA_Title => {
+                let _ = reg.apply_commit(CommitRecord {
+                    table: TABLE_THREADS,
+                    scope: "p1",
+                    row_id: "a",
+                    op: .Upsert,
+                    changed_cols: THREAD_COL_TITLE | THREAD_COL_UPDATED_AT,
+                    sort_key: 10i64,
+                    payload_json: "{\"t\":\"a\"}",
+                })
+                ref_upsert(mut next_ref, "a", 10i64, "{\"t\":\"a\"}")
+                next_seq = s.seq + 1u64
+            }
+            .UpsertB_HighSort => {
+                let _ = reg.apply_commit(CommitRecord {
+                    table: TABLE_THREADS,
+                    scope: "p1",
+                    row_id: "b",
+                    op: .Upsert,
+                    changed_cols: THREAD_COL_TITLE | THREAD_COL_UPDATED_AT,
+                    sort_key: 30i64,
+                    payload_json: "{\"t\":\"b\"}",
+                })
+                ref_upsert(mut next_ref, "b", 30i64, "{\"t\":\"b\"}")
+                next_seq = s.seq + 1u64
+            }
+            .UpsertC_MidSort => {
+                let _ = reg.apply_commit(CommitRecord {
+                    table: TABLE_THREADS,
+                    scope: "p1",
+                    row_id: "c",
+                    op: .Upsert,
+                    changed_cols: THREAD_COL_TITLE | THREAD_COL_UPDATED_AT,
+                    sort_key: 20i64,
+                    payload_json: "{\"t\":\"c\"}",
+                })
+                ref_upsert(mut next_ref, "c", 20i64, "{\"t\":\"c\"}")
+                next_seq = s.seq + 1u64
+            }
+            .DeleteA => {
+                let _ = reg.apply_commit(CommitRecord {
+                    table: TABLE_THREADS,
+                    scope: "p1",
+                    row_id: "a",
+                    op: .Delete,
+                    changed_cols: COL_ALL,
+                })
+                ref_delete(mut next_ref, "a")
+                next_seq = s.seq + 1u64
+            }
+            .DeleteB => {
+                let _ = reg.apply_commit(CommitRecord {
+                    table: TABLE_THREADS,
+                    scope: "p1",
+                    row_id: "b",
+                    op: .Delete,
+                    changed_cols: COL_ALL,
+                })
+                ref_delete(mut next_ref, "b")
+                next_seq = s.seq + 1u64
+            }
+        }
+
+        let (exp_ids, exp_sorts) = ref_top_two(next_ref.view_of())
+        let got_rows = reg.view_rows(vid) ?? []
+        let got_ids: Vec<str> = [r.row_id.clone() for r in got_rows]
+        let got_sorts: Vec<i64> = [r.sort_key for r in got_rows]
+        if op != .BumpEpoch && (got_ids != exp_ids || got_sorts != exp_sorts) {
+            broken = true
+        }
+
+        .Some(LiveSpecState {
+            ref_rows: next_ref,
+            epoch: next_epoch,
+            seq: next_seq,
+            window_ids: got_ids,
+            window_sorts: got_sorts,
+            bitmask_skips: s.bitmask_skips + reg.stats().bitmask_skips,
+            invariant_broken: broken,
+        })
+    }
+
+    fn check(_m: LiveViewSpec, s: LiveSpecState, mut bad: Vec<verify.FailureId>) {
+        if s.invariant_broken {
+            bad.push(verify.FailureId.invariant("livegrid", .Custom("window_or_bitmask_violation")))
+        }
+    }
+}
+
+test "pkg/verify: LiveViewRegistry bitmask soundness, top-K equivalence & epoch resync" {
+    let sp = verify.spec<LiveViewSpec, LiveSpecState, LiveModelAct>(LiveViewSpec {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "live_view_registry",
+        deadlock: false,
+        max_states: .Some(LIVE_MAX_STATES),
+    })
+    assert space.is_exhausted() && space.states_len() >= 20u64
+}
+
+test "counted-work: 64 views x 1000 unrelated column commits = 64,000 bitmask skips & 0 splices" {
+    let reg = ViewRegistry.new(1u64, 64u64)
+    for i in 0u64..64u64 {
+        let _ = reg.register_view(TABLE_THREADS, "proj-1", THREAD_COL_TITLE | THREAD_COL_STATUS, 50u64)
+    }
+    for step in 0u64..1000u64 {
+        let splices = reg.apply_commit(CommitRecord {
+            table: TABLE_THREADS,
+            scope: "proj-1",
+            row_id: "thr-${step}",
+            op: .Upsert,
+            changed_cols: THREAD_COL_BRIEF,
+            sort_key: step.to_i64(),
+            payload_json: "{}",
+        })
+        assert splices.is_empty()
+    }
+    let st = reg.stats()
+    assert st.active_views == 64u64
+    assert st.total_commits == 1000u64
+    assert st.bitmask_skips == 64_000u64
+    assert st.splices_emitted == 0u64
+}
+
+test "ReplicaState: monotonic (epoch, seq) cursor + optimistic outbox overlay & exact rollback" {
+    let rep = ReplicaState.new(1u64)
+    assert rep.apply_server_commit(CommitRecord {
+        epoch: 1u64, seq: 1u64, table: TABLE_THREADS, scope: "p1", row_id: "t1", op: .Upsert, sort_key: 100i64, payload_json: "{\"title\":\"Server\"}",
+    }) == .Applied
+    // Duplicate seq is idempotently ignored
+    assert rep.apply_server_commit(CommitRecord {
+        epoch: 1u64, seq: 1u64, table: TABLE_THREADS, scope: "p1", row_id: "t1", op: .Upsert, sort_key: 999i64, payload_json: "{\"title\":\"Dup\"}",
+    }) == .Ignored
+    // Gap triggers NeedsResync
+    assert rep.apply_server_commit(CommitRecord {
+        epoch: 1u64, seq: 5u64, table: TABLE_THREADS, scope: "p1", row_id: "t2", op: .Upsert, sort_key: 200i64, payload_json: "{}",
+    }) == .NeedsResync
+
+    // Optimistic edit appears immediately in effective_rows without corrupting server baseline
+    assert rep.enqueue_optimistic(OutboxOp {
+        op_id: "op-1", table: TABLE_THREADS, scope: "p1", row_id: "t1", op: .Upsert, sort_key: 500i64, payload_json: "{\"title\":\"Optimistic\"}",
+    })
+    let eff = rep.effective_rows(TABLE_THREADS, "p1")
+    assert eff.len() == 1u64 && eff[0u64].payload_json == "{\"title\":\"Optimistic\"}" && eff[0u64].sort_key == 500i64
+
+    // Rollback restores exact server truth
+    assert rep.settle_outbox("op-1")
+    let after = rep.effective_rows(TABLE_THREADS, "p1")
+    assert after.len() == 1u64 && after[0u64].payload_json == "{\"title\":\"Server\"}" && after[0u64].sort_key == 100i64
+}

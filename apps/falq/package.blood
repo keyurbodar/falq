@@ -4,11 +4,13 @@ Package {
     ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
         Dep { name: "protocol" }
+        Dep { name: "live" }
         Dep { name: "durable" }
         Dep { name: "title" }
         Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process, .Scheduler], allow_ffi: true }
         Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "realtime", caps: [.Clock, .Random] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "toml", source: .Blood }

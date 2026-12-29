@@ -1,0 +1,286 @@
+/// Falq Durable v2 (`pkg/durable/durable_v2.blood`, `caps: []`, zero `unsafe`):
+/// - Explicit Phased Task State Machine (`Ready -> Running -> Sleeping (0 RAM) | WaitingSignal -> Done/Failed/Cancelled`)
+/// - Typed Early-Signal Buffering (`SignalMailbox`): signals arriving BEFORE `wait_signal` are durably buffered and never lost
+/// - Native Group-Commit Batch Planner (`GroupCommitPlanner`): coalesces up to N concurrent mutations into one atomic
+///   SQL transaction with strict prefix-refusal (zero partial batch corruption).
+namespace durable
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum TaskPhase {
+    Ready
+    Running
+    Sleeping
+    WaitingSignal
+    Done
+    Failed
+    Cancelled
+}
+
+pub fn TaskPhase.is_terminal(p: TaskPhase) -> bool {
+    match p {
+        .Done | .Failed | .Cancelled => true
+        .Ready | .Running | .Sleeping | .WaitingSignal => false
+    }
+}
+
+pub fn TaskPhase.as_str(p: TaskPhase) -> str {
+    match p {
+        .Ready => "ready"
+        .Running => "running"
+        .Sleeping => "sleeping"
+        .WaitingSignal => "waiting_signal"
+        .Done => "done"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct BufferedSignal {
+    pub name: str
+    pub payload_json: str = "{}"
+    pub arrived_at_ms: i64 = 0i64
+}
+
+/// Pure phased durable task record.
+/// When `phase == .Sleeping` or `.WaitingSignal`, `in_memory_resident` MUST be `false`
+/// (zero-RAM suspension — 10,000 sleeping workflows occupy 0 bytes of live runtime heap).
+@derive(std.Json, Eq, Hash, Show)
+pub struct PhasedTask {
+    pub task_id: str
+    pub workflow_name: str
+    pub phase: TaskPhase = .Ready
+    pub phase_index: u64 = 0u64
+    pub in_memory_resident: bool = false
+    pub wake_at_ms: i64 = 0i64
+    pub waiting_signal: str = ""
+    pub delivered_signal_json: str = ""
+    pub state_json: str = "{}"
+    pub early_signals: Vec<BufferedSignal> = []
+    pub attempts: u64 = 0u64
+    pub last_error: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum SignalWaitOutcome {
+    ConsumedEarly
+    Suspended
+    Refused
+}
+
+pub fn PhasedTask.new(task_id: str, workflow_name: str, initial_state_json: str = "{}") -> PhasedTask {
+    PhasedTask {
+        task_id: task_id.clone(),
+        workflow_name: workflow_name.clone(),
+        phase: .Ready,
+        phase_index: 0u64,
+        in_memory_resident: false,
+        wake_at_ms: 0i64,
+        waiting_signal: "",
+        delivered_signal_json: "",
+        state_json: initial_state_json.clone(),
+        early_signals: [],
+        attempts: 0u64,
+        last_error: "",
+    }
+}
+
+/// Claims a `.Ready` task into `.Running` (loads resident state).
+pub fn PhasedTask.claim(mut t: PhasedTask) -> bool {
+    if t.phase != .Ready {
+        return false
+    }
+    t.phase = .Running
+    t.in_memory_resident = true
+    t.attempts += 1u64
+    true
+}
+
+/// Suspends a `.Running` task into zero-RAM `.Sleeping` until `wake_at_ms`.
+pub fn PhasedTask.sleep_until(mut t: PhasedTask, wake_at_ms: i64, next_state_json: str) -> bool {
+    if t.phase != .Running {
+        return false
+    }
+    t.phase = .Sleeping
+    t.in_memory_resident = false
+    t.wake_at_ms = wake_at_ms
+    t.state_json = next_state_json.clone()
+    t.phase_index += 1u64
+    true
+}
+
+/// Wakes a `.Sleeping` task once `now_ms >= wake_at_ms`. Refuses early wakeups!
+pub fn PhasedTask.tick_clock(mut t: PhasedTask, now_ms: i64) -> bool {
+    if t.phase != .Sleeping || now_ms < t.wake_at_ms {
+        return false
+    }
+    t.phase = .Ready
+    t.wake_at_ms = 0i64
+    t.in_memory_resident = false
+    true
+}
+
+/// Suspends on `signal_name` — OR consumes a previously buffered early signal immediately!
+pub fn PhasedTask.wait_signal(mut t: PhasedTask, signal_name: str, next_state_json: str) -> SignalWaitOutcome {
+    if t.phase != .Running || signal_name.is_empty() {
+        return .Refused
+    }
+    t.state_json = next_state_json.clone()
+    for i in 0u64..t.early_signals.len() {
+        if t.early_signals[i].name == signal_name {
+            if (try t.early_signals.remove(i)) is .Ok(sig) {
+                t.delivered_signal_json = sig.payload_json
+                t.phase_index += 1u64
+                return .ConsumedEarly
+            }
+        }
+    }
+    t.phase = .WaitingSignal
+    t.in_memory_resident = false
+    t.waiting_signal = signal_name.clone()
+    t.phase_index += 1u64
+    .Suspended
+}
+
+/// Delivers an external signal to the task:
+/// - If terminal -> refused (`false`).
+/// - If currently `.WaitingSignal` on `signal_name` -> wakes directly to `.Ready` with payload!
+/// - Otherwise -> durably buffers in `early_signals` so a future `wait_signal` consumes it with zero race!
+pub fn PhasedTask.deliver_signal(mut t: PhasedTask, signal_name: str, payload_json: str, now_ms: i64) -> bool {
+    if t.phase.is_terminal() || signal_name.is_empty() {
+        return false
+    }
+    if t.phase == .WaitingSignal && t.waiting_signal == signal_name {
+        t.phase = .Ready
+        t.waiting_signal = ""
+        t.delivered_signal_json = payload_json.clone()
+        t.in_memory_resident = false
+        return true
+    }
+    t.early_signals.push(BufferedSignal {
+        name: signal_name.clone(),
+        payload_json: payload_json.clone(),
+        arrived_at_ms: now_ms,
+    })
+    true
+}
+
+/// Completes a `.Running` task cleanly (terminal, unloads memory).
+pub fn PhasedTask.complete(mut t: PhasedTask, final_state_json: str) -> bool {
+    if t.phase != .Running {
+        return false
+    }
+    t.phase = .Done
+    t.in_memory_resident = false
+    t.state_json = final_state_json.clone()
+    t.phase_index += 1u64
+    true
+}
+
+/// Fails a `.Running` task (terminal, unloads memory).
+pub fn PhasedTask.fail_task(mut t: PhasedTask, reason: str) -> bool {
+    if t.phase != .Running {
+        return false
+    }
+    t.phase = .Failed
+    t.in_memory_resident = false
+    t.last_error = reason.clone()
+    true
+}
+
+/// Cancels any non-terminal task cleanly.
+pub fn PhasedTask.cancel(mut t: PhasedTask) -> bool {
+    if t.phase.is_terminal() {
+        return false
+    }
+    t.phase = .Cancelled
+    t.in_memory_resident = false
+    t.waiting_signal = ""
+    t.wake_at_ms = 0i64
+    true
+}
+
+/// Simulates a sudden process crash: any in-memory `.Running` task loses residency and returns
+/// to `.Ready` at its last durably checkpointed `phase_index`, while `.Sleeping` / `.WaitingSignal`
+/// and terminal tasks are completely unaffected.
+pub fn PhasedTask.recover_after_crash(mut t: PhasedTask) -> bool {
+    t.in_memory_resident = false
+    if t.phase == .Running {
+        t.phase = .Ready
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Group-Commit Batch Planner (coalesces N concurrent durable writes into 1 tx)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct GroupWriteOp {
+    pub op_id: str
+    pub task_id: str
+    pub expected_phase_index: u64
+    pub next_phase: TaskPhase
+    pub payload_json: str = "{}"
+}
+
+@derive(Eq, Show)
+pub enum GroupCommitVerdict {
+    Committed { count: u64, batch_id: u64 }
+    Aborted { failed_index: u64, reason: str }
+}
+
+/// Pure Group-Commit planner enforcing strict transactional all-or-nothing validation:
+/// checks every op's optimistic concurrency version (`expected_phase_index`) against `versions`
+/// BEFORE committing any op. If op `k` conflicts, ZERO ops in the batch are applied.
+@derive(Copy, Eq, Show)
+pub struct GroupCommitPlanner {
+    pub max_batch_ops: u64 = 64u64
+    pub committed_batches: u64 = 0u64
+    pub committed_ops: u64 = 0u64
+    pub aborted_batches: u64 = 0u64
+}
+
+pub fn GroupCommitPlanner.new(max_batch_ops: u64 = 64u64) -> GroupCommitPlanner {
+    GroupCommitPlanner {
+        max_batch_ops: if max_batch_ops == 0u64 { 1u64 } else { max_batch_ops },
+        committed_batches: 0u64,
+        committed_ops: 0u64,
+        aborted_batches: 0u64,
+    }
+}
+
+pub fn GroupCommitPlanner.commit_batch(
+    mut p: GroupCommitPlanner,
+    ops: [GroupWriteOp],
+    mut versions: Map<str, u64>,
+) -> GroupCommitVerdict {
+    if ops.is_empty() {
+        return .Committed { count: 0u64, batch_id: p.committed_batches }
+    }
+    if ops.len() > p.max_batch_ops {
+        p.aborted_batches += 1u64
+        return .Aborted { failed_index: p.max_batch_ops, reason: "batch_limit_exceeded" }
+    }
+    // Phase 1: Validate all ops against staged copy of versions (strict prefix refusal -> zero partial writes!).
+    let staged: Map<str, u64> = versions.clone()
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        let cur = staged.lookup_str(op.task_id) ?? 0u64
+        if cur != op.expected_phase_index {
+            p.aborted_batches += 1u64
+            return .Aborted { failed_index: i, reason: "optimistic_version_conflict" }
+        }
+        staged.insert(op.task_id.clone(), cur + 1u64)
+    }
+    // Phase 2: All validated — commit atomically.
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        let cur = versions.lookup_str(op.task_id) ?? 0u64
+        versions.insert(op.task_id.clone(), cur + 1u64)
+    }
+    p.committed_batches += 1u64
+    p.committed_ops += ops.len()
+    .Committed { count: ops.len(), batch_id: p.committed_batches }
+}

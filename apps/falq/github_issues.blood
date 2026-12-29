@@ -1,0 +1,1047 @@
+/// Pure Blood GitHub REST endpoints for Issues, PR Review Guides (cached by `head_sha`),
+/// PR Artifacts/CI Logs, PR Stacks, and Repository operations.
+///
+/// All `gh` / `gh api` invocations pass argument vectors directly to `std.sys.Process`
+/// (zero shell interpolation) with strict owner/repo/host/number validation.
+namespace falq
+
+// ---- route IDs (9920..9939; disjoint from ext_api 9950..10004 and WT-1 9940..9959) ----
+
+priv const ROUTE_GH_ISSUES_LIST: u32 = 9920u32
+priv const ROUTE_GH_ISSUES_TEMPLATES: u32 = 9921u32
+priv const ROUTE_GH_ISSUES_GET: u32 = 9922u32
+priv const ROUTE_GH_ISSUES_CREATE: u32 = 9923u32
+priv const ROUTE_GH_ISSUES_UPDATE: u32 = 9924u32
+priv const ROUTE_GH_ISSUES_COMMENT: u32 = 9925u32
+priv const ROUTE_GH_ISSUES_REACTION: u32 = 9926u32
+priv const ROUTE_GH_ISSUES_THREADS: u32 = 9927u32
+priv const ROUTE_GH_PR_GUIDE: u32 = 9928u32
+priv const ROUTE_GH_PR_ARTIFACTS: u32 = 9929u32
+priv const ROUTE_GH_PR_STACK: u32 = 9930u32
+priv const ROUTE_GH_REPOS_LOOKUP: u32 = 9931u32
+priv const ROUTE_GH_REPOS_PUBLISH: u32 = 9932u32
+priv const ROUTE_GH_REPOS_STAR_GET: u32 = 9933u32
+priv const ROUTE_GH_REPOS_STAR_POST: u32 = 9934u32
+
+priv const GH_TEMPLATE_MAX_BYTES: u64 = 262_144u64
+priv const GH_TEMPLATE_MAX_COUNT: u64 = 50u64
+priv const GH_FAILED_LOG_MAX_BYTES: u64 = 32_768u64
+priv const GH_FAILED_LOGS_MAX_RUNS: u64 = 3u64
+priv const GH_ISSUE_THREADS_SCAN_LIMIT: i64 = 1000i64
+
+// ---- public router registration & dispatch ----
+
+/// Registers the GitHub Issues, PR Guide/Artifacts/Stack, and Repo REST endpoints on `b`.
+pub fn add_github_ext_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/github/issues", ROUTE_GH_ISSUES_LIST, policy)?
+    b.add(.Get, "/api/v1/github/issues/templates", ROUTE_GH_ISSUES_TEMPLATES, policy)?
+    b.add(.Get, "/api/v1/github/issues/{number}", ROUTE_GH_ISSUES_GET, policy)?
+    b.add(.Post, "/api/v1/github/issues", ROUTE_GH_ISSUES_CREATE, policy)?
+    b.add(.Patch, "/api/v1/github/issues/{number}", ROUTE_GH_ISSUES_UPDATE, policy)?
+    b.add(.Post, "/api/v1/github/issues/{number}/comments", ROUTE_GH_ISSUES_COMMENT, policy)?
+    b.add(.Post, "/api/v1/github/issues/{number}/reactions", ROUTE_GH_ISSUES_REACTION, policy)?
+    b.add(.Get, "/api/v1/github/issues/{number}/threads", ROUTE_GH_ISSUES_THREADS, policy)?
+    b.add(.Get, "/api/v1/github/prs/{number}/guide", ROUTE_GH_PR_GUIDE, policy)?
+    b.add(.Get, "/api/v1/github/prs/{number}/artifacts", ROUTE_GH_PR_ARTIFACTS, policy)?
+    b.add(.Get, "/api/v1/github/prs/{number}/stack", ROUTE_GH_PR_STACK, policy)?
+    b.add(.Get, "/api/v1/github/repos/lookup", ROUTE_GH_REPOS_LOOKUP, policy)?
+    b.add(.Post, "/api/v1/github/repos/publish", ROUTE_GH_REPOS_PUBLISH, policy)?
+    b.add(.Get, "/api/v1/github/repos/star", ROUTE_GH_REPOS_STAR_GET, policy)?
+    b.add(.Post, "/api/v1/github/repos/star", ROUTE_GH_REPOS_STAR_POST, policy)?
+}
+
+/// Dispatches a matched GitHub REST route (`9920u32`..`9934u32`), or returns `.None` for other route IDs.
+pub fn dispatch_github_ext_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Process } {
+    match route_id {
+        ROUTE_GH_ISSUES_LIST => .Some(gh_ext_reply(try handle_gh_issues_list(fx, req)))
+        ROUTE_GH_ISSUES_TEMPLATES => .Some(gh_ext_reply(try handle_gh_issues_templates(req)))
+        ROUTE_GH_ISSUES_GET => .Some(gh_ext_reply(try handle_gh_issues_get(fx, req)))
+        ROUTE_GH_ISSUES_CREATE => .Some(gh_ext_reply(try handle_gh_issues_create(fx, req)))
+        ROUTE_GH_ISSUES_UPDATE => .Some(gh_ext_reply(try handle_gh_issues_update(fx, req)))
+        ROUTE_GH_ISSUES_COMMENT => .Some(gh_ext_reply(try handle_gh_issues_comment(fx, req)))
+        ROUTE_GH_ISSUES_REACTION => .Some(gh_ext_reply(try handle_gh_issues_reaction(fx, req)))
+        ROUTE_GH_ISSUES_THREADS => .Some(gh_ext_reply(try handle_gh_issues_threads(fx, req)))
+        ROUTE_GH_PR_GUIDE => .Some(gh_ext_reply(try handle_gh_pr_guide(fx, req)))
+        ROUTE_GH_PR_ARTIFACTS => .Some(gh_ext_reply(try handle_gh_pr_artifacts(fx, req)))
+        ROUTE_GH_PR_STACK => .Some(gh_ext_reply(try handle_gh_pr_stack(fx, req)))
+        ROUTE_GH_REPOS_LOOKUP => .Some(gh_ext_reply(try handle_gh_repos_lookup(fx, req)))
+        ROUTE_GH_REPOS_PUBLISH => .Some(gh_ext_reply(try handle_gh_repos_publish(fx, req)))
+        ROUTE_GH_REPOS_STAR_GET => .Some(gh_ext_reply(try handle_gh_repos_star_get(fx, req)))
+        ROUTE_GH_REPOS_STAR_POST => .Some(gh_ext_reply(try handle_gh_repos_star_post(fx, req)))
+        _ => .None
+    }
+}
+
+// ---- response & error mapping ----
+
+priv fn gh_error_http_status(reason: str) -> u16 {
+    match reason {
+        "invalid" => 400u16
+        "unauthenticated" => 401u16
+        "forbidden" => 403u16
+        "not-found" => 404u16
+        "rate-limited" => 429u16
+        _ => 502u16
+    }
+}
+
+priv fn gh_ext_reply(done: Result<str, GhError>) -> http.Response {
+    match done {
+        .Ok(json) => json_reply(200u16, json)
+        .Err(e) => json_reply(
+            gh_error_http_status(e.reason),
+            "{\"ok\":false,\"error\":${std.json.encode(e.detail)},\"reason\":${std.json.encode(e.reason)}}",
+        )
+    }
+}
+
+// ---- validation helpers ----
+
+priv fn gh_is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_ascii_digit(b)
+}
+
+/// Validates a single GitHub owner or repository name segment (no `/`, no traversal, no leading `-`).
+priv fn is_repo_segment(seg: str) -> bool {
+    if seg.is_empty() || seg.starts_with("-") || seg == "." || seg == ".." {
+        return false
+    }
+    let bytes: [u8] = seg
+    !bytes.any({ b => !gh_is_alnum(b) && b != '.' && b != '-' && b != '_' })
+}
+
+/// Parses a strictly positive issue/PR number from a route parameter.
+priv fn parse_positive_number(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 18u64 {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    if bytes.any({ b => !is_ascii_digit(b) }) {
+        return .None
+    }
+    let n: i64 = (try std.num.parse_i64(trimmed)).ok() ?? return .None
+    if n <= 0i64 { .None } else { .Some(n) }
+}
+
+priv fn need_route_number(req: http.Request) -> i64 fails { GhError } {
+    let raw = decode_path_segment(req.param(0u64) ?? "")
+    let .Some(n) = parse_positive_number(raw) else {
+        fail GhError { reason: "invalid", detail: "'${raw}' is not a valid positive number" }
+    }
+    n
+}
+
+priv fn is_valid_reaction(content: str) -> bool {
+    match content {
+        "+1" | "-1" | "laugh" | "confused" | "heart" | "hooray" | "rocket" | "eyes" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_issue_state(state: str) -> bool {
+    state == "open" || state == "closed" || state == "all"
+}
+
+priv fn is_valid_cwd_input(cwd: str) -> bool {
+    !cwd.trim().is_empty() && !cwd.contains("\0")
+}
+
+priv fn url_encode_value(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+priv struct GhRepoTarget {
+    pub host: str
+    pub owner: str
+    pub name: str
+    pub repository: str
+    pub cwd: str
+}
+
+priv struct GhRepoInput {
+    pub cwd: str = ""
+    pub owner: str = ""
+    pub repo: str = ""
+    pub host: str = ""
+}
+
+/// Resolves a GitHub repository target from either `cwd` or explicit `owner` + `repo`
+/// (with optional `host`, defaulting to `github.com`), validating host trust and segment safety.
+priv fn resolve_gh_repo(
+    fx: FalqRuntime,
+    input: GhRepoInput,
+) -> GhRepoTarget needs { std.sys.Fs } fails { GhError } {
+    let cwd = input.cwd.trim().clone()
+    let owner = input.owner.trim().clone()
+    let name = input.repo.trim().clone()
+    let host = input.host.trim().lower()
+
+    if owner.is_empty() && name.contains("/") {
+        let (o, n) = repo_parts(name)
+        owner = o
+        name = n
+    }
+
+    if owner.is_empty() || name.is_empty() {
+        if !is_valid_cwd_input(cwd) {
+            fail GhError { reason: "invalid", detail: "provide either 'cwd' or both 'owner' and 'repo'" }
+        }
+        let .Some(id) = store.git_repo_identity(cwd) else {
+            fail GhError { reason: "invalid", detail: "'${cwd}' has no remote repository" }
+        }
+        if host.is_empty() { host = id.host.lower() }
+        owner = id.owner.clone()
+        name = id.name.clone()
+    }
+
+    if host.is_empty() { host = "github.com" }
+    if !is_repo_segment(owner) || !is_repo_segment(name) {
+        fail GhError { reason: "invalid", detail: "'${owner}/${name}' is not a valid GitHub repository" }
+    }
+    let repository = "${owner}/${name}"
+    if !is_repository_name(repository) {
+        fail GhError { reason: "invalid", detail: "'${repository}' is not a valid GitHub repository" }
+    }
+    let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    if !is_trusted_pr_host(fx, host, projects.view_of()) {
+        fail GhError { reason: "invalid", detail: "'${host}' is not a trusted GitHub host" }
+    }
+    GhRepoTarget {
+        host: host,
+        owner: owner,
+        name: name,
+        repository: repository,
+        cwd: cwd,
+    }
+}
+
+priv fn resolve_repo_from_query(fx: FalqRuntime, req: http.Request) -> GhRepoTarget needs { std.sys.Fs } fails { GhError } {
+    resolve_gh_repo(fx, GhRepoInput {
+        cwd: query_value(req, "cwd"),
+        owner: query_value(req, "owner"),
+        repo: query_value(req, "repo"),
+        host: query_value(req, "host"),
+    })?
+}
+
+priv fn resolve_repo_from_body(fx: FalqRuntime, body: std.json.Value) -> GhRepoTarget needs { std.sys.Fs } fails { GhError } {
+    resolve_gh_repo(fx, GhRepoInput {
+        cwd: sent_str(body, "cwd"),
+        owner: sent_str(body, "owner"),
+        repo: sent_str(body, "repo"),
+        host: sent_str(body, "host"),
+    })?
+}
+
+// ---- JSON mappers ----
+
+priv fn extract_string_field_list(v: std.json.Value, path: str, field: str) -> Vec<str> {
+    dig_each(v, path, { item =>
+        if item.is_str() { item.as_str() ?? "" } else { dig_str(item, field) }
+    })
+}
+
+priv fn format_issue_summary_json(item: std.json.Value) -> str {
+    let o = JsonObj {}
+    o.int("number", dig_int(item, "number"))
+    o.str("title", dig_raw(item, "title"))
+    o.str("state", dig_str(item, "state").lower())
+    o.str("author", dig_str(item, "user.login"))
+    o.put("labels", json_strings(extract_string_field_list(item, "labels", "name").view_of()))
+    o.put("assignees", json_strings(extract_string_field_list(item, "assignees", "login").view_of()))
+    o.int("comments_count", dig_int(item, "comments"))
+    let html_url = dig_str(item, "html_url")
+    o.str("url", if html_url.is_empty() { dig_str(item, "url") } else { html_url })
+    o.str("created_at", dig_str(item, "created_at"))
+    o.str("updated_at", dig_str(item, "updated_at"))
+    o.end()
+}
+
+priv fn format_issue_comment_json(c: std.json.Value) -> str {
+    let o = JsonObj {}
+    o.int("id", dig_int(c, "id"))
+    o.str("author", dig_str(c, "user.login"))
+    o.str("body", dig_raw(c, "body"))
+    let html_url = dig_str(c, "html_url")
+    o.str("url", if html_url.is_empty() { dig_str(c, "url") } else { html_url })
+    o.str("created_at", dig_str(c, "created_at"))
+    o.str("updated_at", dig_str(c, "updated_at"))
+    o.end()
+}
+
+priv fn format_issue_detail_json(item: std.json.Value, comments: std.json.Value) -> str {
+    let o = JsonObj {}
+    o.int("number", dig_int(item, "number"))
+    o.str("title", dig_raw(item, "title"))
+    o.str("body", dig_raw(item, "body"))
+    o.str("state", dig_str(item, "state").lower())
+    o.str("author", dig_str(item, "user.login"))
+    o.put("labels", json_strings(extract_string_field_list(item, "labels", "name").view_of()))
+    o.put("assignees", json_strings(extract_string_field_list(item, "assignees", "login").view_of()))
+    o.int("comments_count", dig_int(item, "comments"))
+    let html_url = dig_str(item, "html_url")
+    o.str("url", if html_url.is_empty() { dig_str(item, "url") } else { html_url })
+    o.str("created_at", dig_str(item, "created_at"))
+    o.str("updated_at", dig_str(item, "updated_at"))
+    let comment_items: Vec<str> = []
+    if comments.is_array() {
+        for i in 0u64..comments.len() {
+            if comments.at_view(i) is .Some(c) {
+                comment_items.push(format_issue_comment_json(c))
+            }
+        }
+    }
+    o.put("comments", json_list(comment_items.view_of()))
+    o.end()
+}
+
+priv fn parse_issues_list_json(repo: str, raw: std.json.Value, is_search: bool) -> str {
+    let list_val = if is_search { raw.get("items") ?? .Null } else { raw }
+    let items: Vec<str> = []
+    if list_val.is_array() {
+        for i in 0u64..list_val.len() {
+            let .Some(item) = list_val.at_view(i) else { continue }
+            // GitHub's REST `/issues` endpoint also includes pull requests; exclude them.
+            if !is_search && has_value(item, "pull_request") { continue }
+            items.push(format_issue_summary_json(item))
+        }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.str("repo", repo)
+    o.put("issues", json_list(items.view_of()))
+    o.end()
+}
+
+// ---- 1. GitHub Issues handlers ----
+
+priv fn handle_gh_issues_list(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let state_raw = query_value(req, "state").trim().lower()
+    let state = if state_raw.is_empty() { "open" } else { state_raw }
+    if !is_valid_issue_state(state) {
+        fail GhError { reason: "invalid", detail: "'state' must be open, closed, or all" }
+    }
+    let limit_raw = query_value(req, "limit").trim().clone()
+    let limit = if limit_raw.is_empty() {
+        30i64
+    } else {
+        let .Some(n) = parse_positive_number(limit_raw) else {
+            fail GhError { reason: "invalid", detail: "'limit' must be a positive integer" }
+        }
+        std.num.min(n, 100i64)
+    }
+    let q = query_value(req, "query").trim().clone()
+    if q.is_empty() {
+        let reply = gh_rest_json(fx, t.host, "repos/${t.repository}/issues?state=${state}&per_page=${limit}")?
+        return parse_issues_list_json(t.repository, reply, false)
+    }
+    let state_filter = if state == "all" { "" } else { " is:${state}" }
+    let search_q = "repo:${t.repository} is:issue${state_filter} ${q}"
+    let reply = gh_rest_json(fx, t.host, "search/issues?q=${url_encode_value(search_q)}&per_page=${limit}")?
+    parse_issues_list_json(t.repository, reply, true)
+}
+
+priv fn handle_gh_issues_get(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let number = need_route_number(req)?
+    let issue = gh_rest_json(fx, t.host, "repos/${t.repository}/issues/${number}")?
+    let comments = gh_rest_json(fx, t.host, "repos/${t.repository}/issues/${number}/comments?per_page=100")?
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("issue", format_issue_detail_json(issue, comments))
+    o.end()
+}
+
+priv fn handle_gh_issues_create(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let body = sent_body(req.body_bytes())?
+    let t = resolve_repo_from_body(fx, body)?
+    let title = need_text(body, "title")?
+    let fields: Vec<str> = []
+    text_field(mut fields, "title", title)
+    if sent(body, "body") is .Some(bv) && bv.as_str() is .Some(bt) {
+        text_field(mut fields, "body", bt)
+    }
+    for label in sent_list(body, "labels") {
+        text_field(mut fields, "labels[]", label)
+    }
+    for assignee in sent_list(body, "assignees") {
+        text_field(mut fields, "assignees[]", assignee)
+    }
+    let raw = gh_rest(fx, t.host, "POST", "repos/${t.repository}/issues", move fields)?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("issue", format_issue_detail_json(parsed, .Null))
+    o.end()
+}
+
+priv fn handle_gh_issues_update(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let body = sent_body(req.body_bytes())?
+    let t = resolve_repo_from_body(fx, body)?
+    let number = need_route_number(req)?
+    let fields: Vec<str> = []
+    if sent(body, "title") is .Some(tv) && tv.as_str() is .Some(tt) {
+        if tt.trim().is_empty() {
+            fail GhError { reason: "invalid", detail: "'title' cannot be empty" }
+        }
+        text_field(mut fields, "title", tt)
+    }
+    if sent(body, "body") is .Some(bv) && bv.as_str() is .Some(bt) {
+        text_field(mut fields, "body", bt)
+    }
+    if sent(body, "state") is .Some(sv) && sv.as_str() is .Some(st) {
+        let low = st.trim().lower()
+        if low != "open" && low != "closed" {
+            fail GhError { reason: "invalid", detail: "'state' must be open or closed" }
+        }
+        text_field(mut fields, "state", low)
+    }
+    for label in sent_list(body, "labels") {
+        text_field(mut fields, "labels[]", label)
+    }
+    for assignee in sent_list(body, "assignees") {
+        text_field(mut fields, "assignees[]", assignee)
+    }
+    if fields.is_empty() {
+        fail GhError { reason: "invalid", detail: "no issue fields provided to update" }
+    }
+    let raw = gh_rest(fx, t.host, "PATCH", "repos/${t.repository}/issues/${number}", move fields)?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("issue", format_issue_detail_json(parsed, .Null))
+    o.end()
+}
+
+priv fn handle_gh_issues_comment(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let body = sent_body(req.body_bytes())?
+    let t = resolve_repo_from_body(fx, body)?
+    let number = need_route_number(req)?
+    let text = need_text(body, "body")?
+    let fields: Vec<str> = []
+    text_field(mut fields, "body", text)
+    let raw = gh_rest(fx, t.host, "POST", "repos/${t.repository}/issues/${number}/comments", move fields)?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("comment", format_issue_comment_json(parsed))
+    o.end()
+}
+
+priv fn handle_gh_issues_reaction(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let body = sent_body(req.body_bytes())?
+    let t = resolve_repo_from_body(fx, body)?
+    let number = need_route_number(req)?
+    let content = need_text(body, "content")?.trim().clone()
+    if !is_valid_reaction(content) {
+        fail GhError { reason: "invalid", detail: "'${content}' is not a valid reaction (+1, -1, laugh, confused, heart, hooray, rocket, eyes)" }
+    }
+    let fields: Vec<str> = []
+    text_field(mut fields, "content", content)
+    let raw = gh_rest(fx, t.host, "POST", "repos/${t.repository}/issues/${number}/reactions", move fields)?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" }
+    }
+    let r = JsonObj {}
+    r.int("id", dig_int(parsed, "id"))
+    r.str("content", dig_str(parsed, "content"))
+    r.str("user", dig_str(parsed, "user.login"))
+    r.str("created_at", dig_str(parsed, "created_at"))
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("reaction", r.end())
+    o.end()
+}
+
+priv fn read_issue_templates(cwd: str) -> Vec<(str, str, str)> needs { std.sys.Fs } fails { GhError } {
+    if !is_valid_cwd_input(cwd) {
+        fail GhError { reason: "invalid", detail: "'cwd' is required" }
+    }
+    let dir = std.path.join(std.path.join(cwd, ".github"), "ISSUE_TEMPLATE")
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        return []
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind != .File { continue }
+        if entry.name.starts_with(".") || entry.name.contains("/") || entry.name.contains("\\") { continue }
+        let low = entry.name.lower()
+        if !low.ends_with(".md") && !low.ends_with(".yml") && !low.ends_with(".yaml") { continue }
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    let out: Vec<(str, str, str)> = []
+    for name in names {
+        if out.len() >= GH_TEMPLATE_MAX_COUNT { break }
+        let full = std.path.join(dir, name)
+        let text = (try std.sys.Fs.read_text(full)).ok() ?? continue
+        if text.len() > GH_TEMPLATE_MAX_BYTES { continue }
+        out.push((name.clone(), ".github/ISSUE_TEMPLATE/${name}", text))
+    }
+    out
+}
+
+priv fn handle_gh_issues_templates(req: http.Request) -> str needs { std.sys.Fs } fails { GhError } {
+    let cwd = query_value(req, "cwd").trim().clone()
+    let templates = read_issue_templates(cwd)?
+    let items: Vec<str> = []
+    for (name, path, content) in templates {
+        let t = JsonObj {}
+        t.str("name", name)
+        t.str("path", path)
+        t.str("content", content)
+        items.push(t.end())
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("templates", json_list(items.view_of()))
+    o.end()
+}
+
+/// Finds the byte offset of `needle` in `haystack` starting at `from`, or `.None`.
+priv fn find_substr_from(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return .None
+    }
+    let hbytes: [u8] = haystack
+    let nbytes: [u8] = needle
+    let first = nbytes[0u64]
+    let pos = from
+    while pos + needle.len() <= haystack.len() {
+        let hit = std.bytes.find_byte(hbytes, pos, haystack.len(), first)
+        if hit + needle.len() > haystack.len() { return .None }
+        if haystack[hit..haystack.len()].starts_with(needle) {
+            return .Some(hit)
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+/// Checks whether `text` mentions `#<number>` or `/issues/<number>` with clean token boundaries
+/// (so `#12` does not falsely match `#123`).
+priv fn text_mentions_issue(text: str, number: i64, repo_url_prefix: str = "") -> bool {
+    if text.is_empty() || number <= 0i64 {
+        return false
+    }
+    let num_str = "${number}"
+    let hash_needle = "#${num_str}"
+    let bytes: [u8] = text
+    let pos = 0u64
+    while find_substr_from(text, hash_needle, pos) is .Some(found) {
+        let before_ok = found == 0u64 || !gh_is_alnum(bytes[found - 1u64])
+        let after_idx = found + hash_needle.len()
+        let after_ok = after_idx >= text.len() || !is_ascii_digit(bytes[after_idx])
+        if before_ok && after_ok { return true }
+        pos = found + 1u64
+    }
+    let url_needle = if repo_url_prefix.is_empty() { "/issues/${num_str}" } else { "${repo_url_prefix}/issues/${num_str}" }
+    let upos = 0u64
+    while find_substr_from(text, url_needle, upos) is .Some(found) {
+        let after_idx = found + url_needle.len()
+        let after_ok = after_idx >= text.len() || !is_ascii_digit(bytes[after_idx])
+        if after_ok { return true }
+        upos = found + 1u64
+    }
+    false
+}
+
+priv fn handle_gh_issues_threads(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs } fails { GhError } {
+    let number = need_route_number(req)?
+    let repo_prefix = ""
+    let cwd = query_value(req, "cwd").trim().clone()
+    let owner = query_value(req, "owner").trim().clone()
+    let repo = query_value(req, "repo").trim().clone()
+    if !cwd.is_empty() || !owner.is_empty() || !repo.is_empty() {
+        let t = resolve_gh_repo(fx, GhRepoInput {
+            cwd: cwd,
+            owner: owner,
+            repo: repo,
+            host: query_value(req, "host"),
+        })?
+        repo_prefix = "https://${t.host}/${t.repository}"
+    }
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s =>
+        s.list_threads(GH_ISSUE_THREADS_SCAN_LIMIT) ?? []
+    }
+    let ids: Vec<str> = []
+    for row in rows {
+        let matched = text_mentions_issue(row.title, number, repo_prefix)
+            || text_mentions_issue(row.brief, number, repo_prefix)
+            || text_mentions_issue(row.tags_json, number, repo_prefix)
+            || text_mentions_issue(row.goal_json, number, repo_prefix)
+            || text_mentions_issue(row.model_options_json, number, repo_prefix)
+        if matched && !ids.contains(row.id) {
+            ids.push(row.id.clone())
+        }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("thread_ids", json_strings(ids.view_of()))
+    o.end()
+}
+
+// ---- 2. PR Review Guide (cached by head_sha), PR Artifacts/CI Logs, PR Stack ----
+
+priv fn pr_guide_cache_key(repository: str, number: i64, head_sha: str) -> str {
+    "pr_guide:${repository}#${number}:${head_sha}"
+}
+
+priv fn is_sensitive_path(path: str) -> bool {
+    let p = path.lower()
+    p.contains("auth") || p.contains("security") || p.contains("crypto") || p.contains("token")
+        || p.contains("secret") || p.contains("permission") || p.contains("migration")
+        || p.contains("schema") || p.ends_with(".sql")
+}
+
+priv fn build_pr_guide_json(number: i64, pr: std.json.Value, cached: bool) -> str {
+    let title = dig_raw(pr, "title")
+    let head_sha = dig_str(pr, "headRefOid")
+    let total_add = 0i64
+    let total_del = 0i64
+    let file_items: Vec<str> = []
+    let code_count = 0u64
+    let test_count = 0u64
+    let has_sensitive = false
+    let has_workflow = false
+    let large_files: Vec<str> = []
+    let groups_seen: Vec<str> = []
+
+    if dig(pr, "files") is .Some(files) && files.is_array() {
+        for i in 0u64..files.len() {
+            let .Some(f) = files.at_view(i) else { continue }
+            let path = dig_raw(f, "path")
+            if path.is_empty() { continue }
+            let adds = dig_int(f, "additions")
+            let dels = dig_int(f, "deletions")
+            total_add += adds
+            total_del += dels
+            let group = change_category(path)
+            if !groups_seen.contains(group) { groups_seen.push(group.clone()) }
+            if group == "code" { code_count += 1u64 }
+            if group == "tests" { test_count += 1u64 }
+            if is_sensitive_path(path) { has_sensitive = true }
+            if path.lower().starts_with(".github/workflows/") { has_workflow = true }
+            if adds + dels >= 200i64 && large_files.len() < 5u64 {
+                large_files.push(path.clone())
+            }
+            let fo = JsonObj {}
+            fo.str("path", path)
+            fo.int("additions", adds)
+            fo.int("deletions", dels)
+            fo.str("group", group)
+            file_items.push(fo.end())
+        }
+    }
+    if total_add == 0i64 && total_del == 0i64 {
+        total_add = dig_int(pr, "additions")
+        total_del = dig_int(pr, "deletions")
+    }
+
+    let risks: Vec<str> = []
+    if total_add + total_del >= 500i64 {
+        risks.push("Large diff (+${total_add}/-${total_del} lines); review in smaller file groups.")
+    }
+    if has_sensitive {
+        risks.push("Touches auth, security, schema, or migration files.")
+    }
+    if has_workflow {
+        risks.push("Modifies CI/CD workflow definitions under .github/workflows/.")
+    }
+    if code_count > 0u64 && test_count == 0u64 {
+        risks.push("Changes ${code_count} code file(s) without accompanying test changes.")
+    }
+    for lf in large_files {
+        risks.push("High churn in ${lf} (>=200 lines changed).")
+    }
+
+    let group_desc = if groups_seen.is_empty() { "no files" } else { std.text.join(groups_seen, ", ") }
+    let summary_head = if title.is_empty() { "PR #${number}" } else { title }
+    let summary = "${summary_head} — ${file_items.len()} file(s) (+${total_add}/-${total_del}) across ${group_desc}"
+
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.int("number", number)
+    o.str("head_sha", head_sha)
+    o.flag("cached", cached)
+    o.str("summary", summary)
+    o.put("risk_areas", json_strings(risks.view_of()))
+    o.put("files", json_list(file_items.view_of()))
+    o.end()
+}
+
+priv fn mark_cached_guide_json(raw: str) -> str {
+    let parsed = (try std.json.Value.parse(raw)).ok() ?? return raw.clone()
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.int("number", dig_int(parsed, "number"))
+    o.str("head_sha", dig_str(parsed, "head_sha"))
+    o.flag("cached", true)
+    o.str("summary", dig_raw(parsed, "summary"))
+    o.put("risk_areas", if parsed.get_view("risk_areas") is .Some(v) { v.encode() } else { "[]" })
+    o.put("files", if parsed.get_view("files") is .Some(v) { v.encode() } else { "[]" })
+    o.end()
+}
+
+priv fn handle_gh_pr_guide(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let number = need_route_number(req)?
+    let args: Vec<str> = [
+        "pr", "view", "${number}",
+        "--repo=${t.host}/${t.repository}",
+        "--json", "number,title,body,headRefOid,additions,deletions,changedFiles,files",
+    ]
+    let (stdout, stderr, ok) = run_gh(fx, args)?
+    if !ok { fail gh_failure(stdout, stderr) }
+    let pr = std.json.Value.parse(stdout) catch {
+        _ => fail GhError { reason: "invalid", detail: "GitHub's PR view cannot be read" }
+    }
+    let head_sha = dig_str(pr, "headRefOid")
+    if !head_sha.is_empty() {
+        let key = pr_guide_cache_key(t.repository, number, head_sha)
+        let hit: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+            (try s.get_meta(key)).ok() ?? .None
+        }
+        if hit is .Some(saved) && !saved.is_empty() {
+            return mark_cached_guide_json(saved)
+        }
+        let fresh = build_pr_guide_json(number, pr, false)
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            let _ = (try s.set_meta(key, fresh)).is_ok()
+        }
+        return fresh
+    }
+    build_pr_guide_json(number, pr, false)
+}
+
+/// Extracts a numeric GitHub Actions run ID from a check details URL such as
+/// `https://github.com/owner/repo/actions/runs/123456789/job/987654`.
+priv fn extract_actions_run_id(url: str) -> Option<str> {
+    let marker = "/actions/runs/"
+    let .Some(at) = find_substr_from(url, marker, 0u64) else { return .None }
+    let bytes: [u8] = url
+    let start = at + marker.len()
+    let end = start
+    while end < url.len() && is_ascii_digit(bytes[end]) {
+        end += 1u64
+    }
+    if end == start || end - start > 20u64 {
+        return .None
+    }
+    .Some(url[start..end].clone())
+}
+
+priv fn truncate_log(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let slice = text[0u64..max_bytes]
+    "${slice}\n... (truncated)"
+}
+
+priv fn handle_gh_pr_artifacts(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let number = need_route_number(req)?
+    let args: Vec<str> = [
+        "pr", "checks", "${number}",
+        "--repo=${t.host}/${t.repository}",
+        "--json", "name,state,bucket,link,workflow,description,startedAt,completedAt",
+    ]
+    let (stdout, stderr, ok) = run_gh(fx, args)?
+    // `gh pr checks` returns non-zero when checks fail or are pending even though stdout holds valid JSON.
+    let parsed_opt = (try std.json.Value.parse(stdout)).ok()
+    let .Some(checks_val) = parsed_opt else {
+        if !ok { fail gh_failure(stdout, stderr) }
+        fail GhError { reason: "invalid", detail: "GitHub's PR checks cannot be read" }
+    }
+    let check_items: Vec<str> = []
+    let failed_run_ids: Vec<str> = []
+    if checks_val.is_array() {
+        for i in 0u64..checks_val.len() {
+            let .Some(c) = checks_val.at_view(i) else { continue }
+            let bucket = dig_str(c, "bucket").lower()
+            let state = dig_str(c, "state").lower()
+            let link = dig_str(c, "link")
+            let co = JsonObj {}
+            co.str("name", dig_str(c, "name"))
+            co.str("state", state)
+            co.str("bucket", bucket)
+            co.str("link", link)
+            co.str("workflow", dig_str(c, "workflow"))
+            co.str("description", dig_str(c, "description"))
+            co.str("started_at", dig_str(c, "startedAt"))
+            co.str("completed_at", dig_str(c, "completedAt"))
+            check_items.push(co.end())
+            if (bucket == "fail" || state == "failure" || state == "error") && failed_run_ids.len() < GH_FAILED_LOGS_MAX_RUNS {
+                if extract_actions_run_id(link) is .Some(rid) && !failed_run_ids.contains(rid) {
+                    failed_run_ids.push(rid)
+                }
+            }
+        }
+    }
+    let failed_logs: Vec<str> = []
+    for rid in failed_run_ids {
+        let log_args: Vec<str> = ["run", "view", rid.clone(), "--repo=${t.host}/${t.repository}", "--log-failed"]
+        if (try run_gh(fx, log_args)) is .Ok((log_out, _, true)) {
+            let lo = JsonObj {}
+            lo.str("run_id", rid)
+            lo.str("log", truncate_log(log_out, GH_FAILED_LOG_MAX_BYTES))
+            failed_logs.push(lo.end())
+        }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.int("number", number)
+    o.put("checks", json_list(check_items.view_of()))
+    o.put("failed_logs", json_list(failed_logs.view_of()))
+    o.end()
+}
+
+priv struct StackPrNode {
+    pub number: i64
+    pub title: str
+    pub head_ref: str
+    pub base_ref: str
+    pub state: str
+    pub url: str
+}
+
+/// Orders the stacked PR chain containing `target_number` from base-most ancestor to tip descendants,
+/// guarding against branch cycles.
+priv fn build_pr_stack_json(target_number: i64, prs: std.json.Value) -> str {
+    let nodes: Vec<StackPrNode> = []
+    if prs.is_array() {
+        for i in 0u64..prs.len() {
+            let .Some(p) = prs.at_view(i) else { continue }
+            let num = dig_int(p, "number")
+            if num <= 0i64 { continue }
+            nodes.push(StackPrNode {
+                number: num,
+                title: dig_raw(p, "title"),
+                head_ref: dig_str(p, "headRefName"),
+                base_ref: dig_str(p, "baseRefName"),
+                state: dig_str(p, "state").lower(),
+                url: dig_str(p, "url"),
+            })
+        }
+    }
+    let ordered: Vec<StackPrNode> = []
+    let visited: Vec<i64> = []
+    if nodes.find_index({ n => n.number == target_number }) is .Some(target_idx) {
+        // Walk upward to ancestors (baseRefName == parent.headRefName).
+        let ancestors: Vec<StackPrNode> = []
+        let cur = nodes[target_idx].clone()
+        visited.push(cur.number)
+        while !cur.base_ref.is_empty() {
+            let parent_idx = nodes.find_index({ n => n.head_ref == cur.base_ref && !visited.contains(n.number) })
+            let .Some(pi) = parent_idx else { break }
+            let parent = nodes[pi].clone()
+            visited.push(parent.number)
+            ancestors.push(parent.clone())
+            cur = parent
+        }
+        // Append ancestors from base-most to immediate parent.
+        let ai = ancestors.len()
+        while ai > 0u64 {
+            ai -= 1u64
+            ordered.push(ancestors[ai].clone())
+        }
+        ordered.push(nodes[target_idx].clone())
+
+        // Walk downward (BFS) to descendants whose baseRefName == head_ref of a node in the stack.
+        let queue: Vec<str> = [nodes[target_idx].head_ref.clone()]
+        let qi = 0u64
+        while qi < queue.len() {
+            let head = queue[qi].clone()
+            qi += 1u64
+            if head.is_empty() { continue }
+            for n in nodes {
+                if n.base_ref == head && !visited.contains(n.number) {
+                    visited.push(n.number)
+                    ordered.push(n.clone())
+                    queue.push(n.head_ref.clone())
+                }
+            }
+        }
+    }
+
+    let items: Vec<str> = []
+    for n in ordered {
+        let so = JsonObj {}
+        so.int("number", n.number)
+        so.str("title", n.title)
+        so.str("headRefName", n.head_ref)
+        so.str("baseRefName", n.base_ref)
+        so.str("state", n.state)
+        so.str("url", n.url)
+        so.flag("is_current", n.number == target_number)
+        items.push(so.end())
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.int("number", target_number)
+    o.put("stack", json_list(items.view_of()))
+    o.end()
+}
+
+priv fn handle_gh_pr_stack(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let number = need_route_number(req)?
+    let args: Vec<str> = [
+        "pr", "list",
+        "--repo=${t.host}/${t.repository}",
+        "--state", "open",
+        "--limit", "100",
+        "--json", "number,title,headRefName,baseRefName,state,url",
+    ]
+    let (stdout, stderr, ok) = run_gh(fx, args)?
+    if !ok { fail gh_failure(stdout, stderr) }
+    let prs = std.json.Value.parse(stdout) catch {
+        _ => fail GhError { reason: "invalid", detail: "GitHub's PR list cannot be read" }
+    }
+    build_pr_stack_json(number, prs)
+}
+
+// ---- 3. GitHub Repo Operations ----
+
+priv fn parse_repo_lookup_json(reply: std.json.Value) -> str {
+    let items: Vec<str> = []
+    if dig(reply, "items") is .Some(list) && list.is_array() {
+        for i in 0u64..list.len() {
+            let .Some(r) = list.at_view(i) else { continue }
+            let ro = JsonObj {}
+            ro.str("full_name", dig_str(r, "full_name"))
+            ro.str("description", dig_raw(r, "description"))
+            ro.int("stars", dig_int(r, "stargazers_count"))
+            let html_url = dig_str(r, "html_url")
+            ro.str("url", if html_url.is_empty() { dig_str(r, "url") } else { html_url })
+            ro.str("default_branch", dig_str(r, "default_branch"))
+            ro.flag("private", dig_bool(r, "private"))
+            items.push(ro.end())
+        }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.put("repos", json_list(items.view_of()))
+    o.end()
+}
+
+priv fn handle_gh_repos_lookup(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let q = query_value(req, "query").trim().clone()
+    if q.is_empty() {
+        fail GhError { reason: "invalid", detail: "'query' is required" }
+    }
+    let host = query_value(req, "host").trim().lower()
+    if host.is_empty() { host = "github.com" }
+    let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    if !is_trusted_pr_host(fx, host, projects.view_of()) {
+        fail GhError { reason: "invalid", detail: "'${host}' is not a trusted GitHub host" }
+    }
+    let limit_raw = query_value(req, "limit").trim().clone()
+    let limit = if limit_raw.is_empty() {
+        10i64
+    } else {
+        let .Some(n) = parse_positive_number(limit_raw) else {
+            fail GhError { reason: "invalid", detail: "'limit' must be a positive integer" }
+        }
+        std.num.min(n, 30i64)
+    }
+    let reply = gh_rest_json(fx, host, "search/repositories?q=${url_encode_value(q)}&per_page=${limit}")?
+    parse_repo_lookup_json(reply)
+}
+
+priv fn extract_first_url(text: str) -> str {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("https://") || line.starts_with("http://") {
+            return line.clone()
+        }
+    }
+    text.trim().clone()
+}
+
+priv fn handle_gh_repos_publish(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let body = sent_body(req.body_bytes())?
+    let cwd = need_text(body, "cwd")?.trim().clone()
+    if !is_valid_cwd_input(cwd) || !(std.sys.Fs.exists(cwd) ?? false) {
+        fail GhError { reason: "invalid", detail: "'${cwd}' does not exist" }
+    }
+    let name = sent_str(body, "name").trim().clone()
+    if !name.is_empty() && !is_repo_segment(name) && !is_repository_name(name) {
+        fail GhError { reason: "invalid", detail: "'${name}' is not a valid repository name" }
+    }
+    let vis_raw = sent_str(body, "visibility").trim().lower()
+    let visibility = if vis_raw.is_empty() { "private" } else { vis_raw }
+    if visibility != "private" && visibility != "public" {
+        fail GhError { reason: "invalid", detail: "'visibility' must be private or public" }
+    }
+    let description = sent_str(body, "description").trim().clone()
+    let args: Vec<str> = ["repo", "create"]
+    if !name.is_empty() { args.push(name) }
+    args.push("--source=.")
+    args.push("--push")
+    args.push(if visibility == "public" { "--public" } else { "--private" })
+    if !description.is_empty() { args.push("--description=${description}") }
+    let (stdout, stderr, ok) = run_gh(fx, args, cwd)?
+    if !ok { fail gh_failure(stdout, stderr) }
+    let url = extract_first_url(stdout)
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.str("url", url)
+    o.end()
+}
+
+priv fn handle_gh_repos_star_get(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let t = resolve_repo_from_query(fx, req)?
+    let args: Vec<str> = [
+        "api", "--hostname", t.host.clone(),
+        "--method", "GET",
+        "-H", "Accept: application/vnd.github+json",
+        "user/starred/${t.repository}",
+    ]
+    let (stdout, stderr, ok) = run_gh(fx, args)?
+    let starred = if ok {
+        true
+    } else {
+        let err = gh_failure(stdout, stderr)
+        if err.reason == "not-found" { false } else { fail err }
+    }
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.str("repo", t.repository)
+    o.flag("starred", starred)
+    o.end()
+}
+
+priv fn handle_gh_repos_star_post(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let body = sent_body(req.body_bytes())?
+    let t = resolve_repo_from_body(fx, body)?
+    let .Some(sv) = sent(body, "starred") else {
+        fail GhError { reason: "invalid", detail: "'starred' boolean is required" }
+    }
+    let .Some(starred) = sv.as_bool() else {
+        fail GhError { reason: "invalid", detail: "'starred' must be a boolean" }
+    }
+    let method = if starred { "PUT" } else { "DELETE" }
+    let _ = gh_rest(fx, t.host, method, "user/starred/${t.repository}")?
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.str("repo", t.repository)
+    o.flag("starred", starred)
+    o.end()
+}

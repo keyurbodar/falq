@@ -1,0 +1,356 @@
+/// Deterministic unit and route-dispatch tests for `github_issues.blood`.
+/// Zero network calls: all `gh` commands run against a temporary fake `gh` script.
+namespace falq
+
+priv layer GithubExtTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add_github_ext_routes(mut b, http.RoutePolicy { body_plan: .Buffer })?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        dispatch_github_ext_route(req.route_id, fx, req) ?? http.Response.error_json(404u16, "not_found", "not found")
+    }
+}
+
+priv const FAKE_GH_ISSUES: str = r##"#!/bin/sh
+d=$(dirname "$0")
+printf '%s ' "$@" | tr '\n' ' ' | tr -s ' ' >> "$d/log"
+echo >> "$d/log"
+case "$*" in
+  *"search/issues"*) cat "$d/search_issues.json" ;;
+  *"search/repositories"*) cat "$d/search_repos.json" ;;
+  *"/issues/42/comments"*)
+    case "$*" in
+      *"--method POST"*) cat "$d/created_comment.json" ;;
+      *) cat "$d/comments.json" ;;
+    esac
+    ;;
+  *"/issues/42/reactions"*) cat "$d/created_reaction.json" ;;
+  *"/issues/42"*)
+    case "$*" in
+      *"--method PATCH"*) cat "$d/updated_issue.json" ;;
+      *) cat "$d/issue_42.json" ;;
+    esac
+    ;;
+  *"repos/acme/app/issues"*)
+    case "$*" in
+      *"--method POST"*) cat "$d/created_issue.json" ;;
+      *) cat "$d/issues_list.json" ;;
+    esac
+    ;;
+  *"pr view"*) cat "$d/pr_view.json" ;;
+  *"pr checks"*) cat "$d/pr_checks.json"; exit 1 ;;
+  *"run view"*) cat "$d/run_failed.log" ;;
+  *"pr list"*) cat "$d/pr_list.json" ;;
+  *"repo create"*) echo "https://github.com/acme/published-app" ;;
+  *"user/starred/acme/app"*)
+    case "$*" in
+      *"--method GET"*)
+        if [ -e "$d/is_starred" ]; then exit 0; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+        ;;
+      *"--method PUT"*) touch "$d/is_starred"; exit 0 ;;
+      *"--method DELETE"*) rm -f "$d/is_starred"; exit 0 ;;
+    esac
+    ;;
+  *) echo "gh: HTTP 404 ($*)" >&2; exit 1 ;;
+esac
+"##
+
+priv fn setup_fake_gh_issues(fx: FalqRuntime, dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let files: Vec<(str, str)> = [
+        ("gh", FAKE_GH_ISSUES),
+        ("log", ""),
+        ("issues_list.json", r##"[{"number":42,"title":"Fix crash","state":"open","user":{"login":"alice"},"labels":[{"name":"bug"},{"name":"p1"}],"assignees":[{"login":"bob"}],"comments":2,"html_url":"https://github.com/acme/app/issues/42","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"},{"number":99,"title":"Actually a PR","state":"open","user":{"login":"carol"},"labels":[],"assignees":[],"comments":0,"pull_request":{"url":"https://api.github.com/repos/acme/app/pulls/99"},"html_url":"https://github.com/acme/app/pull/99","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]"##),
+        ("search_issues.json", r##"{"total_count":1,"items":[{"number":42,"title":"Fix crash","state":"open","user":{"login":"alice"},"labels":[{"name":"bug"}],"assignees":[],"comments":2,"html_url":"https://github.com/acme/app/issues/42","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}]}"##),
+        ("issue_42.json", r##"{"number":42,"title":"Fix crash","body":"Steps to reproduce","state":"open","user":{"login":"alice"},"labels":[{"name":"bug"}],"assignees":[{"login":"bob"}],"comments":1,"html_url":"https://github.com/acme/app/issues/42","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}"##),
+        ("comments.json", r##"[{"id":701,"user":{"login":"bob"},"body":"Looking into this","html_url":"https://github.com/acme/app/issues/42#issuecomment-701","created_at":"2026-01-02T01:00:00Z","updated_at":"2026-01-02T01:00:00Z"}]"##),
+        ("created_issue.json", r##"{"number":43,"title":"New feature","body":"Details","state":"open","user":{"login":"alice"},"labels":[{"name":"enhancement"}],"assignees":[{"login":"bob"}],"comments":0,"html_url":"https://github.com/acme/app/issues/43","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}"##),
+        ("updated_issue.json", r##"{"number":42,"title":"Fix crash (resolved)","body":"Done","state":"closed","user":{"login":"alice"},"labels":[{"name":"bug"}],"assignees":[],"comments":1,"html_url":"https://github.com/acme/app/issues/42","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-04T00:00:00Z"}"##),
+        ("created_comment.json", r##"{"id":702,"user":{"login":"alice"},"body":"Shipped!","html_url":"https://github.com/acme/app/issues/42#issuecomment-702","created_at":"2026-01-04T01:00:00Z","updated_at":"2026-01-04T01:00:00Z"}"##),
+        ("created_reaction.json", r##"{"id":901,"content":"+1","user":{"login":"alice"},"created_at":"2026-01-04T02:00:00Z"}"##),
+        ("pr_view.json", r##"{"number":12,"title":"Harden auth token check","body":"Details","headRefOid":"sha1111111","additions":240,"deletions":20,"changedFiles":2,"files":[{"path":"src/auth/token.blood","additions":220,"deletions":15},{"path":"README.md","additions":20,"deletions":5}]}"##),
+        ("pr_checks.json", r##"[{"name":"build","state":"SUCCESS","bucket":"pass","link":"https://github.com/acme/app/actions/runs/555111/job/1","workflow":"CI","description":"ok","startedAt":"2026-01-01T00:00:00Z","completedAt":"2026-01-01T00:01:00Z"},{"name":"unit-tests","state":"FAILURE","bucket":"fail","link":"https://github.com/acme/app/actions/runs/555222/job/2","workflow":"CI","description":"1 failed","startedAt":"2026-01-01T00:00:00Z","completedAt":"2026-01-01T00:02:00Z"}]"##),
+        ("run_failed.log", "FAIL test_login: expected 200 got 401\n"),
+        ("pr_list.json", r##"[{"number":11,"title":"Base schema","headRefName":"feat/base","baseRefName":"main","state":"OPEN","url":"https://github.com/acme/app/pull/11"},{"number":12,"title":"Auth middleware","headRefName":"feat/auth","baseRefName":"feat/base","state":"OPEN","url":"https://github.com/acme/app/pull/12"},{"number":13,"title":"UI wiring","headRefName":"feat/ui","baseRefName":"feat/auth","state":"OPEN","url":"https://github.com/acme/app/pull/13"},{"number":50,"title":"Unrelated","headRefName":"chore/docs","baseRefName":"main","state":"OPEN","url":"https://github.com/acme/app/pull/50"}]"##),
+        ("search_repos.json", r##"{"total_count":1,"items":[{"full_name":"acme/falq","description":"Pure Blood daemon","stargazers_count":128,"html_url":"https://github.com/acme/falq","default_branch":"main","private":false}]}"##),
+    ]
+    for (name, text) in files { std.sys.write_text("${dir}/${name}", text)? }
+    let done = std.sys.Process.run_status(std.sys.Command {
+        program: "chmod",
+        args: ["755", "${dir}/gh"],
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 5_000_000_000u64,
+    })?
+    if !(done.status is .Code { code: 0u8 }) {
+        fail std.sys.IoError { kind: .Invalid, path: dir.clone() }
+    }
+    std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st => st.gh_program = "${dir}/gh" }
+}
+
+priv fn response_json(res: http.TestRes) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse_bytes(res.body.view_of())?
+}
+
+test "github_issues: owner, repo, number, reaction, run_id, and issue-mention validation" {
+    assert is_repo_segment("acme")
+    assert is_repo_segment("my-repo_1.0")
+    assert !is_repo_segment("")
+    assert !is_repo_segment("-flag")
+    assert !is_repo_segment(".")
+    assert !is_repo_segment("..")
+    assert !is_repo_segment("a/b")
+    assert !is_repo_segment("a;rm")
+
+    assert parse_positive_number("1") == .Some(1i64)
+    assert parse_positive_number("42") == .Some(42i64)
+    assert parse_positive_number("0").is_none()
+    assert parse_positive_number("-7").is_none()
+    assert parse_positive_number("abc").is_none()
+    assert parse_positive_number("--help").is_none()
+
+    for r in ["+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes"] {
+        assert is_valid_reaction(r)
+    }
+    assert !is_valid_reaction("thumbs-up")
+    assert !is_valid_reaction("")
+    assert !is_valid_reaction("--flag")
+
+    assert extract_actions_run_id("https://github.com/acme/app/actions/runs/555222/job/2") == .Some("555222")
+    assert extract_actions_run_id("https://example.com/build/123").is_none()
+
+    assert text_mentions_issue("Fix #42 in parser", 42i64)
+    assert text_mentions_issue("#42", 42i64)
+    assert text_mentions_issue("See https://github.com/acme/app/issues/42.", 42i64, "https://github.com/acme/app")
+    assert !text_mentions_issue("Fix #420 in parser", 42i64)
+    assert !text_mentions_issue("word#42", 42i64)
+    assert !text_mentions_issue("See https://github.com/acme/app/issues/420", 42i64, "https://github.com/acme/app")
+}
+
+test "github_issues: JSON parsers for issues, PR guide, PR stack, and repo lookup" {
+    let raw_list = std.json.Value.parse(r##"[{"number":1,"title":"Bug","state":"OPEN","user":{"login":"u1"},"labels":[{"name":"bug"}],"assignees":[{"login":"u2"}],"comments":3,"html_url":"https://github.com/acme/app/issues/1","created_at":"t1","updated_at":"t2"},{"number":2,"title":"PR","state":"open","pull_request":{"url":"x"}}]"##)?
+    let parsed_list = std.json.Value.parse(parse_issues_list_json("acme/app", raw_list, false))?
+    assert dig_bool(parsed_list, "ok")
+    assert dig_str(parsed_list, "repo") == "acme/app"
+    assert dig_each(parsed_list, "issues", { i => "${dig_int(i, "number")}:${dig_str(i, "state")}:${dig_str(i, "author")}:${dig_int(i, "comments_count")}" }) == ["1:open:u1:3"]
+
+    // PR stack with cycle guard: 11 -> 12 -> 13 (and ignores unrelated 50).
+    let raw_stack = std.json.Value.parse(r##"[{"number":11,"title":"A","headRefName":"b1","baseRefName":"main","state":"OPEN","url":"u11"},{"number":12,"title":"B","headRefName":"b2","baseRefName":"b1","state":"OPEN","url":"u12"},{"number":13,"title":"C","headRefName":"b3","baseRefName":"b2","state":"OPEN","url":"u13"},{"number":50,"title":"X","headRefName":"x","baseRefName":"main","state":"OPEN","url":"u50"}]"##)?
+    let stack = std.json.Value.parse(build_pr_stack_json(12i64, raw_stack))?
+    assert dig_each(stack, "stack", { n => "${dig_int(n, "number")}:${dig_bool(n, "is_current")}" }) == ["11:false", "12:true", "13:false"]
+
+    // Repo lookup parser.
+    let raw_repos = std.json.Value.parse(r##"{"items":[{"full_name":"acme/falq","description":"Fast","stargazers_count":77,"html_url":"https://github.com/acme/falq","default_branch":"main","private":true}]}"##)?
+    let repos = std.json.Value.parse(parse_repo_lookup_json(raw_repos))?
+    assert dig_each(repos, "repos", { r => "${dig_str(r, "full_name")}:${dig_int(r, "stars")}:${dig_bool(r, "private")}" }) == ["acme/falq:77:true"]
+}
+
+test "github_issues: full route dispatch for issues CRUD, comments, reactions, templates, and linked threads" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-gh-issues")?
+        defer { let _ = try td.close() }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        setup_fake_gh_issues(fx, td.path())?
+
+        // Create local issue templates (0-network).
+        let repo_dir = "${td.path()}/repo"
+        std.sys.Fs.make_dir_all("${repo_dir}/.github/ISSUE_TEMPLATE")?
+        std.sys.write_text("${repo_dir}/.github/ISSUE_TEMPLATE/bug_report.md", "---\nname: Bug\n---\n")?
+        std.sys.write_text("${repo_dir}/.github/ISSUE_TEMPLATE/feature.yml", "name: Feature\n")?
+
+        // Seed SQLite threads for `/issues/42/threads`.
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            s.upsert_thread(store.ThreadRow {
+                id: "t-match-hash", title: "Fix #42 crash", cwd: repo_dir.clone(), model: "m", harness: "h",
+                machine_id: "", interaction_mode: "default", runtime_mode: "auto", status: "idle",
+                brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64,
+            })?
+            s.upsert_thread(store.ThreadRow {
+                id: "t-match-url", title: "Investigate", cwd: repo_dir.clone(), model: "m", harness: "h",
+                machine_id: "", interaction_mode: "default", runtime_mode: "auto", status: "idle",
+                brief: "Tracks https://github.com/acme/app/issues/42", provider_session_ids_json: "{}", created_at: 2i64, updated_at: 2i64,
+            })?
+            s.upsert_thread(store.ThreadRow {
+                id: "t-no-match", title: "Unrelated #420", cwd: repo_dir.clone(), model: "m", harness: "h",
+                machine_id: "", interaction_mode: "default", runtime_mode: "auto", status: "idle",
+                brief: "", provider_session_ids_json: "{}", created_at: 3i64, updated_at: 3i64,
+            })?
+        }
+
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide { GithubExtTestApp(cell), http.Exchange.FromApp } {
+            let srv = http.TestServer.new()?
+
+            // 1. GET /api/v1/github/issues (filters out PR #99).
+            let list_res = srv.get("/api/v1/github/issues?owner=acme&repo=app&state=open&limit=10")
+            assert list_res.status == 200u16
+            let list_json = response_json(list_res)?
+            assert dig_bool(list_json, "ok") && dig_str(list_json, "repo") == "acme/app"
+            assert dig_each(list_json, "issues", { i => "${dig_int(i, "number")}" }) == ["42"]
+
+            // 2. GET /api/v1/github/issues?query=...
+            let search_res = srv.get("/api/v1/github/issues?owner=acme&repo=app&query=crash")
+            assert search_res.status == 200u16
+            assert dig_each(response_json(search_res)?, "issues", { i => "${dig_int(i, "number")}" }) == ["42"]
+
+            // 3. GET /api/v1/github/issues/42
+            let get_res = srv.get("/api/v1/github/issues/42?owner=acme&repo=app")
+            assert get_res.status == 200u16
+            let get_json = response_json(get_res)?
+            assert dig_str(get_json, "issue.body") == "Steps to reproduce"
+            assert dig_each(get_json, "issue.comments", { c => "${dig_int(c, "id")}:${dig_str(c, "author")}" }) == ["701:bob"]
+
+            // 4. POST /api/v1/github/issues
+            let create_res = srv.call(http.TestReq.post("/api/v1/github/issues").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"title\":\"New feature\",\"body\":\"Details\",\"labels\":[\"enhancement\"],\"assignees\":[\"bob\"]}"))
+            assert create_res.status == 200u16
+            assert dig_int(response_json(create_res)?, "issue.number") == 43i64
+
+            // 5. PATCH /api/v1/github/issues/42
+            let patch_res = srv.call(http.TestReq.patch("/api/v1/github/issues/42").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"state\":\"closed\",\"title\":\"Fix crash (resolved)\"}"))
+            assert patch_res.status == 200u16
+            assert dig_str(response_json(patch_res)?, "issue.state") == "closed"
+
+            // 6. POST /api/v1/github/issues/42/comments
+            let comment_res = srv.call(http.TestReq.post("/api/v1/github/issues/42/comments").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"body\":\"Shipped!\"}"))
+            assert comment_res.status == 200u16
+            assert dig_int(response_json(comment_res)?, "comment.id") == 702i64
+
+            // 7. POST /api/v1/github/issues/42/reactions (valid + invalid)
+            let react_ok = srv.call(http.TestReq.post("/api/v1/github/issues/42/reactions").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"content\":\"+1\"}"))
+            assert react_ok.status == 200u16
+            assert dig_str(response_json(react_ok)?, "reaction.content") == "+1"
+            let react_bad = srv.call(http.TestReq.post("/api/v1/github/issues/42/reactions").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"content\":\"invalid-emoji\"}"))
+            assert react_bad.status == 400u16
+
+            // 8. GET /api/v1/github/issues/templates (0-network local read)
+            let _ = asked_gh(td.path())?
+            let tpl_res = srv.get("/api/v1/github/issues/templates?cwd=${url_encode_value(repo_dir)}")
+            assert tpl_res.status == 200u16
+            let tpl_json = response_json(tpl_res)?
+            assert dig_each(tpl_json, "templates", { t => dig_str(t, "name") }) == ["bug_report.md", "feature.yml"]
+            assert asked_gh(td.path())?.is_empty()
+
+            // 9. GET /api/v1/github/issues/42/threads
+            let thr_res = srv.get("/api/v1/github/issues/42/threads?owner=acme&repo=app")
+            assert thr_res.status == 200u16
+            let thr_ids = dig_each(response_json(thr_res)?, "thread_ids", { v => v.as_str() ?? "" })
+            assert thr_ids.contains("t-match-hash")
+            assert thr_ids.contains("t-match-url")
+            assert !thr_ids.contains("t-no-match")
+
+            // 10. Strict injection & host validation (must never invoke gh)
+            let _ = asked_gh(td.path())?
+            assert srv.get("/api/v1/github/issues?owner=-evil&repo=app").status == 400u16
+            assert srv.get("/api/v1/github/issues?owner=acme&repo=..").status == 400u16
+            assert srv.get("/api/v1/github/issues?owner=acme&repo=app&host=evil.example.com").status == 400u16
+            assert srv.get("/api/v1/github/issues/not-a-num?owner=acme&repo=app").status == 400u16
+            assert asked_gh(td.path())?.is_empty()
+        }
+    }
+}
+
+test "github_issues: PR review guide head_sha caching, PR artifacts with failed logs, and PR stack" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-gh-pr-ext")?
+        defer { let _ = try td.close() }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        setup_fake_gh_issues(fx, td.path())?
+
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide { GithubExtTestApp(cell), http.Exchange.FromApp } {
+            let srv = http.TestServer.new()?
+
+            // First guide fetch -> cached: false, stores in SQLite meta.
+            let g1 = srv.get("/api/v1/github/prs/12/guide?owner=acme&repo=app")
+            assert g1.status == 200u16
+            let j1 = response_json(g1)?
+            assert dig_bool(j1, "ok") && dig_int(j1, "number") == 12i64
+            assert dig_str(j1, "head_sha") == "sha1111111"
+            assert !dig_bool(j1, "cached")
+            assert dig_each(j1, "files", { f => "${dig_str(f, "path")}:${dig_str(f, "group")}" }) == ["src/auth/token.blood:code", "README.md:docs"]
+            assert !dig_each(j1, "risk_areas", { r => r.as_str() ?? "" }).is_empty()
+
+            // Second guide fetch with same head_sha -> cached: true.
+            let g2 = srv.get("/api/v1/github/prs/12/guide?owner=acme&repo=app")
+            assert g2.status == 200u16
+            let j2 = response_json(g2)?
+            assert dig_bool(j2, "cached") && dig_str(j2, "head_sha") == "sha1111111"
+
+            // New head_sha -> cache miss -> cached: false.
+            let updated_pr = r##"{"number":12,"title":"Harden auth token check","body":"Details","headRefOid":"sha2222222","additions":10,"deletions":2,"changedFiles":1,"files":[{"path":"src/auth/token_test.blood","additions":10,"deletions":2}]}"##
+            std.sys.write_text("${td.path()}/pr_view.json", updated_pr)?
+            let g3 = srv.get("/api/v1/github/prs/12/guide?owner=acme&repo=app")
+            assert g3.status == 200u16
+            let j3 = response_json(g3)?
+            assert !dig_bool(j3, "cached") && dig_str(j3, "head_sha") == "sha2222222"
+
+            // PR artifacts: parses checks even on non-zero exit and fetches failed run logs.
+            let art = srv.get("/api/v1/github/prs/12/artifacts?owner=acme&repo=app")
+            assert art.status == 200u16
+            let art_json = response_json(art)?
+            assert dig_each(art_json, "checks", { c => "${dig_str(c, "name")}:${dig_str(c, "bucket")}" }) == ["build:pass", "unit-tests:fail"]
+            assert dig_each(art_json, "failed_logs", { l => dig_str(l, "run_id") }) == ["555222"]
+            assert dig_each(art_json, "failed_logs", { l => dig_str(l, "log") })[0].contains("FAIL test_login")
+
+            // PR stack: chains #11 -> #12 -> #13 and excludes #50.
+            let st = srv.get("/api/v1/github/prs/12/stack?owner=acme&repo=app")
+            assert st.status == 200u16
+            let st_json = response_json(st)?
+            assert dig_each(st_json, "stack", { n => "${dig_int(n, "number")}:${dig_bool(n, "is_current")}" }) == ["11:false", "12:true", "13:false"]
+        }
+    }
+}
+
+test "github_issues: repo lookup, publish, star GET/POST, and unknown route passthrough" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-gh-repos")?
+        defer { let _ = try td.close() }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        setup_fake_gh_issues(fx, td.path())?
+
+        let repo_dir = "${td.path()}/local-repo"
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide { GithubExtTestApp(cell), http.Exchange.FromApp } {
+            let srv = http.TestServer.new()?
+
+            // Lookup
+            let lookup = srv.get("/api/v1/github/repos/lookup?query=falq")
+            assert lookup.status == 200u16
+            assert dig_each(response_json(lookup)?, "repos", { r => "${dig_str(r, "full_name")}:${dig_int(r, "stars")}" }) == ["acme/falq:128"]
+
+            // Publish validation & success
+            let bad_pub = srv.call(http.TestReq.post("/api/v1/github/repos/publish").body_json("{\"cwd\":${std.json.encode(repo_dir)},\"name\":\"-bad\"}"))
+            assert bad_pub.status == 400u16
+            let pub_res = srv.call(http.TestReq.post("/api/v1/github/repos/publish").body_json("{\"cwd\":${std.json.encode(repo_dir)},\"name\":\"published-app\",\"visibility\":\"private\",\"description\":\"Test\"}"))
+            assert pub_res.status == 200u16
+            assert dig_str(response_json(pub_res)?, "url") == "https://github.com/acme/published-app"
+
+            // Star GET (false) -> POST (true) -> GET (true) -> POST (false) -> GET (false)
+            let s0 = srv.get("/api/v1/github/repos/star?owner=acme&repo=app")
+            assert s0.status == 200u16 && !dig_bool(response_json(s0)?, "starred")
+            let s1 = srv.call(http.TestReq.post("/api/v1/github/repos/star").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"starred\":true}"))
+            assert s1.status == 200u16 && dig_bool(response_json(s1)?, "starred")
+            let s2 = srv.get("/api/v1/github/repos/star?owner=acme&repo=app")
+            assert s2.status == 200u16 && dig_bool(response_json(s2)?, "starred")
+            let s3 = srv.call(http.TestReq.post("/api/v1/github/repos/star").body_json("{\"owner\":\"acme\",\"repo\":\"app\",\"starred\":false}"))
+            assert s3.status == 200u16 && !dig_bool(response_json(s3)?, "starred")
+            let s4 = srv.get("/api/v1/github/repos/star?owner=acme&repo=app")
+            assert s4.status == 200u16 && !dig_bool(response_json(s4)?, "starred")
+
+            // Unknown route returns 404 (dispatch_github_ext_route returns .None).
+            assert srv.get("/api/v1/github/nonexistent").status == 404u16
+        }
+    }
+}

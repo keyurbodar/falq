@@ -1,6 +1,6 @@
 import { useState, type ReactElement } from "react";
-import { Button, GlassView, Label, TextField, View } from "@falq/mobile-preview-shim";
-import type { MobilePluginSdk, Theme } from "@falq/mobile-preview-shim/sdk";
+import { Button, GlassView, Label, TextField, View } from "nitro-ui-core";
+import type { MobilePluginSdk, Theme } from "@falq/sdk";
 
 export interface PersonalAgentOverlayProps {
   readonly sdk: MobilePluginSdk;

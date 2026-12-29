@@ -1,15 +1,14 @@
 import { useState, type ReactElement } from "react";
 import {
   Button,
-  definePlugin,
   GlassView,
   Label,
   ModalSheet,
   ScrollView,
   TextField,
   View,
-} from "@falq/mobile-preview-shim";
-import type { MobileScreenProps } from "@falq/mobile-preview-shim/sdk";
+} from "nitro-ui-core";
+import { definePlugin, type MobileScreenProps } from "@falq/sdk";
 
 import { CapsuleCard } from "./components/CapsuleCard.tsx";
 import { useMemory } from "./hooks/useMemory.ts";

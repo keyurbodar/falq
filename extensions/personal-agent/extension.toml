@@ -1,24 +1,33 @@
 id = "personal-agent"
 name = "Personal Agent"
 version = "0.1.0"
-api_version = "1.0"
+api_version = "2.0"
+kind = "app"
 entrypoint = "backend.lua"
 ui_surfaces = ["mobile"]
 backend_scope = "both"
 chrome = "full"
 storage = "auto"
 
-[ui]
+[mobile]
 entry = "mobile/index.tsx"
-activation = "startup"
+overlay = "mobile/overlay.tsx"
 
 [theme]
 file = "theme.json"
 id = "personal-agent-dark"
-label = "Personal Agent"
+label = "Personal Agent Dark"
 appearance = "dark"
 
 [caps]
 kv = true
+sqlite = true
 commands = true
 ui_slots = true
+core_models = true
+core_voice = true
+core_push = true
+os_overlay = true
+os_shortcuts = true
+os_accessibility = true
+os_assistant = true

@@ -1,4 +1,4 @@
-import { definePlugin } from "@falq/mobile-preview-shim";
+import { definePlugin } from "@falq/sdk";
 
 import { VoiceChatScreen } from "./screens/VoiceChatScreen.tsx";
 

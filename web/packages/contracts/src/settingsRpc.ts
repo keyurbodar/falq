@@ -160,19 +160,6 @@ export function secretSettingsFields(schema: {
   });
 }
 
-declare module "effect/Schema" {
-  namespace Annotations {
-    interface Annotations {
-      /** Store this credential separately and expose only whether it is configured to clients. */
-      readonly settingsSecret?: boolean | undefined;
-      /** Set by `SettingsSecretValue`: the credential may name a secret provider reference. */
-      readonly settingsSecretReference?: boolean | undefined;
-      readonly providerSettingsForm?: ProviderSettingsFormAnnotation | undefined;
-      readonly providerSettingsFormSchema?: ProviderSettingsFormSchemaAnnotation | undefined;
-    }
-  }
-}
-
 /** A masked form field is a credential too, so none is saved or sent to clients as plain text. */
 export function isSecretSetting(schema: Schema.Top): boolean {
   const annotations = Schema.resolveAnnotationsKey(schema) ?? Schema.resolveAnnotations(schema);

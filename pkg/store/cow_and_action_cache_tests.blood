@@ -1,0 +1,108 @@
+namespace store
+
+test "compute_action_key is deterministic across file and env reordering and sensitive to edits" {
+    let d1 = sha256_hex(std.bytes.of_str("fn main() {}"))
+    let d2 = sha256_hex(std.bytes.of_str("pub const X: i64 = 1i64"))
+    let d2_edited = sha256_hex(std.bytes.of_str("pub const X: i64 = 2i64"))
+
+    let leaves_a = [
+        CheckpointLeaf { path: "src/main.blood", digest_hex: d1.clone() },
+        CheckpointLeaf { path: "src/lib.blood", digest_hex: d2.clone() },
+    ]
+    let leaves_b = [
+        CheckpointLeaf { path: "src/lib.blood", digest_hex: d2.clone() },
+        CheckpointLeaf { path: "src/main.blood", digest_hex: d1.clone() },
+    ]
+    let leaves_edited = [
+        CheckpointLeaf { path: "src/lib.blood", digest_hex: d2_edited },
+        CheckpointLeaf { path: "src/main.blood", digest_hex: d1.clone() },
+    ]
+
+    let (k1, r1) = compute_action_key("blood test", [("BLOOD_CC", "clang-20"), ("CI", "1")], leaves_a)?
+    let (k2, r2) = compute_action_key("  blood test  ", [("CI", "1"), ("BLOOD_CC", "clang-20")], leaves_b)?
+    let (k_edit, r_edit) = compute_action_key("blood test", [("BLOOD_CC", "clang-20"), ("CI", "1")], leaves_edited)?
+    let (k_env, _) = compute_action_key("blood test", [("BLOOD_CC", "clang-19"), ("CI", "1")], leaves_a)?
+    let (k_cmd, _) = compute_action_key("blood check", [("BLOOD_CC", "clang-20"), ("CI", "1")], leaves_a)?
+
+    assert k1.len() == 64u64
+    assert k1 == k2
+    assert r1 == r2
+    assert k1 != k_edit
+    assert r1 != r_edit
+    assert k1 != k_env
+    assert k1 != k_cmd
+}
+
+test "action_cache_put, get hit increment, LRU eviction, and tree invalidation" {
+    provide { std.sys.Host } {
+    let s = Store.open_memory()?
+    defer { s.close() }
+    let d1 = sha256_hex(std.bytes.of_str("alpha"))
+    let (k1, r1) = compute_action_key("cmd1", [], [CheckpointLeaf { path: "a.blood", digest_hex: d1.clone() }])?
+    let (k2, r2) = compute_action_key("cmd2", [], [CheckpointLeaf { path: "a.blood", digest_hex: d1.clone() }])?
+    let (k3, r3) = compute_action_key("cmd3", [], [CheckpointLeaf { path: "b.blood", digest_hex: d1.clone() }])?
+
+    s.action_cache_put(ActionCacheEntry {
+        key: k1.clone(),
+        command: "cmd1",
+        tree_root: r1.clone(),
+        exit_code: 0i64,
+        stdout: "ok1",
+        stderr: "",
+        duration_ms: 42i64,
+        created_at_ms: 100i64,
+        last_hit_at_ms: 100i64,
+        hits: 0i64,
+    }, 2i64)?
+    s.action_cache_put(ActionCacheEntry {
+        key: k2.clone(),
+        command: "cmd2",
+        tree_root: r2.clone(),
+        exit_code: 0i64,
+        stdout: "ok2",
+        stderr: "",
+        duration_ms: 55i64,
+        created_at_ms: 200i64,
+        last_hit_at_ms: 200i64,
+        hits: 0i64,
+    }, 2i64)?
+
+    // Hit k1 at t=300 so k2 becomes the oldest LRU entry.
+    let hit1 = s.action_cache_get(k1, 300i64)?
+    assert hit1 is .Some(e) && e.stdout == "ok1" && e.hits == 1i64 && e.last_hit_at_ms == 300i64
+
+    // Inserting k3 with max_entries=2 must evict k2 (last_hit_at_ms=200), keeping k1 and k3.
+    s.action_cache_put(ActionCacheEntry {
+        key: k3.clone(),
+        command: "cmd3",
+        tree_root: r3.clone(),
+        exit_code: 1i64,
+        stdout: "",
+        stderr: "fail3",
+        duration_ms: 12i64,
+        created_at_ms: 400i64,
+        last_hit_at_ms: 400i64,
+        hits: 0i64,
+    }, 2i64)?
+
+    assert (s.action_cache_get(k2, 500i64)?).is_none()
+    assert (s.action_cache_get(k1, 500i64)?) is .Some(e) && e.hits == 2i64
+    let stats = s.action_cache_stats()?
+    assert stats.entries == 2i64 && stats.total_hits == 2i64
+
+    let removed = s.action_cache_invalidate_tree(r1)?
+    assert removed == 1i64
+    assert (s.action_cache_get(k1, 600i64)?).is_none()
+    assert (s.action_cache_get(k3, 600i64)?).is_some()
+    }
+}
+
+test "is_safe_cache_rel_dir rejects traversal and absolute paths" {
+    assert is_safe_cache_rel_dir("node_modules")
+    assert is_safe_cache_rel_dir("web/node_modules")
+    assert is_safe_cache_rel_dir(".blood/store")
+    assert !is_safe_cache_rel_dir("")
+    assert !is_safe_cache_rel_dir("/etc/passwd")
+    assert !is_safe_cache_rel_dir("../outside")
+    assert !is_safe_cache_rel_dir("-rf")
+}

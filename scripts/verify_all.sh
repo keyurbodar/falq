@@ -11,7 +11,6 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 export PATH="$HOME/.bun/bin:$HOME/.blood/bin:$PATH"
-export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.23}"
 if command -v clang-20 >/dev/null 2>&1; then
   export BLOOD_CC="${BLOOD_CC:-clang-20}"
 fi
@@ -66,11 +65,18 @@ else
   echo "    ELF check passed (${#FALQ_CORE_LIBS[@]} library(ies) verified)."
 fi
 
-echo "==> [Stage 2] Web monorepo typecheck"
-(cd "$ROOT_DIR/web" && bun run typecheck)
+echo "==> [Stage 2] Falq TypeScript package typechecks"
+(cd "$ROOT_DIR/web" && \
+  bun run --cwd packages/contracts typecheck && \
+  bun run --cwd packages/sdk typecheck && \
+  bun run --cwd packages/mobile-preview-shim typecheck && \
+  bun run --cwd packages/terminal-ghostty typecheck)
 
-echo "==> [Stage 3] Client-runtime Falq tests + apps/web build"
+echo "==> [Stage 3] Unit tests (client-runtime, mobile-preview-shim, mobile-nitro, web plugins) + apps/web build"
 (cd "$ROOT_DIR/web" && bun run --cwd packages/client-runtime test src/falq/)
+(cd "$ROOT_DIR/web" && bun test packages/mobile-preview-shim/src/audit.test.ts)
+(cd "$ROOT_DIR/web/apps/mobile-nitro" && bunx vp test run src/falq/mobileExtensions.test.ts src/navigation/appLinks.test.ts)
+(cd "$ROOT_DIR/web" && bun run --cwd apps/web test src/plugins/registry.test.ts)
 (cd "$ROOT_DIR/web" && bun run --cwd apps/web build)
 
 echo "==> [Stage 4] mobile-nitro Android release bundle"

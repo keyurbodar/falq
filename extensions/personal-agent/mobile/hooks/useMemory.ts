@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { MobilePluginSdk } from "@falq/mobile-preview-shim/sdk";
+import type { MobilePluginSdk } from "@falq/sdk";
 
 export interface MemoryCapsule {
   readonly id: string;

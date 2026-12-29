@@ -3102,18 +3102,18 @@ export const WsRpcGroup = RpcGroup.make(
 const WS_RPC_STREAM_METHODS: ReadonlySet<string> = new Set([
   WS_METHODS.subscribeServerConfig,
   WS_METHODS.subscribeServerLifecycle,
-  WS_METHODS.subscribeTerminalEvents,
-  WS_METHODS.subscribeGitStatus,
-  WS_METHODS.subscribeGitBranch,
-  WS_METHODS.subscribeProjectDirectory,
-  WS_METHODS.subscribeProjectEntryPreview,
+  WS_METHODS.subscribeTerminalMetadata,
+  WS_METHODS.subscribeVcsStatus,
+  WS_METHODS.subscribeVcsBranch,
+  WS_METHODS.subscribeProjectClones,
+  WS_METHODS.subscribeWorktreeSetup,
   WS_METHODS.subscribeAuthAccess,
   WS_METHODS.subscribeResourceTelemetry,
-  WS_METHODS.subscribeOrchestrationV2Shell,
-  WS_METHODS.subscribeOrchestrationV2Thread,
-  WS_METHODS.subscribeOrchestrationV2CommandOutput,
-  WS_METHODS.subscribeOrchestrationV2PromptSuggestion,
-  WS_METHODS.orchestrationV2SearchThreadStream,
+  ORCHESTRATION_V2_WS_METHODS.subscribeShell,
+  ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+  ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
+  ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
+  ORCHESTRATION_V2_WS_METHODS.searchThreadStream,
 ]);
 
 const WS_RPC_UNARY_METHODS: ReadonlySet<string> = new Set(Object.values(WS_METHODS));

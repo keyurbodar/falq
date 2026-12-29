@@ -993,26 +993,21 @@ priv fn run_deferred_worktree_create(thread_cwd: str, call: agent.ToolCall) -> s
     let a = tool_args(call)?
     let cwd = resolved_tool_cwd(thread_cwd, a)?
     let path = agent.arg_req_str(a, "path")?.trim()
-    if path.starts_with("-") || path.contains("\0") { fail tool_error(call.name, "invalid worktree path") }
     let branch = agent.arg_str(a, "branch")?.trim()
     let base_ref = agent.arg_str(a, "base_ref")?.trim()
-    let args: Vec<str> = ["worktree", "add"]
-    if !branch.is_empty() {
-        if branch.starts_with("-") { fail tool_error(call.name, "invalid branch") }
-        args.push("-b")
-        args.push(branch.clone())
-    }
-    args.push(path.clone())
-    if !base_ref.is_empty() {
-        if base_ref.starts_with("-") { fail tool_error(call.name, "invalid base_ref") }
-        args.push(base_ref)
-    }
-    let out = try {
-        store.run_hardened_git(cwd, "git", args, [], 15_000_000_000u64, false)?
+    let seed_caches = agent.arg_bool(a, "seed_caches", true)?
+    let res = try {
+        store.create_cow_worktree(store.CowWorktreeSpec {
+            source_repo: cwd,
+            path: path,
+            branch: branch,
+            base_ref: base_ref,
+            seed_caches: seed_caches,
+        })?
     } catch {
         store.ScmError { message, .. } => fail tool_error(call.name, message)
     }
-    "{\"ok\":true,\"path\":${std.json.encode(path)},\"branch\":${std.json.encode(branch)},\"output\":${std.json.encode(out)}}"
+    "{\"ok\":true,\"path\":${std.json.encode(res.path)},\"branch\":${std.json.encode(res.branch)},\"strategy\":${std.json.encode(res.strategy)},\"seeded_dirs\":${std.json.encode(res.seeded_dirs)},\"output\":${std.json.encode(res.output)}}"
 }
 
 priv fn run_deferred_worktree_remove(thread_cwd: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {

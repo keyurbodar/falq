@@ -1,7 +1,8 @@
 id = "grok-workspace"
 name = "Grok Workspace"
 version = "0.1.0"
-api_version = "1.0"
+api_version = "2.0"
+kind = "app"
 entrypoint = "backend.lua"
 ui_surfaces = ["web", "mobile"]
 backend_scope = "server"
@@ -12,6 +13,9 @@ storage = "auto"
 entry = "ui/index.tsx"
 activation = "startup"
 
+[mobile]
+entry = "mobile/index.tsx"
+
 [theme]
 file = "theme.json"
 id = "grok-workspace-obsidian"
@@ -20,5 +24,9 @@ appearance = "dark"
 
 [caps]
 kv = true
+sqlite = true
 commands = true
 ui_slots = true
+core_models = true
+core_harnesses = true
+os_shortcuts = true

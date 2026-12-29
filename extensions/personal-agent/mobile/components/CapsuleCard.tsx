@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { Button, GlassView, Label, useTheme, View } from "@falq/mobile-preview-shim";
+import { Button, GlassView, Label, useTheme, View } from "nitro-ui-core";
 
 import type { MemoryCapsule } from "../hooks/useMemory.ts";
 

@@ -76,6 +76,60 @@ test "falq-node remote harnesses.list, fs.entries, and git status/diff/worktree 
 
             let wt_rm = NodeApi.git_worktree(NodeWorktreeReq { op: "remove", cwd: "repo", path: "wt-1", force: true })
             assert wt_rm.ok
+
+            // 5. Dedicated providers/probe, git/status, git/worktree/create, and git/worktree/remove RPCs.
+            let probe_rpc = dispatch_rpc(realtime.TunnelRpcRequest {
+                method: "providers/probe",
+                params_json: "{\"ids\":[\"codex\",\"custom-cli\"],\"extra\":[{\"id\":\"custom-cli\",\"driver\":\"acp\",\"command\":\"codex\"}]}",
+            })
+            assert probe_rpc.ok
+            let probed = std.json.decode<NodeHarnessesReply>(probe_rpc.result_json)?
+            assert probed.ok && probed.harnesses.len() == 2u64
+            assert probed.harnesses.any({ h => h.id == "codex" && h.installed })
+            assert probed.harnesses.any({ h => h.id == "custom-cli" && h.installed && h.driver == "acp-jsonrpc" })
+
+            let slash_st = dispatch_rpc(realtime.TunnelRpcRequest { method: "git/status", params_json: "{\"cwd\":\"repo\"}" })
+            assert slash_st.ok && std.json.decode<NodeGitStatusReply>(slash_st.result_json)?.output.contains("hello.txt")
+
+            let wt2_create = dispatch_rpc(realtime.TunnelRpcRequest {
+                method: "git/worktree/create",
+                params_json: "{\"cwd\":\"repo\",\"path\":\"wt-2\",\"branch\":\"feat/wt-dedicated\"}",
+            })
+            assert wt2_create.ok
+            let wt2_reply = std.json.decode<NodeWorktreeReply>(wt2_create.result_json)?
+            assert wt2_reply.ok && wt2_reply.branch == "feat/wt-dedicated"
+
+            let wt2_rm = dispatch_rpc(realtime.TunnelRpcRequest {
+                method: "git/worktree/remove",
+                params_json: "{\"cwd\":\"repo\",\"path\":\"wt-2\",\"force\":true}",
+            })
+            assert wt2_rm.ok && std.json.decode<NodeWorktreeReply>(wt2_rm.result_json)?.ok
         }
     }
+}
+
+test "FALQ_TUNNEL_TRANSPORT selection defaults to ws, accepts quic, and QUIC framing handles partial chunks" {
+    assert parse_tunnel_transport("") == .Ok(.Ws)
+    assert parse_tunnel_transport("ws") == .Ok(.Ws)
+    assert parse_tunnel_transport("QUIC") == .Ok(.Quic)
+    assert parse_tunnel_transport("grpc").is_err()
+
+    assert quic_tunnel_host_port("https://vps.example.com:8443") == .Ok(("vps.example.com", 8443u16))
+    assert quic_tunnel_host_port("http://127.0.0.1:4243", "5443") == .Ok(("127.0.0.1", 5443u16))
+    assert quic_tunnel_host_port("https://vps.example.com", "notaport").is_err()
+
+    let .Ok(f1) = encode_quic_frame(std.bytes.of_str("hello-quic").view_of()) else { assert false; return }
+    let .Ok(f2) = encode_quic_frame(std.bytes.of_str("second-frame").view_of()) else { assert false; return }
+    let buf = std.bytes.Bytes.new()
+    // Feed first 4 bytes only -> no complete frame yet.
+    buf.push_bytes(f1[0u64..4u64])
+    assert decode_quic_frames(mut buf) == .Ok([])
+    // Feed remainder of f1 + all of f2 -> both frames decoded cleanly.
+    buf.push_bytes(f1[4u64..f1.len()])
+    buf.push_bytes(f2.view_of())
+    let .Ok(out) = decode_quic_frames(mut buf) else { assert false; return }
+    assert out.len() == 2u64
+    assert (std.text.from_utf8_slice(out[0].view_of()) ?? "") == "hello-quic"
+    assert (std.text.from_utf8_slice(out[1].view_of()) ?? "") == "second-frame"
+    assert buf.is_empty()
 }

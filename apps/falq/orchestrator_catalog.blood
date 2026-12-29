@@ -7,10 +7,14 @@ namespace falq
 pub const FALQ_TOOL_SEARCH: str = "falq_tool_search"
 pub const FALQ_TOOL_CALL: str = "falq_tool_call"
 pub const SCHEDULE_TASK_TOOL: str = "schedule_task"
+pub const LIST_SCHEDULED_TASKS_TOOL: str = "list_scheduled_tasks"
+pub const UPDATE_SCHEDULED_TASK_TOOL: str = "update_scheduled_task"
+pub const DELETE_SCHEDULED_TASK_TOOL: str = "delete_scheduled_task"
+pub const RUN_SCHEDULED_TASK_TOOL: str = "run_scheduled_task"
 
 /// Eager discovery + scheduling specs added to `/mcp/orchestrator`.
 priv fn orchestrator_catalog_eager_specs() -> Vec<agent.ToolSpec> {
-    [
+    let out: Vec<agent.ToolSpec> = [
         agent.ToolSpec {
             name: FALQ_TOOL_SEARCH,
             description: "Search Falq's deferred capability catalog by keyword or category (schedule, thread, queue, project, git, worktree, pr, doc, memory, mcp, machine, preview) to get exact tool names and JSON schemas for falq_tool_call.",
@@ -21,8 +25,9 @@ priv fn orchestrator_catalog_eager_specs() -> Vec<agent.ToolSpec> {
             description: "Invoke any deferred Falq capability tool discovered via falq_tool_search by exact name and JSON arguments object.",
             params_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
         },
-        deferred_schedule_task_spec(),
     ]
+    out.append_move(agent.schedule_tool_specs())
+    out
 }
 
 priv fn deferred_schedule_task_spec() -> agent.ToolSpec {
@@ -72,6 +77,16 @@ priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
             spec: agent.ToolSpec {
                 name: "delete_scheduled_task",
                 description: "Delete a scheduled task/routine by id.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "schedule",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: RUN_SCHEDULED_TASK_TOOL,
+                description: "Immediately execute a scheduled task/routine by id and return its turn_id and thread_id.",
                 params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
             },
         },
@@ -419,6 +434,12 @@ priv fn run_orchestrator_catalog_tool(
         return .Some(run_falq_tool_call(fx, job, thread_cwd, call)?)
     }
     if find_deferred_entry(call.name) is .Some(entry) {
+        if !job.options.parent_thread_id.is_empty() && entry.top_level_only {
+            fail tool_error(call.name, "'${call.name}' is only available on top-level threads")
+        }
+        if job.options.interaction_mode == "plan" && entry.mutating {
+            fail tool_error(call.name, "'${call.name}' is not available in plan mode")
+        }
         return .Some(execute_deferred_entry(fx, job, thread_cwd, entry, call)?)
     }
     .None
@@ -504,7 +525,7 @@ priv fn execute_deferred_entry(
         "list_scheduled_tasks" => run_deferred_list_schedules(fx)
         "update_scheduled_task" => run_deferred_update_schedule(fx, call)?
         "delete_scheduled_task" => run_deferred_delete_schedule(fx, call)?
-        "run_scheduled_task_now" => run_deferred_run_schedule(fx, call)?
+        "run_scheduled_task" | "run_scheduled_task_now" => run_deferred_run_schedule(fx, call)?
         "thread_launch" => run_deferred_thread_launch(fx, call)?
         "thread_fork" => run_deferred_thread_fork(fx, call)?
         "thread_search" => run_deferred_thread_search(fx, call)?

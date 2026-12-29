@@ -1225,7 +1225,7 @@ priv fn check_plan_mode(job: agent.TurnJob, call: agent.ToolCall) fails { agent.
     if job.options.interaction_mode != "plan" {
         return
     }
-    if call.name == "thread_interrupt" || agent.is_blocked_in_plan_mode(call) {
+    if call.name == "thread_interrupt" || agent.is_blocked_in_plan_mode(call) || is_mutating_deferred_tool(call.name) {
         fail tool_error(call.name, "'${call.name}' is not available in plan mode")
     }
 }
@@ -1802,6 +1802,7 @@ priv fn orchestrator_access(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool
     let port = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fx.listen_port) { p => p.load(std.sync.Ordering.Acquire) }
     let usable = agent.orchestrator_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
         || agent.ext_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
+        || orchestrator_catalog_eager_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
         || [HTML_RENDER_TOOL, EXT_DOCS_TOOL].any({ n => agent.is_tool_allowed_by_list(n, job.options.allowed_tools.view_of()) })
         || card_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
     if port == 0u64 || port > 65_535u64 || is_remote || !usable {

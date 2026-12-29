@@ -1,0 +1,216 @@
+/// Node-side pure-Blood QUIC-framed UDP reverse-tunnel transport (`FALQ_TUNNEL_TRANSPORT=quic|ws`, defaulting to `ws`).
+namespace falq_node
+
+pub const FALQ_TUNNEL_TRANSPORT_ENV: str = "FALQ_TUNNEL_TRANSPORT"
+pub const QUIC_TUNNEL_ALPN: str = "falq-tunnel-v1"
+priv const QUIC_TUNNEL_MAX_FRAME_BYTES: u64 = 65_000u64
+priv const QUIC_TUNNEL_POLL_SLEEP_MS: i64 = 5i64
+priv const QUIC_TUNNEL_ACK_TIMEOUT_MS: u64 = 10_000u64
+
+@derive(Copy, Eq, Show)
+pub enum TunnelTransport {
+    Ws
+    Quic
+}
+
+/// Parses `FALQ_TUNNEL_TRANSPORT` (`"ws"` or `""` => `.Ws`, `"quic"` => `.Quic`).
+pub fn parse_tunnel_transport(raw: str) -> Result<TunnelTransport, str> {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "" | "ws" | "websocket" => .Ok(.Ws)
+        "quic" => .Ok(.Quic)
+        _ => .Err("FALQ_TUNNEL_TRANSPORT must be 'ws' or 'quic', got '${raw}'")
+    }
+}
+
+/// Resolves the configured tunnel transport from `FALQ_TUNNEL_TRANSPORT`, defaulting to `.Ws`.
+pub fn resolve_tunnel_transport() -> Result<TunnelTransport, str> needs { std.sys.Env } {
+    parse_tunnel_transport(std.sys.Env.var(FALQ_TUNNEL_TRANSPORT_ENV) ?? "")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuicTunnelHello {
+    pub machine_id: str = ""
+    pub token: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuicTunnelAck {
+    pub ok: bool
+    pub machine_id: str = ""
+    pub error: str = ""
+}
+
+/// Encodes an RFC 9000 variable-length integer (up to 2^62 - 1).
+priv fn encode_quic_varint(val: u64, mut out: std.bytes.Bytes) -> Result<(), str> {
+    if val <= 63u64 {
+        out.push_byte(val.to_u8())
+    } else if val <= 16_383u64 {
+        out.push_byte((0x40u64 | (val >> 8u64)).to_u8())
+        out.push_byte((val & 0xFFu64).to_u8())
+    } else if val <= 1_073_741_823u64 {
+        out.push_byte((0x80u64 | (val >> 24u64)).to_u8())
+        out.push_byte(((val >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((val & 0xFFu64).to_u8())
+    } else if val <= 4_611_686_018_427_387_903u64 {
+        out.push_byte((0xC0u64 | (val >> 56u64)).to_u8())
+        out.push_byte(((val >> 48u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 40u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 32u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 24u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((val & 0xFFu64).to_u8())
+    } else {
+        return .Err("quic varint overflow")
+    }
+    .Ok(())
+}
+
+/// Decodes an RFC 9000 variable-length integer starting at `offset`, returning `(value, header_len)`.
+priv fn decode_quic_varint(src: [u8], offset: u64) -> Option<(u64, u64)> {
+    if offset >= src.len() { return .None }
+    let first = src[offset].to_u64()
+    let prefix = first >> 6u64
+    let len: u64 = 1u64 << prefix
+    if offset + len > src.len() { return .None }
+    let v: u64 = first & 0x3Fu64
+    for i in 1u64..len {
+        v = (v << 8u64) | src[offset + i].to_u64()
+    }
+    .Some((v, len))
+}
+
+/// Encodes one payload with an RFC 9000 QUIC varint length prefix.
+pub fn encode_quic_frame(payload: [u8]) -> Result<Vec<u8>, str> {
+    if payload.len() > QUIC_TUNNEL_MAX_FRAME_BYTES {
+        return .Err("quic tunnel frame exceeds datagram limit")
+    }
+    let out = std.bytes.Bytes.new()
+    encode_quic_varint(payload.len(), mut out)?
+    out.push_bytes(payload)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Drains all complete varint-length-prefixed frames from `buf`, leaving any partial trailing frame in `buf`.
+pub fn decode_quic_frames(mut buf: std.bytes.Bytes) -> Result<Vec<Vec<u8>>, str> {
+    let frames: Vec<Vec<u8>> = []
+    let offset: u64 = 0u64
+    let view = buf.view_of()
+    while offset < view.len() {
+        let .Some((val, hdr_len)) = decode_quic_varint(view, offset) else { break }
+        if val > QUIC_TUNNEL_MAX_FRAME_BYTES {
+            return .Err("quic tunnel frame exceeds datagram limit")
+        }
+        let end = offset + hdr_len + val
+        if end > view.len() { break }
+        frames.push(view[offset + hdr_len..end].to_vec())
+        offset = end
+    }
+    if offset > 0u64 {
+        let remaining = view[offset..view.len()].to_vec()
+        buf.clear()
+        buf.push_bytes(remaining.view_of())
+    }
+    .Ok(frames)
+}
+
+/// Resolves the `(host, port)` of the primary's QUIC tunnel endpoint from `primary` URL and optional `FALQ_QUIC_PORT`.
+pub fn quic_tunnel_host_port(primary: str, quic_port_override: str = "") -> Result<(str, u16), str> {
+    let url = parse_primary(primary)?
+    let trimmed = quic_port_override.trim()
+    if !trimmed.is_empty() {
+        let parsed_port: Option<u64> = try std.num.parse_u64(trimmed)
+        let .Some(port) = parsed_port else { return .Err("invalid FALQ_QUIC_PORT '${trimmed}'") }
+        if port == 0u64 || port > 65_535u64 {
+            return .Err("FALQ_QUIC_PORT must be 1..65535")
+        }
+        return .Ok((url.host.clone(), port.to_u16()))
+    }
+    let default_port: u16 = if url.scheme == "https" || url.scheme == "wss" { 443u16 } else { 8080u16 }
+    .Ok((url.host.clone(), url.port ?? default_port))
+}
+
+/// Connects to a primary QUIC-framed UDP reverse-tunnel server, authenticates with `QuicTunnelHello`,
+/// and dispatches incoming CBOR RPC frames against [[NodeApi]] until disconnected or `stop` is set.
+pub fn connect_quic_once(
+    cfg: ConnectConfig,
+    remote: std.sys.SocketAddr,
+    child_env: Vec<str>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let family = match remote {
+        .V4 { .. } => std.sys.IpFamily.V4
+        .V6 { .. } => std.sys.IpFamily.V6
+    }
+    let fd = match (try std.sys.Net.socket(family, .Datagram)) {
+        .Ok(f) => f
+        .Err(e) => return .Err("quic udp socket failed: ${std.text.show(e)}")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err("quic set_nonblocking failed: ${std.text.show(e)}")
+    }
+
+    let hello = std.json.encode(QuicTunnelHello { machine_id: cfg.machine_id.clone(), token: cfg.token.clone() })
+    let framed_hello = encode_quic_frame(std.bytes.of_str(hello).view_of())?
+    if (try std.sys.Net.send_to(fd, remote, framed_hello.view_of())) is .Err(e) {
+        return .Err("quic send hello failed: ${std.text.show(e)}")
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let authed = false
+    let start_ns = std.sys.Clock.wall().ns
+    let ack_deadline_ns = start_ns + QUIC_TUNNEL_ACK_TIMEOUT_MS.to_i64() * 1_000_000i64
+
+    provide { NodeApiLive(cfg.root, child_env) } {
+        while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { s => s.load(std.sync.Ordering.Acquire) }) {
+            if !authed && std.sys.Clock.wall().ns > ack_deadline_ns {
+                return .Err("quic tunnel authentication timed out")
+            }
+            rx.clear()
+            if (try std.sys.Net.recv_from(fd, mut rx, QUIC_TUNNEL_MAX_FRAME_BYTES)) is .Ok(info) && info.len > 0u64 {
+                let buf = std.bytes.Bytes.from_vec(rx.view_of()[0u64..info.len].to_vec())
+                let frames = decode_quic_frames(mut buf)?
+                for frame in frames {
+                    if !authed {
+                        let ack_res: Result<QuicTunnelAck, std.json.Bad> = try std.json.decode_bytes<QuicTunnelAck>(frame.view_of())
+                        let .Ok(ack) = ack_res else { return .Err("invalid quic tunnel ack") }
+                        if !ack.ok {
+                            return .Err("quic tunnel auth rejected: ${ack.error}")
+                        }
+                        authed = true
+                        continue
+                    }
+                    let decoded: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = try realtime.decode_tunnel_cbor(frame.view_of())
+                    let .Ok((tun_sid, msg)) = decoded else {
+                        return .Err("invalid cbor tunnel frame over quic")
+                    }
+                    match msg {
+                        .RpcRequest { request } => {
+                            let reply = dispatch_rpc(request)
+                            let wire = realtime.encode_tunnel_cbor(tun_sid, .RpcReply { reply: reply })
+                            let framed = encode_quic_frame(wire.view_of())?
+                            if (try std.sys.Net.send_to(fd, remote, framed.view_of())) is .Err(e) {
+                                return .Err("quic write rpc reply failed: ${std.text.show(e)}")
+                            }
+                        }
+                        .Ping => {
+                            let wire = realtime.encode_tunnel_cbor(0u64, .Pong)
+                            let framed = encode_quic_frame(wire.view_of())?
+                            if (try std.sys.Net.send_to(fd, remote, framed.view_of())) is .Err(e) {
+                                return .Err("quic write pong failed: ${std.text.show(e)}")
+                            }
+                        }
+                        .Pong => {}
+                        _ => {}
+                    }
+                }
+            } else {
+                std.sys.Clock.sleep(std.time.millis(QUIC_TUNNEL_POLL_SLEEP_MS))
+            }
+        }
+    }
+    .Ok(())
+}

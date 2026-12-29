@@ -1848,6 +1848,9 @@ priv fn run_server_tool(
     if run_ext_agent_tool(fx, cwd, call)? is .Some(ext_out) {
         return redact_json(fx, ext_out)
     }
+    if run_orchestrator_catalog_tool(fx, job, cwd, call)? is .Some(cat_out) {
+        return redact_json(fx, cat_out)
+    }
     if is_remote && (call.name == "checkpoint" || call.name == "rewind") {
         fail tool_error(call.name, "checkpoints cover files on the server only, not on a remote machine")
     }

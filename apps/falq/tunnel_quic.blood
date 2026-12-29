@@ -1,0 +1,309 @@
+/// Pure-Blood QUIC-framed UDP reverse-tunnel transport (`FALQ_TUNNEL_TRANSPORT=quic|ws`, defaulting to `ws`).
+///
+/// Uses RFC 9000 variable-length integer framing over non-blocking UDP datagrams (`std.sys.Net` `.Datagram`) so
+/// independent CBOR tunnel streams avoid TCP head-of-line blocking on lossy networks with zero external C dependencies.
+namespace falq
+
+pub const FALQ_TUNNEL_TRANSPORT_ENV: str = "FALQ_TUNNEL_TRANSPORT"
+pub const QUIC_TUNNEL_ALPN: str = "falq-tunnel-v1"
+priv const QUIC_TUNNEL_MAX_FRAME_BYTES: u64 = 65_000u64
+priv const QUIC_TUNNEL_POLL_SLEEP_MS: i64 = 5i64
+
+@derive(Copy, Eq, Show)
+pub enum TunnelTransport {
+    Ws
+    Quic
+}
+
+/// Parses `FALQ_TUNNEL_TRANSPORT` (`"ws"` or `""` => `.Ws`, `"quic"` => `.Quic`).
+pub fn parse_tunnel_transport(raw: str) -> Result<TunnelTransport, str> {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "" | "ws" | "websocket" => .Ok(.Ws)
+        "quic" => .Ok(.Quic)
+        _ => .Err("FALQ_TUNNEL_TRANSPORT must be 'ws' or 'quic', got '${raw}'")
+    }
+}
+
+/// Resolves the configured tunnel transport from `FALQ_TUNNEL_TRANSPORT`, defaulting to `.Ws`.
+pub fn resolve_tunnel_transport() -> Result<TunnelTransport, str> needs { std.sys.Env } {
+    parse_tunnel_transport(std.sys.Env.var(FALQ_TUNNEL_TRANSPORT_ENV) ?? "")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuicTunnelHello {
+    pub machine_id: str = ""
+    pub token: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuicTunnelAck {
+    pub ok: bool
+    pub machine_id: str = ""
+    pub error: str = ""
+}
+
+/// Encodes an RFC 9000 variable-length integer (up to 2^62 - 1).
+priv fn encode_quic_varint(val: u64, mut out: std.bytes.Bytes) -> Result<(), str> {
+    if val <= 63u64 {
+        out.push_byte(val.to_u8())
+    } else if val <= 16_383u64 {
+        out.push_byte((0x40u64 | (val >> 8u64)).to_u8())
+        out.push_byte((val & 0xFFu64).to_u8())
+    } else if val <= 1_073_741_823u64 {
+        out.push_byte((0x80u64 | (val >> 24u64)).to_u8())
+        out.push_byte(((val >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((val & 0xFFu64).to_u8())
+    } else if val <= 4_611_686_018_427_387_903u64 {
+        out.push_byte((0xC0u64 | (val >> 56u64)).to_u8())
+        out.push_byte(((val >> 48u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 40u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 32u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 24u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((val >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((val & 0xFFu64).to_u8())
+    } else {
+        return .Err("quic varint overflow")
+    }
+    .Ok(())
+}
+
+/// Decodes an RFC 9000 variable-length integer starting at `offset`, returning `(value, header_len)`.
+priv fn decode_quic_varint(src: [u8], offset: u64) -> Option<(u64, u64)> {
+    if offset >= src.len() { return .None }
+    let first = src[offset].to_u64()
+    let prefix = first >> 6u64
+    let len: u64 = 1u64 << prefix
+    if offset + len > src.len() { return .None }
+    let v: u64 = first & 0x3Fu64
+    for i in 1u64..len {
+        v = (v << 8u64) | src[offset + i].to_u64()
+    }
+    .Some((v, len))
+}
+
+/// Encodes one payload with an RFC 9000 QUIC varint length prefix.
+pub fn encode_quic_frame(payload: [u8]) -> Result<Vec<u8>, str> {
+    if payload.len() > QUIC_TUNNEL_MAX_FRAME_BYTES {
+        return .Err("quic tunnel frame exceeds datagram limit")
+    }
+    let out = std.bytes.Bytes.new()
+    encode_quic_varint(payload.len(), mut out)?
+    out.push_bytes(payload)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Drains all complete varint-length-prefixed frames from `buf`, leaving any partial trailing frame in `buf`.
+pub fn decode_quic_frames(mut buf: std.bytes.Bytes) -> Result<Vec<Vec<u8>>, str> {
+    let frames: Vec<Vec<u8>> = []
+    let offset: u64 = 0u64
+    let view = buf.view_of()
+    while offset < view.len() {
+        let .Some((val, hdr_len)) = decode_quic_varint(view, offset) else { break }
+        if val > QUIC_TUNNEL_MAX_FRAME_BYTES {
+            return .Err("quic tunnel frame exceeds datagram limit")
+        }
+        let end = offset + hdr_len + val
+        if end > view.len() { break }
+        frames.push(view[offset + hdr_len..end].to_vec())
+        offset = end
+    }
+    if offset > 0u64 {
+        let remaining = view[offset..view.len()].to_vec()
+        buf.clear()
+        buf.push_bytes(remaining.view_of())
+    }
+    .Ok(frames)
+}
+
+pub struct QuicTunnelServerConfig {
+    pub bind_addr: std.sys.SocketAddr
+    pub jwt_secret: str
+}
+
+priv struct QuicPeerSession {
+    pub machine_id: str
+    pub generation: u64
+    pub peer_addr: std.sys.SocketAddr
+    pub outbox_handle: u64
+}
+
+priv fn authorize_quic_hello(hello: QuicTunnelHello, jwt_secret: str, now_sec: i64) -> Result<str, str> {
+    let verified: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(hello.token, jwt_secret, now_sec)
+    let .Ok(claims) = verified else {
+        return .Err("invalid or missing node JWT")
+    }
+    if claims.scope != "node" || claims.sub.is_empty() || claims.sub == "local" || claims.sub == "falq-primary" {
+        return .Err("tunnel requires a node-scoped JWT whose subject is the machine id")
+    }
+    if !hello.machine_id.is_empty() && hello.machine_id != claims.sub {
+        return .Err("token was issued for another machine")
+    }
+    .Ok(claims.sub)
+}
+
+priv fn release_outbox_channel(handle: u64) {
+    if std.hot.try_box_take<std.sync.Channel<Vec<u8>>>(handle) is .Some(ch) {
+        std.sync.Channel.release<Vec<u8>>(move ch)
+    }
+}
+
+priv fn cleanup_quic_peer(
+    peer: QuicPeerSession,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let detached = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r =>
+        r.detach(peer.machine_id, peer.generation)
+    })
+    if detached is .Some(orphans) {
+        finish_orphans(terms, orphans)
+        sync_machine_status(db_ref, registry, peer.machine_id, hub)
+    }
+    release_outbox_channel(peer.outbox_handle)
+}
+
+priv fn peer_addr_key(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip, port } => "${ip.text()}:${port}"
+        .V6 { ip, port } => "[${ip.text()}]:${port}"
+    }
+}
+
+/// Runs the primary-side QUIC-framed UDP reverse-tunnel listener until `stop` becomes `true`.
+/// Authenticated peers attach to the same [[TunnelRegistry]] used by WebSocket tunnels.
+pub fn serve_quic_tunnels(
+    cfg: QuicTunnelServerConfig,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } fails { std.sys.IoError } {
+    let family = match cfg.bind_addr {
+        .V4 { .. } => std.sys.IpFamily.V4
+        .V6 { .. } => std.sys.IpFamily.V6
+    }
+    let fd = std.sys.Net.socket(family, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, cfg.bind_addr)?
+    std.sys.Net.set_nonblocking(fd, true)?
+
+    let peers: std.SecureMap<str, QuicPeerSession> = std.SecureMap.new()?
+    let rx = std.bytes.Bytes.new()
+
+    while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { s => s.load(std.sync.Ordering.Acquire) }) {
+        let did_work = false
+        rx.clear()
+        if (try std.sys.Net.recv_from(fd, mut rx, QUIC_TUNNEL_MAX_FRAME_BYTES)) is .Ok(info) && info.len > 0u64 {
+            did_work = true
+            let key = peer_addr_key(info.addr)
+            let buf = std.bytes.Bytes.from_vec(rx.view_of()[0u64..info.len].to_vec())
+            if decode_quic_frames(mut buf) is .Ok(frames) {
+                for frame in frames {
+                    if peers.get_cloned(key) is .Some(peer) {
+                        if !route_node_frame(registry, terms, peer.machine_id, peer.generation, frame.view_of()) {
+                            if peers.remove(key) is .Some(gone) {
+                                cleanup_quic_peer(gone, registry, terms, db_ref, hub)
+                            }
+                            break
+                        }
+                    } else {
+                        let hello_res: Result<QuicTunnelHello, std.json.Bad> = try std.json.decode_bytes<QuicTunnelHello>(frame.view_of())
+                        let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+                        let auth: Result<str, str> = match hello_res {
+                            .Ok(h) => authorize_quic_hello(h, cfg.jwt_secret, now_sec)
+                            .Err(_) => .Err("invalid quic tunnel hello json")
+                        }
+                        match auth {
+                            .Err(why) => {
+                                let ack = std.json.encode(QuicTunnelAck { ok: false, error: why })
+                                if encode_quic_frame(std.bytes.of_str(ack).view_of()) is .Ok(framed) {
+                                    if (try std.sys.Net.send_to(fd, info.addr, framed.view_of())) is .Err(e) {
+                                        std.sys.Stdio.eprintln("falq quic: send_to error: ${std.text.show(e)}")
+                                    }
+                                }
+                            }
+                            .Ok(machine_id) => {
+                                let outbox = std.sync.Channel.new<Vec<u8>>(TUNNEL_OUTBOX)
+                                let sink = outbox.sink()
+                                let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r =>
+                                    r.attach(machine_id, move sink)
+                                })
+                                let .Some((generation, replaced)) = attached else {
+                                    std.sync.Channel.release<Vec<u8>>(move outbox)
+                                    continue
+                                }
+                                let boxed = match std.hot.try_box_new_shared<std.sync.Channel<Vec<u8>>>(move outbox) {
+                                    .Ok(h) => h
+                                    .Err(back) => {
+                                        std.sync.Channel.release<Vec<u8>>(move back)
+                                        let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r =>
+                                            r.detach(machine_id, generation)
+                                        })
+                                        continue
+                                    }
+                                }
+                                finish_orphans(terms, replaced)
+                                sync_machine_status(db_ref, registry, machine_id, hub)
+                                let ack = std.json.encode(QuicTunnelAck { ok: true, machine_id: machine_id.clone() })
+                                if encode_quic_frame(std.bytes.of_str(ack).view_of()) is .Ok(framed) {
+                                    if (try std.sys.Net.send_to(fd, info.addr, framed.view_of())) is .Err(e) {
+                                        std.sys.Stdio.eprintln("falq quic: send_to ack error: ${std.text.show(e)}")
+                                    }
+                                }
+                                peers.insert(key.clone(), QuicPeerSession {
+                                    machine_id: machine_id,
+                                    generation: generation,
+                                    peer_addr: info.addr,
+                                    outbox_handle: boxed,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Drain outbound frames from each peer's TunnelRegistry outbox into UDP datagrams.
+        let keys: Vec<str> = []
+        peers.for_each({ k, _ => keys.push(k.clone()) })
+        for k in keys {
+            let .Some(peer) = peers.get_cloned(k) else { continue }
+            let outbound: Vec<Vec<u8>> = std.hot.try_with_box<std.sync.Channel<Vec<u8>>, Vec<Vec<u8>>>(peer.outbox_handle, { ch =>
+                let batch: Vec<Vec<u8>> = []
+                while batch.len() < 32u64 {
+                    if ch.try_recv() is .Ok(frame) {
+                        batch.push(frame)
+                    } else {
+                        break
+                    }
+                }
+                batch
+            }) ?? []
+            for frame in outbound {
+                did_work = true
+                if encode_quic_frame(frame.view_of()) is .Ok(framed) {
+                    if (try std.sys.Net.send_to(fd, peer.peer_addr, framed.view_of())) is .Err(e) {
+                        std.sys.Stdio.eprintln("falq quic: send_to peer error: ${std.text.show(e)}")
+                    }
+                }
+            }
+        }
+        if !did_work {
+            std.sys.Clock.sleep(std.time.millis(QUIC_TUNNEL_POLL_SLEEP_MS))
+        }
+    }
+
+    let remaining: Vec<str> = []
+    peers.for_each({ k, _ => remaining.push(k.clone()) })
+    for k in remaining {
+        if peers.remove(k) is .Some(peer) {
+            cleanup_quic_peer(peer, registry, terms, db_ref, hub)
+        }
+    }
+}

@@ -16,6 +16,37 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     out
 }
 
+/// Cron, interval, one-shot, and watch-command routine scheduling tools, shared across built-in `adk` and `/mcp/orchestrator`.
+pub fn schedule_tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "schedule_task",
+            description: "Schedule a recurring cron, interval, one-shot, or watch-command task on Falq (e.g. schedule '*/5 * * * *', 'every:15m', or 'once:<unix_sec>').",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"schedule\":{\"type\":\"string\",\"description\":\"Cron expression, every:<N>s|m|h, or once:<unix_sec>\"},\"prompt\":{\"type\":\"string\"},\"watch_cmd\":{\"type\":\"string\"},\"thread_id\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"},\"timezone_offset_min\":{\"type\":\"integer\"},\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "list_scheduled_tasks",
+            description: "List all scheduled tasks/routines with their schedule, enabled flag, thread_id, and failure count.",
+            params_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        ToolSpec {
+            name: "update_scheduled_task",
+            description: "Update an existing scheduled task's schedule, prompt, watch_cmd, or enabled flag by id.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"schedule\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"watch_cmd\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"id\"]}",
+        },
+        ToolSpec {
+            name: "delete_scheduled_task",
+            description: "Delete a scheduled task/routine by id.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        },
+        ToolSpec {
+            name: "run_scheduled_task",
+            description: "Immediately execute a scheduled task/routine by id and return its turn_id and thread_id.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        },
+    ]
+}
+
 /// Falq UI customization, theme, and extension management tools, shared across built-in turns and `/mcp/orchestrator`.
 pub fn ext_tool_specs() -> Vec<ToolSpec> {
     [
@@ -350,7 +381,7 @@ priv fn is_mcp_gateway_tool(name: str) -> bool {
 /// [[thread_hop_error]] stops it at [[MAX_THREAD_DEPTH]].
 pub fn is_top_level_only_tool(name: str) -> bool {
     match name {
-        "ask_user" | "ask_secret" | "request_secret" | "propose_plan" | "request_machine_link" | "request_thread_handoff" | "send_to_user" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "ext_new" | "ext_apply" | "ext_verify" => true
+        "ask_user" | "ask_secret" | "request_secret" | "propose_plan" | "request_machine_link" | "request_thread_handoff" | "send_to_user" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "ext_new" | "ext_apply" | "ext_verify" | "schedule_task" | "update_scheduled_task" | "delete_scheduled_task" | "run_scheduled_task" | "run_scheduled_task_now" => true
         _ => false
     }
 }

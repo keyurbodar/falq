@@ -439,3 +439,421 @@ priv fn handle_settings_patch(
         }
     }
 }
+
+// ---- Server-Side Voice / TTS Endpoints (`POST /api/v1/voice/transcribe`, `POST /api/v1/voice/speak`) ----
+
+priv const VOICE_MAX_AUDIO_BYTES: u64 = 26_214_400u64
+priv const VOICE_MAX_SPEAK_CHARS: u64 = 4_096u64
+priv const VOICE_HTTP_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct VoiceTranscribeReq {
+    pub audio_base64: str = ""
+    pub filename: str = ""
+    pub model: str = ""
+    pub language: str = ""
+    pub prompt: str = ""
+    pub provider: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VoiceTranscribeReply {
+    pub text: str
+    pub language: str = ""
+    pub duration_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VoiceSpeakReq {
+    pub text: str
+    pub voice: str = ""
+    pub model: str = ""
+    pub format: str = "mp3"
+    pub provider: str = ""
+}
+
+@derive(Eq, Show)
+pub struct VoiceUpstreamConfig {
+    pub provider: str
+    pub api_key: str
+    pub url: str
+    pub model: str
+    pub voice: str = ""
+    pub format: str = ""
+}
+
+@derive(std.Json)
+priv struct WhisperJsonReply {
+    pub text: str = ""
+    pub language: str = ""
+    pub duration: f64 = 0.0f64
+}
+
+@derive(std.Json)
+priv struct OpenAiSpeakBody {
+    pub model: str
+    pub input: str
+    pub voice: str
+    pub response_format: str
+}
+
+@derive(std.Json)
+priv struct ElevenLabsSpeakBody {
+    pub text: str
+    pub model_id: str
+}
+
+/// Maps a TTS audio format name to its HTTP `Content-Type`, or `.None` if unsupported.
+pub fn voice_audio_content_type(format: str) -> Option<str> {
+    match std.text.ascii_lower_str(format.trim()) {
+        "" | "mp3" => .Some("audio/mpeg")
+        "opus" => .Some("audio/opus")
+        "aac" => .Some("audio/aac")
+        "flac" => .Some("audio/flac")
+        "wav" => .Some("audio/wav")
+        "pcm" => .Some("audio/pcm")
+        _ => .None
+    }
+}
+
+priv fn env_value_from_list(env: [str], key: str) -> str {
+    let prefix = "${key}="
+    for entry in env {
+        if entry.starts_with(prefix) {
+            return entry[prefix.len()..entry.len()].trim()
+        }
+    }
+    ""
+}
+
+/// Looks up a speech API key from vault first, then `config.toml` `[providers.<provider>]`, then `base_child_env`.
+priv fn lookup_voice_key(fx: FalqRuntime, vault_names: [str], provider_id: str, env_names: [str]) -> str needs { std.sys.Fs } {
+    if !fx.vault_key.is_empty() {
+        let vk = fx.vault_key.clone()
+        let found: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+            for vn in vault_names {
+                let got: Option<Option<str>> = try s.vault_get(vk.view_of(), vn)
+                if got is .Some(.Some(secret)) && !secret.trim().is_empty() {
+                    return .Some(secret.trim())
+                }
+            }
+            .None
+        }
+        if found is .Some(v) { return v }
+    }
+    let cfg = fx.current_config()
+    if cfg.providers.lookup_str(provider_id) is .Some(pc) && !pc.api_key.trim().is_empty() {
+        return pc.api_key.trim()
+    }
+    for en in env_names {
+        let v = env_value_from_list(fx.base_child_env.view_of(), en)
+        if !v.is_empty() { return v }
+    }
+    ""
+}
+
+/// Resolves the speech-to-text upstream (OpenAI or Groq Whisper-compatible) from vault, config, or env.
+pub fn resolve_voice_transcribe_config(fx: FalqRuntime, req: VoiceTranscribeReq) -> Result<VoiceUpstreamConfig, (u16, str, str)> needs { std.sys.Fs } {
+    let wanted = std.text.ascii_lower_str(req.provider.trim())
+    let custom_url = env_value_from_list(fx.base_child_env.view_of(), "FALQ_VOICE_TRANSCRIBE_URL")
+    let openai_key = lookup_voice_key(fx, ["OPENAI_API_KEY", "openai_api_key"], "openai", ["OPENAI_API_KEY"])
+    let groq_key = lookup_voice_key(fx, ["GROQ_API_KEY", "groq_api_key"], "groq", ["GROQ_API_KEY"])
+
+    if wanted == "groq" || (wanted.is_empty() && openai_key.is_empty() && !groq_key.is_empty()) {
+        if groq_key.is_empty() {
+            return .Err((503u16, "voice_not_configured", "Groq speech API key is not configured (set GROQ_API_KEY in vault, config, or env)"))
+        }
+        let url = if !custom_url.is_empty() { custom_url } else { "https://api.groq.com/openai/v1/audio/transcriptions" }
+        let model = if req.model.trim().is_empty() { "whisper-large-v3-turbo" } else { req.model.trim() }
+        return .Ok(VoiceUpstreamConfig { provider: "groq", api_key: groq_key, url: url, model: model })
+    }
+    if wanted == "openai" || wanted.is_empty() {
+        if openai_key.is_empty() {
+            return .Err((503u16, "voice_not_configured", "no speech-to-text API key configured (set OPENAI_API_KEY or GROQ_API_KEY in vault, config, or env)"))
+        }
+        let url = if !custom_url.is_empty() { custom_url } else { "https://api.openai.com/v1/audio/transcriptions" }
+        let model = if req.model.trim().is_empty() { "whisper-1" } else { req.model.trim() }
+        return .Ok(VoiceUpstreamConfig { provider: "openai", api_key: openai_key, url: url, model: model })
+    }
+    .Err((400u16, "bad_request", "unsupported voice transcribe provider '${req.provider}'; expected 'openai' or 'groq'"))
+}
+
+/// Resolves the text-to-speech upstream (OpenAI or ElevenLabs) from vault, config, or env.
+pub fn resolve_voice_speak_config(fx: FalqRuntime, req: VoiceSpeakReq) -> Result<VoiceUpstreamConfig, (u16, str, str)> needs { std.sys.Fs } {
+    let wanted = std.text.ascii_lower_str(req.provider.trim())
+    let fmt = if req.format.trim().is_empty() { "mp3" } else { std.text.ascii_lower_str(req.format.trim()) }
+    if voice_audio_content_type(fmt).is_none() {
+        return .Err((400u16, "bad_request", "unsupported audio format '${req.format}'; expected mp3, opus, aac, flac, wav, or pcm"))
+    }
+    let custom_url = env_value_from_list(fx.base_child_env.view_of(), "FALQ_VOICE_SPEAK_URL")
+    let openai_key = lookup_voice_key(fx, ["OPENAI_API_KEY", "openai_api_key"], "openai", ["OPENAI_API_KEY"])
+    let el_key = lookup_voice_key(fx, ["ELEVENLABS_API_KEY", "elevenlabs_api_key"], "elevenlabs", ["ELEVENLABS_API_KEY"])
+
+    if wanted == "elevenlabs" || (wanted.is_empty() && openai_key.is_empty() && !el_key.is_empty()) {
+        if el_key.is_empty() {
+            return .Err((503u16, "voice_not_configured", "ElevenLabs TTS API key is not configured (set ELEVENLABS_API_KEY in vault, config, or env)"))
+        }
+        let voice = if req.voice.trim().is_empty() { "21m00Tcm4TlvDq8ikWAM" } else { req.voice.trim() }
+        let url = if !custom_url.is_empty() { custom_url } else { "https://api.elevenlabs.io/v1/text-to-speech/${voice}" }
+        let model = if req.model.trim().is_empty() { "eleven_multilingual_v2" } else { req.model.trim() }
+        return .Ok(VoiceUpstreamConfig { provider: "elevenlabs", api_key: el_key, url: url, model: model, voice: voice, format: fmt })
+    }
+    if wanted == "openai" || wanted.is_empty() {
+        if openai_key.is_empty() {
+            return .Err((503u16, "voice_not_configured", "no text-to-speech API key configured (set OPENAI_API_KEY or ELEVENLABS_API_KEY in vault, config, or env)"))
+        }
+        let url = if !custom_url.is_empty() { custom_url } else { "https://api.openai.com/v1/audio/speech" }
+        let model = if req.model.trim().is_empty() { "tts-1" } else { req.model.trim() }
+        let voice = if req.voice.trim().is_empty() { "alloy" } else { req.voice.trim() }
+        return .Ok(VoiceUpstreamConfig { provider: "openai", api_key: openai_key, url: url, model: model, voice: voice, format: fmt })
+    }
+    .Err((400u16, "bad_request", "unsupported voice speak provider '${req.provider}'; expected 'openai' or 'elevenlabs'"))
+}
+
+priv fn sanitize_voice_filename(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "audio.wav" }
+    let clean = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(trimmed) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' {
+            clean.push_byte(b)
+        }
+    }
+    let out = std.text.from_utf8_slice(clean.view_of()) ?? "audio.wav"
+    if out.is_empty() || out.starts_with(".") { "audio.wav" } else { out }
+}
+
+priv fn voice_temp_dir(prefix: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let rnd = match (try std.sys.Random.bytes(8u64)) {
+        .Ok(b) => std.enc.hex_str(b.view_of())
+        .Err(_) => "${std.sys.Clock.wall().ns}"
+    }
+    let dir = "/tmp/falq-${prefix}-${rnd}"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        return .Err("failed to create temporary voice staging directory")
+    }
+    .Ok(dir)
+}
+
+priv fn write_curl_header_config(path: str, header_line: str) -> Result<(), str> needs { std.sys.Fs } {
+    let escaped = header_line.replace("\\", "\\\\").replace("\"", "\\\"")
+    let cfg = "header = \"${escaped}\"\n"
+    if (try std.sys.write_text(path, cfg)) is .Err(_) {
+        return .Err("failed to stage upstream authorization header")
+    }
+    .Ok(())
+}
+
+priv fn voice_query_param(raw_query: [u8], key: str) -> str {
+    let q = std.text.from_utf8_slice(raw_query) ?? ""
+    let prefix = "${key}="
+    for part in q.split("&") {
+        if part.starts_with(prefix) {
+            return part[prefix.len()..part.len()].trim()
+        }
+    }
+    ""
+}
+
+/// `POST /api/v1/voice/transcribe`: accepts JSON `{ audio_base64, model?, language?, filename?, provider? }` or raw audio bytes,
+/// calls an OpenAI/Groq Whisper-compatible endpoint using vault/config/env API key, and returns `{ text, language, duration_ms }`.
+priv fn handle_voice_transcribe(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let ct = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
+    let raw_body = req.body_bytes()
+    if raw_body.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "request body is required")
+    }
+    let audio_bytes: Vec<u8> = []
+    let parsed_req = VoiceTranscribeReq {}
+    if ct.starts_with("audio/") || ct.starts_with("application/octet-stream") {
+        if raw_body.len() > VOICE_MAX_AUDIO_BYTES {
+            return http.Response.error_json(413u16, "payload_too_large", "audio payload exceeds 25 MiB limit")
+        }
+        audio_bytes = raw_body.to_vec()
+        parsed_req = VoiceTranscribeReq {
+            filename: "audio.wav",
+            model: voice_query_param(req.query(), "model"),
+            language: voice_query_param(req.query(), "language"),
+            provider: voice_query_param(req.query(), "provider"),
+        }
+    } else {
+        parsed_req = std.json.decode_bytes<VoiceTranscribeReq>(raw_body) catch {
+            std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+        }
+        if parsed_req.audio_base64.trim().is_empty() {
+            return http.Response.error_json(400u16, "bad_request", "audio_base64 is required")
+        }
+        audio_bytes = store.base64_decode(parsed_req.audio_base64) catch {
+            store.VaultError { .. } => return http.Response.error_json(400u16, "bad_request", "audio_base64 is not valid base64")
+        }
+        if audio_bytes.is_empty() {
+            return http.Response.error_json(400u16, "bad_request", "decoded audio payload is empty")
+        }
+        if audio_bytes.len() > VOICE_MAX_AUDIO_BYTES {
+            return http.Response.error_json(413u16, "payload_too_large", "audio payload exceeds 25 MiB limit")
+        }
+    }
+
+    let upstream = match resolve_voice_transcribe_config(fx, parsed_req) {
+        .Ok(u) => u
+        .Err((status, code, msg)) => return http.Response.error_json(status, code, msg)
+    }
+
+    let stage_dir = match voice_temp_dir("stt") {
+        .Ok(d) => d
+        .Err(msg) => return http.Response.error_json(500u16, "internal_error", msg)
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let fname = sanitize_voice_filename(parsed_req.filename)
+    let audio_path = std.path.join(stage_dir, fname)
+    let hdr_path = std.path.join(stage_dir, "auth.cfg")
+    let out_path = std.path.join(stage_dir, "resp.json")
+    if (try std.sys.Fs.write(audio_path, audio_bytes)) is .Err(_) {
+        return http.Response.error_json(500u16, "internal_error", "failed to stage audio payload")
+    }
+    if write_curl_header_config(hdr_path, "Authorization: Bearer ${upstream.api_key}") is .Err(msg) {
+        return http.Response.error_json(500u16, "internal_error", msg)
+    }
+
+    let args: Vec<str> = [
+        "-sS",
+        "-K", hdr_path,
+        "-X", "POST",
+        "-F", "file=@${audio_path}",
+        "-F", "model=${upstream.model}",
+        "-F", "response_format=verbose_json",
+        "-o", out_path.clone(),
+        "-w", "%{http_code}",
+    ]
+    if !parsed_req.language.trim().is_empty() {
+        args.push("-F")
+        args.push("language=${parsed_req.language.trim()}")
+    }
+    if !parsed_req.prompt.trim().is_empty() {
+        args.push("-F")
+        args.push("prompt=${parsed_req.prompt.trim()}")
+    }
+    args.push(upstream.url.clone())
+
+    let started_ns = std.sys.Clock.wall().ns
+    let run_res = try std.sys.Process.run_status(std.sys.Command {
+        program: "curl",
+        args: args,
+        cwd: stage_dir.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: VOICE_HTTP_TIMEOUT_NS,
+    })
+    let elapsed_ms = (std.sys.Clock.wall().ns - started_ns) / 1_000_000i64
+    let .Ok(proc_out) = run_res else {
+        return http.Response.error_json(502u16, "voice_upstream_error", "failed to execute speech transcription upstream request")
+    }
+    let status_str = proc_out.stdout.trim()
+    let status_code = std.num.parse_u64(status_str) ?? 0u64
+    let body_text = (try std.sys.Fs.read_text(out_path)).ok() ?? ""
+    if status_code < 200u64 || status_code >= 300u64 {
+        let err_detail = if body_text.is_empty() { "upstream returned HTTP ${status_str}" } else { body_text }
+        return http.Response.error_json(502u16, "voice_upstream_error", err_detail)
+    }
+
+    let parsed: Result<WhisperJsonReply, std.json.Bad> = try std.json.decode<WhisperJsonReply>(body_text)
+    match parsed {
+        .Ok(w) => {
+            let dur_ms = if w.duration > 0.0f64 { (w.duration * 1000.0f64).to_i64() } else { elapsed_ms }
+            let lang = if !w.language.is_empty() { w.language } else { parsed_req.language.trim() }
+            http.Response.json(200u16, VoiceTranscribeReply { text: w.text, language: lang, duration_ms: dur_ms })
+        }
+        .Err(_) => http.Response.error_json(502u16, "voice_upstream_error", "malformed JSON from transcription upstream")
+    }
+}
+
+/// `POST /api/v1/voice/speak`: accepts `{ text, voice?, model?, format?, provider? }`, calls an OpenAI or ElevenLabs
+/// TTS endpoint using vault/config/env API key, and returns audio bytes with proper `Content-Type`.
+priv fn handle_voice_speak(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let body = std.json.decode_bytes<VoiceSpeakReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let text = body.text.trim()
+    if text.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "text is required")
+    }
+    if text.len() > VOICE_MAX_SPEAK_CHARS {
+        return http.Response.error_json(400u16, "bad_request", "text exceeds 4096 characters")
+    }
+    let upstream = match resolve_voice_speak_config(fx, body) {
+        .Ok(u) => u
+        .Err((status, code, msg)) => return http.Response.error_json(status, code, msg)
+    }
+    let content_type = voice_audio_content_type(upstream.format) ?? "audio/mpeg"
+
+    let stage_dir = match voice_temp_dir("tts") {
+        .Ok(d) => d
+        .Err(msg) => return http.Response.error_json(500u16, "internal_error", msg)
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let hdr_path = std.path.join(stage_dir, "auth.cfg")
+    let req_path = std.path.join(stage_dir, "req.json")
+    let out_path = std.path.join(stage_dir, "audio.bin")
+    let auth_header = if upstream.provider == "elevenlabs" {
+        "xi-api-key: ${upstream.api_key}"
+    } else {
+        "Authorization: Bearer ${upstream.api_key}"
+    }
+    if write_curl_header_config(hdr_path, auth_header) is .Err(msg) {
+        return http.Response.error_json(500u16, "internal_error", msg)
+    }
+    let payload_json = if upstream.provider == "elevenlabs" {
+        std.json.encode(ElevenLabsSpeakBody { text: text, model_id: upstream.model.clone() })
+    } else {
+        std.json.encode(OpenAiSpeakBody {
+            model: upstream.model.clone(),
+            input: text,
+            voice: upstream.voice.clone(),
+            response_format: upstream.format.clone(),
+        })
+    }
+    if (try std.sys.write_text(req_path, payload_json)) is .Err(_) {
+        return http.Response.error_json(500u16, "internal_error", "failed to stage TTS request body")
+    }
+
+    let args: Vec<str> = [
+        "-sS",
+        "-K", hdr_path,
+        "-X", "POST",
+        "-H", "Content-Type: application/json",
+        "--data-binary", "@${req_path}",
+        "-o", out_path.clone(),
+        "-w", "%{http_code}",
+        upstream.url.clone(),
+    ]
+    let run_res = try std.sys.Process.run_status(std.sys.Command {
+        program: "curl",
+        args: args,
+        cwd: stage_dir.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: VOICE_HTTP_TIMEOUT_NS,
+    })
+    let .Ok(proc_out) = run_res else {
+        return http.Response.error_json(502u16, "voice_upstream_error", "failed to execute TTS upstream request")
+    }
+    let status_str = proc_out.stdout.trim()
+    let status_code = std.num.parse_u64(status_str) ?? 0u64
+    if status_code < 200u64 || status_code >= 300u64 {
+        let err_body = (try std.sys.Fs.read_text(out_path)).ok() ?? "upstream returned HTTP ${status_str}"
+        return http.Response.error_json(502u16, "voice_upstream_error", err_body)
+    }
+    let audio = match (try std.sys.Fs.read(out_path)) {
+        .Ok(b) => b
+        .Err(_) => return http.Response.error_json(502u16, "voice_upstream_error", "failed to read TTS audio response")
+    }
+    http.Response.bytes(200u16, audio).with_content_type(content_type)
+}

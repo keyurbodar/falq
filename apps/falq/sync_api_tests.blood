@@ -149,3 +149,90 @@ end
         }
     }
 }
+
+test "voice transcribe and speak endpoints validate input, return structured 400/503 problem JSON, and resolve vault/env keys" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-voice")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-voice")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        // Start with clean child env (no OPENAI_API_KEY / GROQ_API_KEY / ELEVENLABS_API_KEY).
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, ["PATH=/usr/bin:/bin"])?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new("${td.path()}/data"))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        let limiter = ClientLimiter.new(200u64, 400u64)?
+        defer { ClientLimiter.close(move limiter) }
+        let m = FalqMetrics.new()
+        defer { FalqMetrics.close(move m) }
+
+        provide {
+            EmptyBaseApp,
+            FalqExtApi(cell, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+            http.Exchange.FromApp,
+            FalqExchange(EXT_TEST_KEY, EXT_TEST_JWT, limiter, hub, m, fx.sessions),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Transcribe validation: empty body -> 400, bad base64 -> 400, missing key -> 503 problem JSON.
+            let t_empty = srv.call(http.TestReq.post("/api/v1/voice/transcribe").bearer(EXT_TEST_KEY).body_text(""))
+            assert t_empty.status == 400u16
+
+            let t_bad_b64 = srv.call(http.TestReq.post("/api/v1/voice/transcribe").bearer(EXT_TEST_KEY).body_text("{\"audio_base64\":\"!!!not-base64!!!\"}"))
+            assert t_bad_b64.status == 400u16
+
+            let sample_b64 = store.base64_encode(std.bytes.of_str("RIFF0000WAVE").view_of())
+            let t_nokey = srv.call(http.TestReq.post("/api/v1/voice/transcribe").bearer(EXT_TEST_KEY).body_text("{\"audio_base64\":${std.json.encode(sample_b64)}}"))
+            assert t_nokey.status == 503u16
+            let t_nokey_txt = std.text.from_utf8_slice(t_nokey.body.view_of()) ?? ""
+            assert t_nokey_txt.contains("voice_not_configured")
+
+            let t_bad_prov = srv.call(http.TestReq.post("/api/v1/voice/transcribe").bearer(EXT_TEST_KEY).body_text("{\"audio_base64\":${std.json.encode(sample_b64)},\"provider\":\"unknown\"}"))
+            assert t_bad_prov.status == 400u16
+
+            // Speak validation: empty text -> 400, bad format -> 400, missing key -> 503 problem JSON.
+            let s_empty = srv.call(http.TestReq.post("/api/v1/voice/speak").bearer(EXT_TEST_KEY).body_text("{\"text\":\"   \"}"))
+            assert s_empty.status == 400u16
+
+            let s_bad_fmt = srv.call(http.TestReq.post("/api/v1/voice/speak").bearer(EXT_TEST_KEY).body_text("{\"text\":\"hello\",\"format\":\"ogg\"}"))
+            assert s_bad_fmt.status == 400u16
+
+            let s_nokey = srv.call(http.TestReq.post("/api/v1/voice/speak").bearer(EXT_TEST_KEY).body_text("{\"text\":\"hello world\",\"format\":\"mp3\"}"))
+            assert s_nokey.status == 503u16
+            let s_nokey_txt = std.text.from_utf8_slice(s_nokey.body.view_of()) ?? ""
+            assert s_nokey_txt.contains("voice_not_configured")
+        }
+
+        // Verify key resolution and content-type mapping.
+        assert voice_audio_content_type("mp3") == .Some("audio/mpeg")
+        assert voice_audio_content_type("wav") == .Some("audio/wav")
+        assert voice_audio_content_type("opus") == .Some("audio/opus")
+        assert voice_audio_content_type("bogus").is_none()
+
+        let fx_env = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, ["GROQ_API_KEY=gsk_test", "ELEVENLABS_API_KEY=el_test"])?
+        defer { FalqRuntime.close(move fx_env) }
+        let stt_cfg = resolve_voice_transcribe_config(fx_env, VoiceTranscribeReq {})
+        assert stt_cfg is .Ok(u) && u.provider == "groq" && u.api_key == "gsk_test" && u.model == "whisper-large-v3-turbo"
+        let tts_cfg = resolve_voice_speak_config(fx_env, VoiceSpeakReq { text: "hi", format: "wav" })
+        assert tts_cfg is .Ok(u) && u.provider == "elevenlabs" && u.api_key == "el_test" && u.format == "wav"
+
+        // Primary-side QUIC tunnel transport selection and varint framing.
+        assert parse_tunnel_transport("") == .Ok(.Ws)
+        assert parse_tunnel_transport("ws") == .Ok(.Ws)
+        assert parse_tunnel_transport("quic") == .Ok(.Quic)
+        assert parse_tunnel_transport("invalid").is_err()
+        let .Ok(framed) = encode_quic_frame(std.bytes.of_str("cbor-payload").view_of()) else { assert false; return }
+        let buf = std.bytes.Bytes.from_vec(framed)
+        let .Ok(decoded) = decode_quic_frames(mut buf) else { assert false; return }
+        assert decoded.len() == 1u64 && (std.text.from_utf8_slice(decoded[0].view_of()) ?? "") == "cbor-payload"
+    }
+}

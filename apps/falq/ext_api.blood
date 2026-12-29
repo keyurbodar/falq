@@ -53,6 +53,8 @@ priv const ROUTE_EXT_LUA_UI_ACTION: u32 = 9989u32
 priv const ROUTE_SYNC_SYSTEM_PRESSURE: u32 = 9990u32
 priv const ROUTE_SYNC_SETTINGS_SCHEMA: u32 = 9991u32
 priv const ROUTE_SYNC_SETTINGS_PATCH: u32 = 9992u32
+priv const ROUTE_VOICE_TRANSCRIBE: u32 = 9993u32
+priv const ROUTE_VOICE_SPEAK: u32 = 9994u32
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
@@ -1214,6 +1216,8 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     b.add(.Get, "/api/v1/system/pressure", ROUTE_SYNC_SYSTEM_PRESSURE, policy)?
     b.add(.Get, "/api/v1/settings/schema", ROUTE_SYNC_SETTINGS_SCHEMA, policy)?
     b.add(.Patch, "/api/v1/settings", ROUTE_SYNC_SETTINGS_PATCH, policy)?
+    b.add(.Post, "/api/v1/voice/transcribe", ROUTE_VOICE_TRANSCRIBE, policy)?
+    b.add(.Post, "/api/v1/voice/speak", ROUTE_VOICE_SPEAK, policy)?
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
@@ -1412,6 +1416,16 @@ pub layer FalqExtApi(
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_settings_patch(fx, req)
+            }
+            ROUTE_VOICE_TRANSCRIBE => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_voice_transcribe(fx, req)
+            }
+            ROUTE_VOICE_SPEAK => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_voice_speak(fx, req)
             }
             ROUTE_EXT_ERRORS_CLEAR => {
                 let fx = FalqRuntime.from_cell(cell)

@@ -132,6 +132,36 @@ pub struct NodeWorktreeReply {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct NodeWorktreeCreateReq {
+    pub cwd: str = ""
+    pub path: str
+    pub branch: str = ""
+    pub base_ref: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NodeWorktreeRemoveReq {
+    pub cwd: str = ""
+    pub path: str
+    pub force: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NodeProviderSpec {
+    pub id: str
+    pub driver: str = "acp"
+    pub command: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NodeProvidersProbeReq {
+    /// Optional subset of harness IDs to probe; empty probes all built-in `default_harnesses()`.
+    pub ids: Vec<str> = []
+    /// Optional extra custom harness specs to probe on PATH in addition to built-in defaults.
+    pub extra: Vec<NodeProviderSpec> = []
+}
+
+@derive(std.Json, Eq, Show)
 pub struct NodeHarnessesReply {
     pub ok: bool
     pub harnesses: Vec<agent.HarnessProbeResult> = []
@@ -147,6 +177,9 @@ pub service NodeApi {
 
     @http.get(path: "/node/v1/harnesses")
     fn harnesses() -> NodeHarnessesReply
+
+    @http.post(path: "/node/v1/providers/probe")
+    fn providers_probe(body: NodeProvidersProbeReq) -> NodeHarnessesReply
 
     @http.post(path: "/node/v1/fs/read")
     fn fs_read(body: ReadReq) -> ReadReply
@@ -168,6 +201,12 @@ pub service NodeApi {
 
     @http.post(path: "/node/v1/git/worktree")
     fn git_worktree(body: NodeWorktreeReq) -> NodeWorktreeReply
+
+    @http.post(path: "/node/v1/git/worktree/create")
+    fn git_worktree_create(body: NodeWorktreeCreateReq) -> NodeWorktreeReply
+
+    @http.post(path: "/node/v1/git/worktree/remove")
+    fn git_worktree_remove(body: NodeWorktreeRemoveReq) -> NodeWorktreeReply
 
     @http.post(path: "/node/v1/tool/exec")
     fn tool_exec(body: ToolExecReq) -> ToolExecReply
@@ -330,6 +369,70 @@ priv fn safe_git_ref(raw: str) -> bool {
     !raw.is_empty() && !raw.starts_with("-") && !raw.contains("\0") && !raw.contains("..")
 }
 
+priv fn probe_node_providers(child_env: [str], req: NodeProvidersProbeReq) -> NodeHarnessesReply needs { std.sys.Fs } {
+    let out: Vec<agent.HarnessProbeResult> = []
+    let path_val = env_path_value(child_env)
+    let env_map = std.sys.EnvMap.from([("PATH", path_val)]) ?? return NodeHarnessesReply { ok: true, harnesses: out }
+    provide { std.sys.Env.Fixed(move env_map) } {
+        for (id, h) in store.default_harnesses() {
+            if !req.ids.is_empty() && !req.ids.contains(id) { continue }
+            let drv = if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }
+            out.push(agent.probe_harness_on_path(id, drv, h.command))
+        }
+        for spec in req.extra {
+            if spec.id.is_empty() || spec.command.is_empty() { continue }
+            if !req.ids.is_empty() && !req.ids.contains(spec.id) { continue }
+            let drv = if spec.driver == "acp" || spec.driver.is_empty() { "acp-jsonrpc" } else { spec.driver.clone() }
+            out.push(agent.probe_harness_on_path(spec.id, drv, spec.command))
+        }
+    }
+    NodeHarnessesReply { ok: true, harnesses: out }
+}
+
+priv fn run_node_worktree_create(node_root: str, body: NodeWorktreeCreateReq) -> NodeWorktreeReply needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let cwd = resolve_confined_path(node_root, body.cwd)?
+        if body.path.is_empty() {
+            return NodeWorktreeReply { ok: false, error: "worktree path is required" }
+        }
+        let target = resolve_confined_path(node_root, body.path)?
+        let args: Vec<str> = ["worktree", "add"]
+        if !body.branch.is_empty() {
+            if !safe_git_ref(body.branch) { return NodeWorktreeReply { ok: false, error: "invalid branch name" } }
+            args.push("-b")
+            args.push(body.branch.clone())
+        }
+        args.push(target.clone())
+        if !body.base_ref.is_empty() {
+            if !safe_git_ref(body.base_ref) { return NodeWorktreeReply { ok: false, error: "invalid base_ref" } }
+            args.push(body.base_ref.clone())
+        }
+        let out = store.run_hardened_git(cwd, "git", args, [], NODE_GIT_TIMEOUT_NS, false)?
+        NodeWorktreeReply { ok: true, output: out, path: target, branch: body.branch.clone() }
+    } catch {
+        ConfinementError { message } => NodeWorktreeReply { ok: false, error: message }
+        store.ScmError { message, .. } => NodeWorktreeReply { ok: false, error: message }
+    }
+}
+
+priv fn run_node_worktree_remove(node_root: str, body: NodeWorktreeRemoveReq) -> NodeWorktreeReply needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let cwd = resolve_confined_path(node_root, body.cwd)?
+        if body.path.is_empty() {
+            return NodeWorktreeReply { ok: false, error: "worktree path is required" }
+        }
+        let target = resolve_confined_path(node_root, body.path)?
+        let args: Vec<str> = ["worktree", "remove"]
+        if body.force { args.push("--force") }
+        args.push(target.clone())
+        let out = store.run_hardened_git(cwd, "git", args, [], NODE_GIT_TIMEOUT_NS, false)?
+        NodeWorktreeReply { ok: true, output: out, path: target }
+    } catch {
+        ConfinementError { message } => NodeWorktreeReply { ok: false, error: message }
+        store.ScmError { message, .. } => NodeWorktreeReply { ok: false, error: message }
+    }
+}
+
 /// `child_env` is the whole environment tools run with, normally `sanitized_child_env()`: the
 /// daemon's own is never inherited.
 pub layer NodeApiLive(node_root: str, child_env: Vec<str>): NodeApi needs { std.sys.Fs, std.sys.Process } {
@@ -339,7 +442,9 @@ pub layer NodeApiLive(node_root: str, child_env: Vec<str>): NodeApi needs { std.
             role: "falq-node",
             capabilities: [
                 "fs.read", "fs.write", "fs.entries", "fs.edit", "fs.glob", "fs.grep",
-                "exec.run", "diff", "git.status", "git.diff", "git.worktree", "harnesses.list", "stats",
+                "exec.run", "diff", "git.status", "git.diff", "git.worktree",
+                "git.worktree.create", "git.worktree.remove",
+                "harnesses.list", "providers.probe", "stats",
             ],
         }
     }
@@ -349,16 +454,11 @@ pub layer NodeApiLive(node_root: str, child_env: Vec<str>): NodeApi needs { std.
     }
 
     fn harnesses() -> NodeHarnessesReply {
-        let out: Vec<agent.HarnessProbeResult> = []
-        let path_val = env_path_value(child_env.view_of())
-        let env_map = std.sys.EnvMap.from([("PATH", path_val)]) ?? return NodeHarnessesReply { ok: true, harnesses: out }
-        provide { std.sys.Env.Fixed(move env_map) } {
-            for (id, h) in store.default_harnesses() {
-                let drv = if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }
-                out.push(agent.probe_harness_on_path(id, drv, h.command))
-            }
-        }
-        NodeHarnessesReply { ok: true, harnesses: out }
+        probe_node_providers(child_env.view_of(), NodeProvidersProbeReq {})
+    }
+
+    fn providers_probe(body: NodeProvidersProbeReq) -> NodeHarnessesReply {
+        probe_node_providers(child_env.view_of(), body)
     }
 
     fn fs_read(body: ReadReq) -> ReadReply {
@@ -475,34 +575,33 @@ pub layer NodeApiLive(node_root: str, child_env: Vec<str>): NodeApi needs { std.
                 return NodeWorktreeReply { ok: true, output: out }
             }
             if body.op == "create" {
-                let target = resolve_confined_path(node_root, body.path)?
-                let args: Vec<str> = ["worktree", "add"]
-                if !body.branch.is_empty() {
-                    if !safe_git_ref(body.branch) { return NodeWorktreeReply { ok: false, error: "invalid branch name" } }
-                    args.push("-b")
-                    args.push(body.branch.clone())
-                }
-                args.push(target.clone())
-                if !body.base_ref.is_empty() {
-                    if !safe_git_ref(body.base_ref) { return NodeWorktreeReply { ok: false, error: "invalid base_ref" } }
-                    args.push(body.base_ref.clone())
-                }
-                let out = store.run_hardened_git(cwd, "git", args, [], NODE_GIT_TIMEOUT_NS, false)?
-                return NodeWorktreeReply { ok: true, output: out, path: target, branch: body.branch.clone() }
+                return run_node_worktree_create(node_root, NodeWorktreeCreateReq {
+                    cwd: body.cwd.clone(),
+                    path: body.path.clone(),
+                    branch: body.branch.clone(),
+                    base_ref: body.base_ref.clone(),
+                })
             }
             if body.op == "remove" {
-                let target = resolve_confined_path(node_root, body.path)?
-                let args: Vec<str> = ["worktree", "remove"]
-                if body.force { args.push("--force") }
-                args.push(target.clone())
-                let out = store.run_hardened_git(cwd, "git", args, [], NODE_GIT_TIMEOUT_NS, false)?
-                return NodeWorktreeReply { ok: true, output: out, path: target }
+                return run_node_worktree_remove(node_root, NodeWorktreeRemoveReq {
+                    cwd: body.cwd.clone(),
+                    path: body.path.clone(),
+                    force: body.force,
+                })
             }
             NodeWorktreeReply { ok: false, error: "op must be list, create, or remove" }
         } catch {
             ConfinementError { message } => NodeWorktreeReply { ok: false, error: message }
             store.ScmError { message, .. } => NodeWorktreeReply { ok: false, error: message }
         }
+    }
+
+    fn git_worktree_create(body: NodeWorktreeCreateReq) -> NodeWorktreeReply {
+        run_node_worktree_create(node_root, body)
+    }
+
+    fn git_worktree_remove(body: NodeWorktreeRemoveReq) -> NodeWorktreeReply {
+        run_node_worktree_remove(node_root, body)
     }
 
     fn tool_exec(body: ToolExecReq) -> ToolExecReply {

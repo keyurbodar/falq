@@ -104,20 +104,20 @@ priv fn arg_or_empty(args: [str], i: u64) -> str {
     if i < args.len() { args[i].clone() } else { "" }
 }
 
-/// `falq-node --connect <primary_url> <machine_id>`: no listener, one outbound tunnel.
+/// `falq-node --connect <primary_url> <machine_id>`: no listener, one outbound tunnel (`ws` default, or `quic` when `FALQ_TUNNEL_TRANSPORT=quic`).
 priv fn connect_main(args: NodeArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, pty.PtySys, std.os.Libc } {
     if args.rest.len() < 3u64 {
         std.sys.Stdio.eprintln(USAGE)
         return 2u8
     }
-    let allow_insecure = (std.sys.Env.var("FALQ_ALLOW_INSECURE_TUNNEL") ?? "") == "1"
-    let url = match tunnel_url(args.rest[1], allow_insecure) {
-        .Ok(u) => u
+    let transport = match resolve_tunnel_transport() {
+        .Ok(t) => t
         .Err(why) => {
             std.sys.Stdio.eprintln("falq-node: ${why}")
             return 2u8
         }
     }
+    let allow_insecure = (std.sys.Env.var("FALQ_ALLOW_INSECURE_TUNNEL") ?? "") == "1"
     let token = match resolve_node_token(args, arg_or_empty(args.rest.view_of(), 3u64)) {
         .Ok(t) => t
         .Err(why) => {
@@ -129,14 +129,63 @@ priv fn connect_main(args: NodeArgs) -> u8 needs { std.sys.Fs, std.sys.Process, 
         std.sys.Stdio.eprintln("falq-node: --connect needs a node token\n${USAGE}")
         return 2u8
     }
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move stop)
+
+    if transport == .Quic {
+        let (host, port) = match quic_tunnel_host_port(args.rest[1], std.sys.Env.var("FALQ_QUIC_PORT") ?? "") {
+            .Ok(hp) => hp
+            .Err(why) => {
+                std.sys.Stdio.eprintln("falq-node: ${why}")
+                return 2u8
+            }
+        }
+        let addrs: Result<Vec<str>, http.FetchError> = try http.HostLookup.resolve(host)
+        let .Ok(ips) = addrs else {
+            std.sys.Stdio.eprintln("falq-node: failed to resolve QUIC host '${host}'")
+            return 1u8
+        }
+        if ips.is_empty() {
+            std.sys.Stdio.eprintln("falq-node: no IP addresses resolved for QUIC host '${host}'")
+            return 1u8
+        }
+        let parsed_ip: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse(ips[0])
+        let .Ok(ip) = parsed_ip else {
+            std.sys.Stdio.eprintln("falq-node: invalid resolved IP '${ips[0]}' for QUIC host '${host}'")
+            return 1u8
+        }
+        let remote = match ip {
+            .V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: port }
+            .V6(v6) => std.sys.SocketAddr.V6 { ip: v6, port: port }
+        }
+        let cfg = ConnectConfig {
+            url: args.rest[1].clone(),
+            machine_id: args.rest[2].clone(),
+            token: token,
+            root: std.sys.Env.var("FALQ_NODE_ROOT") ?? "",
+        }
+        return match connect_quic_once(cfg, remote, agent.sanitized_child_env(), stop) {
+            .Ok(_) => 0u8
+            .Err(why) => {
+                std.sys.Stdio.eprintln("falq-node quic connect error: ${why}")
+                1u8
+            }
+        }
+    }
+
+    let url = match tunnel_url(args.rest[1], allow_insecure) {
+        .Ok(u) => u
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq-node: ${why}")
+            return 2u8
+        }
+    }
     let cfg = ConnectConfig {
         url: url,
         machine_id: args.rest[2].clone(),
         token: token,
         root: std.sys.Env.var("FALQ_NODE_ROOT") ?? "",
     }
-    let stop = std.sync.Shared.new_atomic<bool>(false)
-    defer std.sync.Shared.release_atomic<bool>(move stop)
     try {
         run_connect(cfg, stop)?
         0u8

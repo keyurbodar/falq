@@ -86,3 +86,40 @@ test "plan mode blocks mutating deferred tools via falq_tool_call while allowing
         }
     }
 }
+
+test "MCP orchestrator eagerly exposes all five schedule_task tools with direct CRUD, run, and plan-mode safety" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        provide { OrchestratorDispatchLive(cell) } {
+            let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for wanted in [SCHEDULE_TASK_TOOL, LIST_SCHEDULED_TASKS_TOOL, UPDATE_SCHEDULED_TASK_TOOL, DELETE_SCHEDULED_TASK_TOOL, RUN_SCHEDULED_TASK_TOOL] {
+                assert names.contains(wanted)
+            }
+
+            // Direct CRUD + run_scheduled_task via /mcp/orchestrator tools/call.
+            let created = OrchestratorDispatch.call_tool(claims, SCHEDULE_TASK_TOOL, "{\"id\":\"rt-direct\",\"name\":\"Direct cron\",\"schedule\":\"every:5m\",\"prompt\":\"Ping status\"}")
+            assert !created.is_error && created.text.contains("\"id\":\"rt-direct\"")
+            let listed = OrchestratorDispatch.call_tool(claims, LIST_SCHEDULED_TASKS_TOOL, "{}")
+            assert !listed.is_error && listed.text.contains("Direct cron")
+            let updated = OrchestratorDispatch.call_tool(claims, UPDATE_SCHEDULED_TASK_TOOL, "{\"id\":\"rt-direct\",\"schedule\":\"*/10 * * * *\",\"enabled\":true}")
+            assert !updated.is_error && updated.text.contains("*/10 * * * *")
+            let missing_run = OrchestratorDispatch.call_tool(claims, RUN_SCHEDULED_TASK_TOOL, "{\"id\":\"rt-does-not-exist\"}")
+            assert missing_run.is_error && missing_run.text.contains("no scheduled task")
+            let deleted = OrchestratorDispatch.call_tool(claims, DELETE_SCHEDULED_TASK_TOOL, "{\"id\":\"rt-direct\"}")
+            assert !deleted.is_error && deleted.text.contains("\"deleted\":\"rt-direct\"")
+        }
+
+        // Direct calls in plan mode block mutating schedule tools while allowing list_scheduled_tasks.
+        let plan_claims = card_claims(fx, agent.TurnOptions { interaction_mode: "plan" })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let blocked_direct = OrchestratorDispatch.call_tool(plan_claims, SCHEDULE_TASK_TOOL, "{\"name\":\"Blocked\",\"schedule\":\"every:5m\",\"prompt\":\"no\"}")
+            assert blocked_direct.is_error && blocked_direct.text.contains("plan mode")
+            let allowed_direct = OrchestratorDispatch.call_tool(plan_claims, LIST_SCHEDULED_TASKS_TOOL, "{}")
+            assert !allowed_direct.is_error && allowed_direct.text.contains("\"ok\":true")
+        }
+    }
+}

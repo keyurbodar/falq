@@ -57,6 +57,14 @@ priv const ROUTE_VOICE_TRANSCRIBE: u32 = 9993u32
 priv const ROUTE_VOICE_SPEAK: u32 = 9994u32
 priv const ROUTE_EXT_APP_MANIFEST: u32 = 9995u32
 priv const ROUTE_EXT_DB: u32 = 9996u32
+priv const ROUTE_PHONE_CAPABILITIES: u32 = 9997u32
+priv const ROUTE_PHONE_RPC_POLL: u32 = 9998u32
+priv const ROUTE_PHONE_RPC_REPLY: u32 = 9999u32
+priv const ROUTE_EXT_CORE_SERVICE: u32 = 10000u32
+priv const ROUTE_EXT_LOCAL_SYNC_GET: u32 = 10001u32
+priv const ROUTE_EXT_LOCAL_SYNC_POST: u32 = 10002u32
+priv const ROUTE_EXT_APP_SHELL: u32 = 10003u32
+priv const ROUTE_MOBILE_LATEST: u32 = 10004u32
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
@@ -1297,6 +1305,447 @@ priv fn handle_ext_app_manifest(fx: FalqRuntime, id: str) -> http.Response needs
     http.Response.text(200u16, w.finish()).with_content_type("application/manifest+json; charset=utf-8")
 }
 
+priv fn html_escape_attr(raw: str) -> str {
+    raw
+        .replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+}
+
+/// `GET /app/{id}`: standalone Web Mode HTML shell with `<meta name="falq-mode">`, manifest link,
+/// and clean redirect to `/?mode={id}&chrome=full`.
+priv fn handle_ext_app_shell(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !is_safe_ext_id(id) {
+        return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
+    }
+    let .Some(ext) = find_installed_extension_v2(fx, id) else {
+        return http.Response.error_json(404u16, "not_found", "extension '${id}' not found")
+    }
+    if !ext.enabled {
+        return http.Response.error_json(404u16, "not_found", "extension '${id}' is disabled")
+    }
+    let safe_id = html_escape_attr(ext.id)
+    let safe_name = html_escape_attr(ext.name)
+    let enc_id = protocol.url_encode_component(ext.id)
+    let target_url = "/?mode=${enc_id}&chrome=full"
+    let target_attr = html_escape_attr(target_url)
+    let target_js = std.json.encode(target_url)
+    let doc = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"falq-mode\" content=\"${safe_id}\">\n<link rel=\"manifest\" href=\"/app/${enc_id}/manifest.webmanifest\">\n<meta http-equiv=\"refresh\" content=\"0;url=${target_attr}\">\n<title>${safe_name} — Falq</title>\n</head>\n<body>\n<script>window.location.replace(${target_js});</script>\n<noscript><a href=\"${target_attr}\">Open ${safe_name}</a></noscript>\n</body>\n</html>\n"
+    http.Response.text(200u16, doc)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+// ---- Mika Composable Core Service Proxy (`POST /api/v1/extensions/{id}/core/{service}`) ----
+
+@derive(std.Json)
+priv struct CorePushNoticeEvent {
+    pub ext_id: str
+    pub thread_id: str
+    pub kind: str
+    pub title: str
+    pub created_at_ms: i64
+}
+
+priv fn json_field_bool(v: std.json.Value, key: str, fallback: bool = false) -> bool {
+    if v.get_view(key) is .Some(x) && x.as_bool() is .Some(b) {
+        return b
+    }
+    fallback
+}
+
+priv fn json_field_i64(v: std.json.Value, key: str, fallback: i64 = 0i64) -> i64 {
+    if v.get_view(key) is .Some(x) && x.as_i64() is .Some(n) {
+        return n
+    }
+    fallback
+}
+
+priv fn handle_ext_core_models(fx: FalqRuntime, action: str) -> http.Response needs { std.sys.Clock } {
+    if !action.is_empty() && action != "list" && action != "providers" {
+        return http.Response.error_json(400u16, "bad_request", "unsupported models action '${action}'; expected 'list' or 'providers'")
+    }
+    let eff_action = if action.is_empty() { "list" } else { action }
+    let cfg = fx.current_config()
+    let cached = cached_models(fx) ?? []
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("service", "models")
+    w.field_str("action", eff_action)
+    w.field_str("default_model", cfg.agent.default_model)
+    w.key("fallback_models")
+    w.value(cfg.agent.fallback_models)
+    w.key("providers")
+    w.begin_array()
+    for pid in cfg.providers.keys_view() {
+        if cfg.providers.lookup_str(pid) is .Some(pc) {
+            w.begin_object()
+            w.field_str("id", pid)
+            w.field_str("kind", if pc.kind.is_empty() { "auto" } else { pc.kind })
+            w.field_str("base_url", if pc.base_url.is_empty() { store.known_provider_base_url(pid) } else { pc.base_url })
+            w.field_bool("configured", !pc.api_key.trim().is_empty())
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.key("models")
+    w.value(cached)
+    w.end_object()
+    json_raw_response(200u16, w.finish())
+}
+
+priv fn handle_ext_core_harnesses(fx: FalqRuntime, action: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !action.is_empty() && action != "list" {
+        return http.Response.error_json(400u16, "bad_request", "unsupported harnesses action '${action}'; expected 'list'")
+    }
+    let harnesses = installed_harnesses(fx)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("service", "harnesses")
+    w.field_str("action", "list")
+    w.key("harnesses")
+    w.value(harnesses)
+    w.end_object()
+    json_raw_response(200u16, w.finish())
+}
+
+priv fn handle_ext_core_scheduler(
+    fx: FalqRuntime,
+    ext_id: str,
+    action: str,
+    parsed: std.json.Value,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let eff_action = if action.is_empty() { "list" } else { action }
+    match eff_action {
+        "list" => {
+            let routines = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s =>
+                s.list_routines() ?? []
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "scheduler")
+            w.field_str("action", "list")
+            w.key("routines")
+            w.value(routines)
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        "create" | "upsert" => {
+            let name = json_field_str(parsed, "name").trim()
+            let prompt = json_field_str(parsed, "prompt").trim()
+            let schedule = json_field_str(parsed, "schedule").trim()
+            let watch_cmd = json_field_str(parsed, "watch_cmd").trim()
+            if name.is_empty() {
+                return http.Response.error_json(400u16, "bad_request", "'name' is required")
+            }
+            if prompt.is_empty() {
+                return http.Response.error_json(400u16, "bad_request", "'prompt' is required")
+            }
+            if schedule.is_empty() && watch_cmd.is_empty() {
+                return http.Response.error_json(400u16, "bad_request", "either 'schedule' or 'watch_cmd' is required")
+            }
+            let tz = json_field_i64(parsed, "timezone_offset_min", 0i64)
+            if !schedule.is_empty() && agent.parse_routine_schedule(schedule, tz) == .Never {
+                return http.Response.error_json(400u16, "bad_request", "'${schedule}' is not a valid schedule")
+            }
+            let raw_id = json_field_str(parsed, "id").trim()
+            let rid = if raw_id.is_empty() {
+                "ext:${ext_id}:${wall_ms()}-${std.sync.next_unique_id()}"
+            } else {
+                raw_id
+            }
+            let raw_mid = json_field_str(parsed, "machine_id").trim()
+            let row = store.RoutineRow {
+                id: rid,
+                name: name,
+                schedule: schedule,
+                machine_id: if raw_mid.is_empty() { "local" } else { raw_mid },
+                prompt: prompt,
+                enabled: json_field_bool(parsed, "enabled", true),
+                updated_at: wall_ms(),
+                watch_cmd: watch_cmd,
+                thread_id: json_field_str(parsed, "thread_id").trim(),
+                timezone_offset_min: tz,
+            }
+            let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.upsert_routine(row.clone())).is_ok()
+            }
+            if !saved {
+                return http.Response.error_json(500u16, "db_error", "failed to save routine")
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "scheduler")
+            w.field_str("action", eff_action)
+            w.key("routine")
+            w.value(row)
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        "delete" => {
+            let rid = json_field_str(parsed, "id").trim()
+            if rid.is_empty() {
+                return http.Response.error_json(400u16, "bad_request", "'id' is required")
+            }
+            let deleted = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                s.delete_routine(rid) ?? false
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "scheduler")
+            w.field_str("action", "delete")
+            w.field_str("id", rid)
+            w.field_bool("deleted", deleted)
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        _ => http.Response.error_json(400u16, "bad_request", "unsupported scheduler action '${eff_action}'; expected 'list', 'create', or 'delete'")
+    }
+}
+
+priv fn handle_ext_core_push(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    ext: agent.ExtensionManifestV2,
+    action: str,
+    parsed: std.json.Value,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let eff_action = if action.is_empty() { "send" } else { action }
+    match eff_action {
+        "devices" | "list" => {
+            let devices = std.sync.Shared.with_mutex<store.Store, Vec<protocol.PushDevice>>(fx.db) { mut s =>
+                s.list_push_devices() ?? []
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "push")
+            w.field_str("action", eff_action)
+            w.field_u64("count", devices.len())
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        "send" | "dispatch" => {
+            let thread_id = json_field_str(parsed, "thread_id").trim()
+            let raw_kind = json_field_str(parsed, "kind").trim()
+            let kind = if raw_kind.is_empty() { "ext_notice" } else { raw_kind }
+            let raw_title = json_field_str(parsed, "title").trim()
+            let title = if raw_title.is_empty() { ext.name.clone() } else { raw_title }
+            let force = json_field_bool(parsed, "force", false)
+            let now_ms = wall_ms()
+            let suppressed = !force && !thread_id.is_empty() && should_suppress_push(ext_host, thread_id, now_ms)
+            let devices = std.sync.Shared.with_mutex<store.Store, Vec<protocol.PushDevice>>(fx.db) { mut s =>
+                s.list_push_devices() ?? []
+            }
+            let alert = protocol.PushAlert {
+                thread_id: thread_id.clone(),
+                kind: kind.clone(),
+                title: title.clone(),
+                created_at_ms: now_ms,
+            }
+            if !suppressed {
+                agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "ext_push_notice", std.json.encode(CorePushNoticeEvent {
+                    ext_id: ext.id.clone(),
+                    thread_id: thread_id,
+                    kind: kind,
+                    title: title,
+                    created_at_ms: now_ms,
+                }))
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "push")
+            w.field_str("action", eff_action)
+            w.field_bool("suppressed", suppressed)
+            w.field_bool("queued", !suppressed)
+            w.field_u64("targets", devices.len())
+            w.key("alert")
+            w.value(alert)
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        _ => http.Response.error_json(400u16, "bad_request", "unsupported push action '${eff_action}'; expected 'send', 'dispatch', or 'devices'")
+    }
+}
+
+priv fn handle_ext_core_vault(
+    fx: FalqRuntime,
+    ext_id: str,
+    action: str,
+    parsed: std.json.Value,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key = json_field_str(parsed, "key").trim()
+    let eff_action = if action.is_empty() {
+        if key.is_empty() { "list" } else { "get" }
+    } else {
+        action
+    }
+    match eff_action {
+        "list" => {
+            let prefix = agent.plugin_vault_key(ext_id, "")
+            let all_keys = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+                s.vault_list_prefix(prefix) ?? []
+            }
+            let scoped: Vec<str> = []
+            for k in all_keys {
+                if k.starts_with(prefix) {
+                    scoped.push(k[prefix.len()..k.len()].clone())
+                }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "vault")
+            w.field_str("action", "list")
+            w.key("keys")
+            w.value(scoped)
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        "check" | "has" | "exists" => {
+            if key.is_empty() {
+                return http.Response.error_json(400u16, "bad_request", "'key' is required")
+            }
+            let scoped_key = agent.plugin_vault_key(ext_id, key)
+            let reply = open_secret(fx.db, fx.vault_key.view_of(), scoped_key)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "vault")
+            w.field_str("action", "check")
+            w.field_str("key", key)
+            w.field_bool("exists", reply.found)
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        "get" => {
+            if key.is_empty() {
+                return http.Response.error_json(400u16, "bad_request", "'key' is required")
+            }
+            let scoped_key = agent.plugin_vault_key(ext_id, key)
+            let reply = open_secret(fx.db, fx.vault_key.view_of(), scoped_key)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "vault")
+            w.field_str("action", "get")
+            w.field_str("key", key)
+            w.field_bool("found", reply.found)
+            if reply.found {
+                w.field_str("value", reply.value)
+            }
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        "set" => {
+            if key.is_empty() {
+                return http.Response.error_json(400u16, "bad_request", "'key' is required")
+            }
+            let val = json_field_str(parsed, "value")
+            let scoped_key = agent.plugin_vault_key(ext_id, key)
+            let saved = seal_secret(fx.db, fx.vault_key.view_of(), scoped_key, val)
+            if !saved.ok {
+                return http.Response.error_json(500u16, "vault_error", saved.error)
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "vault")
+            w.field_str("action", "set")
+            w.field_str("key", key)
+            w.end_object()
+            json_raw_response(200u16, w.finish())
+        }
+        _ => http.Response.error_json(400u16, "bad_request", "unsupported vault action '${eff_action}'; expected 'list', 'check', 'get', or 'set'")
+    }
+}
+
+priv fn handle_ext_core_voice(fx: FalqRuntime, action: str) -> http.Response needs { std.sys.Fs } {
+    if !action.is_empty() && action != "status" {
+        return http.Response.error_json(400u16, "bad_request", "unsupported voice action '${action}'; expected 'status'")
+    }
+    let stt = resolve_voice_transcribe_config(fx, VoiceTranscribeReq {})
+    let tts = resolve_voice_speak_config(fx, VoiceSpeakReq { text: "probe" })
+    let (stt_ok, stt_provider) = match stt {
+        .Ok(u) => (true, u.provider)
+        .Err(_) => (false, "")
+    }
+    let (tts_ok, tts_provider) = match tts {
+        .Ok(u) => (true, u.provider)
+        .Err(_) => (false, "")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("service", "voice")
+    w.field_str("action", "status")
+    w.field_bool("transcribe_configured", stt_ok)
+    w.field_str("transcribe_provider", stt_provider)
+    w.field_bool("speak_configured", tts_ok)
+    w.field_str("speak_provider", tts_provider)
+    w.end_object()
+    json_raw_response(200u16, w.finish())
+}
+
+/// `POST /api/v1/extensions/{id}/core/{service}`: Mika composable core service proxy gated by `ext.enabled`
+/// and explicit `ext.caps.core_<service>` capability checks.
+priv fn handle_ext_core_service(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    req: http.Request,
+    id: str,
+    service: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    if !is_safe_ext_id(id) {
+        return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
+    }
+    let .Some(ext) = find_installed_extension_v2(fx, id) else {
+        return http.Response.error_json(404u16, "not_found", "extension '${id}' not found")
+    }
+    if !ext.enabled {
+        return http.Response.error_json(403u16, "disabled", "extension '${id}' is disabled")
+    }
+    let svc = std.text.ascii_lower_str(service.trim())
+    let allowed = match svc {
+        "vault" => ext.caps.core_vault
+        "models" => ext.caps.core_models
+        "harnesses" => ext.caps.core_harnesses
+        "scheduler" => ext.caps.core_scheduler
+        "voice" => ext.caps.core_voice
+        "push" => ext.caps.core_push
+        _ => return http.Response.error_json(404u16, "unknown_service", "unknown core service '${service}'")
+    }
+    if !allowed {
+        return http.Response.error_json(403u16, "forbidden", "extension '${id}' lacks the 'core_${svc}' capability")
+    }
+    let parsed = if req.body_bytes().is_empty() {
+        (try std.json.Value.parse("{}")).ok() ?? .Null
+    } else {
+        std.json.Value.parse_bytes(req.body_bytes()) catch {
+            std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+        }
+    }
+    let action = std.text.ascii_lower_str(json_field_str(parsed, "action").trim())
+    match svc {
+        "models" => handle_ext_core_models(fx, action)
+        "harnesses" => handle_ext_core_harnesses(fx, action)
+        "scheduler" => handle_ext_core_scheduler(fx, id, action, parsed)
+        "push" => handle_ext_core_push(fx, ext_host, ext, action, parsed)
+        "vault" => handle_ext_core_vault(fx, id, action, parsed)
+        "voice" => handle_ext_core_voice(fx, action)
+        _ => http.Response.error_json(404u16, "unknown_service", "unknown core service '${service}'")
+    }
+}
+
 priv fn json_to_sql_val(v: std.json.Value) -> bsqlite.OwnedVal {
     match v {
         .Null => .Null
@@ -1534,8 +1983,16 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     b.add(.Patch, "/api/v1/settings", ROUTE_SYNC_SETTINGS_PATCH, policy)?
     b.add(.Post, "/api/v1/voice/transcribe", ROUTE_VOICE_TRANSCRIBE, policy)?
     b.add(.Post, "/api/v1/voice/speak", ROUTE_VOICE_SPEAK, policy)?
+    b.add(.Get, "/app/{id}", ROUTE_EXT_APP_SHELL, policy)?
     b.add(.Get, "/app/{id}/manifest.webmanifest", ROUTE_EXT_APP_MANIFEST, policy)?
     b.add(.Post, "/api/v1/extensions/{id}/db", ROUTE_EXT_DB, policy)?
+    b.add(.Post, "/api/v1/phone/capabilities", ROUTE_PHONE_CAPABILITIES, policy)?
+    b.add(.Get, "/api/v1/phone/rpc/poll", ROUTE_PHONE_RPC_POLL, policy)?
+    b.add(.Post, "/api/v1/phone/rpc/reply", ROUTE_PHONE_RPC_REPLY, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/core/{service}", ROUTE_EXT_CORE_SERVICE, policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/local-sync", ROUTE_EXT_LOCAL_SYNC_GET, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/local-sync", ROUTE_EXT_LOCAL_SYNC_POST, http.RoutePolicy { body_plan: plan, max_body: .Some(LOCAL_SYNC_MAX_BODY_BYTES) })?
+    b.add(.Get, "/api/v1/mobile/latest", ROUTE_MOBILE_LATEST, policy)?
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
@@ -1754,6 +2211,11 @@ pub layer FalqExtApi(
                 defer FalqRuntime.close(move fx)
                 handle_ext_errors_clear(fx, decode_path_segment(req.param(0u64) ?? ""))
             }
+            ROUTE_EXT_APP_SHELL => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_ext_app_shell(fx, decode_path_segment(req.param(0u64) ?? ""))
+            }
             ROUTE_EXT_APP_MANIFEST => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
@@ -1763,6 +2225,47 @@ pub layer FalqExtApi(
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_db(fx, ext_host, req, decode_path_segment(req.param(0u64) ?? ""))
+            }
+            ROUTE_PHONE_CAPABILITIES => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_phone_capabilities(fx, req)
+            }
+            ROUTE_PHONE_RPC_POLL => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_phone_rpc_poll(fx, req)
+            }
+            ROUTE_PHONE_RPC_REPLY => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_phone_rpc_reply(fx, req)
+            }
+            ROUTE_EXT_CORE_SERVICE => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_ext_core_service(
+                    fx,
+                    ext_host,
+                    req,
+                    decode_path_segment(req.param(0u64) ?? ""),
+                    decode_path_segment(req.param(1u64) ?? ""),
+                )
+            }
+            ROUTE_EXT_LOCAL_SYNC_GET => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_ext_local_sync_get(fx, ext_host, decode_path_segment(req.param(0u64) ?? ""))
+            }
+            ROUTE_EXT_LOCAL_SYNC_POST => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_ext_local_sync_post(fx, ext_host, req, decode_path_segment(req.param(0u64) ?? ""))
+            }
+            ROUTE_MOBILE_LATEST => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_mobile_latest(fx)
             }
             _ => {
                 let is_bootstrap = req.method() == .Get && std.bytes.eq(req.path(), "/api/v1/bootstrap")

@@ -16,6 +16,22 @@ test "parse_pair_uri rejects malformed input" {
     assert parse_pair_uri("falq://pair?url=https://x") is .None
 }
 
+test "PairingRedeemReply decodes legacy JSON without routes and round-trips multi-route payloads" {
+    let legacy = "{\"ok\":true,\"access_key\":\"k1\",\"environment_id\":\"env-1\",\"server_url\":\"https://falq.local:4243\"}"
+    let decoded = std.json.decode<PairingRedeemReply>(legacy)?
+    assert decoded.ok && decoded.access_key == "k1" && decoded.server_url == "https://falq.local:4243" && decoded.routes.is_empty()
+
+    let multi = PairingRedeemReply {
+        ok: true,
+        access_key: "k1",
+        environment_id: "env-1",
+        server_url: "http://192.168.1.5:4243",
+        routes: ["http://192.168.1.5:4243", "http://100.64.0.9:4243", "https://falq.example.com"],
+    }
+    let roundtrip = std.json.decode<PairingRedeemReply>(std.json.encode(multi))?
+    assert roundtrip == multi
+}
+
 test "push kind and endpoint validation" {
     assert valid_push_kind("unifiedpush")
     assert valid_push_kind("FCM")

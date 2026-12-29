@@ -236,3 +236,399 @@ test "voice transcribe and speak endpoints validate input, return structured 400
         assert decoded.len() == 1u64 && (std.text.from_utf8_slice(decoded[0].view_of()) ?? "") == "cbor-payload"
     }
 }
+
+test "sync eta phone HTTP bridge: capabilities registration, reverse RPC poll & reply, and bearer auth enforcement" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-phone-http")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-phone")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new("${td.path()}/data"))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        let limiter = ClientLimiter.new(200u64, 400u64)?
+        defer { ClientLimiter.close(move limiter) }
+        let m = FalqMetrics.new()
+        defer { FalqMetrics.close(move m) }
+
+        provide {
+            EmptyBaseApp,
+            FalqExtApi(cell, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+            http.Exchange.FromApp,
+            FalqExchange(EXT_TEST_KEY, EXT_TEST_JWT, limiter, hub, m, fx.sessions),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Unauthenticated requests are rejected with 401.
+            assert srv.call(http.TestReq.post("/api/v1/phone/capabilities").body_text("{\"device_id\":\"px1\",\"platform\":\"android\",\"capabilities\":[\"phone_screen\"]}")).status == 401u16
+            assert srv.call(http.TestReq.get("/api/v1/phone/rpc/poll?device_id=px1")).status == 401u16
+            assert srv.call(http.TestReq.post("/api/v1/phone/rpc/reply").body_text("{\"request_id\":\"r1\",\"ok\":true}")).status == 401u16
+
+            // Register capabilities (unknown tool names filtered out, duplicates collapsed).
+            let cap_res = srv.call(
+                http.TestReq.post("/api/v1/phone/capabilities")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"device_id\":\"pixel-9\",\"platform\":\"android\",\"capabilities\":[\"phone_screen\",\"phone_act\",\"not_a_tool\",\"phone_screen\"]}"),
+            )
+            assert cap_res.status == 200u16
+            let cap_body = cap_res.json<PhoneCapabilitiesReply>()?
+            assert cap_body.ok && cap_body.device_id == "pixel-9" && cap_body.capabilities.len() == 2u64
+            assert cap_body.capabilities.contains("phone_screen") && cap_body.capabilities.contains("phone_act")
+
+            // Enqueue a reverse RPC request for pixel-9 and verify single-consumption poll.
+            let queued_req = PhoneRpcRequest {
+                request_id: "prpc-1",
+                device_id: "pixel-9",
+                tool: "phone_screen",
+                args_json: "{\"include_screenshot\":false}",
+                created_at_ms: wall_ms(),
+            }
+            std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+                let _ = try s.send_workflow_mail("phone:req:pixel-9", "phone_rpc_req", std.json.encode(queued_req), wall_ms())
+            }
+            let poll1 = srv.call(http.TestReq.get("/api/v1/phone/rpc/poll?device_id=pixel-9").bearer(EXT_TEST_KEY))
+            assert poll1.status == 200u16
+            let p1 = poll1.json<PhoneRpcPollReply>()?
+            assert p1.ok && p1.requests.len() == 1u64 && p1.requests[0].request_id == "prpc-1" && p1.requests[0].tool == "phone_screen"
+
+            let poll2 = srv.call(http.TestReq.get("/api/v1/phone/rpc/poll?device_id=pixel-9").bearer(EXT_TEST_KEY))
+            assert poll2.status == 200u16 && poll2.json<PhoneRpcPollReply>()?.requests.is_empty()
+
+            // Missing device_id returns 400.
+            assert srv.call(http.TestReq.get("/api/v1/phone/rpc/poll").bearer(EXT_TEST_KEY)).status == 400u16
+
+            // Post reverse RPC reply.
+            let rep = srv.call(
+                http.TestReq.post("/api/v1/phone/rpc/reply")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"request_id\":\"prpc-1\",\"ok\":true,\"result_json\":\"{\\\"nodes\\\":[]}\",\"error\":\"\"}"),
+            )
+            assert rep.status == 200u16
+            let rep_body = rep.json<PhoneRpcReplyRes>()?
+            assert rep_body.ok && rep_body.saved
+
+            let taken = take_phone_rpc_reply(fx, "prpc-1")
+            assert taken is .Some(r) && r.ok && r.request_id == "prpc-1" && r.result_json == "{\"nodes\":[]}"
+
+            // Missing request_id returns 400.
+            assert srv.call(http.TestReq.post("/api/v1/phone/rpc/reply").bearer(EXT_TEST_KEY).body_text("{\"request_id\":\"\",\"ok\":true}")).status == 400u16
+        }
+    }
+}
+
+test "ext mika core service proxy enforces capabilities and returns structured JSON for all 6 services" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-core-proxy")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all(home)?
+
+        // Extension with all 6 core_* capabilities.
+        let full_dir = "${agent.extensions_dir(home)}/full-core"
+        std.sys.Fs.make_dir_all(full_dir)?
+        std.sys.write_text("${full_dir}/extension.toml", """
+id = "full-core"
+name = "Full Core Mode"
+version = "1.0.0"
+api = "2.0"
+kind = "app"
+
+[caps]
+core_vault = true
+core_models = true
+core_harnesses = true
+core_scheduler = true
+core_voice = true
+core_push = true
+""")?
+
+        // Extension with no core_* capabilities.
+        let none_dir = "${agent.extensions_dir(home)}/no-core"
+        std.sys.Fs.make_dir_all(none_dir)?
+        std.sys.write_text("${none_dir}/extension.toml", """
+id = "no-core"
+name = "No Core Plugin"
+version = "1.0.0"
+api = "2.0"
+kind = "plugin"
+
+[caps]
+kv = true
+""")?
+
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-core")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let cfg = store.Config.default_config()
+        let vkey = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, cfg, "", "", home, ["PATH=/usr/bin:/bin", "GROQ_API_KEY=gsk_unit_test"], vkey)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new("${td.path()}/data"))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        let limiter = ClientLimiter.new(200u64, 400u64)?
+        defer { ClientLimiter.close(move limiter) }
+        let m = FalqMetrics.new()
+        defer { FalqMetrics.close(move m) }
+
+        provide {
+            EmptyBaseApp,
+            FalqExtApi(cell, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+            http.Exchange.FromApp,
+            FalqExchange(EXT_TEST_KEY, EXT_TEST_JWT, limiter, hub, m, fx.sessions),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Every service returns 403 when capability is missing.
+            for svc in ["vault", "models", "harnesses", "scheduler", "voice", "push"] {
+                let denied = srv.call(http.TestReq.post("/api/v1/extensions/no-core/core/${svc}").bearer(EXT_TEST_KEY).body_text("{}"))
+                assert denied.status == 403u16
+            }
+
+            // Unknown service returns 404.
+            assert srv.call(http.TestReq.post("/api/v1/extensions/full-core/core/unknown").bearer(EXT_TEST_KEY).body_text("{}")).status == 404u16
+
+            // models
+            let r_models = srv.call(http.TestReq.post("/api/v1/extensions/full-core/core/models").bearer(EXT_TEST_KEY).body_text("{\"action\":\"list\"}"))
+            assert r_models.status == 200u16
+            let t_models = r_models.body_text()?
+            assert t_models.contains("\"service\":\"models\"") && t_models.contains("\"providers\"") && t_models.contains("\"models\"")
+
+            // harnesses
+            let r_harnesses = srv.call(http.TestReq.post("/api/v1/extensions/full-core/core/harnesses").bearer(EXT_TEST_KEY).body_text("{\"action\":\"list\"}"))
+            assert r_harnesses.status == 200u16
+            let t_harnesses = r_harnesses.body_text()?
+            assert t_harnesses.contains("\"service\":\"harnesses\"") && t_harnesses.contains("\"adk\"")
+
+            // scheduler: create -> list -> delete
+            let r_sched_create = srv.call(
+                http.TestReq.post("/api/v1/extensions/full-core/core/scheduler")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"action\":\"create\",\"id\":\"rt-core-1\",\"name\":\"Digest\",\"schedule\":\"every:1h\",\"prompt\":\"summarize\"}"),
+            )
+            assert r_sched_create.status == 200u16 && r_sched_create.body_text()?.contains("\"rt-core-1\"")
+            let r_sched_list = srv.call(http.TestReq.post("/api/v1/extensions/full-core/core/scheduler").bearer(EXT_TEST_KEY).body_text("{\"action\":\"list\"}"))
+            assert r_sched_list.status == 200u16 && r_sched_list.body_text()?.contains("\"rt-core-1\"")
+            let r_sched_del = srv.call(http.TestReq.post("/api/v1/extensions/full-core/core/scheduler").bearer(EXT_TEST_KEY).body_text("{\"action\":\"delete\",\"id\":\"rt-core-1\"}"))
+            assert r_sched_del.status == 200u16 && r_sched_del.body_text()?.contains("\"deleted\":true")
+
+            // push
+            let r_push = srv.call(
+                http.TestReq.post("/api/v1/extensions/full-core/core/push")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"action\":\"send\",\"thread_id\":\"thr-9\",\"title\":\"Build green\"}"),
+            )
+            assert r_push.status == 200u16
+            let t_push = r_push.body_text()?
+            assert t_push.contains("\"service\":\"push\"") && t_push.contains("\"queued\":true") && t_push.contains("\"Build green\"")
+
+            // vault: set -> check -> get -> list (strictly scoped)
+            let r_vset = srv.call(
+                http.TestReq.post("/api/v1/extensions/full-core/core/vault")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"action\":\"set\",\"key\":\"api_tok\",\"value\":\"s3cr3t\"}"),
+            )
+            assert r_vset.status == 200u16
+            let r_vchk = srv.call(
+                http.TestReq.post("/api/v1/extensions/full-core/core/vault")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"action\":\"check\",\"key\":\"api_tok\"}"),
+            )
+            assert r_vchk.status == 200u16 && r_vchk.body_text()?.contains("\"exists\":true")
+            let r_vget = srv.call(
+                http.TestReq.post("/api/v1/extensions/full-core/core/vault")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"action\":\"get\",\"key\":\"api_tok\"}"),
+            )
+            assert r_vget.status == 200u16 && r_vget.body_text()?.contains("\"s3cr3t\"")
+            let r_vlist = srv.call(
+                http.TestReq.post("/api/v1/extensions/full-core/core/vault")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"action\":\"list\"}"),
+            )
+            assert r_vlist.status == 200u16 && r_vlist.body_text()?.contains("\"api_tok\"")
+
+            // voice: status reports configured provider without exposing secret
+            let r_voice = srv.call(http.TestReq.post("/api/v1/extensions/full-core/core/voice").bearer(EXT_TEST_KEY).body_text("{\"action\":\"status\"}"))
+            assert r_voice.status == 200u16
+            let t_voice = r_voice.body_text()?
+            assert t_voice.contains("\"transcribe_configured\":true") && t_voice.contains("\"groq\"") && !t_voice.contains("gsk_unit_test")
+        }
+    }
+}
+
+test "local-sync snapshot roundtrip, /app/{id} HTML shell, /api/v1/mobile/latest, multi-route pairing, and falq pair CLI" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-wave2c")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let data_dir = "${td.path()}/data"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        let muse_dir = "${agent.extensions_dir(home)}/muse-app"
+        std.sys.Fs.make_dir_all(muse_dir)?
+        std.sys.write_text("${muse_dir}/extension.toml", """
+id = "muse-app"
+name = "nanoMuse"
+version = "1.0.0"
+api = "2.0"
+kind = "app"
+chrome = "full"
+
+[caps]
+sqlite = true
+""")?
+
+        let no_sql_dir = "${agent.extensions_dir(home)}/no-sql"
+        std.sys.Fs.make_dir_all(no_sql_dir)?
+        std.sys.write_text("${no_sql_dir}/extension.toml", """
+id = "no-sql"
+name = "No SQL"
+version = "1.0.0"
+api = "2.0"
+kind = "plugin"
+
+[caps]
+kv = true
+""")?
+
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w2c")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let env_list: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "FALQ_LAN_URL=http://192.168.1.42:4243",
+            "FALQ_TAILSCALE_URL=http://100.64.0.12:4243",
+            "FALQ_PUBLIC_URL=https://falq.example.com",
+        ]
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, env_list)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(data_dir))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        let limiter = ClientLimiter.new(200u64, 400u64)?
+        defer { ClientLimiter.close(move limiter) }
+        let m = FalqMetrics.new()
+        defer { FalqMetrics.close(move m) }
+
+        // Authenticated endpoints (local-sync, mobile/latest default, multi-route pairing).
+        provide {
+            EmptyBaseApp,
+            FalqExtApi(cell, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+            http.Exchange.FromApp,
+            FalqExchange(EXT_TEST_KEY, EXT_TEST_JWT, limiter, hub, m, fx.sessions),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Local-sync: denied without sqlite cap, 404 before upload, roundtrip persists under <data_dir>/modes/muse_app.sync.json.
+            assert srv.call(http.TestReq.get("/api/v1/extensions/no-sql/local-sync").bearer(EXT_TEST_KEY)).status == 403u16
+            assert srv.call(http.TestReq.get("/api/v1/extensions/muse-app/local-sync").bearer(EXT_TEST_KEY)).status == 404u16
+
+            let raw_payload = "encrypted-sqlite-snapshot-bytes-v1"
+            let payload_b64 = store.base64_encode(std.bytes.of_str(raw_payload).view_of())
+            let bad_sha = srv.call(
+                http.TestReq.post("/api/v1/extensions/muse-app/local-sync")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"payload_b64\":${std.json.encode(payload_b64)},\"sha256\":\"0000\"}"),
+            )
+            assert bad_sha.status == 400u16
+
+            let saved_res = srv.call(
+                http.TestReq.post("/api/v1/extensions/muse-app/local-sync")
+                    .bearer(EXT_TEST_KEY)
+                    .body_text("{\"payload_b64\":${std.json.encode(payload_b64)}}"),
+            )
+            assert saved_res.status == 200u16
+            let saved_snap = saved_res.json<LocalSyncSnapshot>()?
+            assert saved_snap.ok && saved_snap.ext_id == "muse-app" && saved_snap.payload_b64 == payload_b64 && saved_snap.sha256.len() == 64u64
+            assert std.sys.Fs.exists("${data_dir}/modes/muse_app.sync.json")?
+
+            let restored_res = srv.call(http.TestReq.get("/api/v1/extensions/muse-app/local-sync").bearer(EXT_TEST_KEY))
+            assert restored_res.status == 200u16
+            let restored_snap = restored_res.json<LocalSyncSnapshot>()?
+            assert restored_snap == saved_snap
+
+            // Default GET /api/v1/mobile/latest
+            let latest_res = srv.call(http.TestReq.get("/api/v1/mobile/latest").bearer(EXT_TEST_KEY))
+            assert latest_res.status == 200u16
+            let latest = latest_res.json<MobileLatestReply>()?
+            assert latest.ok && latest.standard_url.contains("keyurbodar/falq") && latest.full_url.contains("keyurbodar/falq") && latest.sha256_url.contains("keyurbodar/falq")
+
+            // Multi-route pairing redeem populates server_url + LAN/Tailscale/Public routes.
+            let pair_create = srv.call(http.TestReq.post("/api/v1/pairing").bearer(EXT_TEST_KEY).body_text("{\"server_url\":\"http://192.168.1.42:4243\"}"))
+            assert pair_create.status == 200u16
+            let tok = pair_create.json<protocol.PairingTokenReply>()?.token
+            let redeem = srv.call(http.TestReq.post("/api/v1/pairing/redeem").body_text("{\"token\":${std.json.encode(tok)}}"))
+            assert redeem.status == 200u16
+            let rrep = redeem.json<protocol.PairingRedeemReply>()?
+            assert rrep.routes.len() == 3u64
+            assert rrep.routes[0] == "http://192.168.1.42:4243"
+            assert rrep.routes[1] == "http://100.64.0.12:4243"
+            assert rrep.routes[2] == "https://falq.example.com"
+        }
+
+        // Unauthenticated GET /app/{id} HTML shell + 404 for unknown mode.
+        provide {
+            EmptyBaseApp,
+            FalqExtApi(cell, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+            http.Exchange.FromApp,
+        } {
+            let unauth_srv = http.TestServer.new()?
+            let shell = unauth_srv.get("/app/muse-app")
+            assert shell.status == 200u16
+            assert (shell.header("Content-Type") ?? "").contains("text/html")
+            let html_txt = shell.body_text()?
+            assert html_txt.contains("<meta name=\"falq-mode\" content=\"muse-app\">")
+            assert html_txt.contains("<link rel=\"manifest\" href=\"/app/muse-app/manifest.webmanifest\">")
+            assert html_txt.contains("/?mode=muse-app&chrome=full")
+            assert unauth_srv.get("/app/does-not-exist").status == 404u16
+        }
+
+        // FALQ_MOBILE_LATEST_JSON override
+        let override_json = "{\"version\":\"0.9.1\",\"tag\":\"v0.9.1\",\"standard_url\":\"https://cdn.example/std.apk\",\"full_url\":\"https://cdn.example/full.apk\",\"sha256_url\":\"https://cdn.example/sha.txt\"}"
+        let fx_ov = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, ["FALQ_MOBILE_LATEST_JSON=${override_json}"])?
+        defer { FalqRuntime.close(move fx_ov) }
+        let cell_ov = fx_ov.to_cell()
+        defer { FalqRuntime.close_cell(move cell_ov) }
+        provide {
+            EmptyBaseApp,
+            FalqExtApi(cell_ov, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+            http.Exchange.FromApp,
+        } {
+            let ov_srv = http.TestServer.new()?
+            let ov_res = ov_srv.get("/api/v1/mobile/latest")
+            assert ov_res.status == 200u16
+            let ov = ov_res.json<MobileLatestReply>()?
+            assert ov.ok && ov.version == "0.9.1" && ov.tag == "v0.9.1" && ov.standard_url == "https://cdn.example/std.apk" && ov.full_url == "https://cdn.example/full.apk" && ov.sha256_url == "https://cdn.example/sha.txt"
+        }
+
+        // `falq pair` CLI argument parsing and offline URI formatting.
+        let p_ok = parse_pair_cli_args(["--url", "https://falq.local:4243", "--label", "Phone", "--json"])
+        assert p_ok is .Ok(pa) && pa.server_url == "https://falq.local:4243" && pa.label == "Phone" && pa.json
+        assert parse_pair_cli_args(["--url"]).is_err()
+        assert parse_pair_cli_args(["--bogus"]).is_err()
+        let inst = format_pair_offline_instructions("https://falq.local:4243/")
+        assert inst.contains("falq://pair?url=https%3A%2F%2Ffalq.local%3A4243&token=<token>")
+    }
+}

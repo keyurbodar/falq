@@ -127,6 +127,7 @@ pub fn main() -> u8 {
             "models" => run_cli_models(rest.view_of())
             "mcp" => run_cli_mcp(rest.view_of())
             "vault" => run_cli_vault(rest.view_of())
+            "pair" => run_cli_pair(rest.view_of())
             "mcp-bridge" => provide { http.DnsLookup } {
                 provide { http.Client.Reactor(provider_client()) } { run_mcp_bridge_cli(rest.view_of()).to_u8() }
             }
@@ -157,5 +158,150 @@ priv fn boot_check() -> u8 needs { std.sys.Stdio } {
         cli_status(cli_print("falq ready\n"))
     } catch {
         err => run_status(.Err(std.text.show(err)))
+    }
+}
+
+priv const PAIR_USAGE: str = "usage: falq pair [--url <server_url>] [--label <label>] [--json]"
+
+@derive(Eq, Show)
+pub struct PairCliArgs {
+    pub server_url: str = ""
+    pub label: str = ""
+    pub json: bool = false
+    pub help: bool = false
+}
+
+/// Parses arguments for `falq pair [--url <server_url>] [--label <label>] [--json]`.
+pub fn parse_pair_cli_args(args: [str]) -> Result<PairCliArgs, str> {
+    let out = PairCliArgs {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--url" {
+            if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
+                return .Err("missing value for --url")
+            }
+            out.server_url = args[i + 1u64].trim().clone()
+            i += 2u64
+        } else if a.starts_with("--url=") {
+            out.server_url = a[6u64..a.len()].trim().clone()
+            if out.server_url.is_empty() {
+                return .Err("missing value for --url")
+            }
+            i += 1u64
+        } else if a == "--label" {
+            if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
+                return .Err("missing value for --label")
+            }
+            out.label = args[i + 1u64].trim().clone()
+            i += 2u64
+        } else if a.starts_with("--label=") {
+            out.label = a[8u64..a.len()].trim().clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let trimmed = url.trim()
+    if trimmed.ends_with("/") { trimmed[0u64..trimmed.len() - 1u64].clone() } else { trimmed }
+}
+
+/// Builds clear manual pairing instructions containing a `falq://pair?url=...&token=...` URI template.
+pub fn format_pair_offline_instructions(server_url: str, reason: str = "") -> str {
+    let base = trim_trailing_slash(server_url)
+    let enc_url = protocol.url_encode_component(base)
+    let out = ""
+    if !reason.is_empty() {
+        out.push("Note: ${reason}\n")
+    }
+    out.push("Pair a device with Falq:\n")
+    out.push("  1. Ensure your server is running: falq serve\n")
+    out.push("  2. Request a pairing token: POST ${base}/api/v1/pairing\n")
+    out.push("  3. Open this URI on your mobile device (replacing <token>):\n")
+    out.push("     falq://pair?url=${enc_url}&token=<token>\n")
+    out
+}
+
+priv fn post_pair_create(
+    server_url: str,
+    label: str,
+) -> Option<(u16, str)> needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+    let endpoint = "${server_url}/api/v1/pairing"
+    let payload = std.json.encode(protocol.PairingCreateReq {
+        label: label.clone(),
+        server_url: server_url.clone(),
+    })
+    let req = http.ClientRequest.new(.Post, endpoint)
+        .with_timeout(http.ClientTimeout { connect_ms: 500u64, headers_ms: 1500u64, total_ms: 1500u64, idle_ms: 1500u64 })
+        .with_max_response_bytes(65_536u64)
+        .with_json_body(payload)
+    let key = (std.sys.Env.var("FALQ_ACCESS_KEY") ?? "").trim()
+    if !key.is_empty() {
+        req = try {
+            req.with_header("Authorization", "Bearer ${key}")?
+        } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .None
+        }
+    }
+    let fetch = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let res = provide { http.DnsLookup, http.ClientFetch(fetch) } {
+        try http.Client.execute(req)
+    }
+    match res {
+        .Ok(resp) => .Some((resp.status, std.text.from_utf8_slice(resp.body.view_of()) ?? ""))
+        .Err(_) => .None
+    }
+}
+
+/// `falq pair [--url <server_url>] [--label <label>] [--json]`: creates a single-use pairing token via the local server
+/// or prints clear `falq://pair?url=...&token=...` pairing instructions when offline.
+pub fn run_cli_pair(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let parsed = match parse_pair_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq pair: ${why}")
+            return cli_usage(PAIR_USAGE)
+        }
+    }
+    if parsed.help {
+        return cli_status(cli_print("${PAIR_USAGE}\n"))
+    }
+    let server_url = trim_trailing_slash(if parsed.server_url.is_empty() { cli_daemon_url() } else { parsed.server_url })
+    if server_url.is_empty() {
+        return cli_usage(PAIR_USAGE)
+    }
+    match post_pair_create(server_url, parsed.label) {
+        .Some((status, body)) => {
+            if status >= 200u16 && status < 300u16 {
+                if parsed.json {
+                    return cli_status(cli_print("${cli_pretty_json(body)}\n"))
+                }
+                if (try std.json.decode<protocol.PairingTokenReply>(body)) is .Ok(reply) && reply.ok {
+                    let msg = "Pairing token created (expires_at_ms=${reply.expires_at_ms}):\n"
+                    msg.push("  URI:   ${reply.pair_uri}\n")
+                    msg.push("  Token: ${reply.token}\n")
+                    msg.push("  URL:   ${server_url}\n")
+                    msg.push("Open the URI on your phone or paste the token into Falq Mobile -> Pair Device.\n")
+                    return cli_status(cli_print(msg))
+                }
+            }
+            let reason = if status == 401u16 {
+                "server at ${server_url} returned HTTP 401 (set FALQ_ACCESS_KEY to authenticate)"
+            } else {
+                "server at ${server_url} returned HTTP ${status}"
+            }
+            cli_status(cli_print(format_pair_offline_instructions(server_url, reason)))
+        }
+        .None => cli_status(cli_print(format_pair_offline_instructions(server_url, "could not reach Falq server at ${server_url}")))
     }
 }

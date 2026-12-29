@@ -1,0 +1,173 @@
+/// Comprehensive unit tests for `falq.yaml` bounded parser, `.worktreeinclude` rule parsing
+/// and gitignore-style matching, and budget-enforced worktree materialization.
+namespace falq
+
+test "falq_yaml: parses valid falq.yaml with block scalars, sharedDirectories normalization, and defaultTabs" {
+    let raw = """
+setupScript: |
+  npm ci
+  echo "ready"
+archiveScript: "rm -rf .tmp"
+setupAgentStartupPolicy: wait-for-setup
+sharedDirectories:
+  - ./node_modules/
+  - .cache/turbo
+  - ../escape
+  - /etc/passwd
+  - .git
+  - node_modules
+defaultTabs:
+  - title: Dev Server
+    command: npm run dev
+    kind: terminal
+    cwd: apps/web
+  - title: Tests
+    command: npm test
+"""
+    let .Ok(cfg) = parse_falq_yaml(raw) else {
+        assert false
+        return
+    }
+    assert cfg.setup_script == "npm ci\necho \"ready\"\n"
+    assert cfg.archive_script == "rm -rf .tmp"
+    assert cfg.setup_agent_startup_policy == "wait-for-setup"
+    assert cfg.shared_directories == ["node_modules", ".cache/turbo"]
+    assert cfg.default_tabs.len() == 2u64
+    assert cfg.default_tabs[0u64].title == "Dev Server" && cfg.default_tabs[0u64].command == "npm run dev" && cfg.default_tabs[0u64].cwd == "apps/web"
+    assert cfg.default_tabs[1u64].title == "Tests" && cfg.default_tabs[1u64].command == "npm test"
+    // Rejected ../escape, /etc/passwd, .git, and duplicate node_modules produced warnings.
+    assert cfg.warnings.len() >= 4u64
+}
+
+test "falq_yaml: rejects duplicate keys, oversized files, excessive aliases, and invalid startup policy" {
+    // 1. Duplicate top-level key.
+    let dup_top = "setupScript: echo 1\nsetupScript: echo 2\n"
+    assert parse_falq_yaml(dup_top).is_err()
+
+    // 2. Duplicate nested key inside defaultTabs item.
+    let dup_nested = """
+defaultTabs:
+  - title: A
+    title: B
+"""
+    assert parse_falq_yaml(dup_nested).is_err()
+
+    // 3. Invalid startup policy.
+    let bad_policy = "setupAgentStartupPolicy: never\n"
+    assert parse_falq_yaml(bad_policy).is_err()
+
+    // 4. Excessive aliases (> 100).
+    let alias_lines: Vec<str> = ["sharedDirectories:"]
+    for _ in 0u64..105u64 {
+        alias_lines.push("  - *a1")
+    }
+    assert parse_falq_yaml(std.text.join(alias_lines, "\n")).is_err()
+
+    // 5. Oversized file (> 262,144 bytes).
+    let big_chunks: Vec<str> = []
+    for _ in 0u64..3000u64 {
+        big_chunks.push("012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\n")
+    }
+    assert parse_falq_yaml(std.text.join(big_chunks, "")).is_err()
+
+    // 6. Oversized string field (> 65,536 bytes) is dropped with a warning.
+    let big_val_parts: Vec<str> = []
+    for _ in 0u64..700u64 {
+        big_val_parts.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    }
+    let big_field_yaml = "setupScript: ${std.text.join(big_val_parts, "")}\n"
+    let .Ok(parsed_big) = parse_falq_yaml(big_field_yaml) else {
+        assert false
+        return
+    }
+    assert parsed_big.setup_script.is_empty()
+    assert !parsed_big.warnings.is_empty()
+}
+
+test "falq_yaml: worktreeinclude parsing, limits, and gitignore-style matching with ** and negation" {
+    let raw = """
+# Copy local env files and build cache
+.env
+.env.*
+!.env.example
+/root-only.txt
+configs/**/*.local.json
+cache/
+"""
+    let .Ok(rules) = parse_worktree_include(raw) else {
+        assert false
+        return
+    }
+    assert rules.len() == 6u64
+    assert rules[0u64].is_literal && !rules[0u64].is_negated && !rules[0u64].dir_only
+    assert rules[2u64].is_negated
+    assert rules[5u64].dir_only
+
+    assert match_worktree_include(".env", false, rules.view_of())
+    assert match_worktree_include("apps/web/.env", false, rules.view_of())
+    assert match_worktree_include(".env.local", false, rules.view_of())
+    assert !match_worktree_include(".env.example", false, rules.view_of())
+    assert match_worktree_include("root-only.txt", false, rules.view_of())
+    assert !match_worktree_include("sub/root-only.txt", false, rules.view_of())
+    assert match_worktree_include("configs/db/dev.local.json", false, rules.view_of())
+    assert match_worktree_include("configs/dev.local.json", false, rules.view_of())
+    assert !match_worktree_include("configs/db/dev.json", false, rules.view_of())
+    assert match_worktree_include("cache", true, rules.view_of())
+    assert !match_worktree_include("cache", false, rules.view_of())
+    assert match_worktree_include("cache/item.bin", false, rules.view_of())
+
+    // Exceeding 1000 literals fails.
+    let too_many: Vec<str> = []
+    for i in 0u64..1005u64 {
+        too_many.push("file_${i}.txt")
+    }
+    assert parse_worktree_include(std.text.join(too_many, "\n")).is_err()
+}
+
+test "falq_yaml: materialize_worktree_includes copies only git-ignored files, enforces budgets, and symlinks sharedDirectories" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-mat")?
+        defer { td.close() ?? () }
+        let primary = "${td.path()}/primary"
+        let wt = "${td.path()}/wt"
+        std.sys.Fs.make_dir_all(primary)?
+        std.sys.Fs.make_dir_all(wt)?
+
+        // Init git repo in primary.
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["-C", primary.clone(), "init", "-q"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 10_000_000_000u64,
+        })?
+
+        std.sys.write_text("${primary}/.gitignore", ".env.local\n.secret.bin\n")?
+        std.sys.write_text("${primary}/.worktreeinclude", ".env.local\n.secret.bin\ntracked.txt\n")?
+        std.sys.write_text("${primary}/falq.yaml", "sharedDirectories:\n  - .shared_cache\n")?
+        std.sys.write_text("${primary}/.env.local", "API_KEY=local-123\n")?
+        std.sys.write_text("${primary}/.secret.bin", "012345678901234567890123456789")?
+        std.sys.write_text("${primary}/tracked.txt", "tracked content\n")?
+        std.sys.Fs.make_dir_all("${primary}/.shared_cache")?
+        std.sys.write_text("${primary}/.shared_cache/data.txt", "shared")?
+
+        // Small byte budget (25 bytes): .env.local (18 bytes) fits, .secret.bin (30 bytes) exceeds budget, tracked.txt is skipped as non-ignored.
+        let rep = materialize_worktree_includes(primary, wt, 25u64, 50u64)
+        assert rep.ok
+        assert rep.copied_files == 1u64
+        assert rep.skipped_tracked == 1u64
+        assert rep.skipped_budget == 1u64
+        assert rep.symlinked_dirs == [".shared_cache"]
+
+        // .env.local must be a private regular file (not a symlink).
+        let env_st = std.sys.Fs.lstat("${wt}/.env.local")?
+        assert env_st.kind == .File
+        assert std.sys.Fs.read_text("${wt}/.env.local")? == "API_KEY=local-123\n"
+        assert !(std.sys.Fs.exists("${wt}/tracked.txt") ?? false)
+
+        // .shared_cache must be a symlink.
+        let shared_st = std.sys.Fs.lstat("${wt}/.shared_cache")?
+        assert shared_st.kind == .Symlink
+    }
+}

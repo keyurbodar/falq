@@ -25,6 +25,8 @@ priv const ROUTE_PARITY_HOME_WIDGETS_DELETE: u32 = 9813u32
 priv const ROUTE_PARITY_TRIAGE: u32 = 9814u32
 priv const ROUTE_PARITY_STORAGE_CLEANUP_GET: u32 = 9815u32
 priv const ROUTE_PARITY_STORAGE_CLEANUP_POST: u32 = 9816u32
+priv const ROUTE_PARITY_WORKFLOWS_ABOUT_POST: u32 = 9817u32
+priv const ROUTE_PARITY_WORKFLOWS_SIGNAL_TOKEN: u32 = 9818u32
 // Workflow definitions & about routes in disjoint Wave 1A block (9844..9849).
 priv const ROUTE_PARITY_WORKFLOWS_ABOUT: u32 = 9844u32
 priv const ROUTE_PARITY_WORKFLOWS_DEFS_LIST: u32 = 9845u32
@@ -566,6 +568,8 @@ pub fn add_parity_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fa
     b.add(.Get, "/api/v1/workflows", ROUTE_PARITY_WORKFLOWS_LIST, policy)?
     b.add(.Get, "/api/v1/workflows/counts", ROUTE_PARITY_WORKFLOWS_COUNTS, policy)?
     b.add(.Get, "/api/v1/workflows/about", ROUTE_PARITY_WORKFLOWS_ABOUT, policy)?
+    b.add(.Post, "/api/v1/workflows/about", ROUTE_PARITY_WORKFLOWS_ABOUT_POST, policy)?
+    b.add(.Post, "/api/v1/workflows/signals/{token}", ROUTE_PARITY_WORKFLOWS_SIGNAL_TOKEN, policy)?
     b.add(.Get, "/api/v1/workflows/definitions", ROUTE_PARITY_WORKFLOWS_DEFS_LIST, policy)?
     b.add(.Post, "/api/v1/workflows/definitions", ROUTE_PARITY_WORKFLOWS_DEFS_CREATE, policy)?
     b.add(.Get, "/api/v1/workflows/definitions/{name}", ROUTE_PARITY_WORKFLOWS_DEFS_GET, policy)?
@@ -592,24 +596,26 @@ pub fn dispatch_parity_route(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_PARITY_THEME => .Some(handle_theme_activate(fx, req))
         ROUTE_PARITY_SECRETS_CHECK => .Some(handle_secrets_check(fx))
-        ROUTE_PARITY_WORKFLOWS_LIST => .Some(handle_workflows_list(fx))
+        ROUTE_PARITY_WORKFLOWS_LIST => .Some(handle_workflows_list(fx, ext_host))
         ROUTE_PARITY_WORKFLOWS_COUNTS => .Some(handle_workflows_counts(fx))
         ROUTE_PARITY_WORKFLOWS_ABOUT => .Some(handle_workflows_about(fx, ext_host))
+        ROUTE_PARITY_WORKFLOWS_ABOUT_POST => .Some(handle_workflows_about_post(fx, req))
+        ROUTE_PARITY_WORKFLOWS_SIGNAL_TOKEN => .Some(handle_workflows_signal_token(fx, decode_path_segment(req.param(0u64) ?? ""), req))
         ROUTE_PARITY_WORKFLOWS_DEFS_LIST => .Some(handle_workflows_definitions_list(fx, ext_host, req))
         ROUTE_PARITY_WORKFLOWS_DEFS_CREATE => .Some(handle_workflows_definitions_create(fx, ext_host, req))
         ROUTE_PARITY_WORKFLOWS_DEFS_GET => .Some(handle_workflows_definitions_get(fx, ext_host, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_PARITY_WORKFLOWS_DEFS_PUT => .Some(handle_workflows_definitions_put(fx, ext_host, decode_path_segment(req.param(0u64) ?? ""), req))
         ROUTE_PARITY_WORKFLOWS_DEFS_DELETE => .Some(handle_workflows_definitions_delete(fx, ext_host, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_PARITY_WORKFLOWS_CREATE => .Some(handle_workflows_create(fx, req))
+        ROUTE_PARITY_WORKFLOWS_CREATE => .Some(handle_workflows_create(fx, ext_host, req))
         ROUTE_PARITY_WORKFLOWS_GET => .Some(handle_workflows_get(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_PARITY_WORKFLOWS_START => .Some(handle_workflows_start(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_WORKFLOWS_START => .Some(handle_workflows_start(fx, ext_host, decode_path_segment(req.param(0u64) ?? ""), req))
         ROUTE_PARITY_WORKFLOWS_RESUME => .Some(handle_workflows_resume(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_PARITY_WORKFLOWS_ANSWER => .Some(handle_workflows_answer(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_PARITY_WORKFLOWS_CANCEL => .Some(handle_workflows_cancel(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_WORKFLOWS_CANCEL => .Some(handle_workflows_cancel(fx, decode_path_segment(req.param(0u64) ?? ""), req))
         ROUTE_PARITY_WORKFLOWS_DELETE => .Some(handle_workflows_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_PARITY_HOME_WIDGETS_GET => .Some(handle_home_widgets_get(fx))
         ROUTE_PARITY_HOME_WIDGETS_POST => .Some(handle_home_widgets_post(fx, req))

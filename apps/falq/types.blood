@@ -168,11 +168,6 @@ pub struct MintTokenReply {
 }
 
 @derive(std.Json)
-pub struct RoutinesReply {
-    pub routines: Vec<store.RoutineRow>
-}
-
-@derive(std.Json)
 pub struct UndoReply {
     pub ok: bool
     pub restored_files: u64 = 0u64

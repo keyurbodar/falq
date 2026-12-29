@@ -1125,9 +1125,24 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, compl
     std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.maybe_checkpoint_wal(MAX_WAL_BYTES)).is_ok() }
     forget_awaited(fx, job.thread_id)
     if !o.routine_id.is_empty() && end.phase != "cancelled" {
+        let succeeded = end.phase == "done"
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-            (try s.record_routine_result(o.routine_id, end.phase == "done", now_ms)).is_ok()
+            let ok1 = (try s.record_routine_result(o.routine_id, succeeded, now_ms)).is_ok()
+            let _ = (try check_and_update_routine_breaker(mut s, o.routine_id, succeeded, now_ms)).is_ok()
+            ok1
         }
+        let status_str = if succeeded { "ok" } else { "failed" }
+        let summary_text = if !end.text.is_empty() { end.text.clone() } else { end.error.clone() }
+        let _ = record_stateful_routine_outcome(
+            fx,
+            o.routine_id,
+            now_ms,
+            now_ms,
+            status_str,
+            std.json.encode(summary_text),
+            !succeeded,
+            summary_text,
+        )
     }
     if !o.reply_to_turn.is_empty() {
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>

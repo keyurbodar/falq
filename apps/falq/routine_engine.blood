@@ -789,3 +789,275 @@ pub fn verify_webhook_signature_with_ext(
     let .Ok(tag) = try std.enc.hex_decode_vec(body_sig.lower()) else { return false }
     std.crypto.hmac_sha256_verify(std.bytes.of_str(secret).view_of(), payload, tag.view_of())
 }
+
+// ---- Enriched `/api/v1/routines` Persistence & Wire Projection ----
+
+priv fn rtn_json_str(v: std.json.Value, k1: str, k2: str = "") -> Option<str> {
+    if v.get_view(k1) is .Some(f) && f.as_str() is .Some(s) {
+        return .Some(s.clone())
+    }
+    if !k2.is_empty() && v.get_view(k2) is .Some(f2) && f2.as_str() is .Some(s2) {
+        return .Some(s2.clone())
+    }
+    .None
+}
+
+priv fn rtn_json_i64(v: std.json.Value, k1: str, k2: str = "") -> Option<i64> {
+    if v.get_view(k1) is .Some(f) && f.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if !k2.is_empty() && v.get_view(k2) is .Some(f2) && f2.as_i64() is .Some(n2) {
+        return .Some(n2)
+    }
+    .None
+}
+
+priv fn rtn_json_bool(v: std.json.Value, k1: str, k2: str = "") -> Option<bool> {
+    if v.get_view(k1) is .Some(f) && f.as_bool() is .Some(b) {
+        return .Some(b)
+    }
+    if !k2.is_empty() && v.get_view(k2) is .Some(f2) && f2.as_bool() is .Some(b2) {
+        return .Some(b2)
+    }
+    .None
+}
+
+/// Lists all routines merged with their `routine_schedule_ext` and webhook metadata in a single lock acquisition.
+pub fn list_routines_enriched_json(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let (rows, exts, webhooks) = std.sync.Shared.with_mutex<store.Store, (Vec<store.RoutineRow>, Vec<store.RoutineScheduleExtRow>, Vec<store.WebhookRow>)>(fx.db) { mut s =>
+        let rs = s.list_routines() ?? []
+        let es = (try s.list_routine_schedule_exts()).ok() ?? []
+        let ws = s.list_webhooks() ?? []
+        (rs, es, ws)
+    }
+    let ext_map: Map<str, store.RoutineScheduleExtRow> = Map.new()
+    for e in exts {
+        ext_map.insert(e.routine_id.clone(), e.clone())
+    }
+    let wh_secret: Map<str, bool> = Map.new()
+    for wh in webhooks {
+        wh_secret.insert(wh.id.clone(), !wh.secret.is_empty())
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("routines")
+    w.begin_array()
+    for r in rows {
+        let ext_opt = (try ext_map.get(r.id)).ok()
+        let has_wh_sec = wh_secret.lookup_str(r.id) ?? false
+        w.begin_object()
+        w.field_str("id", r.id)
+        w.field_str("name", r.name)
+        w.field_str("schedule", r.schedule)
+        w.field_str("machine_id", r.machine_id)
+        w.field_str("prompt", r.prompt)
+        w.field_str("watch_cmd", r.watch_cmd)
+        w.field_str("last_hash", r.last_hash)
+        w.field_bool("enabled", r.enabled)
+        let eff_fails = if ext_opt is .Some(e) && e.consecutive_failures > r.consecutive_failures { e.consecutive_failures } else { r.consecutive_failures }
+        w.field_i64("consecutive_failures", eff_fails)
+        w.field_str("last_output", r.last_output)
+        w.field_i64("updated_at", r.updated_at)
+        w.field_str("thread_id", r.thread_id)
+        w.field_i64("timezone_offset_min", r.timezone_offset_min)
+        if ext_opt is .Some(e) {
+            w.field_str("schedule_type", e.schedule_kind)
+            if e.interval_ms > 0i64 { w.field_i64("interval_ms", e.interval_ms) }
+            if !e.time_of_day.is_empty() { w.field_str("time_of_day", e.time_of_day) }
+            if !e.weekdays_json.is_empty() && e.weekdays_json != "[]" {
+                if (try std.json.Value.parse(e.weekdays_json)) is .Ok(wv) {
+                    w.key("weekdays")
+                    w.value(wv)
+                }
+            }
+            if e.run_at_ms > 0i64 {
+                w.field_i64("run_at_ms", e.run_at_ms)
+                w.field_bool("one_shot", e.schedule_kind == "once")
+            }
+            w.field_str("missed_policy", e.missed_policy)
+            w.field_str("session_mode", e.session_mode)
+            if !e.guard_command.is_empty() { w.field_str("guard_command", e.guard_command) }
+            w.field_i64("max_failures", e.max_failures)
+            w.field_bool("breaker_open", e.breaker_open)
+            if e.next_run_at_ms > 0i64 {
+                w.field_str("next_run_at", wf_format_iso_ms(e.next_run_at_ms))
+            }
+            if !e.webhook_filters_json.is_empty() && e.webhook_filters_json != "[]" {
+                if (try std.json.Value.parse(e.webhook_filters_json)) is .Ok(fv) {
+                    w.key("filters")
+                    w.value(fv)
+                }
+            }
+            if !e.replay_key_tpl.is_empty() || !e.coalesce_key_tpl.is_empty() {
+                w.key("dedupe")
+                w.begin_object()
+                if !e.replay_key_tpl.is_empty() { w.field_str("replayKey", e.replay_key_tpl) }
+                if !e.coalesce_key_tpl.is_empty() { w.field_str("coalesceKey", e.coalesce_key_tpl) }
+                if e.coalesce_window_sec > 0i64 { w.field_i64("coalesceWindowSeconds", e.coalesce_window_sec) }
+                w.end_object()
+            }
+            if e.max_delivery_age_min > 0i64 {
+                w.field_i64("maxDeliveryAgeMinutes", e.max_delivery_age_min)
+            }
+            if !e.sig_header.is_empty() {
+                w.key("signature")
+                w.begin_object()
+                w.field_str("header", e.sig_header)
+                w.field_str("encoding", e.sig_encoding)
+                w.field_str("prefix", e.sig_prefix)
+                w.end_object()
+            }
+            if e.schedule_kind == "webhook" {
+                w.field_str("webhook_path", "/api/v1/webhooks/${r.id}")
+                w.field_bool("webhook_has_secret", has_wh_sec || !e.sig_header.is_empty())
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    http.Response.text(200u16, w.finish()).with_content_type("application/json")
+}
+
+/// Persists a routine row AND its `routine_schedule_ext` metadata (supporting `interval`, `fixed_time`, `once`, `cron`, `webhook`).
+pub fn upsert_routine_enriched(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    body: [u8],
+) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
+    let raw_str = std.text.from_utf8_slice(body) catch {
+        std.Malformed { .. } => return OkReply { ok: false, error: "routine body must be valid UTF-8" }
+    }
+    let row = std.json.decode<store.RoutineRow>(raw_str) catch {
+        std.json.Bad { .. } => return OkReply { ok: false, error: "invalid routine JSON body" }
+    }
+    let val = (try std.json.Value.parse(raw_str)).ok() ?? .Null
+    let sched_trim = row.schedule.trim()
+    let sched_lower = sched_trim.lower()
+    let ext_kind = rtn_json_str(val, "schedule_type", "schedule_kind") ?? ""
+    let is_webhook = ext_kind == "webhook" || sched_lower == "webhook" || sched_lower.starts_with("webhook:")
+    if !is_webhook && !sched_trim.is_empty() && agent.parse_routine_schedule(row.schedule, row.timezone_offset_min) == .Never {
+        return OkReply { ok: false, error: "'${row.schedule}' is not a schedule: use cron fields, once:<time>, every:<N>s/m/h, or webhook" }
+    }
+    let now_ms = wall_ms()
+    let has_ext = !ext_kind.is_empty()
+        || is_webhook
+        || val.get_view("interval_ms").is_some()
+        || val.get_view("everyMs").is_some()
+        || val.get_view("time_of_day").is_some()
+        || val.get_view("timeOfDay").is_some()
+        || val.get_view("run_at_ms").is_some()
+        || val.get_view("missed_policy").is_some()
+        || val.get_view("session_mode").is_some()
+        || val.get_view("sessionMode").is_some()
+        || val.get_view("guard_command").is_some()
+        || val.get_view("guardCommand").is_some()
+        || val.get_view("max_failures").is_some()
+        || val.get_view("breaker_open").is_some()
+        || val.get_view("breakerOpen").is_some()
+        || val.get_view("filters").is_some()
+        || val.get_view("dedupe").is_some()
+        || val.get_view("signature").is_some()
+        || val.get_view("maxDeliveryAgeMinutes").is_some()
+
+    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
+        try {
+            s.upsert_routine(row.clone())?
+            if has_ext {
+                let prev = (try s.get_routine_schedule_ext(row.id)).ok() ?? .None
+                let base = prev ?? store.RoutineScheduleExtRow { routine_id: row.id.clone() }
+                let kind = if !ext_kind.is_empty() { ext_kind.clone() } else if is_webhook { "webhook" } else { base.schedule_kind.clone() }
+                let interval_ms = rtn_json_i64(val, "interval_ms", "everyMs") ?? base.interval_ms
+                let time_of_day = rtn_json_str(val, "time_of_day", "timeOfDay") ?? base.time_of_day.clone()
+                let weekdays_json = if val.get_view("weekdays") is .Some(wv) && wv.is_array() {
+                    std.json.encode(wv)
+                } else {
+                    base.weekdays_json.clone()
+                }
+                let run_at_ms = rtn_json_i64(val, "run_at_ms") ?? base.run_at_ms
+                let missed_policy = rtn_json_str(val, "missed_policy") ?? base.missed_policy.clone()
+                let session_mode = rtn_json_str(val, "session_mode", "sessionMode") ?? base.session_mode.clone()
+                let guard_command = rtn_json_str(val, "guard_command", "guardCommand") ?? (if !row.watch_cmd.is_empty() { row.watch_cmd.clone() } else { base.guard_command.clone() })
+                let max_failures = rtn_json_i64(val, "max_failures", "maxFailures") ?? base.max_failures
+                let breaker_open = rtn_json_bool(val, "breaker_open", "breakerOpen") ?? base.breaker_open
+                let consec = rtn_json_i64(val, "consecutive_failures", "consecutiveFailures") ?? if !breaker_open && base.breaker_open { 0i64 } else { base.consecutive_failures }
+                let filters_json = if val.get_view("filters") is .Some(fv) && fv.is_array() {
+                    std.json.encode(fv)
+                } else {
+                    base.webhook_filters_json.clone()
+                }
+                let replay_key = base.replay_key_tpl.clone()
+                let coalesce_key = base.coalesce_key_tpl.clone()
+                let coalesce_win = base.coalesce_window_sec
+                if val.get_view("dedupe") is .Some(dv) && dv.is_object() {
+                    replay_key = rtn_json_str(dv, "replayKey", "replay_key") ?? ""
+                    coalesce_key = rtn_json_str(dv, "coalesceKey", "coalesce_key") ?? ""
+                    coalesce_win = rtn_json_i64(dv, "coalesceWindowSeconds", "coalesce_window_sec") ?? coalesce_win
+                }
+                let max_age = rtn_json_i64(val, "maxDeliveryAgeMinutes", "max_delivery_age_min") ?? base.max_delivery_age_min
+                let sig_header = base.sig_header.clone()
+                let sig_encoding = base.sig_encoding.clone()
+                let sig_prefix = base.sig_prefix.clone()
+                let wh_secret = ""
+                if val.get_view("signature") is .Some(sv) {
+                    if sv.is_object() {
+                        sig_header = rtn_json_str(sv, "header") ?? sig_header
+                        sig_encoding = rtn_json_str(sv, "encoding") ?? sig_encoding
+                        sig_prefix = rtn_json_str(sv, "prefix") ?? sig_prefix
+                        wh_secret = rtn_json_str(sv, "secret") ?? ""
+                    } else if sv.is_null() {
+                        sig_header = ""
+                    }
+                }
+                let draft = store.RoutineScheduleExtRow {
+                    routine_id: row.id.clone(),
+                    schedule_kind: kind.clone(),
+                    interval_ms: interval_ms,
+                    time_of_day: time_of_day,
+                    weekdays_json: weekdays_json,
+                    run_at_ms: run_at_ms,
+                    missed_policy: missed_policy,
+                    session_mode: session_mode,
+                    guard_command: guard_command,
+                    max_failures: if max_failures <= 0i64 { 5i64 } else { max_failures },
+                    consecutive_failures: consec,
+                    breaker_open: breaker_open,
+                    next_run_at_ms: base.next_run_at_ms,
+                    last_run_at_ms: base.last_run_at_ms,
+                    webhook_filters_json: filters_json,
+                    replay_key_tpl: replay_key,
+                    coalesce_key_tpl: coalesce_key,
+                    coalesce_window_sec: coalesce_win,
+                    max_delivery_age_min: max_age,
+                    sig_header: sig_header,
+                    sig_encoding: sig_encoding,
+                    sig_prefix: sig_prefix,
+                }
+                let next_ms = if row.enabled && !draft.breaker_open && kind != "webhook" {
+                    compute_next_routine_run_ms(draft, row.schedule, row.timezone_offset_min, now_ms)
+                } else {
+                    0i64
+                }
+                let final_ext = store.RoutineScheduleExtRow {
+                    next_run_at_ms: next_ms,
+                    ..draft
+                }
+                s.set_routine_schedule_ext(final_ext)?
+                if kind == "webhook" && !wh_secret.is_empty() {
+                    let existing_wh = s.get_webhook(row.id) ?? .None
+                    s.upsert_webhook(store.WebhookRow {
+                        id: row.id.clone(),
+                        name: if row.name.is_empty() { row.id.clone() } else { row.name.clone() },
+                        secret: wh_secret,
+                        thread_id: row.thread_id.clone(),
+                        prompt_template: row.prompt.clone(),
+                        enabled: row.enabled,
+                        created_at: if existing_wh is .Some(w0) { w0.created_at } else { now_ms },
+                        updated_at: now_ms,
+                    })?
+                }
+            }
+        }
+    }
+    ok_reply(saved)
+}

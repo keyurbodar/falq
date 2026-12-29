@@ -81,7 +81,14 @@ priv fn run_routine(
     let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         (try s.set_routine_hash(r.id, "${ev.content_hash}", now_ms.to_i64(), output)).is_ok()
     }
-    let thread_id = if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() }
+    let ext_opt = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
+        (try s.get_routine_schedule_ext(r.id)).ok() ?? .None
+    }
+    let base_tid = if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() }
+    let thread_id = match ext_opt {
+        .Some(ext) => resolve_routine_target_thread(ext, r.id, base_tid, now_ms.to_i64())
+        .None => base_tid
+    }
     let prompt = if r.watch_cmd.trim().is_empty() {
         r.prompt.clone()
     } else {
@@ -114,22 +121,71 @@ priv fn run_routine(
     "turn:${op_id}"
 }
 
-/// Fires every routine that came due since the last call, at `last_tick`, and whose watched output changed.
+/// Fires every durable workflow clock and scheduled routine that came due since `last_tick`.
 priv fn run_routine_tick(
     fx: FalqRuntime,
     last_tick: std.sync.Atomic<u64>,
     now_ms: u64,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let last_ms = last_tick.swap(now_ms, std.sync.Ordering.Relaxed)
+    let now_i64 = now_ms.to_i64()
+
+    // 1. Claim and wake all due durable workflow clocks (sleeps, retry backoffs, SuspendOnFailure auto-resumes).
+    let due_clocks = std.sync.Shared.with_mutex<store.Store, Vec<store.WfClockRow>>(fx.db) { mut s =>
+        (try s.wf_claim_due_clocks(now_i64, 50i64)).ok() ?? []
+    }
+    for clk in due_clocks {
+        let _ = wf_fire_due_clock_and_advance(fx, clk)
+    }
+
+    // 2. Evaluate due scheduled routines with persisted next_run_at_ms, circuit breaker, and guard commands.
     let rs = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
     for r in rs {
-        if !r.enabled || !agent.routine_is_due(r.schedule, now_ms, r.timezone_offset_min, last_ms) {
+        if !r.enabled {
             continue
         }
-        if agent.parse_routine_schedule(r.schedule, r.timezone_offset_min) is .Once { .. } {
+        let ext_opt = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
+            (try s.get_routine_schedule_ext(r.id)).ok() ?? .None
+        }
+        let has_ext = ext_opt.is_some()
+        let ext = match move ext_opt {
+            .Some(e) => e
+            .None => store.RoutineScheduleExtRow { routine_id: r.id.clone(), schedule_kind: "cron" }
+        }
+        if ext.breaker_open {
+            continue
+        }
+        let is_due = if has_ext {
+            is_ext_routine_due(ext.clone(), r.schedule, r.timezone_offset_min, last_ms, now_i64)
+        } else {
+            agent.routine_is_due(r.schedule, now_ms, r.timezone_offset_min, last_ms)
+        }
+        if !is_due {
+            continue
+        }
+        let is_once = ext.schedule_kind == "once" || (agent.parse_routine_schedule(r.schedule, r.timezone_offset_min) is .Once { .. })
+        if is_once {
             // Before it runs: once means at most once.
-            let off = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_routine(store.RoutineRow { enabled: false, ..r.clone() })).is_ok() }
+            let off = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try disable_once_routine_before_dispatch(mut s, r.id, now_i64)).ok() ?? false
+            }
             if !off { continue }
+        }
+        if !ext.guard_command.trim().is_empty() {
+            let (guard_ok, _, _) = evaluate_routine_guard(fx, ext.guard_command, routine_cwd(fx, r))
+            if !guard_ok {
+                let next_ms = compute_next_routine_run_ms(ext.clone(), r.schedule, r.timezone_offset_min, now_i64)
+                let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                    (try s.set_routine_schedule_ext(store.RoutineScheduleExtRow { last_run_at_ms: now_i64, next_run_at_ms: next_ms, ..ext.clone() })).is_ok()
+                }
+                continue
+            }
+        }
+        if has_ext {
+            let next_ms = compute_next_routine_run_ms(ext.clone(), r.schedule, r.timezone_offset_min, now_i64)
+            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.set_routine_schedule_ext(store.RoutineScheduleExtRow { last_run_at_ms: now_i64, next_run_at_ms: next_ms, ..ext.clone() })).is_ok()
+            }
         }
         let _ = run_routine(fx, r, now_ms)
     }

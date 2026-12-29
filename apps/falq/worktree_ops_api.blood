@@ -225,6 +225,8 @@ pub struct WorktreeConfigReply {
     pub has_worktreeinclude: bool = false
     pub worktreeinclude_rules_count: u64 = 0u64
     pub worktreeinclude_rules: Vec<WorktreeIncludeRule> = []
+    pub layout_approved: bool = false
+    pub approved_commands: Vec<str> = []
     pub warnings: Vec<str> = []
 }
 
@@ -1239,7 +1241,7 @@ pub fn handle_worktree_ports_get(fx: FalqRuntime, req: http.Request) -> http.Res
 // ---- Handlers: 5. Worktree Config (`GET /api/v1/worktrees/config?root=...`) ----
 
 /// `GET /api/v1/worktrees/config?root=...`
-pub fn handle_worktree_config_get(req: http.Request) -> http.Response needs { std.sys.Fs } {
+pub fn handle_worktree_config_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
     let root = query_value(req, "root").trim().clone()
     if root.is_empty() || root.contains("\0") {
         return http.Response.error_json(400u16, "bad_request", "'root' query parameter is required")
@@ -1285,6 +1287,25 @@ pub fn handle_worktree_config_get(req: http.Request) -> http.Response needs { st
         }
     }
 
+    let canonical = (try std.sys.Fs.resolve(root)).ok() ?? root.clone()
+    let approved_raw = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        (try s.get_meta("worktree_layout_approved:${canonical}")).ok() ?? .None
+    }
+    let layout_approved = false
+    let approved_commands: Vec<str> = []
+    if approved_raw is .Some(raw_txt) && !raw_txt.trim().is_empty() {
+        layout_approved = true
+        if (try std.json.Value.parse(raw_txt)) is .Ok(v) {
+            if v.get_view("commands") is .Some(.List { items }) {
+                for item in items.view_of() {
+                    if item.as_str() is .Some(cmd) && !cmd.trim().is_empty() {
+                        approved_commands.push(cmd.clone())
+                    }
+                }
+            }
+        }
+    }
+
     http.Response.json(200u16, WorktreeConfigReply {
         ok: true,
         root: root,
@@ -1293,6 +1314,8 @@ pub fn handle_worktree_config_get(req: http.Request) -> http.Response needs { st
         has_worktreeinclude: has_include,
         worktreeinclude_rules_count: include_rules.len(),
         worktreeinclude_rules: include_rules,
+        layout_approved: layout_approved,
+        approved_commands: approved_commands,
         warnings: warnings,
     })
 }
@@ -1329,7 +1352,7 @@ pub fn dispatch_worktree_ops_route(
         ROUTE_MULTI_REPO_SCAN => .Some(handle_multi_repo_scan(req))
         ROUTE_MULTI_REPO_TASK_FOLDER => .Some(handle_multi_repo_task_folder(req))
         ROUTE_WT_PORTS => .Some(handle_worktree_ports_get(fx, req))
-        ROUTE_WT_CONFIG => .Some(handle_worktree_config_get(req))
+        ROUTE_WT_CONFIG => .Some(handle_worktree_config_get(fx, req))
         _ => .None
     }
 }

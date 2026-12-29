@@ -4,7 +4,7 @@ namespace falq
 priv layer Wave1TestApp(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools } {
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.McpTools } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let policy = http.RoutePolicy { body_plan: .Buffer }
         add_wave1_routes(mut b, policy)?
@@ -295,7 +295,7 @@ test "wave1: workflows about and definitions CRUD with strict filename sanitizat
             let about_res = srv.call(http.TestReq.get("/api/v1/workflows/about"))
             assert about_res.status == 200u16
             let about = std.json.decode<WorkflowAboutReply>(about_res.body_text()?)?
-            assert about.ok && about.enabled && about.supported_extensions.len() == 3u64
+            assert about.ok && about.enabled && about.supported_extensions.len() == 4u64 && about.supported_extensions.contains(".json")
 
             // Reject traversal & bad extensions
             let bad1 = srv.call(http.TestReq.post("/api/v1/workflows/definitions").body_text("{\"name\":\"../escape.toml\",\"content\":\"x\"}"))

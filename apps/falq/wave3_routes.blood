@@ -344,14 +344,39 @@ priv fn w3_save_install_states(fx: FalqRuntime, states: Map<str, Wave3ProviderIn
     w3_set_meta(fx, W3_META_INSTALL_STATE, std.json.encode(states))
 }
 
-priv fn handle_w3_acp_providers_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_w3_acp_providers_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let cached = std.sync.Shared.with_mutex<AcpRegistryCache, Vec<agent.AcpRegistryEntry>>(fx.acp_registry) { mut c =>
         c.entries.clone()
     }
     let entries: Vec<agent.AcpRegistryEntry> = cached
     if entries.is_empty() {
         if w3_get_meta(fx, W3_META_ACP_CACHE) is .Some(raw) && !raw.trim().is_empty() {
-            entries = agent.parse_acp_registry_json(raw)
+            entries = agent.parse_acp_registry_json(raw, "packages")
+            if entries.is_empty() {
+                entries = agent.parse_acp_registry_json(raw)
+            }
+        }
+    }
+    if entries.is_empty() {
+        let fetched = try std.sys.Process.run_status(std.sys.Command {
+            program: "curl",
+            args: ["-fsSL", "--max-time", "5", agent.ACP_REGISTRY_URL],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 6_000_000_000u64,
+        })
+        if fetched is .Ok(out) && (out.status is .Code { code: 0u8 }) && !out.stdout.trim().is_empty() {
+            let parsed = agent.parse_acp_registry_json(out.stdout, "packages")
+            let chosen = if !parsed.is_empty() { parsed } else { agent.parse_acp_registry_json(out.stdout) }
+            if !chosen.is_empty() {
+                entries = chosen.clone()
+                let now_ms = wall_ms()
+                std.sync.Shared.with_mutex<AcpRegistryCache, ()>(fx.acp_registry) { mut c =>
+                    c = AcpRegistryCache { entries: chosen, fetched_at_ms: now_ms }
+                }
+                let _ = w3_set_meta(fx, W3_META_ACP_CACHE, out.stdout)
+            }
         }
     }
     let states = w3_load_acp_states(fx)

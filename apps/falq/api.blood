@@ -113,10 +113,11 @@ pub shareable service FalqApi {
     fn machine_fs_entries(id: str, body: MachineFsEntriesRequest) -> MachineFsEntriesReply fails { http.Answered }
 
     @http.get(path: "/api/v1/routines", body_plan: .Worker)
-    fn list_routines() -> RoutinesReply
+    fn list_routines() -> http.Response
 
     @http.post(path: "/api/v1/routines", body_plan: .Worker)
-    fn upsert_routine(body: store.RoutineRow) -> OkReply
+    @http.raw_body(body)
+    fn upsert_routine(body: [u8]) -> OkReply
 
     @http.delete(path: "/api/v1/routines/{id}", body_plan: .Worker)
     fn delete_routine(id: str) -> OkReply fails { http.Answered }
@@ -758,23 +759,26 @@ pub layer FalqApiLive(
         }
     }
 
-    fn list_routines() -> RoutinesReply {
+    fn list_routines() -> http.Response {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        if fx.readers is .Some(rp) && (try rp.list_routines()) is .Ok(rows) { return RoutinesReply { routines: rows } }
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(db_ref) { mut s => s.list_routines() ?? [] }
-        RoutinesReply { routines: out }
+        list_routines_enriched_json(fx)
     }
 
-    fn upsert_routine(body: store.RoutineRow) -> OkReply {
-        if !body.schedule.trim().is_empty() && agent.parse_routine_schedule(body.schedule, body.timezone_offset_min) == .Never {
-            return OkReply { ok: false, error: "'${body.schedule}' is not a schedule: use cron fields, once:<time> or every:<N>s, m or h" }
-        }
-        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_routine(body.clone()) })
+    fn upsert_routine(body: [u8]) -> OkReply {
+        upsert_routine_enriched(db_ref, body)
     }
 
     fn delete_routine(id: str) -> OkReply fails { http.Answered } {
-        let gone = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(db_ref) { mut s => try s.delete_routine(id) }
+        let gone = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(db_ref) { mut s =>
+            try {
+                let removed = s.delete_routine(id)?
+                let _ = (try s.ensure_workflow_engine_schema()).is_ok()
+                let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Text(std.bytes.of_str(id))]
+                let _ = (try s.db.exec_params("DELETE FROM routine_schedule_ext WHERE routine_id = ?1", params.view_of())).is_ok()
+                removed
+            }
+        }
         match gone {
             .Ok(found) => if found { OkReply { ok: true } } else { fail answered(404u16, "not_found", "no routine '${id}'") }
             .Err(e) => fail store_failed(e)

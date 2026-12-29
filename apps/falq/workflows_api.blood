@@ -64,6 +64,8 @@ pub struct WorkflowCountsReply {
     pub waiting: i64 = 0i64
     pub completed: i64 = 0i64
     pub failed: i64 = 0i64
+    pub needsYou: i64 = 0i64
+    pub active: i64 = 0i64
 }
 
 @derive(std.Json, Eq, Show)
@@ -251,43 +253,343 @@ priv fn is_valid_workflow_id(id: str) -> bool {
     true
 }
 
-/// `GET /api/v1/workflows`: lists all workflows and summary status counts.
-pub fn handle_workflows_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    let res: Result<Vec<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
-        try list_workflow_rows(mut s)
-    }
-    match res {
-        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
-        .Ok(workflows) => {
-            let counts = compute_workflow_counts(workflows.view_of())
-            http.Response.json(200u16, WorkflowListReply { ok: true, workflows, counts })
-        }
-    }
+priv fn wf_raw_json_response(status: u16, json: str) -> http.Response {
+    http.Response.text(status, json.clone()).with_content_type("application/json")
 }
 
-/// `GET /api/v1/workflows/counts`: returns aggregate workflow status counts.
+priv fn wf_is_durable_step_kind(kind: str) -> bool {
+    let k = std.text.ascii_lower_str(kind.trim())
+    k == "step" || k == "wait" || k == "agent" || k == "ask" || k == "sleep" || k == "queue" || k == "subworkflow"
+}
+
+priv fn wf_build_run_detail_json(fx: FalqRuntime, run: store.WfRunRow) -> str needs { std.sys.Fs } {
+    let (steps, questions, children) = std.sync.Shared.with_mutex<store.Store, (Vec<store.WfStepRow>, Vec<store.WfDeferredRow>, Vec<store.WfRunRow>)>(fx.db) { mut s =>
+        let st = (try s.wf_list_steps(run.run_id)).ok() ?? []
+        let all_q = (try s.wf_list_open_questions(100i64)).ok() ?? []
+        let run_q: Vec<store.WfDeferredRow> = []
+        for q in all_q {
+            if q.run_id == run.run_id {
+                run_q.push(q.clone())
+            }
+        }
+        let ch = (try s.wf_list_child_runs(run.run_id)).ok() ?? []
+        (st, run_q, ch)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("run")
+    wf_write_run_json(mut w, run, steps.view_of())
+    w.key("steps")
+    w.begin_array()
+    for st in steps {
+        wf_write_step_json(mut w, st)
+    }
+    w.end_array()
+    w.key("questions")
+    w.begin_array()
+    for q in questions {
+        wf_write_question_json(mut w, q)
+    }
+    w.end_array()
+    w.key("children")
+    w.begin_array()
+    for c in children {
+        wf_write_run_json(mut w, c, [])
+    }
+    w.end_array()
+    w.key("references")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn wf_load_def_spec_by_name(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    name: str,
+) -> Option<WfDefinitionSpec> needs { std.sys.Fs } {
+    let clean = name.trim()
+    if clean.is_empty() || clean.contains("/") || clean.contains("\\") || clean.contains("..") {
+        return .None
+    }
+    let dir = wf_definitions_dir(fx, ext_host)
+    let candidates: Vec<(str, str)> = if clean.ends_with(".toml") {
+        [(clean.clone(), "toml")]
+    } else if clean.ends_with(".json") {
+        [(clean.clone(), "json")]
+    } else {
+        [("${clean}.toml", "toml"), ("${clean}.json", "json")]
+    }
+    for (fname, kind) in candidates {
+        let full = std.path.join(dir, fname)
+        let content_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let .Some(content) = content_opt else { continue }
+        let parsed = if kind == "toml" {
+            parse_workflow_def_toml(content, fname)
+        } else {
+            parse_workflow_def_json(content, fname)
+        }
+        if parsed is .Ok(spec) {
+            return .Some(spec)
+        }
+    }
+    .None
+}
+
+priv fn wf_try_extract_durable_spec(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    raw_str: str,
+    fallback_name: str = "",
+) -> Option<(WfDefinitionSpec, str, str)> needs { std.sys.Fs } {
+    let val = (try std.json.Value.parse(raw_str)).ok() ?? return .None
+    if !val.is_object() {
+        return .None
+    }
+    let payload_json = match val.get_view("payload") {
+        .Some(pv) => std.json.encode(pv)
+        .None => "{}"
+    }
+    let idemp = match val.get_view("idempotencyKey") {
+        .Some(v) => (v.as_str() ?? "").trim()
+        .None => match val.get_view("idempotency_key") {
+            .Some(v2) => (v2.as_str() ?? "").trim()
+            .None => ""
+        }
+    }
+    // 1. Explicit nested `spec` object.
+    if val.get_view("spec") is .Some(sv) && sv.is_object() {
+        if (try std.json.decode<WfDefinitionSpec>(std.json.encode(sv))) is .Ok(spec) {
+            return .Some((spec, payload_json, idemp))
+        }
+    }
+    // 2. Named definition lookup (`definition_name` / `definition` / `workflow`).
+    let def_name = match val.get_view("definition_name") {
+        .Some(v) => (v.as_str() ?? "").trim()
+        .None => match val.get_view("definition") {
+            .Some(v2) => (v2.as_str() ?? "").trim()
+            .None => match val.get_view("workflow") {
+                .Some(v3) => (v3.as_str() ?? "").trim()
+                .None => fallback_name.trim()
+            }
+        }
+    }
+    // 3. Inline `WfDefinitionSpec` (has durable step kinds in `steps`).
+    let has_durable_steps = match val.get_view("steps") {
+        .Some(.List { items }) => {
+            for item in items.view_of() {
+                if item.get_view("kind") is .Some(kv) && wf_is_durable_step_kind(kv.as_str() ?? "") {
+                    break true
+                }
+                if item.get_view("command").is_some() || item.get_view("duration_ms").is_some() || item.get_view("pool").is_some() || item.get_view("subworkflow").is_some() {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+    if has_durable_steps {
+        if (try std.json.decode<WfDefinitionSpec>(raw_str)) is .Ok(spec) {
+            return .Some((spec, payload_json, idemp))
+        }
+    }
+    if !def_name.is_empty() {
+        if wf_load_def_spec_by_name(fx, ext_host, def_name) is .Some(spec) {
+            return .Some((spec, payload_json, idemp))
+        }
+    }
+    .None
+}
+
+priv fn wf_validate_def_entry(
+    fx: FalqRuntime,
+    entry: WorkflowDefinitionEntry,
+) -> (Vec<str>, Vec<WfDefProblem>) needs { std.sys.Fs, std.sys.Process } {
+    if entry.kind == "toml" {
+        return match parse_workflow_def_toml(entry.content, entry.name) {
+            .Ok(spec) => (["${spec.name}@${spec.version}"], [])
+            .Err(probs) => ([], probs)
+        }
+    }
+    if entry.kind == "json" {
+        return match parse_workflow_def_json(entry.content, entry.name) {
+            .Ok(spec) => (["${spec.name}@${spec.version}"], [])
+            .Err(probs) => ([], probs)
+        }
+    }
+    validate_js_workflow_file(fx, entry.path)
+}
+
+/// `GET /api/v1/workflows`: lists durable `wf_runs`, open questions, workflow summaries, and legacy workflows.
+pub fn handle_workflows_list(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+) -> http.Response needs { std.sys.Fs } {
+    let loaded: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, Vec<store.WfDeferredRow>, store.WfRunCounts), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, Vec<store.WfDeferredRow>, store.WfRunCounts), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let legacy = list_workflow_rows(mut s)?
+            let runs = s.wf_list_runs(200i64, true)?
+            let questions = s.wf_list_open_questions(100i64)?
+            let wf_c = s.wf_counts()?
+            (legacy, runs, questions, wf_c)
+        }
+    }
+    let (legacy_rows, durable_runs, open_questions, durable_counts) = match loaded {
+        .Err(e) => return http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(tuple) => tuple
+    }
+    let leg_c = compute_workflow_counts(legacy_rows.view_of())
+    let running = leg_c.running
+    let waiting = leg_c.waiting
+    let completed = leg_c.completed
+    let failed = leg_c.failed
+    for r in durable_runs {
+        match r.status {
+            "running" | "compensating" => running += 1i64
+            "waiting" | "paused" => waiting += 1i64
+            "completed" | "skipped" => completed += 1i64
+            "stopped" | "cancelled" => failed += 1i64
+            _ => ()
+        }
+    }
+    let total = leg_c.total + durable_counts.total
+    let needs_you = durable_counts.needs_you + leg_c.waiting
+    let active = durable_counts.active + leg_c.running + leg_c.waiting
+
+    // Scan `.toml`/`.json` definitions for summaries when no legacy workflows exist.
+    let def_specs: Vec<WfDefinitionSpec> = []
+    if legacy_rows.is_empty() {
+        let defs: Vec<WorkflowDefinitionEntry> = []
+        let seen: Set<str> = Set.new()
+        scan_workflow_defs_dir(wf_definitions_dir(fx, ext_host), mut defs, mut seen)
+        for d in defs {
+            if d.kind == "toml" {
+                if parse_workflow_def_toml(d.content, d.name) is .Ok(sp) {
+                    def_specs.push(sp)
+                }
+            } else if d.kind == "json" {
+                if parse_workflow_def_json(d.content, d.name) is .Ok(sp) {
+                    def_specs.push(sp)
+                }
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("workflows")
+    if !legacy_rows.is_empty() {
+        w.value(legacy_rows)
+    } else {
+        w.begin_array()
+        for sp in def_specs {
+            w.begin_object()
+            w.field_str("name", sp.name)
+            w.field_i64("version", sp.version)
+            w.key("triggers")
+            w.value(sp.triggers)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.key("runs")
+    w.begin_array()
+    for r in durable_runs {
+        let st = std.sync.Shared.with_mutex<store.Store, Vec<store.WfStepRow>>(fx.db) { mut s =>
+            (try s.wf_list_steps(r.run_id)).ok() ?? []
+        }
+        wf_write_run_json(mut w, r, st.view_of())
+    }
+    w.end_array()
+    w.key("questions")
+    w.begin_array()
+    for q in open_questions {
+        wf_write_question_json(mut w, q)
+    }
+    w.end_array()
+    w.key("counts")
+    w.begin_object()
+    w.field_i64("total", total)
+    w.field_i64("running", running)
+    w.field_i64("waiting", waiting)
+    w.field_i64("completed", completed)
+    w.field_i64("failed", failed)
+    w.field_i64("needsYou", needs_you)
+    w.field_i64("needs_you", needs_you)
+    w.field_i64("active", active)
+    w.end_object()
+    w.key("definition")
+    w.begin_object()
+    w.field_i64("revision", 1i64)
+    w.key("problem")
+    w.null()
+    w.end_object()
+    w.end_object()
+    wf_raw_json_response(200u16, w.finish())
+}
+
+/// `GET /api/v1/workflows/counts`: returns aggregate workflow status counts across durable `wf_runs` and legacy rows.
 pub fn handle_workflows_counts(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    let res: Result<Vec<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
-        try list_workflow_rows(mut s)
+    let res: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, store.WfRunCounts), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, store.WfRunCounts), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let legacy = list_workflow_rows(mut s)?
+            let runs = s.wf_list_runs(200i64, true)?
+            let wf_c = s.wf_counts()?
+            (legacy, runs, wf_c)
+        }
     }
     match res {
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
-        .Ok(workflows) => {
+        .Ok((workflows, durable_runs, wf_c)) => {
             let c = compute_workflow_counts(workflows.view_of())
+            let running = c.running
+            let waiting = c.waiting
+            let completed = c.completed
+            let failed = c.failed
+            for r in durable_runs {
+                match r.status {
+                    "running" | "compensating" => running += 1i64
+                    "waiting" | "paused" => waiting += 1i64
+                    "completed" | "skipped" => completed += 1i64
+                    "stopped" | "cancelled" => failed += 1i64
+                    _ => ()
+                }
+            }
             http.Response.json(200u16, WorkflowCountsReply {
                 ok: true,
-                total: c.total,
-                running: c.running,
-                waiting: c.waiting,
-                completed: c.completed,
-                failed: c.failed,
+                total: c.total + wf_c.total,
+                running: running,
+                waiting: waiting,
+                completed: completed,
+                failed: failed,
+                needsYou: wf_c.needs_you + c.waiting,
+                active: wf_c.active + c.running + c.waiting,
             })
         }
     }
 }
 
-/// `POST /api/v1/workflows`: creates a new durable workflow (and registers stateful routine config when scheduled/conditional).
-pub fn handle_workflows_create(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+/// `POST /api/v1/workflows`: starts a durable workflow run when given a durable spec or definition name,
+/// or creates a legacy workflow record.
+pub fn handle_workflows_create(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let raw_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "invalid UTF-8 body")
+    }
+    if wf_try_extract_durable_spec(fx, ext_host, raw_str) is .Some((spec, payload_json, idemp)) {
+        return match wf_start_durable_run(fx, spec, payload_json, idemp) {
+            .Ok(run) => wf_raw_json_response(201u16, wf_build_run_detail_json(fx, run))
+            .Err(msg) => http.Response.error_json(400u16, "workflow_error", msg)
+        }
+    }
     let body = std.json.decode_bytes<WorkflowCreateReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -357,26 +659,51 @@ pub fn handle_workflows_create(fx: FalqRuntime, req: http.Request) -> http.Respo
     }
 }
 
-/// `GET /api/v1/workflows/{id}`: fetches a single workflow by id.
+/// `GET /api/v1/workflows/{id}`: fetches a durable `wf_runs` detail (run + steps + questions + children),
+/// falling back to a legacy workflow record.
 pub fn handle_workflows_get(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
-    if id.trim().is_empty() {
+    let clean_id = id.trim()
+    if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
     }
+    let durable_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+        (try s.wf_get_run(clean_id)).ok() ?? .None
+    }
+    if durable_opt is .Some(run) {
+        return wf_raw_json_response(200u16, wf_build_run_detail_json(fx, run))
+    }
     let found: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
-        try get_workflow_row(mut s, id.trim())
+        try get_workflow_row(mut s, clean_id)
     }
     match found {
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
-        .Ok(.None) => http.Response.error_json(404u16, "not_found", "workflow '${id}' not found")
+        .Ok(.None) => http.Response.error_json(404u16, "not_found", "workflow '${clean_id}' not found")
         .Ok(.Some(workflow)) => http.Response.json(200u16, WorkflowReply { ok: true, workflow })
     }
 }
 
-/// `POST /api/v1/workflows/{id}/start`: transitions workflow to `running` and records step 0 in `durable_steps`.
-pub fn handle_workflows_start(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+/// `POST /api/v1/workflows/{id}/start`: starts a durable workflow run from a definition file or inline spec,
+/// or starts a legacy workflow row.
+pub fn handle_workflows_start(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    id: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
+    }
+    let raw_str = if req.body_bytes().is_empty() {
+        "{}"
+    } else {
+        std.text.from_utf8_slice(req.body_bytes()) ?? "{}"
+    }
+    if wf_try_extract_durable_spec(fx, ext_host, raw_str, clean_id) is .Some((spec, payload_json, idemp)) {
+        return match wf_start_durable_run(fx, spec, payload_json, idemp) {
+            .Ok(run) => wf_raw_json_response(200u16, wf_build_run_detail_json(fx, run))
+            .Err(msg) => http.Response.error_json(400u16, "workflow_error", msg)
+        }
     }
     let now_ms = wall_ms()
     let updated: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
@@ -416,11 +743,24 @@ pub fn handle_workflows_start(fx: FalqRuntime, id: str) -> http.Response needs {
     }
 }
 
-/// `POST /api/v1/workflows/{id}/resume`: resumes a paused, waiting, or idle workflow at its current step.
-pub fn handle_workflows_resume(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+/// `POST /api/v1/workflows/{id}/resume`: resumes a durable paused/waiting run via `wf_resume_paused_run`,
+/// or falls back to a legacy workflow row.
+pub fn handle_workflows_resume(
+    fx: FalqRuntime,
+    id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
+    }
+    let durable_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+        (try s.wf_get_run(clean_id)).ok() ?? .None
+    }
+    if durable_opt.is_some() {
+        return match wf_resume_paused_run(fx, clean_id) {
+            .Ok(run) => wf_raw_json_response(200u16, wf_build_run_detail_json(fx, run))
+            .Err(msg) => http.Response.error_json(409u16, "workflow_resume_error", msg)
+        }
     }
     let now_ms = wall_ms()
     let updated: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
@@ -461,11 +801,87 @@ pub fn handle_workflows_resume(fx: FalqRuntime, id: str) -> http.Response needs 
     }
 }
 
-/// `POST /api/v1/workflows/{id}/answer`: resolves a waiting/current step with `{ step_id?, answer }` and advances the workflow.
-pub fn handle_workflows_answer(fx: FalqRuntime, id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+/// `POST /api/v1/workflows/{id}/answer`: resolves a durable `ask`/`wait` deferred and replays the run,
+/// or resolves a legacy workflow step.
+pub fn handle_workflows_answer(
+    fx: FalqRuntime,
+    id: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
+    }
+    let durable_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+        (try s.wf_get_run(clean_id)).ok() ?? .None
+    }
+    if durable_opt.is_some() {
+        let raw_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+            std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "invalid UTF-8 body")
+        }
+        let val = std.json.Value.parse(raw_str) catch {
+            std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+        }
+        if !val.is_object() {
+            return http.Response.error_json(400u16, "bad_request", "JSON object body is required")
+        }
+        let def_name = match val.get_view("name") {
+            .Some(v) => (v.as_str() ?? "").trim()
+            .None => match val.get_view("step_id") {
+                .Some(v2) => (v2.as_str() ?? "").trim()
+                .None => ""
+            }
+        }
+        if def_name.is_empty() {
+            // Default to the first open question on this run.
+            def_name = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+                let qs = (try s.wf_list_open_questions(100i64)).ok() ?? []
+                let picked = ""
+                for q in qs {
+                    if q.run_id == clean_id {
+                        picked = q.deferred_name.clone()
+                        break
+                    }
+                }
+                picked
+            }
+        }
+        if def_name.is_empty() {
+            return http.Response.error_json(400u16, "bad_request", "deferred 'name' is required")
+        }
+        let choice = match val.get_view("choice") {
+            .Some(v) => (v.as_str() ?? "").clone()
+            .None => match val.get_view("answer") {
+                .Some(v2) => (v2.as_str() ?? "").clone()
+                .None => ""
+            }
+        }
+        let reason = match val.get_view("reason") {
+            .Some(v) => (v.as_str() ?? "").clone()
+            .None => ""
+        }
+        let exit_status = match val.get_view("exit_status") {
+            .Some(v) => {
+                let s = (v.as_str() ?? "").trim()
+                if s.is_empty() { "ok" } else { s }
+            }
+            .None => "ok"
+        }
+        let aw = std.json.Writer.new()
+        aw.begin_object()
+        aw.field_str("choice", choice)
+        aw.field_str("answer", choice)
+        if !reason.is_empty() {
+            aw.field_str("reason", reason)
+        }
+        aw.end_object()
+        return match wf_resolve_signal_and_advance(fx, clean_id, def_name, WfSignalResolution {
+            exit_status: exit_status,
+            exit_json: aw.finish(),
+        }) {
+            .Ok(run) => wf_raw_json_response(200u16, wf_build_run_detail_json(fx, run))
+            .Err(msg) => http.Response.error_json(409u16, "workflow_answer_error", msg)
+        }
     }
     let body = std.json.decode_bytes<WorkflowAnswerReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
@@ -529,11 +945,72 @@ pub fn handle_workflows_answer(fx: FalqRuntime, id: str, req: http.Request) -> h
     }
 }
 
-/// `POST /api/v1/workflows/{id}/cancel`: transitions workflow to `cancelled`.
-pub fn handle_workflows_cancel(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+/// `POST /api/v1/workflows/signals/{token}`: resolves a durable deferred by its unique branded token and advances the run.
+pub fn handle_workflows_signal_token(
+    fx: FalqRuntime,
+    token: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let clean_token = token.trim()
+    if clean_token.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "signal token is required")
+    }
+    let exit_status = "ok"
+    let exit_json = "null"
+    if !req.body_bytes().is_empty() {
+        let raw_str = std.text.from_utf8_slice(req.body_bytes()) ?? "{}"
+        if (try std.json.Value.parse(raw_str)) is .Ok(val) && val.is_object() {
+            if val.get_view("exit_status") is .Some(v) {
+                let s = (v.as_str() ?? "").trim()
+                if !s.is_empty() { exit_status = s }
+            }
+            exit_json = match val.get_view("payload") {
+                .Some(p) => std.json.encode(p)
+                .None => match val.get_view("exit_json") {
+                    .Some(ej) => ej.as_str() ?? std.json.encode(ej)
+                    .None => raw_str
+                }
+            }
+        }
+    }
+    match wf_resolve_token_and_advance(fx, clean_token, WfSignalResolution {
+        exit_status: exit_status,
+        exit_json: exit_json,
+    }) {
+        .Ok(run) => wf_raw_json_response(200u16, wf_build_run_detail_json(fx, run))
+        .Err(msg) => http.Response.error_json(404u16, "signal_error", msg)
+    }
+}
+
+/// `POST /api/v1/workflows/{id}/cancel`: cancels a durable run (unwinding LIFO saga compensations unless `unsafe: true`),
+/// or cancels a legacy workflow row.
+pub fn handle_workflows_cancel(
+    fx: FalqRuntime,
+    id: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
+    }
+    let durable_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+        (try s.wf_get_run(clean_id)).ok() ?? .None
+    }
+    if durable_opt.is_some() {
+        let unsafe_skip = false
+        if !req.body_bytes().is_empty() {
+            if (try std.text.from_utf8_slice(req.body_bytes())) is .Ok(raw_str) {
+                if (try std.json.Value.parse(raw_str)) is .Ok(val) && val.is_object() {
+                    if val.get_view("unsafe") is .Some(uv) && (uv.as_bool() ?? false) {
+                        unsafe_skip = true
+                    }
+                }
+            }
+        }
+        return match wf_cancel_run(fx, clean_id, unsafe_skip) {
+            .Ok(run) => wf_raw_json_response(200u16, wf_build_run_detail_json(fx, run))
+            .Err(msg) => http.Response.error_json(409u16, "workflow_cancel_error", msg)
+        }
     }
     let now_ms = wall_ms()
     let updated: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
@@ -572,7 +1049,7 @@ pub fn handle_workflows_cancel(fx: FalqRuntime, id: str) -> http.Response needs 
     }
 }
 
-/// `DELETE /api/v1/workflows/{id}`: deletes a workflow and its recorded `durable_steps`.
+/// `DELETE /api/v1/workflows/{id}`: deletes a durable `wf_runs` record (and its steps/deferreds/clocks/compensations) or legacy workflow.
 pub fn handle_workflows_delete(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
@@ -581,10 +1058,19 @@ pub fn handle_workflows_delete(fx: FalqRuntime, id: str) -> http.Response needs 
     let deleted: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
         try {
             ensure_workflows_schema(mut s)?
+            s.ensure_workflow_engine_schema()?
             let params: Vec<bsqlite.OwnedVal> = [wf_sql_text(clean_id)]
-            let n = s.db.exec_params("DELETE FROM workflows WHERE id = ?1", params.view_of())?
+            let n_wf = s.db.exec_params("DELETE FROM workflows WHERE id = ?1", params.view_of())?
             let _ = s.db.exec_params("DELETE FROM durable_steps WHERE workflow_id = ?1", params.view_of())?
-            n > 0i64
+            let n_run = s.db.exec_params("DELETE FROM wf_runs WHERE run_id = ?1", params.view_of())?
+            if n_run > 0i64 {
+                let _ = s.db.exec_params("DELETE FROM wf_steps WHERE run_id = ?1", params.view_of())?
+                let _ = s.db.exec_params("DELETE FROM wf_deferreds WHERE run_id = ?1", params.view_of())?
+                let _ = s.db.exec_params("DELETE FROM wf_clocks WHERE run_id = ?1", params.view_of())?
+                let _ = s.db.exec_params("DELETE FROM wf_compensations WHERE run_id = ?1", params.view_of())?
+                let _ = s.db.exec_params("DELETE FROM wf_pool_waiters WHERE run_id = ?1", params.view_of())?
+            }
+            n_wf > 0i64 || n_run > 0i64
         }
     }
     match deleted {
@@ -796,31 +1282,46 @@ pub struct WorkflowDefinitionEntry {
     pub size_bytes: u64 = 0u64
     pub updated_at_ms: i64 = 0i64
     pub content: str = ""
+    pub source: str = ""
+    pub workflows: Vec<str> = []
+    pub problems: Vec<WfDefProblem> = []
 }
 
 @derive(std.Json, Eq, Show)
 pub struct WorkflowDefinitionsListReply {
     pub ok: bool = true
+    pub directory: str = ""
+    pub single: bool = false
     pub definitions: Vec<WorkflowDefinitionEntry> = []
+    pub files: Vec<WorkflowDefinitionEntry> = []
+    pub problems: Vec<WfDefProblem> = []
+    pub revision: i64 = 1i64
+    pub problem: str = ""
 }
 
 @derive(std.Json, Eq, Show)
 pub struct WorkflowDefinitionReply {
     pub ok: bool = true
+    pub changed: bool = true
     pub definition: WorkflowDefinitionEntry
+    pub workflows: Vec<str> = []
+    pub problems: Vec<WfDefProblem> = []
 }
 
 @derive(std.Json, Eq, Show)
 pub struct WorkflowDefinitionDeleteReply {
     pub ok: bool = true
+    pub changed: bool = true
     pub deleted: bool = false
     pub name: str = ""
+    pub problems: Vec<WfDefProblem> = []
 }
 
 @derive(std.Json, Eq, Show)
 pub struct WorkflowDefinitionWriteReq {
     pub name: str = ""
     pub content: str = ""
+    pub source: str = ""
     pub kind: str = ""
 }
 
@@ -852,6 +1353,8 @@ priv fn wf_def_kind_for_name(name: str) -> Option<str> {
         .Some("ts")
     } else if lower.ends_with(".toml") {
         .Some("toml")
+    } else if lower.ends_with(".json") {
+        .Some("json")
     } else {
         .None
     }
@@ -879,13 +1382,13 @@ pub fn sanitize_workflow_def_name(raw_name: str, kind_hint: str = "") -> Result<
         return .Ok((name.clone(), k))
     }
     let hint = kind_hint.trim().lower()
-    if hint == "js" || hint == "ts" || hint == "toml" {
+    if hint == "js" || hint == "ts" || hint == "toml" || hint == "json" {
         return .Ok(("${name}.${hint}", hint))
     }
     if !name.contains(".") {
         return .Ok(("${name}.toml", "toml"))
     }
-    .Err("unsupported workflow definition extension; expected .js, .ts, or .toml")
+    .Err("unsupported workflow definition extension; expected .js, .ts, .toml, or .json")
 }
 
 priv fn read_workflow_def_file(dir: str, name: str, kind: str) -> Option<WorkflowDefinitionEntry> needs { std.sys.Fs } {
@@ -901,7 +1404,8 @@ priv fn read_workflow_def_file(dir: str, name: str, kind: str) -> Option<Workflo
         kind: kind.clone(),
         size_bytes: st.len,
         updated_at_ms: st.modified.ns / 1_000_000i64,
-        content: content,
+        content: content.clone(),
+        source: content,
     })
 }
 
@@ -929,11 +1433,37 @@ pub fn handle_workflows_about(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
 ) -> http.Response needs { std.sys.Fs } {
-    let res: Result<Vec<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
-        try list_workflow_rows(mut s)
+    let res: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let legacy = list_workflow_rows(mut s)?
+            let runs = s.wf_list_runs(200i64, true)?
+            (legacy, runs)
+        }
     }
     let counts = match res {
-        .Ok(rows) => compute_workflow_counts(rows.view_of())
+        .Ok((rows, runs)) => {
+            let c = compute_workflow_counts(rows.view_of())
+            let running = c.running
+            let waiting = c.waiting
+            let completed = c.completed
+            let failed = c.failed
+            for r in runs {
+                match r.status {
+                    "running" | "compensating" => running += 1i64
+                    "waiting" | "paused" => waiting += 1i64
+                    "completed" | "skipped" => completed += 1i64
+                    "stopped" | "cancelled" => failed += 1i64
+                    _ => ()
+                }
+            }
+            WorkflowCounts {
+                total: c.total + runs.len().to_i64(),
+                running: running,
+                waiting: waiting,
+                completed: completed,
+                failed: failed,
+            }
+        }
         .Err(_) => WorkflowCounts {}
     }
     let defs_dir = wf_definitions_dir(fx, ext_host)
@@ -942,16 +1472,69 @@ pub fn handle_workflows_about(
         enabled: true,
         definitions_dir: defs_dir,
         run_counts: counts,
-        supported_extensions: [".js", ".ts", ".toml"],
+        supported_extensions: [".toml", ".json", ".js", ".ts"],
     })
 }
 
-/// `GET /api/v1/workflows/definitions`: scans `<data_dir>/workflows` and optional `?cwd=.../.falq/workflows`.
+/// `POST /api/v1/workflows/about`: returns durable runs & open questions scoped to an optional subject/issue/PR filter.
+pub fn handle_workflows_about_post(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let filter_key = ""
+    if !req.body_bytes().is_empty() {
+        if (try std.text.from_utf8_slice(req.body_bytes())) is .Ok(raw_str) {
+            if (try std.json.Value.parse(raw_str)) is .Ok(val) && val.is_object() {
+                if val.get_view("subject") is .Some(sv) {
+                    filter_key = (sv.as_str() ?? "").trim()
+                }
+            }
+        }
+    }
+    let (runs, questions) = std.sync.Shared.with_mutex<store.Store, (Vec<store.WfRunRow>, Vec<store.WfDeferredRow>)>(fx.db) { mut s =>
+        let all_runs = (try s.wf_list_runs(200i64, true)).ok() ?? []
+        let all_qs = (try s.wf_list_open_questions(100i64)).ok() ?? []
+        (all_runs, all_qs)
+    }
+    let matched_runs: Vec<store.WfRunRow> = []
+    let matched_ids: Set<str> = Set.new()
+    for r in runs {
+        if filter_key.is_empty() || r.subject_json.contains(filter_key) || r.workflow == filter_key || r.run_id == filter_key {
+            let _ = matched_ids.insert(r.run_id.clone())
+            matched_runs.push(r.clone())
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("runs")
+    w.begin_array()
+    for r in matched_runs {
+        let st = std.sync.Shared.with_mutex<store.Store, Vec<store.WfStepRow>>(fx.db) { mut s =>
+            (try s.wf_list_steps(r.run_id)).ok() ?? []
+        }
+        wf_write_run_json(mut w, r, st.view_of())
+    }
+    w.end_array()
+    w.key("questions")
+    w.begin_array()
+    for q in questions {
+        if filter_key.is_empty() || matched_ids.contains(q.run_id) {
+            wf_write_question_json(mut w, q)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    wf_raw_json_response(200u16, w.finish())
+}
+
+/// `GET /api/v1/workflows/definitions`: scans `<data_dir>/workflows` and optional `?cwd=.../.falq/workflows`,
+/// validating each `.toml`/`.json`/`.js`/`.ts` file into `workflows` and `problems`.
 pub fn handle_workflows_definitions_list(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, std.sys.Process } {
     let defs: Vec<WorkflowDefinitionEntry> = []
     let seen: Set<str> = Set.new()
     let defs_dir = wf_definitions_dir(fx, ext_host)
@@ -962,15 +1545,37 @@ pub fn handle_workflows_definitions_list(
         scan_workflow_defs_dir(local_dir, mut defs, mut seen)
     }
     defs.sort_by { a, b => a.name.cmp(b.name) }
-    http.Response.json(200u16, WorkflowDefinitionsListReply { ok: true, definitions: defs })
+    let validated: Vec<WorkflowDefinitionEntry> = Vec.with_capacity(defs.len())
+    let all_problems: Vec<WfDefProblem> = []
+    for d in defs {
+        let (wfs, probs) = wf_validate_def_entry(fx, d)
+        for p in probs {
+            all_problems.push(p.clone())
+        }
+        validated.push(WorkflowDefinitionEntry {
+            workflows: wfs,
+            problems: probs,
+            ..d.clone()
+        })
+    }
+    http.Response.json(200u16, WorkflowDefinitionsListReply {
+        ok: true,
+        directory: defs_dir,
+        single: false,
+        definitions: validated.clone(),
+        files: validated,
+        problems: all_problems,
+        revision: 1i64,
+        problem: "",
+    })
 }
 
-/// `POST /api/v1/workflows/definitions`: creates or saves a workflow definition file in `<data_dir>/workflows`.
+/// `POST /api/v1/workflows/definitions`: creates or saves a workflow definition file in `<data_dir>/workflows` and validates it.
 pub fn handle_workflows_definitions_create(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, std.sys.Process } {
     let body = std.json.decode_bytes<WorkflowDefinitionWriteReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -978,7 +1583,8 @@ pub fn handle_workflows_definitions_create(
         .Ok(pair) => pair
         .Err(msg) => return http.Response.error_json(400u16, "invalid_name", msg)
     }
-    if body.content.len() > MAX_WORKFLOW_DEF_BYTES {
+    let text = if !body.source.is_empty() { body.source } else { body.content }
+    if text.len() > MAX_WORKFLOW_DEF_BYTES {
         return http.Response.error_json(413u16, "payload_too_large", "workflow definition exceeds 512 KiB")
     }
     let defs_dir = wf_definitions_dir(fx, ext_host)
@@ -986,44 +1592,71 @@ pub fn handle_workflows_definitions_create(
         return http.Response.error_json(500u16, "io_error", std.text.show(e))
     }
     let full = std.path.join(defs_dir, clean_name)
-    if (try std.sys.write_text(full, body.content)) is .Err(e) {
+    if (try std.sys.write_text(full, text)) is .Err(e) {
         return http.Response.error_json(500u16, "io_error", std.text.show(e))
     }
-    let entry = read_workflow_def_file(defs_dir, clean_name, kind) ?? WorkflowDefinitionEntry {
+    let raw_entry = read_workflow_def_file(defs_dir, clean_name, kind) ?? WorkflowDefinitionEntry {
         name: clean_name,
         path: full,
         kind: kind,
-        size_bytes: body.content.len(),
+        size_bytes: text.len(),
         updated_at_ms: 0i64,
-        content: body.content,
+        content: text.clone(),
+        source: text,
     }
-    http.Response.json(201u16, WorkflowDefinitionReply { ok: true, definition: entry })
+    let (wfs, probs) = wf_validate_def_entry(fx, raw_entry)
+    let entry = WorkflowDefinitionEntry {
+        workflows: wfs.clone(),
+        problems: probs.clone(),
+        ..raw_entry
+    }
+    http.Response.json(201u16, WorkflowDefinitionReply {
+        ok: true,
+        changed: true,
+        definition: entry,
+        workflows: wfs,
+        problems: probs,
+    })
 }
 
-/// `GET /api/v1/workflows/definitions/{name}`: reads a single workflow definition from `<data_dir>/workflows`.
+/// `GET /api/v1/workflows/definitions/{name}`: reads and validates a single workflow definition from `<data_dir>/workflows`.
 pub fn handle_workflows_definitions_get(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     raw_name: str,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, std.sys.Process } {
     let (clean_name, kind) = match sanitize_workflow_def_name(raw_name) {
         .Ok(pair) => pair
         .Err(msg) => return http.Response.error_json(400u16, "invalid_name", msg)
     }
     let defs_dir = wf_definitions_dir(fx, ext_host)
     match read_workflow_def_file(defs_dir, clean_name, kind) {
-        .Some(entry) => http.Response.json(200u16, WorkflowDefinitionReply { ok: true, definition: entry })
+        .Some(raw_entry) => {
+            let (wfs, probs) = wf_validate_def_entry(fx, raw_entry)
+            let entry = WorkflowDefinitionEntry {
+                workflows: wfs.clone(),
+                problems: probs.clone(),
+                ..raw_entry
+            }
+            http.Response.json(200u16, WorkflowDefinitionReply {
+                ok: true,
+                changed: false,
+                definition: entry,
+                workflows: wfs,
+                problems: probs,
+            })
+        }
         .None => http.Response.error_json(404u16, "not_found", "workflow definition '${clean_name}' not found")
     }
 }
 
-/// `PUT /api/v1/workflows/definitions/{name}`: updates an existing (or creates a named) workflow definition.
+/// `PUT /api/v1/workflows/definitions/{name}`: updates an existing (or creates a named) workflow definition and validates it.
 pub fn handle_workflows_definitions_put(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     raw_name: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, std.sys.Process } {
     let body = std.json.decode_bytes<WorkflowDefinitionWriteReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -1031,7 +1664,8 @@ pub fn handle_workflows_definitions_put(
         .Ok(pair) => pair
         .Err(msg) => return http.Response.error_json(400u16, "invalid_name", msg)
     }
-    if body.content.len() > MAX_WORKFLOW_DEF_BYTES {
+    let text = if !body.source.is_empty() { body.source } else { body.content }
+    if text.len() > MAX_WORKFLOW_DEF_BYTES {
         return http.Response.error_json(413u16, "payload_too_large", "workflow definition exceeds 512 KiB")
     }
     let defs_dir = wf_definitions_dir(fx, ext_host)
@@ -1039,18 +1673,31 @@ pub fn handle_workflows_definitions_put(
         return http.Response.error_json(500u16, "io_error", std.text.show(e))
     }
     let full = std.path.join(defs_dir, clean_name)
-    if (try std.sys.write_text(full, body.content)) is .Err(e) {
+    if (try std.sys.write_text(full, text)) is .Err(e) {
         return http.Response.error_json(500u16, "io_error", std.text.show(e))
     }
-    let entry = read_workflow_def_file(defs_dir, clean_name, kind) ?? WorkflowDefinitionEntry {
+    let raw_entry = read_workflow_def_file(defs_dir, clean_name, kind) ?? WorkflowDefinitionEntry {
         name: clean_name,
         path: full,
         kind: kind,
-        size_bytes: body.content.len(),
+        size_bytes: text.len(),
         updated_at_ms: 0i64,
-        content: body.content,
+        content: text.clone(),
+        source: text,
     }
-    http.Response.json(200u16, WorkflowDefinitionReply { ok: true, definition: entry })
+    let (wfs, probs) = wf_validate_def_entry(fx, raw_entry)
+    let entry = WorkflowDefinitionEntry {
+        workflows: wfs.clone(),
+        problems: probs.clone(),
+        ..raw_entry
+    }
+    http.Response.json(200u16, WorkflowDefinitionReply {
+        ok: true,
+        changed: true,
+        definition: entry,
+        workflows: wfs,
+        problems: probs,
+    })
 }
 
 /// `DELETE /api/v1/workflows/definitions/{name}`: removes a workflow definition file from `<data_dir>/workflows`.
@@ -1071,5 +1718,5 @@ pub fn handle_workflows_definitions_delete(
     if (try std.sys.Fs.remove(full)) is .Err(e) {
         return http.Response.error_json(500u16, "io_error", std.text.show(e))
     }
-    http.Response.json(200u16, WorkflowDefinitionDeleteReply { ok: true, deleted: true, name: clean_name })
+    http.Response.json(200u16, WorkflowDefinitionDeleteReply { ok: true, changed: true, deleted: true, name: clean_name, problems: [] })
 }

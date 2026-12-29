@@ -94,13 +94,6 @@ priv struct WfStepExecResult {
     pub stderr: str = ""
 }
 
-@derive(std.Json)
-priv struct WfRunsChangedPayload {
-    pub run_id: str
-    pub counts: store.WfRunCounts
-    pub open_questions: Vec<store.WfDeferredRow> = []
-}
-
 // ---- Definition validation ----
 
 priv fn is_valid_step_kind(kind: str) -> bool {
@@ -632,21 +625,179 @@ priv fn wf_random_hex(prefix: str, byte_len: u64) -> Result<str, str> needs { st
     .Ok("${prefix}${std.enc.hex_str(raw.view_of())}")
 }
 
+priv fn wf_parse_json_or_null(raw: str) -> std.json.Value {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return .Null
+    }
+    (try std.json.Value.parse(trimmed)).ok() ?? .Null
+}
+
+/// Writes a `store.WfRunRow` (and optional steps for progress) in the canonical T3/Effect-v4 `WorkflowRun` wire format.
+pub fn wf_write_run_json(mut w: std.json.Writer, r: store.WfRunRow, steps: [store.WfStepRow]) {
+    w.begin_object()
+    w.field_str("runId", r.run_id)
+    w.field_str("run_id", r.run_id)
+    w.field_str("id", r.run_id)
+    w.field_str("workflow", r.workflow)
+    w.field_str("name", r.workflow)
+    w.field_i64("version", r.version)
+    w.field_str("title", if r.title.is_empty() { r.workflow.clone() } else { r.title.clone() })
+    w.field_str("status", r.status)
+    w.key("detail")
+    if r.detail.is_empty() { w.null() } else { w.str(r.detail) }
+    w.key("result")
+    w.value(wf_parse_json_or_null(r.result_json))
+    w.field_i64("pauses", r.pauses)
+    w.field_bool("retired", r.retired)
+    w.key("resumesAt")
+    if r.resumes_at_ms > 0i64 { w.str(wf_format_iso_ms(r.resumes_at_ms)) } else { w.null() }
+    w.key("parentRunId")
+    if r.parent_run_id.is_empty() { w.null() } else { w.str(r.parent_run_id) }
+    w.key("parentStep")
+    if r.parent_step.is_empty() { w.null() } else { w.str(r.parent_step) }
+    let tags_val = wf_parse_json_or_null(r.tags_json)
+    if tags_val is .List { .. } {
+        w.key("tags")
+        w.value(tags_val)
+    }
+    let subj_val = wf_parse_json_or_null(r.subject_json)
+    if subj_val.is_object() {
+        w.key("subject")
+        w.value(subj_val)
+    }
+    if !steps.is_empty() {
+        let done = 0i64
+        let failed = 0i64
+        let active_idx: Option<u64> = .None
+        for i in 0u64..steps.len() {
+            if steps[i].status == "completed" {
+                done += 1i64
+            } else if steps[i].status == "failed" {
+                failed += 1i64
+                active_idx = .Some(i)
+            } else if steps[i].status == "running" {
+                active_idx = .Some(i)
+            }
+        }
+        w.key("progress")
+        w.begin_object()
+        w.field_i64("done", done)
+        w.field_i64("failed", failed)
+        w.key("step")
+        if active_idx is .Some(idx) {
+            let cur = steps[idx]
+            w.begin_object()
+            w.field_str("name", cur.step_name)
+            w.field_str("kind", cur.kind)
+            w.field_str("status", cur.status)
+            w.field_str("startedAt", if cur.started_at_ms > 0i64 { wf_format_iso_ms(cur.started_at_ms) } else { wf_format_iso_ms(r.started_at_ms) })
+            w.end_object()
+        } else {
+            w.null()
+        }
+        w.end_object()
+    }
+    w.field_str("startedAt", wf_format_iso_ms(r.started_at_ms))
+    w.field_str("updatedAt", wf_format_iso_ms(r.updated_at_ms))
+    w.key("endedAt")
+    if r.ended_at_ms > 0i64 { w.str(wf_format_iso_ms(r.ended_at_ms)) } else { w.null() }
+    w.end_object()
+}
+
+/// Writes a `store.WfStepRow` in the canonical T3/Effect-v4 `WorkflowStep` wire format.
+pub fn wf_write_step_json(mut w: std.json.Writer, s: store.WfStepRow) {
+    w.begin_object()
+    w.field_str("name", s.step_name)
+    w.field_str("kind", s.kind)
+    w.field_str("status", s.status)
+    w.field_i64("attempts", s.attempts)
+    w.key("detail")
+    if s.detail.is_empty() { w.null() } else { w.str(s.detail) }
+    w.key("threadId")
+    if s.thread_id.is_empty() { w.null() } else { w.str(s.thread_id) }
+    w.key("environmentId")
+    if s.environment_id.is_empty() { w.null() } else { w.str(s.environment_id) }
+    w.key("result")
+    w.value(wf_parse_json_or_null(s.result_json))
+    w.key("said")
+    if s.said.is_empty() { w.null() } else { w.str(s.said) }
+    w.field_str("startedAt", wf_format_iso_ms(s.started_at_ms))
+    w.key("endedAt")
+    if s.ended_at_ms > 0i64 { w.str(wf_format_iso_ms(s.ended_at_ms)) } else { w.null() }
+    w.end_object()
+}
+
+/// Writes a `store.WfDeferredRow` in the canonical T3/Effect-v4 `WorkflowQuestion` wire format.
+pub fn wf_write_question_json(mut w: std.json.Writer, q: store.WfDeferredRow) {
+    w.begin_object()
+    w.field_str("runId", q.run_id)
+    w.field_str("run_id", q.run_id)
+    w.field_str("name", q.deferred_name)
+    w.field_str("token", q.token)
+    w.field_str("kind", q.kind)
+    w.key("request")
+    w.value(wf_parse_json_or_null(q.request_json))
+    w.field_str("askedAt", wf_format_iso_ms(q.asked_at_ms))
+    w.key("thread")
+    if q.thread_id.is_empty() {
+        w.null()
+    } else {
+        w.begin_object()
+        w.field_str("threadId", q.thread_id)
+        w.key("environmentId")
+        if q.environment_id.is_empty() { w.null() } else { w.str(q.environment_id) }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// Writes `store.WfRunCounts` with both `needsYou` and `needs_you` keys.
+pub fn wf_write_counts_json(mut w: std.json.Writer, c: store.WfRunCounts) {
+    w.begin_object()
+    w.field_i64("needsYou", c.needs_you)
+    w.field_i64("needs_you", c.needs_you)
+    w.field_i64("active", c.active)
+    w.field_i64("total", c.total)
+    w.end_object()
+}
+
 priv fn wf_broadcast_runs_changed(
     fx: FalqRuntime,
     run_id: str,
 ) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let (counts, open_questions) = std.sync.Shared.with_mutex<store.Store, (store.WfRunCounts, Vec<store.WfDeferredRow>)>(fx.db) { mut s =>
+    let (run_opt, steps, counts, open_questions) = std.sync.Shared.with_mutex<store.Store, (Option<store.WfRunRow>, Vec<store.WfStepRow>, store.WfRunCounts, Vec<store.WfDeferredRow>)>(fx.db) { mut s =>
+        let r = (try s.wf_get_run(run_id)).ok() ?? .None
+        let st = if r.is_some() { (try s.wf_list_steps(run_id)).ok() ?? [] } else { [] }
         let c = (try s.wf_counts()).ok() ?? store.WfRunCounts {}
         let q = (try s.wf_list_open_questions(100i64)).ok() ?? []
-        (c, q)
+        (r, st, c, q)
     }
-    let payload = std.json.encode(WfRunsChangedPayload {
-        run_id: run_id.clone(),
-        counts: counts,
-        open_questions: open_questions,
-    })
-    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, WORKFLOW_RUNS_CHANGED_EVENT, payload)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("run_id", run_id)
+    w.key("runs")
+    w.begin_array()
+    if run_opt is .Some(r) {
+        wf_write_run_json(mut w, r, steps.view_of())
+    }
+    w.end_array()
+    w.key("removed")
+    w.begin_array()
+    w.end_array()
+    w.key("questions")
+    w.begin_array()
+    for q in open_questions {
+        wf_write_question_json(mut w, q)
+    }
+    w.end_array()
+    w.key("closed")
+    w.begin_array()
+    w.end_array()
+    w.key("counts")
+    wf_write_counts_json(mut w, counts)
+    w.end_object()
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, WORKFLOW_RUNS_CHANGED_EVENT, w.finish())
 }
 
 priv fn wf_save_run(fx: FalqRuntime, row: store.WfRunRow) -> Result<(), str> needs { std.sys.Fs } {

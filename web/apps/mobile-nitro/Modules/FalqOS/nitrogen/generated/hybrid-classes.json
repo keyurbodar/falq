@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "classes": {
+    "FalqOS": {
+      "android": {
+        "implementation": {
+          "className": "HybridFalqOS"
+        },
+        "language": "kotlin"
+      }
+    }
+  }
+}

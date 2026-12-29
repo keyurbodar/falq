@@ -21,6 +21,32 @@ android {
     versionName = providers.gradleProperty("nitroVersionName").orNull ?: "1.0"
   }
   sourceSets["main"].jniLibs.srcDir("../../../mobile/modules/t3-terminal/android/src/main/jniLibs")
+
+  // Per-ABI split APKs drop ~46.5 MB of unused x86_64 native libs from arm64-v8a release APKs.
+  // Override with `-PfalqAbiSplits=false` (or automatically disabled for `bundle*` AAB tasks).
+  val enableAbiSplits =
+    providers.gradleProperty("falqAbiSplits").orNull?.toBooleanStrictOrNull()
+      ?: !gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
+  if (enableAbiSplits) {
+    // AGP rejects having both `defaultConfig.ndk.abiFilters` (set by `com.margelo.nitroui`) and `splits.abi`.
+    defaultConfig.ndk.abiFilters.clear()
+  }
+  splits {
+    abi {
+      isEnable = enableAbiSplits
+      reset()
+      include("arm64-v8a", "x86_64")
+      isUniversalApk = false
+    }
+  }
+
+  // Compress native `.so` libraries in sideloaded Release APKs.
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
+  }
+
   signingConfigs {
     getByName("debug") {
       storeFile = file("debug.keystore")
@@ -43,6 +69,12 @@ android {
       signingConfig = signingConfigs.getByName("debug")
     }
     getByName("release") {
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(
+        getDefaultProguardFile("proguard-android-optimize.txt"),
+        "proguard-rules.pro",
+      )
       signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
     }
   }

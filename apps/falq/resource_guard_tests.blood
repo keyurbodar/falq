@@ -54,3 +54,80 @@ test "sample_system_pressure reads real host procfs without failing" {
         assert snap.level == "ok" || snap.level == "warn" || snap.level == "critical"
     }
 }
+
+test "parse_df_kp_bytes parses Linux and macOS POSIX df -kP output including spaced mounts" {
+    let linux_out = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/nvme0n1p1   104857600  52428800  52428800      50% /\n"
+    let parsed = parse_df_kp_bytes(linux_out)
+    assert parsed is .Some((107374182400u64, 53687091200u64, "/"))
+
+    let mac_out = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1s1 482797652 200000000 100000000 67% /System/Volumes/Data\n"
+    let parsed_mac = parse_df_kp_bytes(mac_out)
+    assert parsed_mac is .Some((494384795648u64, 102400000000u64, "/System/Volumes/Data"))
+
+    let spaced_mount = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk4s1 1000000 500000 500000 50% /Volumes/My External Drive\n"
+    let parsed_spaced = parse_df_kp_bytes(spaced_mount)
+    assert parsed_spaced is .Some((1024000000u64, 512000000u64, "/Volumes/My External Drive"))
+
+    assert parse_df_kp_bytes("") is .None
+    assert parse_df_kp_bytes("Filesystem 1024-blocks Used Available Capacity Mounted on\n") is .None
+}
+
+test "with_disk_space classifies healthy, warn, and critical disk headroom accurately" {
+    let base = evaluate_system_pressure(
+        PsiMetric {},
+        PsiMetric {},
+        PsiMetric {},
+        16_000_000u64,
+        10_000_000u64,
+        true,
+    )
+
+    // Healthy: 50% used, 50 GiB available
+    let healthy = with_disk_space(base, 107_374_182_400u64, 53_687_091_200u64, "/")
+    assert !healthy.low_disk_space && healthy.level == "ok" && healthy.disk_mount_path == "/"
+    assert healthy.disk_used_pct >= 49.9 && healthy.disk_used_pct <= 50.1
+    assert healthy.reasons.is_empty()
+
+    // Warn by percentage: 87% used, 13 GiB available
+    let warn_pct = with_disk_space(base, 100_000_000_000u64, 13_000_000_000u64, "/data")
+    assert warn_pct.low_disk_space && warn_pct.level == "warn" && !warn_pct.throttle_subagents
+    assert warn_pct.reasons.contains("disk_space_low")
+
+    // Warn by low available bytes (< 5 GiB even if percentage < 85%)
+    let warn_bytes = with_disk_space(base, 20_000_000_000u64, 4_000_000_000u64, "/small")
+    assert warn_bytes.low_disk_space && warn_bytes.level == "warn"
+    assert warn_bytes.reasons.contains("disk_space_low")
+
+    // Critical by percentage: 95% used
+    let crit_pct = with_disk_space(base, 100_000_000_000u64, 5_000_000_000u64, "/")
+    assert crit_pct.low_disk_space && crit_pct.level == "critical" && crit_pct.throttle_subagents
+    assert crit_pct.reasons.contains("disk_space_critical")
+
+    // Critical by low available bytes (< 1 GiB)
+    let crit_bytes = with_disk_space(base, 10_000_000_000u64, 500_000_000u64, "/")
+    assert crit_bytes.low_disk_space && crit_bytes.level == "critical" && crit_bytes.throttle_subagents
+    assert crit_bytes.reasons.contains("disk_space_critical")
+
+    // Never downgrades an existing critical snapshot to warn
+    let already_crit = evaluate_system_pressure(
+        PsiMetric {},
+        PsiMetric {},
+        PsiMetric { full_avg10: 15.0 },
+        16_000_000u64,
+        1_000_000u64,
+        true,
+    )
+    let combined = with_disk_space(already_crit, 100_000_000_000u64, 13_000_000_000u64, "/")
+    assert combined.level == "critical" && combined.low_disk_space && combined.reasons.contains("disk_space_low")
+}
+
+test "sample_disk_space and with_disk_space read real host disk headroom" {
+    provide { std.sys.Host } {
+        let disk = sample_disk_space("/")
+        assert disk is .Some((total, avail, mount)) && total > 0u64 && !mount.is_empty()
+        if disk is .Some((total, avail, mount)) {
+            let snap = with_disk_space(sample_system_pressure(), total, avail, mount)
+            assert snap.available && snap.disk_total_bytes > 0u64 && !snap.disk_mount_path.is_empty()
+        }
+    }
+}

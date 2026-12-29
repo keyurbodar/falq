@@ -907,15 +907,16 @@ priv fn checked_move(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.
     if fx.turns.active_turn(id) is .Some(_) {
         fail answered(409u16, "thread_busy", "thread '${id}' is still running")
     }
-    if !std.path.is_abs(cwd) || has_nul(cwd) {
+    let expanded = expand_home_path(cwd, fx.home_dir)
+    if !std.path.is_abs(expanded) || has_nul(expanded) {
         fail answered(400u16, "invalid_cwd", "cwd must be an absolute path")
     }
     if !t.machine_id.is_empty() && t.machine_id != "local" {
-        return std.path.normalize(cwd)
+        return std.path.normalize(expanded)
     }
-    let real = std.sys.Fs.resolve(cwd) ?? ""
+    let real = std.sys.Fs.resolve(expanded) ?? ""
     if real.is_empty() || !((try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir) {
-        fail answered(400u16, "invalid_cwd", "'${cwd}' is not a directory")
+        fail answered(400u16, "invalid_cwd", "'${expanded}' is not a directory")
     }
     real
 }
@@ -984,6 +985,49 @@ priv fn expand_home_path(path: str, home_dir: str = "") -> str {
     trimmed
 }
 
+@derive(std.Json)
+priv struct MissingDirectoryErrorBody {
+    pub ok: bool = false
+    pub code: str = "missing_directory"
+    pub error: str = "missing_directory"
+    pub message: str
+    pub path: str
+    pub recoverable: bool = true
+}
+
+@derive(std.Json)
+pub struct DirectoryStatusReply {
+    pub ok: bool
+    pub path: str
+    pub exists: bool
+    pub is_git_repo: bool
+    pub recoverable: bool = true
+    pub code: str
+    pub actions: Vec<str>
+    pub disk_avail_bytes: u64 = 0u64
+    pub disk_used_pct: f64 = 0.0
+    pub low_disk_space: bool = false
+}
+
+@derive(std.Json)
+pub struct RecoverDirectoryRequest {
+    pub thread_id: Option<str> = .None
+    pub project_id: Option<str> = .None
+    pub path: str = ""
+    pub action: str
+    pub new_path: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RecoverDirectoryReply {
+    pub ok: bool
+    pub action: str
+    pub path: str = ""
+    pub thread_id: str = ""
+    pub project_id: str = ""
+    pub archived: bool = false
+}
+
 /// The directory of a project as it is stored: absolute (with leading `~/` expanded), and on this machine an existing
 /// one with every symlink followed.
 priv fn checked_root(path: str, is_here: bool, home_dir: str = "") -> str needs { std.sys.Fs } fails { http.Answered } {
@@ -995,10 +1039,165 @@ priv fn checked_root(path: str, is_here: bool, home_dir: str = "") -> str needs 
         return expanded
     }
     let real = std.sys.Fs.resolve(expanded) ?? ""
-    if !((try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir) {
-        fail answered(400u16, "invalid_root", "'${path}' is not a directory")
+    if real.is_empty() || !((try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir) {
+        let body = std.json.encode(MissingDirectoryErrorBody {
+            message: "'${expanded}' is not a directory",
+            path: expanded,
+        })
+        fail http.Answered { answer: http.Response.json(400u16, body) }
     }
     real
+}
+
+pub fn directory_status_for(fx: FalqRuntime, raw_path: str) -> DirectoryStatusReply needs { std.sys.Fs, std.sys.Process } fails { http.Answered } {
+    let expanded = expand_home_path(raw_path, fx.home_dir)
+    if !std.path.is_abs(expanded) || has_nul(expanded) {
+        fail answered(400u16, "invalid_path", "path must be absolute")
+    }
+    let actions: Vec<str> = ["recreate", "rebind", "move_to_scratch", "archive"]
+    let real = std.sys.Fs.resolve(expanded) ?? ""
+    if !real.is_empty() && (try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir {
+        let is_git = std.sys.Fs.exists(std.path.join(real, ".git")) ?? false
+        let pressure = if sample_disk_space(real) is .Some((total, avail, mount)) {
+            with_disk_space(sample_system_pressure(), total, avail, mount)
+        } else {
+            sample_system_pressure()
+        }
+        return DirectoryStatusReply {
+            ok: true,
+            path: real,
+            exists: true,
+            is_git_repo: is_git,
+            recoverable: true,
+            code: "ok",
+            actions: actions,
+            disk_avail_bytes: pressure.disk_avail_bytes,
+            disk_used_pct: pressure.disk_used_pct,
+            low_disk_space: pressure.low_disk_space,
+        }
+    }
+    DirectoryStatusReply {
+        ok: true,
+        path: expanded,
+        exists: false,
+        is_git_repo: false,
+        recoverable: true,
+        code: "missing_directory",
+        actions: actions,
+    }
+}
+
+pub fn recover_directory_for(fx: FalqRuntime, body: RecoverDirectoryRequest) -> RecoverDirectoryReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } fails { http.Answered } {
+    let action = body.action.trim().lower()
+    let thread_id = if body.thread_id is .Some(tid) { tid.trim().clone() } else { "" }
+    let project_id = if body.project_id is .Some(pid) { pid.trim().clone() } else { "" }
+    if action == "recreate" {
+        let expanded = expand_home_path(body.path, fx.home_dir)
+        if !std.path.is_abs(expanded) || has_nul(expanded) || expanded.split("/").contains("..") {
+            fail answered(400u16, "invalid_path", "path must be absolute without '..' or NUL")
+        }
+        try { std.sys.Fs.make_dir_all(expanded)? } catch {
+            std.sys.IoError { kind, .. } => fail answered(500u16, "recreate_failed", "could not recreate '${expanded}': ${std.text.show(kind)}")
+        }
+        let real = std.sys.Fs.resolve(expanded) ?? expanded
+        return RecoverDirectoryReply {
+            ok: true,
+            action: "recreate",
+            path: real,
+            thread_id: thread_id,
+            project_id: project_id,
+            archived: false,
+        }
+    }
+    if action == "rebind" {
+        let next_raw = if body.new_path is .Some(np) { np.trim().clone() } else { "" }
+        if next_raw.is_empty() {
+            fail answered(400u16, "missing_new_path", "new_path is required for rebind")
+        }
+        let real = checked_root(next_raw, true, fx.home_dir)?
+        if !thread_id.is_empty() {
+            close_kept_agents(fx, thread_id)
+        }
+        let write = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+            try {
+                if !project_id.is_empty() {
+                    if s.update_project(project_id, .None, .Some(real.clone()), .None, .None, .None)? is .Some(row) {
+                        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row }))
+                    }
+                }
+                if !thread_id.is_empty() {
+                    s.move_thread(thread_id, real.clone())?
+                    if s.get_thread(thread_id)? is .Some(trow) {
+                        publish_whole_thread(fx.hub, mut s, trow)
+                    }
+                }
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+        }
+        if write is .Err(e) { fail store_failed(e) }
+        return RecoverDirectoryReply {
+            ok: true,
+            action: "rebind",
+            path: real,
+            thread_id: thread_id,
+            project_id: project_id,
+            archived: false,
+        }
+    }
+    if action == "move_to_scratch" {
+        let scratch = ensure_scratch_project(fx)?
+        if !thread_id.is_empty() {
+            close_kept_agents(fx, thread_id)
+            let write = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+                try {
+                    s.move_thread(thread_id, scratch.cwd.clone())?
+                    if s.get_thread(thread_id)? is .Some(trow) {
+                        publish_whole_thread(fx.hub, mut s, trow)
+                    }
+                    .Ok(())
+                } catch {
+                    e => .Err(e)
+                }
+            }
+            if write is .Err(e) { fail store_failed(e) }
+        }
+        return RecoverDirectoryReply {
+            ok: true,
+            action: "move_to_scratch",
+            path: scratch.cwd.clone(),
+            thread_id: thread_id,
+            project_id: scratch.id.clone(),
+            archived: false,
+        }
+    }
+    if action == "archive" {
+        if thread_id.is_empty() {
+            fail answered(400u16, "missing_thread_id", "thread_id is required for archive")
+        }
+        let patch = store.ThreadPatch { archived: .Some(true) }
+        let write = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(fx.db) { mut s =>
+            let res = try s.update_thread_meta(thread_id, patch)
+            if res is .Ok(.Some(row)) {
+                publish_whole_thread(fx.hub, mut s, row)
+            }
+            res
+        }
+        match write {
+            .Ok(.Some(_)) => return RecoverDirectoryReply {
+                ok: true,
+                action: "archive",
+                path: expand_home_path(body.path, fx.home_dir),
+                thread_id: thread_id,
+                project_id: project_id,
+                archived: true,
+            }
+            .Ok(.None) => fail answered(404u16, "unknown_thread", "no thread '${thread_id}'")
+            .Err(e) => fail store_failed(e)
+        }
+    }
+    fail answered(400u16, "invalid_action", "action must be recreate, rebind, move_to_scratch, or archive")
 }
 
 /// What the id of a folder that has threads but no project starts with, before the folder.
@@ -1149,15 +1348,16 @@ priv fn project_root(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.
     if !std.path.is_abs(p.cwd) {
         fail answered(400u16, "no_root", "project '${id}' has no absolute directory")
     }
-    if cwd.is_empty() || cwd == p.cwd { return p.cwd }
+    let expanded_cwd = if cwd.is_empty() { "" } else { expand_home_path(cwd, fx.home_dir) }
+    if expanded_cwd.is_empty() || expanded_cwd == p.cwd { return p.cwd }
     if p.id == "scratch" {
-        if (try std.sys.Fs.resolve(p.cwd)) is .Ok(real_root) && (try std.sys.Fs.resolve(cwd)) is .Ok(real_cwd) {
+        if (try std.sys.Fs.resolve(p.cwd)) is .Ok(real_root) && (try std.sys.Fs.resolve(expanded_cwd)) is .Ok(real_cwd) {
             if real_cwd == real_root || real_cwd.starts_with("${real_root}/") {
                 return real_cwd
             }
         }
     }
-    worktree_of(fx, p.cwd, cwd) ?? fail answered(403u16, "outside_project", "'${cwd}' is neither the directory of project '${id}' nor a git worktree of it")
+    worktree_of(fx, p.cwd, expanded_cwd) ?? fail answered(403u16, "outside_project", "'${expanded_cwd}' is neither the directory of project '${id}' nor a git worktree of it")
 }
 
 /// [[resolve_project_path]] in the [[project_root]] of `id` and `cwd`.
@@ -2300,7 +2500,8 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let asked = path ?? ""
-        browse_dir(if asked.is_empty() { fx.home_dir.clone() } else { asked }, files ?? true)?
+        let target = if asked.trim().is_empty() { fx.home_dir.clone() } else { expand_home_path(asked, fx.home_dir) }
+        browse_dir(target, files ?? true)?
     }
 
     fn thread_context(id: str) -> ContextReply fails { http.Answered } {
@@ -2691,6 +2892,12 @@ pub layer FalqWebApiLive(
     fn storage_stats() -> StorageStatsReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        if sample_disk_space(fx.home_dir) is .Some((total, avail, mount)) {
+            let pressure = with_disk_space(sample_system_pressure(), total, avail, mount)
+            if pressure.low_disk_space {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "system_pressure_updated", std.json.encode(pressure))
+            }
+        }
         get_storage_stats(fx)?
     }
 
@@ -2702,5 +2909,49 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         reclaim_storage(fx, asked)?
+    }
+}
+
+/// OS parity & recovery routes separated from [[FalqWebApi]] so each `@derive(http.Api)` service stays within Blood's macro visit budget.
+@derive(http.Api)
+pub shareable service FalqOsParityApi {
+    /// Checks whether a project/thread directory still exists on disk and lists recovery actions.
+    @http.get(path: "/api/v1/projects/directory-status", body_plan: .Worker)
+    @http.query_params(path: "path")
+    fn project_directory_status(path: str) -> DirectoryStatusReply fails { http.Answered }
+
+    /// Recovers a missing directory via recreate, rebind, move_to_scratch, or archive.
+    @http.post(path: "/api/v1/projects/recover-directory", body_plan: .Worker)
+    fn recover_project_directory(body: RecoverDirectoryRequest) -> RecoverDirectoryReply fails { http.Answered }
+
+    /// Promotes a side-chat topic into a standalone top-level thread.
+    @http.post(path: "/api/v1/threads/{id}/side-chats/{side_id}/promote", body_plan: .Worker)
+    @http.raw_body(body)
+    fn promote_side_chat(id: str, side_id: str, body: [u8]) -> SideChatPromoteReply fails { http.Answered }
+}
+
+pub layer FalqOsParityApiLive(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqOsParityApi needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+    fn project_directory_status(path: str) -> DirectoryStatusReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        directory_status_for(fx, path)?
+    }
+
+    fn recover_project_directory(body: RecoverDirectoryRequest) -> RecoverDirectoryReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        recover_directory_for(fx, body)?
+    }
+
+    fn promote_side_chat(id: str, side_id: str, body: [u8]) -> SideChatPromoteReply fails { http.Answered } {
+        let asked = SideChatPromoteRequest {}
+        if !body.is_empty() {
+            asked = (try std.json.decode<SideChatPromoteRequest>(std.text.from_utf8_lossy(body))).ok() ?? fail answered(400u16, "invalid_body", "the body must be a JSON object")
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        promote_side_chat_to_thread(fx, id, side_id, asked)?
     }
 }

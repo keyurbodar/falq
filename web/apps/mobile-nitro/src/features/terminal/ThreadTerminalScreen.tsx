@@ -16,10 +16,14 @@ import {
 import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import { DEFAULT_TERMINAL_ID, type TerminalWriteInput } from "@falq/contracts/terminal";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Option from "effect/Option";
 import { msg } from "gt-i18n";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
+
+import { resolveMobileTerminalAccess } from "../../falq/MobileOsBanners.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
 
 import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { randomUUID, t3Platform } from "../../platform/native.ts";
@@ -112,17 +116,56 @@ function pickRunningTerminalSessionForBootstrap(
 
 function useTerminalAccess(environmentId: EnvironmentId) {
   const result = useAtomValue(environmentSession.sessionStateAtom(environmentId));
+  const prepared = useAtomValue(environmentSession.preparedConnectionValueAtom(environmentId));
+  const presentation = useAtomValue(environmentPresentations.presentationAtom(environmentId));
   const session = AsyncResult.getOrElse(result, () => null);
-  const failed = result._tag === "Failure";
-  const isAuthenticated = !failed && session?.authenticated === true;
+  const preparedConn = Option.getOrNull(prepared);
+  const sessionStateTag =
+    result._tag === "Success"
+      ? "Success"
+      : result._tag === "Failure"
+        ? "Failure"
+        : AsyncResult.isWaiting(result)
+          ? "Waiting"
+          : "Initial";
+  const hasBearerAuth = Boolean(
+    preparedConn &&
+      "bearerToken" in preparedConn &&
+      typeof preparedConn.bearerToken === "string" &&
+      preparedConn.bearerToken.trim().length > 0,
+  );
+  const isFalqTransport = preparedConn?.transport === "falq";
+  const connectionPhase = presentation?.connection.phase ?? null;
+  const resolved = resolveMobileTerminalAccess({
+    sessionStateTag,
+    sessionAuthenticated: session?.authenticated === true,
+    sessionGrantsRead: session !== null && sessionGrantsScope(session, AuthTerminalReadScope),
+    sessionGrantsOperate: session !== null && sessionGrantsScope(session, AuthTerminalOperateScope),
+    connectionPhase,
+    hasPreparedConnection: preparedConn !== null,
+    isFalqTransport,
+    hasBearerAuth,
+  });
+
+  // Auto-retry terminal session probe once connection/preparedConnection settles after a transient failure.
+  useEffect(() => {
+    if (!resolved.shouldAutoRetry && !(result._tag === "Failure" && connectionPhase === "connected")) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      appAtomRegistry.refresh(environmentSession.sessionStateAtom(environmentId));
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [connectionPhase, environmentId, preparedConn, resolved.shouldAutoRetry, result._tag]);
+
+  const retryAccess = () => {
+    appAtomRegistry.refresh(environmentSession.sessionStateAtom(environmentId));
+    void runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, environmentId);
+  };
+
   return {
-    checked: session !== null || failed,
-    failed,
-    isAuthenticated,
-    canOperate:
-      isAuthenticated && session !== null && sessionGrantsScope(session, AuthTerminalOperateScope),
-    canRead:
-      isAuthenticated && session !== null && sessionGrantsScope(session, AuthTerminalReadScope),
+    ...resolved,
+    retryAccess,
   };
 }
 
@@ -294,7 +337,8 @@ function ThreadTerminal(props: {
       target: { environmentId, threadId, terminalId },
       gridSize: initialAttachGridSize,
       initialInput: pendingLaunch?.initialInput,
-      canOperate: () => readEnvironmentScope(environmentId, AuthTerminalOperateScope),
+      canOperate: () =>
+        canOperate || readEnvironmentScope(environmentId, AuthTerminalOperateScope),
       onExit: exitNavigation.exited,
       onLiveChange: (live) => {
         if (live) exitNavigation.restarted();
@@ -435,7 +479,12 @@ function ThreadTerminal(props: {
     data: string,
     plainWrite?: TerminalWriteInput["plainWrite"],
   ): Promise<boolean> => {
-    if (!isRunning || !readEnvironmentScope(environmentId, AuthTerminalOperateScope)) return false;
+    if (
+      !isRunning ||
+      (!canOperate && !readEnvironmentScope(environmentId, AuthTerminalOperateScope))
+    ) {
+      return false;
+    }
     const result = await runAtomCommand(appAtomRegistry, terminalEnvironment.write, {
       environmentId,
       input: { threadId, terminalId, data, ...(plainWrite ? { plainWrite } : {}) },
@@ -679,7 +728,14 @@ function ThreadTerminal(props: {
               ? m(msg("Could not check terminal access"))
               : m(msg("Terminal access unavailable"))
           }
-          detail={m(msg("This connection does not have permission to view terminals."))}
+          detail={
+            access.failed
+              ? m(msg("The connection dropped while checking permissions. Tap Retry to reconnect."))
+              : m(msg("This connection does not have permission to view terminals."))
+          }
+          {...(access.showRetryAction
+            ? { retryLabel: m(msg("Retry")), onRetry: access.retryAccess }
+            : {})}
         />
       );
     }
@@ -820,7 +876,12 @@ function TerminalSpinner() {
   );
 }
 
-function TerminalMessage(props: { readonly title: string; readonly detail: string }) {
+function TerminalMessage(props: {
+  readonly title: string;
+  readonly detail: string;
+  readonly retryLabel?: string;
+  readonly onRetry?: () => void;
+}) {
   const theme = useTheme();
   const insets = useSafeArea("left", "right");
   return (
@@ -829,7 +890,7 @@ function TerminalMessage(props: { readonly title: string; readonly detail: strin
         flex: 1,
         alignItems: "center",
         justifyContent: "center",
-        gap: 6,
+        gap: 10,
         paddingTop: 24,
         paddingBottom: 24,
         paddingLeft: insets.left + 24,
@@ -842,6 +903,22 @@ function TerminalMessage(props: { readonly title: string; readonly detail: strin
       <Text fontSize={14} color={theme.muted} textAlign="center" numberOfLines={0}>
         {props.detail}
       </Text>
+      {props.onRetry ? (
+        <Pressable
+          onPress={props.onRetry}
+          layout={{ paddingHorizontal: 16, paddingVertical: 8, marginTop: 4 }}
+          style={{
+            background: theme.surface,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: theme.border,
+          }}
+        >
+          <Text fontSize={14} fontWeight="semibold" color={theme.foreground}>
+            {props.retryLabel ?? "Retry"}
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }

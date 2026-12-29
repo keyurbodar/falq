@@ -1,6 +1,14 @@
-/// Linux PSI (`/proc/pressure/{cpu,io,memory}`) + `/proc/meminfo` backpressure reader and evaluator.
-/// Pure Blood, zero `unsafe`, deterministic parser tests + real host telemetry on Linux.
+/// Portable OS resource headroom & backpressure reader and evaluator.
+/// Combines Linux PSI (`/proc/pressure/{cpu,io,memory}`) + `/proc/meminfo` with
+/// POSIX `df -kP` disk space headroom (works identically on Linux and macOS).
+/// Pure Blood, zero `unsafe`, deterministic parser tests + real host telemetry.
 namespace falq
+
+pub const DISK_WARN_USED_PCT: f64 = 85.0
+pub const DISK_CRITICAL_USED_PCT: f64 = 93.0
+pub const DISK_WARN_AVAIL_BYTES: u64 = 5_368_709_120u64
+pub const DISK_CRITICAL_AVAIL_BYTES: u64 = 1_073_741_824u64
+priv const DISK_DF_TIMEOUT_NS: u64 = 2_000_000_000u64
 
 @derive(Copy, std.Json, Eq, Show)
 pub struct PsiMetric {
@@ -21,6 +29,11 @@ pub struct SystemPressureSnapshot {
     pub mem_total_kib: u64 = 0u64
     pub mem_available_kib: u64 = 0u64
     pub mem_used_pct: f64 = 0.0
+    pub disk_total_bytes: u64 = 0u64
+    pub disk_avail_bytes: u64 = 0u64
+    pub disk_used_pct: f64 = 0.0
+    pub low_disk_space: bool = false
+    pub disk_mount_path: str = ""
     /// `"ok"`, `"warn"`, or `"critical"`.
     pub level: str = "ok"
     pub throttle_subagents: bool = false
@@ -159,4 +172,95 @@ pub fn sample_system_pressure() -> SystemPressureSnapshot needs { std.sys.Fs } {
     let memory = if mem_txt is .Some(t) { parse_psi_text(t) } else { PsiMetric {} }
     let (total_kib, avail_kib) = if meminfo_txt is .Some(t) { parse_meminfo_kib(t) } else { (0u64, 0u64) }
     evaluate_system_pressure(cpu, io, memory, total_kib, avail_kib, available)
+}
+
+/// Parses POSIX `df -kP <path>` output (identical across Linux and macOS) into
+/// `(total_bytes, avail_bytes, mount_path)`.
+pub fn parse_df_kp_bytes(output: str) -> Option<(u64, u64, str)> {
+    for raw_line in std.text.lines(output) {
+        let line = std.text.trim(raw_line)
+        if line.is_empty() || line.starts_with("Filesystem") {
+            continue
+        }
+        let normalized = line.replace("\t", " ")
+        let tokens: Vec<str> = []
+        for part in std.text.split(normalized, " ") {
+            let tok = std.text.trim(part)
+            if !tok.is_empty() {
+                tokens.push(tok)
+            }
+        }
+        if tokens.len() < 6u64 {
+            continue
+        }
+        let .Some(total_kib) = (try std.num.parse_u64(tokens[1u64])).ok() else { continue }
+        let .Some(avail_kib) = (try std.num.parse_u64(tokens[3u64])).ok() else { continue }
+        if total_kib == 0u64 {
+            continue
+        }
+        let mount_parts: Vec<str> = []
+        for i in 5u64..tokens.len() {
+            mount_parts.push(tokens[i].clone())
+        }
+        let mount = std.text.join(mount_parts, " ")
+        return .Some((total_kib * 1024u64, avail_kib * 1024u64, mount))
+    }
+    .None
+}
+
+/// Runs portable POSIX `df -kP <path>` with a 2-second timeout.
+pub fn sample_disk_space(path: str) -> Option<(u64, u64, str)> needs { std.sys.Process } {
+    let target = if path.trim().is_empty() { "/" } else { path.trim() }
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+        program: "df",
+        args: ["-kP", target.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: DISK_DF_TIMEOUT_NS,
+    })
+    match ran {
+        .Ok(out) => if !out.timed_out && out.status is .Code { code: 0u8 } { parse_df_kp_bytes(out.stdout) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// Enriches an existing `SystemPressureSnapshot` with disk headroom metrics and thresholds.
+pub fn with_disk_space(
+    snap: SystemPressureSnapshot,
+    total_bytes: u64,
+    avail_bytes: u64,
+    mount: str,
+) -> SystemPressureSnapshot {
+    let out = snap.clone()
+    out.disk_total_bytes = total_bytes
+    out.disk_avail_bytes = avail_bytes
+    out.disk_mount_path = mount.clone()
+    if total_bytes == 0u64 {
+        return out
+    }
+    let clamped_avail = if avail_bytes <= total_bytes { avail_bytes } else { total_bytes }
+    let used_pct = (((total_bytes - clamped_avail).to_f64()) * 100.0) / (total_bytes.to_f64())
+    out.disk_used_pct = used_pct
+    out.available = true
+
+    let is_critical = used_pct >= DISK_CRITICAL_USED_PCT || avail_bytes < DISK_CRITICAL_AVAIL_BYTES
+    let is_warn = !is_critical && (used_pct >= DISK_WARN_USED_PCT || avail_bytes < DISK_WARN_AVAIL_BYTES)
+    if is_critical {
+        out.low_disk_space = true
+        out.level = "critical"
+        out.throttle_subagents = true
+        if !out.reasons.contains("disk_space_critical") {
+            out.reasons.push("disk_space_critical")
+        }
+    } else if is_warn {
+        out.low_disk_space = true
+        if out.level == "ok" {
+            out.level = "warn"
+        }
+        if !out.reasons.contains("disk_space_low") {
+            out.reasons.push("disk_space_low")
+        }
+    }
+    out
 }

@@ -31,6 +31,30 @@ import { ServerUpdateAction, serverUpdateStageLabel } from "../ServerUpdateActio
 import { useAutoBalanceUpdateBanner } from "./useAutoBalanceUpdateBanner";
 import { ComposerServerUpdateIcon } from "./ComposerServerUpdateStatus";
 import {
+  buildLowDiskBannerItem,
+  buildMissingDirectoryBannerItem,
+  LowDiskSpaceBanner,
+  MissingDirectoryBanner,
+  requestRecoverDirectory,
+  requestStorageCleanup,
+  type DirectoryRecoveryAction,
+  type DirectoryRecoveryResult,
+  type DiskSpaceStatus,
+  type MissingDirectoryStatus,
+  type OsApiConnection,
+  type StorageCleanupResult,
+} from "./OsStatusBanners";
+export {
+  LowDiskSpaceBanner,
+  MissingDirectoryBanner,
+  type DirectoryRecoveryAction,
+  type DirectoryRecoveryResult,
+  type DiskSpaceStatus,
+  type MissingDirectoryStatus,
+  type OsApiConnection,
+  type StorageCleanupResult,
+};
+import {
   dismissServerUpdateFailure,
   isServerUpdateFailureDismissed,
   resolveServerConfigVersionMismatch,
@@ -53,6 +77,11 @@ interface SystemComposerBannersInput {
   readonly hasMultipleRegisteredEnvironments: boolean;
   readonly automaticEnvironment: boolean;
   readonly autoUpdateEnvironments: ReadonlyArray<EnvironmentPresentation>;
+  readonly diskSpaceStatus?: DiskSpaceStatus | null;
+  readonly missingDirectoryStatus?: MissingDirectoryStatus | null;
+  readonly osApiConnection?: OsApiConnection;
+  readonly onDiskCleanedUp?: (result: StorageCleanupResult) => void;
+  readonly onDirectoryRecovered?: (result: DirectoryRecoveryResult) => void;
 }
 
 /**
@@ -69,6 +98,11 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     hasMultipleRegisteredEnvironments,
     automaticEnvironment,
     autoUpdateEnvironments,
+    diskSpaceStatus,
+    missingDirectoryStatus,
+    osApiConnection,
+    onDiskCleanedUp,
+    onDirectoryRecovered,
   } = input;
   const gt = useGT();
   const messages = useMessages();
@@ -167,6 +201,45 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
   const [dismissedServerUpdateState, setDismissedServerUpdateState] = useState<
     typeof serverUpdateState | null
   >(null);
+  const [dismissedDiskKey, setDismissedDiskKey] = useState<string | null>(null);
+  const [diskCleanupBusy, setDiskCleanupBusy] = useState(false);
+  const [diskCleanupFeedback, setDiskCleanupFeedback] = useState<string | null>(null);
+  const [directoryBusyAction, setDirectoryBusyAction] = useState<DirectoryRecoveryAction | null>(
+    null,
+  );
+  const [directoryFeedback, setDirectoryFeedback] = useState<string | null>(null);
+  const handleDiskCleanupStable = useStableCallback(async () => {
+    setDiskCleanupBusy(true);
+    setDiskCleanupFeedback(null);
+    const result = await requestStorageCleanup(osApiConnection);
+    setDiskCleanupBusy(false);
+    if (result.ok) {
+      setDiskCleanupFeedback("Storage cleanup complete.");
+      onDiskCleanedUp?.(result);
+    } else {
+      setDiskCleanupFeedback(result.error ?? "Storage cleanup failed.");
+    }
+  });
+  const handleDirectoryRecoveryStable = useStableCallback(
+    async (action: DirectoryRecoveryAction) => {
+      if (!missingDirectoryStatus) return;
+      setDirectoryBusyAction(action);
+      setDirectoryFeedback(null);
+      const result = await requestRecoverDirectory({
+        action,
+        path: missingDirectoryStatus.path,
+        threadId: missingDirectoryStatus.threadId,
+        projectId: missingDirectoryStatus.projectId,
+        connection: osApiConnection,
+      });
+      setDirectoryBusyAction(null);
+      if (result.ok) {
+        onDirectoryRecovered?.(result);
+      } else {
+        setDirectoryFeedback(result.error ?? "Directory recovery failed.");
+      }
+    },
+  );
   const serverUpdateFailureDismissed =
     serverUpdateState === dismissedServerUpdateState ||
     isServerUpdateFailureDismissed(serverUpdateState);
@@ -294,6 +367,30 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       });
     }
     if (autoBalanceUpdateBanner) items.push(autoBalanceUpdateBanner);
+    const diskKey = diskSpaceStatus
+      ? `${diskSpaceStatus.disk_mount_path ?? "root"}:${Math.round(diskSpaceStatus.disk_used_pct)}`
+      : null;
+    if (diskSpaceStatus && diskSpaceStatus.low_disk_space && dismissedDiskKey !== diskKey) {
+      items.push(
+        buildLowDiskBannerItem({
+          status: diskSpaceStatus,
+          busy: diskCleanupBusy,
+          feedback: diskCleanupFeedback,
+          onCleanup: () => void handleDiskCleanupStable(),
+          onDismiss: () => setDismissedDiskKey(diskKey),
+        }),
+      );
+    }
+    if (missingDirectoryStatus && missingDirectoryStatus.path.trim().length > 0) {
+      items.push(
+        buildMissingDirectoryBannerItem({
+          status: missingDirectoryStatus,
+          busyAction: directoryBusyAction,
+          feedback: directoryFeedback,
+          onAction: (action) => void handleDirectoryRecoveryStable(action),
+        }),
+      );
+    }
     return items;
   })() as ComposerBannerStackItem[];
 }

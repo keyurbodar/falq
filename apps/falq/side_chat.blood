@@ -153,6 +153,20 @@ pub struct BtwDeleteReply {
     pub deleted: bool
 }
 
+@derive(std.Json)
+pub struct SideChatPromoteRequest {
+    pub title: Option<str> = .None
+    pub cwd: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SideChatPromoteReply {
+    pub ok: bool
+    pub thread_id: str
+    pub title: str = ""
+    pub message_count: u64 = 0u64
+}
+
 /// What `btw_delta` carries.
 @derive(std.Json)
 pub struct BtwDeltaEvent {
@@ -381,4 +395,99 @@ priv fn delete_side_topic(fx: FalqRuntime, id: str, topic_id: str) -> BtwDeleteR
     let cancelled = cancel_side_run(fx, topic_id)
     let deleted = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s => try s.delete_btw_topic(id, topic_id) }?
     BtwDeleteReply { ok: cancelled || deleted, cancelled: cancelled, deleted: deleted }
+}
+
+/// Promotes a `/btw` side-chat topic into a standalone top-level thread, preserving `cwd`, `harness`, and `model`.
+pub fn promote_side_chat_to_thread(
+    fx: FalqRuntime,
+    id: str,
+    side_id: str,
+    body: SideChatPromoteRequest,
+) -> SideChatPromoteReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+    let parent = existing_thread(fx, id)?
+    let now_ms = wall_ms()
+    let new_thread_id = fresh_op_id("thr")
+    let requested_cwd = if body.cwd is .Some(raw) && !raw.trim().is_empty() {
+        expand_home_path(raw, fx.home_dir)
+    } else {
+        parent.cwd.clone()
+    }
+    let res = std.sync.Shared.with_mutex<store.Store, Result<Option<(str, u64)>, bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let topics = s.list_btw_topics(id)?
+            let matched: Option<store.BtwTopicRow> = .None
+            for topic in topics {
+                if topic.id == side_id {
+                    matched = .Some(topic.clone())
+                    break
+                }
+            }
+            let .Some(topic) = matched else {
+                return .Ok(.None)
+            }
+            let turns = s.list_btw_turns(side_id)?
+            let requested_title = if body.title is .Some(t) && !t.trim().is_empty() {
+                t.trim().clone()
+            } else if !topic.title.trim().is_empty() {
+                topic.title.trim().clone()
+            } else {
+                "${parent.title} (side chat)"
+            }
+            let row = store.ThreadRow {
+                id: new_thread_id.clone(),
+                title: requested_title.clone(),
+                cwd: requested_cwd.clone(),
+                model: parent.model.clone(),
+                harness: parent.harness.clone(),
+                machine_id: parent.machine_id.clone(),
+                interaction_mode: parent.interaction_mode.clone(),
+                runtime_mode: parent.runtime_mode.clone(),
+                status: "idle",
+                brief: "",
+                provider_session_ids_json: "{}",
+                created_at: now_ms,
+                updated_at: now_ms,
+            }
+            s.upsert_thread(row)?
+            let msg_count = 0u64
+            for turn in turns {
+                let q = turn.question.trim()
+                if !q.is_empty() {
+                    s.append_event(store.EventRow {
+                        id: fresh_op_id("evt"),
+                        thread_id: new_thread_id.clone(),
+                        author: "user",
+                        text: turn.question.clone(),
+                        created_at: if turn.created_at > 0i64 { turn.created_at } else { now_ms },
+                    })?
+                    msg_count = msg_count + 1u64
+                }
+                let ans = turn.answer.trim()
+                if !ans.is_empty() {
+                    s.append_event(store.EventRow {
+                        id: fresh_op_id("evt"),
+                        thread_id: new_thread_id.clone(),
+                        author: "assistant",
+                        text: turn.answer.clone(),
+                        created_at: if turn.updated_at > 0i64 { turn.updated_at } else { now_ms },
+                    })?
+                    msg_count = msg_count + 1u64
+                }
+            }
+            publish_whole_thread(fx.hub, mut s, row)
+            .Ok(.Some((requested_title, msg_count)))
+        } catch {
+            e => .Err(e)
+        }
+    }
+    match res {
+        .Ok(.Some((title, count))) => SideChatPromoteReply {
+            ok: true,
+            thread_id: new_thread_id,
+            title: title,
+            message_count: count,
+        }
+        .Ok(.None) => fail answered(404u16, "unknown_side_chat", "no side chat '${side_id}' on thread '${id}'")
+        .Err(e) => fail store_failed(e)
+    }
 }

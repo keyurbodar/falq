@@ -1,5 +1,7 @@
+import { falqEnvironments } from "@falq/client-runtime/falq";
 import {
   API_VERSION,
+  type FalqPluginLiveApi,
   type FalqPluginSdk,
   type JsonValue,
   Portal,
@@ -8,6 +10,10 @@ import {
   TitleBarItem,
   TitleBarTitle,
   Tokens,
+  useLiveQuery,
+  useLiveRow,
+  usePreference,
+  usePreHold,
   type UseTopic,
   useAnchoredPosition,
 } from "@falq/sdk";
@@ -51,6 +57,27 @@ export function createPluginSdk(
     const threadId = topics.get("activeThreadId");
     return typeof threadId === "string" ? threadId : null;
   };
+
+  const activeLiveEnv = () => {
+    for (const env of falqEnvironments.values()) {
+      if (env.liveBridge || env.liveClient) return env;
+    }
+    return undefined;
+  };
+  const liveApi: FalqPluginLiveApi = Object.freeze<FalqPluginLiveApi>({
+    useLiveQuery: <Row = Record<string, unknown>>(viewId: number | null, lingerMs?: number) =>
+      useLiveQuery<Row>(activeLiveEnv()?.liveBridge, viewId, lingerMs),
+    useLiveRow: <Row = Record<string, unknown>>(viewId: number | null, rowId: string | null) =>
+      useLiveRow<Row>(activeLiveEnv()?.liveBridge, viewId, rowId),
+    usePreHold: (lingerMs?: number) => usePreHold(activeLiveEnv()?.liveBridge, lingerMs),
+    usePreference: <T = unknown>(key: string, fallback: T) =>
+      usePreference<T>(activeLiveEnv()?.liveClient, extId, key, fallback),
+    invokeAction: async (action: string, args?: Readonly<Record<string, unknown>>) => {
+      const client = activeLiveEnv()?.liveClient;
+      if (!client) throw new Error("No active Falq LiveGrid connection for sdk.live.invokeAction");
+      return client.invokePluginAction(extId, action, args);
+    },
+  });
 
   return Object.freeze<FalqPluginSdk>({
     apiVersion: API_VERSION,
@@ -112,6 +139,7 @@ export function createPluginSdk(
     }),
     pageSlot: <Value extends JsonValue>(key: string, initial: Value) =>
       createPageSlot(pageSlots, extId, key, initial),
+    live: liveApi,
 
     ui: pluginUi,
 

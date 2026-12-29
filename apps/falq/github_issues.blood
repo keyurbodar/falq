@@ -65,6 +65,11 @@ pub fn dispatch_github_ext_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if (route_id >= 9820u32 && route_id <= 9834u32) || (route_id >= 9870u32 && route_id <= 9873u32) {
+        if !check_builtin_module_enabled(fx, "github") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'github' is disabled"))
+        }
+    }
     match route_id {
         ROUTE_GH_ISSUES_LIST => .Some(gh_ext_reply(try handle_gh_issues_list(fx, req)))
         ROUTE_GH_ISSUES_TEMPLATES => .Some(gh_ext_reply(try handle_gh_issues_templates(req)))

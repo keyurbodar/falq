@@ -2344,7 +2344,7 @@ pub layer FalqWebApiLive(
             let effective_mask = if mask != 0u64 { mask } else if goal_changed { live.THREAD_COL_GOAL } else { live.THREAD_COL_UPDATED_AT }
             let _ = emit_live_commit(fx, live.CommitRecord {
                 table: live.TABLE_THREADS,
-                scope: "",
+                scope: row.cwd.clone(),
                 row_id: row.id.clone(),
                 op: .Upsert,
                 changed_cols: effective_mask,

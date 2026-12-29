@@ -40,6 +40,8 @@ priv const EXT_SOURCES_META_KEY: str = "ext_sources_json"
 
 priv const BUN_RPC_TIMEOUT_MS: u64 = 8_000u64
 priv const BUN_RPC_POLL_MS: u64 = 10u64
+priv const MAX_LIVE_VIEWS: u64 = 256u64
+priv const MAX_PLUGIN_ACTION_MUTATIONS: u64 = 64u64
 
 // ---- Helpers ----
 
@@ -100,7 +102,7 @@ pub fn emit_live_commit(
     splices
 }
 
-/// Periodic background zero-RAM Durable v2 sleeper sweep invoked by `serve.blood`'s `routine_loop`.
+/// Periodic background zero-RAM Durable v2 sleeper sweep + `.Ready` task executor invoked by `serve.blood`'s `routine_loop`.
 pub fn maybe_tick_durable_v2_sleepers(
     fx: FalqRuntime,
     now_ms: i64,
@@ -118,6 +120,31 @@ pub fn maybe_tick_durable_v2_sleepers(
             sort_key: now_ms,
             payload_json: "{\"task_id\":${std.json.encode(task_id)},\"phase\":\"Ready\"}",
         })
+    }
+    // Claim and advance `.Ready` Durable v2 tasks that carry `auto_complete: true` (autonomous micro-phases).
+    let ready_tasks = std.sync.Shared.with_mutex<store.Store, Vec<durable.PhasedTask>>(fx.db) { mut s =>
+        s.list_phased_tasks(32i64) ?? []
+    }
+    for task in ready_tasks {
+        if task.phase == .Ready && task.state_json.contains("\"auto_complete\":true") {
+            let next = task.clone()
+            if next.claim() && next.complete(next.state_json.clone()) {
+                let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                    (try s.upsert_phased_task(next, now_ms)).is_ok()
+                }
+                if ok {
+                    let _ = emit_live_commit(fx, live.CommitRecord {
+                        table: live.TABLE_WORKFLOWS,
+                        scope: "durable_v2",
+                        row_id: next.task_id.clone(),
+                        op: .Upsert,
+                        changed_cols: live.COL_ALL,
+                        sort_key: now_ms,
+                        payload_json: std.json.encode(next),
+                    })
+                }
+            }
+        }
     }
 }
 
@@ -150,14 +177,27 @@ priv fn check_plugin_entry_allowed(fx: FalqRuntime, entry: str) -> Result<str, s
     .Err("untrusted_plugin_path: plugin entry must reside inside ${root}")
 }
 
+/// Resolves `falq_plugin_host.ts` strictly from `<data_dir>/scripts` or the executable's own
+/// install prefix (`/proc/self/exe` -> `<exe_dir>/../scripts`) — NEVER from untrusted relative CWD!
 priv fn find_plugin_host_script(fx: FalqRuntime) -> Option<str> needs { std.sys.Fs } {
-    let candidates: Vec<str> = [
-        "scripts/falq_plugin_host.ts",
-        std.path.join(le_data_dir(fx), "scripts/falq_plugin_host.ts"),
-    ]
-    for c in candidates {
-        if std.sys.Fs.exists(c) ?? false {
-            return .Some(c.clone())
+    let data_script = std.path.join(le_data_dir(fx), "scripts/falq_plugin_host.ts")
+    if std.sys.Fs.exists(data_script) ?? false {
+        return .Some(data_script)
+    }
+    if (try std.sys.Fs.read_link("/proc/self/exe")).ok() is .Some(exe_path) {
+        let exe_dir = std.path.parent(exe_path) ?? ""
+        if !exe_dir.is_empty() {
+            let sibling = std.path.join(exe_dir, "scripts/falq_plugin_host.ts")
+            if std.sys.Fs.exists(sibling) ?? false {
+                return .Some(sibling)
+            }
+            let parent_dir = std.path.parent(exe_dir) ?? ""
+            if !parent_dir.is_empty() {
+                let prefix_script = std.path.join(parent_dir, "scripts/falq_plugin_host.ts")
+                if std.sys.Fs.exists(prefix_script) ?? false {
+                    return .Some(prefix_script)
+                }
+            }
         }
     }
     .None
@@ -233,6 +273,7 @@ priv fn call_bun_plugin_host(
         let deadline_ms = wall_ms() + BUN_RPC_TIMEOUT_MS.to_i64()
         let outcome: Result<str, str> = .Err("Bun plugin host timed out")
         let alive = true
+        let got_reply = false
         while wall_ms() < deadline_ms {
             match rpc.poll(BUN_RPC_POLL_MS) {
                 .Idle => {}
@@ -244,6 +285,7 @@ priv fn call_bun_plugin_host(
                 .Message { message } => match message {
                     .Response { response } => {
                         if response.id == req_id {
+                            got_reply = true
                             outcome = match response.outcome {
                                 .Result { raw } => .Ok(raw.clone())
                                 .Error { error } => .Err(error.message.clone())
@@ -256,7 +298,8 @@ priv fn call_bun_plugin_host(
             }
         }
 
-        if alive {
+        // Recycle/kill StdioRpc on timeout or pipe error so a desynced late response can NEVER poison the next caller!
+        if alive && got_reply {
             slot = .Some(move rpc)
         } else {
             agent.StdioRpc.close(move rpc)
@@ -314,6 +357,14 @@ priv fn handle_live_views_post(fx: FalqRuntime, req: http.Request) -> http.Respo
     let limit = le_u64(body, "limit", 100u64)
     // Load bounded backing set (`max(limit * 2, 200)`) so top-K delete backfill works immediately!
     let backing_limit: i64 = if limit == 0u64 { 200i64 } else { std.num.max(limit * 2u64, 200u64).to_i64() }
+
+    // Enforce bounded live view cap so clients cannot exhaust SoA view slots.
+    let active_views = std.sync.Shared.with_mutex<store.LiveStoreHub, u64>(fx.live_hub) { mut h =>
+        h.registry.stats().active_views
+    }
+    if active_views >= MAX_LIVE_VIEWS {
+        return http.Response.error_json(429u16, "too_many_views", "active live view limit (${MAX_LIVE_VIEWS}) reached")
+    }
 
     // Consistent lock order (`fx.db` -> `fx.live_hub`) eliminates the race between SQLite snapshot and view registration!
     let (vid, cursor, rows) = std.sync.Shared.with_mutex<store.Store, (u64, live.Cursor, Vec<live.WindowRow>)>(fx.db) { mut s =>
@@ -422,7 +473,7 @@ priv struct DurableTickReply {
     pub woken: Vec<str> = []
 }
 
-priv fn handle_durable_tasks_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_durable_tasks_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if !check_builtin_module_enabled(fx, "workflows") {
         return http.Response.error_json(503u16, "module_disabled", "built-in module 'workflows' is disabled")
     }
@@ -452,19 +503,36 @@ priv fn handle_durable_tasks_post(fx: FalqRuntime, req: http.Request) -> http.Re
         try s.upsert_phased_task(task, now_ms)
     }
     match saved {
-        .Ok(_) => http.Response.json(200u16, DurableTaskReply { ok: true, task: task })
+        .Ok(_) => {
+            let _ = emit_live_commit(fx, live.CommitRecord {
+                table: live.TABLE_WORKFLOWS,
+                scope: "durable_v2",
+                row_id: task.task_id.clone(),
+                op: .Upsert,
+                changed_cols: live.COL_ALL,
+                sort_key: now_ms,
+                payload_json: std.json.encode(task),
+            })
+            http.Response.json(200u16, DurableTaskReply { ok: true, task: task })
+        }
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
 }
 
 priv fn handle_durable_tasks_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    if !check_builtin_module_enabled(fx, "workflows") {
+        return http.Response.error_json(503u16, "module_disabled", "built-in module 'workflows' is disabled")
+    }
     let tasks = std.sync.Shared.with_mutex<store.Store, Vec<durable.PhasedTask>>(fx.db) { mut s =>
         s.list_phased_tasks(100i64) ?? []
     }
     http.Response.json(200u16, DurableTasksListReply { ok: true, tasks: tasks })
 }
 
-priv fn handle_durable_task_signal(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_durable_task_signal(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if !check_builtin_module_enabled(fx, "workflows") {
+        return http.Response.error_json(503u16, "module_disabled", "built-in module 'workflows' is disabled")
+    }
     let task_id = raw_id.trim()
     if task_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "task_id required")
@@ -490,13 +558,27 @@ priv fn handle_durable_task_signal(fx: FalqRuntime, raw_id: str, req: http.Reque
         }
     }
     match updated {
-        .Ok(.Some(t)) => http.Response.json(200u16, DurableTaskReply { ok: true, task: t })
+        .Ok(.Some(t)) => {
+            let _ = emit_live_commit(fx, live.CommitRecord {
+                table: live.TABLE_WORKFLOWS,
+                scope: "durable_v2",
+                row_id: t.task_id.clone(),
+                op: .Upsert,
+                changed_cols: live.COL_ALL,
+                sort_key: now_ms,
+                payload_json: std.json.encode(t),
+            })
+            http.Response.json(200u16, DurableTaskReply { ok: true, task: t })
+        }
         .Ok(.None) => http.Response.error_json(404u16, "not_found", "durable task '${task_id}' not found")
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
 }
 
-priv fn handle_durable_tasks_tick(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_durable_tasks_tick(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if !check_builtin_module_enabled(fx, "workflows") {
+        return http.Response.error_json(503u16, "module_disabled", "built-in module 'workflows' is disabled")
+    }
     let body = match le_parse_obj(req) {
         .Ok(v) => v
         .Err(r) => return r
@@ -506,7 +588,20 @@ priv fn handle_durable_tasks_tick(fx: FalqRuntime, req: http.Request) -> http.Re
         try s.tick_sleeping_phased_tasks(now_ms)
     }
     match woken {
-        .Ok(list) => http.Response.json(200u16, DurableTickReply { ok: true, woken: list })
+        .Ok(list) => {
+            for wid in list {
+                let _ = emit_live_commit(fx, live.CommitRecord {
+                    table: live.TABLE_WORKFLOWS,
+                    scope: "durable_v2",
+                    row_id: wid.clone(),
+                    op: .Upsert,
+                    changed_cols: live.COL_ALL,
+                    sort_key: now_ms,
+                    payload_json: "{\"task_id\":${std.json.encode(wid)},\"phase\":\"Ready\"}",
+                })
+            }
+            http.Response.json(200u16, DurableTickReply { ok: true, woken: list })
+        }
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
 }
@@ -525,20 +620,10 @@ priv struct BuiltinModuleReply {
     pub module: ext.BuiltinModule
 }
 
-priv fn handle_ext_modules_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    // Read-through `HotKvCache` (Blood native LSM) so repeated module checks hit zero SQLite locks!
-    let cached = std.sync.Shared.with_mutex<store.HotKvCache, Option<str>>(fx.hot_kv) { mut c =>
-        c.get("builtin_modules_reply")
-    }
-    if cached is .Some(raw) {
-        return http.Response.ok(raw).with_content_type("application/json; charset=utf-8")
-    }
+priv fn handle_ext_modules_get(fx: FalqRuntime) -> http.Response {
+    // Always read live `in_use` + `enabled` state directly from memory (<200ns, never stale!).
     let mods = std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, Vec<ext.BuiltinModule>>(fx.builtin_modules) { mut r => r.list() }
-    let encoded = std.json.encode(BuiltinModulesReply { ok: true, modules: mods })
-    std.sync.Shared.with_mutex<store.HotKvCache, ()>(fx.hot_kv) { mut c =>
-        c.put("builtin_modules_reply", encoded)
-    }
-    http.Response.ok(encoded).with_content_type("application/json; charset=utf-8")
+    http.Response.json(200u16, BuiltinModulesReply { ok: true, modules: mods })
 }
 
 priv fn handle_ext_module_toggle(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -904,6 +989,29 @@ priv fn handle_ext_plugin_action(
     }
     prefs_w.end_object()
 
+    // Snapshot existing rows of all declared plugin tables so `ctx.table(name).rows()` and `ctx.db.get`/`patch` work live!
+    let schema_opt = std.sync.Shared.with_mutex<ext.PluginSchemaRegistry, Option<ext.PluginSchemaDecl>>(fx.plugin_schemas) { mut r => r.get(pid) }
+    let declared_tables: Vec<str> = match schema_opt {
+        .Some(decl) => {
+            let names: Vec<str> = []
+            for t in decl.tables { names.push(t.name.clone()) }
+            names
+        }
+        .None => []
+    }
+    let rows_w = std.json.Writer.new()
+    rows_w.begin_object()
+    if !declared_tables.is_empty() {
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            for tname in declared_tables {
+                let db_rows = s.list_ext_plugin_rows(pid, tname, 500i64) ?? []
+                rows_w.key(tname)
+                let _ = (try rows_w.raw(std.json.encode(db_rows))).is_ok()
+            }
+        }
+    }
+    rows_w.end_object()
+
     let pw = std.json.Writer.new()
     pw.begin_object()
     pw.field_str("plugin_id", pid)
@@ -911,6 +1019,7 @@ priv fn handle_ext_plugin_action(
     pw.field_str("entry", entry)
     pw.field_str("args_json", args_json)
     pw.field_str("prefs_json", prefs_w.finish())
+    pw.field_str("rows_json", rows_w.finish())
     pw.end_object()
 
     let raw_reply = match call_bun_plugin_host(fx, "invoke_action", pw.finish()) {
@@ -931,34 +1040,33 @@ priv fn handle_ext_plugin_action(
         })
     }
 
+    // Coalesce repeated mutations to the same `(table, row_id)` within one action (last-write-wins),
+    // enforcing bounded max-mutations-per-action without false conflicts on multi-mutation rows!
     let now_ms = wall_ms()
-    let tx_muts: Vec<store.ExtPluginMutation> = []
-    let batch_ops: Vec<durable.GroupWriteOp> = []
+    let coalesced_keys: Vec<str> = []
+    let coalesced_map: Map<str, store.ExtPluginMutation> = Map.new()
     for m in decoded.mutations {
         if !ext.is_valid_ident(m.table) || m.row_id.trim().is_empty() { continue }
-        tx_muts.push(store.ExtPluginMutation {
+        let k = "${m.table}:${m.row_id}"
+        if coalesced_map.get_view(k) is .None {
+            coalesced_keys.push(k.clone())
+        }
+        coalesced_map.insert(k, store.ExtPluginMutation {
             table_name: m.table.clone(),
             op: m.op.clone(),
             row_id: m.row_id.clone(),
             sort_key: if m.sort_key == 0i64 { now_ms } else { m.sort_key },
             payload_json: m.payload_json.clone(),
         })
-        batch_ops.push(durable.GroupWriteOp {
-            op_id: "${pid}:${m.table}:${m.row_id}",
-            task_id: "${pid}:${m.table}:${m.row_id}",
-            expected_phase_index: 0u64,
-            next_phase: .Done,
-            payload_json: m.payload_json.clone(),
-        })
     }
-
-    // Validate batch limit via Durable v2 `GroupCommitPlanner` before committing!
-    let plan_ok = std.sync.Shared.with_mutex<store.LiveStoreHub, bool>(fx.live_hub) { mut h =>
-        let empty_vers: Map<str, u64> = Map.new()
-        h.planner.commit_batch(batch_ops.view_of(), mut empty_vers) is .Committed { .. }
+    if coalesced_keys.len() > MAX_PLUGIN_ACTION_MUTATIONS {
+        return http.Response.error_json(413u16, "batch_limit_exceeded", "plugin action exceeded atomic group-commit batch limit (${MAX_PLUGIN_ACTION_MUTATIONS})")
     }
-    if !plan_ok {
-        return http.Response.error_json(413u16, "batch_limit_exceeded", "plugin action exceeded atomic group-commit batch limit")
+    let tx_muts: Vec<store.ExtPluginMutation> = []
+    for k in coalesced_keys {
+        if coalesced_map.get_cloned(k) is .Some(mut_op) {
+            tx_muts.push(mut_op)
+        }
     }
 
     // Commit ALL mutations inside ONE `BEGIN IMMEDIATE ... COMMIT` SQLite transaction!
@@ -1001,7 +1109,7 @@ priv fn handle_ext_plugin_action(
     })
 }
 
-priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let acquired_mod = std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, bool>(fx.builtin_modules) { mut r =>
         r.acquire("lua_codemode")
     }
@@ -1011,12 +1119,12 @@ priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Resp
     defer {
         std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, ()>(fx.builtin_modules) { mut r => r.release("lua_codemode") }
     }
-    let acquired = std.sync.Shared.with_mutex<ext.CreditWindow, bool>(fx.bun_credits) { mut w => w.try_acquire() }
+    let acquired = std.sync.Shared.with_mutex<ext.CreditWindow, bool>(fx.lua_credits) { mut w => w.try_acquire() }
     if !acquired {
         return http.Response.error_json(429u16, "backpressure", "Lua execution credit window exhausted")
     }
     defer {
-        std.sync.Shared.with_mutex<ext.CreditWindow, ()>(fx.bun_credits) { mut w => w.release() }
+        std.sync.Shared.with_mutex<ext.CreditWindow, ()>(fx.lua_credits) { mut w => w.release() }
     }
     let body = match le_parse_obj(req) {
         .Ok(v) => v
@@ -1029,7 +1137,16 @@ priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Resp
     let input_json = le_str(body, "input_json", "{}")
     // Server-side owner gate: NEVER trust a client `"uncapped": true` unless server explicitly permits trusted workspace plugins.
     let uncapped = le_bool(body, "uncapped", false) && fx.trust_workspace_plugins
-    let reply = ext.eval_lua_script(code, input_json, uncapped)
+    // Inject live Falq OS snapshot so Lua Code Mode scripts can call `falq.call('list_threads'|'list_modules'|'list_tasks')` in <1ms!
+    let (threads_json, tasks_json) = std.sync.Shared.with_mutex<store.Store, (str, str)>(fx.db) { mut s =>
+        let th = s.list_threads(50i64) ?? []
+        let tk = s.list_phased_tasks(50i64) ?? []
+        (std.json.encode(th), std.json.encode(tk))
+    }
+    let modules_json = std.json.encode(
+        std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, Vec<ext.BuiltinModule>>(fx.builtin_modules) { mut r => r.list() },
+    )
+    let reply = ext.eval_lua_script(code, input_json, uncapped, threads_json, modules_json, tasks_json)
     let status = if reply.ok { 200u16 } else { 400u16 }
     http.Response.json(status, reply)
 }
@@ -1115,8 +1232,15 @@ priv fn handle_ext_sources_install(fx: FalqRuntime, req: http.Request) -> http.R
     if check_plugin_entry_allowed(fx, entry) is .Err(why) {
         return http.Response.error_json(403u16, "untrusted_plugin_path", why)
     }
-    let _ = (try std.sys.Fs.make_dir_all(install_dir)).is_ok()
-    let sha = ext.resolve_git_head_sha(install_dir)
+    let sha = if kind == "git" {
+        match ext.clone_git_source(spec, install_dir) {
+            .Ok(s) => s
+            .Err(err_msg) => return http.Response.error_json(502u16, "git_clone_failed", err_msg)
+        }
+    } else {
+        let _ = (try std.sys.Fs.make_dir_all(install_dir)).is_ok()
+        ext.resolve_git_head_sha(install_dir)
+    }
     let docs = ext.index_plugin_docs(install_dir)
     let docs_paths: Vec<str> = []
     for d in docs { docs_paths.push(d.path.clone()) }
@@ -1164,7 +1288,14 @@ priv fn handle_ext_sources_update(fx: FalqRuntime, raw_id: str) -> http.Response
         if existing.plugin_id == pid {
             found = true
             old_sha = existing.pinned_sha.clone()
-            let refreshed_sha = ext.resolve_git_head_sha(existing.install_dir)
+            let refreshed_sha = if existing.source_kind == "git" {
+                match ext.pull_git_source(existing.install_dir) {
+                    .Ok(s) => s
+                    .Err(err_msg) => return http.Response.error_json(502u16, "git_pull_failed", err_msg)
+                }
+            } else {
+                ext.resolve_git_head_sha(existing.install_dir)
+            }
             new_sha = if refreshed_sha.is_empty() { existing.pinned_sha.clone() } else { refreshed_sha }
             let docs = ext.index_plugin_docs(existing.install_dir)
             docs_count = docs.len()

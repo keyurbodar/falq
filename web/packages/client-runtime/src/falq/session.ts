@@ -79,6 +79,8 @@ export interface FalqTransportOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly webSocket?: FalqWebSocketConstructor;
   readonly now?: () => number;
+  /** Optional shared Effect `AtomRegistry` so LiveGrid atoms integrate directly into React's RegistryContext. */
+  readonly atomRegistry?: AtomRegistry.AtomRegistry;
   /** Where the app's settings are kept; the browser's own storage without it. */
   readonly storage?: FalqSettingsStorage | null;
   /** Called whenever Falq rejects the bearer token (401/403 or close 4001), with the rejected token. */
@@ -873,7 +875,7 @@ const connectFalq = Effect.fnUntraced(function* (
   const liveBridge =
     environment.liveBridge ??
     createLiveGridBridge(
-      AtomRegistry.make(),
+      options.atomRegistry ?? AtomRegistry.make(),
       options.now !== undefined ? { now: options.now } : undefined,
     );
   environment.liveBridge = liveBridge;
@@ -1129,7 +1131,7 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
     const environment: Environment = {
       store: new FalqStore(descriptor, options.now),
       liveBridge: createLiveGridBridge(
-        AtomRegistry.make(),
+        options.atomRegistry ?? AtomRegistry.make(),
         options.now !== undefined ? { now: options.now } : undefined,
       ),
       liveClient: null,

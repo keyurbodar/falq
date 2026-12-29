@@ -1,4 +1,10 @@
 import {
+  type BuiltinModuleInfo,
+  createLiveExtClient,
+  resolvePluginPreferences,
+  type ResolvedPluginPreference,
+} from "@falq/client-runtime/falq/liveExtClient";
+import {
   type DerivedThemePreview,
   deriveWcagThemePreview,
 } from "@falq/client-runtime/plugins";
@@ -226,6 +232,78 @@ export function MobilePluginCatalogSection({ connection }: MobilePluginCatalogSe
     void load();
   }, [load]);
 
+  const [modules, setModules] = useState<readonly BuiltinModuleInfo[]>([]);
+  const [pluginSources, setPluginSources] = useState<readonly Record<string, unknown>[]>([]);
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+  const [pluginPrefs, setPluginPrefs] = useState<readonly ResolvedPluginPreference[]>([]);
+
+  const liveExtClient = useMemo(() => {
+    if (!activeConnection || !normalizeBase(activeConnection.httpBaseUrl)) return null;
+    const base = normalizeBase(activeConnection.httpBaseUrl);
+    const tok = activeConnection.bearerToken?.trim();
+    return createLiveExtClient({
+      baseUrl: base,
+      authHeader: () => (tok ? `Bearer ${tok}` : null),
+      fetchImpl: activeConnection.fetchFn ?? platformFetch,
+    });
+  }, [activeConnection]);
+
+  useEffect(() => {
+    if (!liveExtClient) return;
+    let cancelled = false;
+    void Promise.all([
+      liveExtClient.listBuiltinModules().catch(() => null),
+      liveExtClient.listPluginSources().catch(() => null),
+    ]).then(([modsRes, srcsRes]) => {
+      if (cancelled) return;
+      if (modsRes?.ok) setModules(modsRes.modules);
+      if (srcsRes?.ok) setPluginSources(srcsRes.sources);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [liveExtClient]);
+
+  const handleToggleModule = useCallback(
+    async (mod: BuiltinModuleInfo) => {
+      if (!liveExtClient) return;
+      setBusy(true);
+      try {
+        const res = await liveExtClient.toggleBuiltinModule(mod.id, !mod.enabled);
+        if (res.ok) {
+          setModules((prev) => prev.map((m) => (m.id === mod.id ? res.module : m)));
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [liveExtClient],
+  );
+
+  const handleOpenPluginPrefs = useCallback(
+    async (pluginId: string) => {
+      if (!liveExtClient) return;
+      setSelectedPluginId(pluginId);
+      const res = await liveExtClient.getPluginPreferences(pluginId).catch(() => null);
+      if (res?.ok) {
+        setPluginPrefs(resolvePluginPreferences(res.schema, res.values));
+      }
+    },
+    [liveExtClient],
+  );
+
+  const handleToggleBoolPref = useCallback(
+    async (pluginId: string, pref: ResolvedPluginPreference) => {
+      if (!liveExtClient) return;
+      const nextVal = !Boolean(pref.value);
+      const res = await liveExtClient.patchPluginPreferences(pluginId, { [pref.key]: nextVal });
+      if (res.ok) {
+        setPluginPrefs(resolvePluginPreferences(res.schema, res.values));
+      }
+    },
+    [liveExtClient],
+  );
+
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return data.entries;
@@ -437,6 +515,156 @@ export function MobilePluginCatalogSection({ connection }: MobilePluginCatalogSe
                 </Pressable>
               </View>
             ))}
+          </View>
+        )}
+
+        {modules.length > 0 && (
+          <View layout={{ flexDirection: "column", gap: 6, marginTop: 10 }}>
+            <Text fontSize={12} fontWeight="semibold" color={theme.foreground}>
+              Built-in Falq Modules
+            </Text>
+            {modules.map((mod) => (
+              <View
+                key={mod.id}
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: 8,
+                  borderWidth: 1,
+                }}
+                style={{
+                  background: theme.card,
+                  borderColor: theme.borderSubtle,
+                  cornerRadius: 10,
+                }}
+              >
+                <View layout={{ flex: 1, gap: 2 }}>
+                  <Text fontSize={12} fontWeight="semibold" color={theme.foreground}>
+                    {mod.title}
+                  </Text>
+                  <Text fontSize={10} color={theme.muted} numberOfLines={2}>
+                    {`${mod.category} · in_use=${mod.in_use} — ${mod.description}`}
+                  </Text>
+                </View>
+                <Pressable
+                  disabled={busy}
+                  onPress={() => void handleToggleModule(mod)}
+                  layout={{ paddingHorizontal: 10, paddingVertical: 6 }}
+                  style={{
+                    background: mod.enabled ? theme.primary : theme.subtle,
+                    cornerRadius: 999,
+                  }}
+                >
+                  <Text
+                    fontSize={10}
+                    fontWeight="semibold"
+                    color={mod.enabled ? theme.primaryForeground : theme.muted}
+                  >
+                    {mod.enabled ? "ON" : "OFF"}
+                  </Text>
+                </Pressable>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {pluginSources.length > 0 && (
+          <View layout={{ flexDirection: "column", gap: 6, marginTop: 10 }}>
+            <Text fontSize={12} fontWeight="semibold" color={theme.foreground}>
+              Installed Plugin Sources & Preferences
+            </Text>
+            {pluginSources.map((src) => {
+              const pid = String(src.plugin_id ?? "");
+              const sha = String(src.pinned_sha ?? "");
+              return (
+                <View
+                  key={pid}
+                  layout={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: 8,
+                    borderWidth: 1,
+                  }}
+                  style={{
+                    background: theme.card,
+                    borderColor: theme.borderSubtle,
+                    cornerRadius: 10,
+                  }}
+                >
+                  <View layout={{ flex: 1, gap: 2 }}>
+                    <Text fontSize={12} fontWeight="semibold" color={theme.foreground}>
+                      {pid}
+                    </Text>
+                    <Text fontSize={10} color={theme.muted}>
+                      {`${String(src.source_kind ?? "folder")} · api ${String(src.api_range ?? "^1")}${sha ? ` · ${sha}` : ""}`}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => void handleOpenPluginPrefs(pid)}
+                    layout={{ paddingHorizontal: 10, paddingVertical: 6 }}
+                    style={{ background: theme.subtle, cornerRadius: 999 }}
+                  >
+                    <Text fontSize={10} fontWeight="semibold" color={theme.foreground}>
+                      Prefs
+                    </Text>
+                  </Pressable>
+                </View>
+              );
+            })}
+            {selectedPluginId !== null && pluginPrefs.length > 0 && (
+              <View layout={{ flexDirection: "column", gap: 6, marginTop: 4 }}>
+                <Text fontSize={11} fontWeight="semibold" color={theme.muted}>
+                  {`Preferences: ${selectedPluginId}`}
+                </Text>
+                {pluginPrefs.map((pref) => (
+                  <View
+                    key={pref.key}
+                    layout={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: 8,
+                      borderWidth: 1,
+                    }}
+                    style={{
+                      background: theme.card,
+                      borderColor: theme.borderSubtle,
+                      cornerRadius: 8,
+                    }}
+                  >
+                    <View layout={{ flex: 1 }}>
+                      <Text fontSize={11} color={theme.foreground}>
+                        {pref.label}
+                      </Text>
+                      <Text fontSize={10} color={theme.muted}>
+                        {String(pref.value)}
+                      </Text>
+                    </View>
+                    {pref.kind === "boolean" && (
+                      <Pressable
+                        onPress={() => void handleToggleBoolPref(selectedPluginId, pref)}
+                        layout={{ paddingHorizontal: 10, paddingVertical: 5 }}
+                        style={{
+                          background: pref.value ? theme.primary : theme.subtle,
+                          cornerRadius: 999,
+                        }}
+                      >
+                        <Text
+                          fontSize={10}
+                          color={pref.value ? theme.primaryForeground : theme.muted}
+                        >
+                          {pref.value ? "ON" : "OFF"}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                ))}
+              </View>
+            )}
           </View>
         )}
       </View>

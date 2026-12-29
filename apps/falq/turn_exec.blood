@@ -107,6 +107,8 @@ pub linear struct FalqRuntime {
     pub plugin_schemas: std.sync.Shared<std.sync.Mutex<ext.PluginSchemaRegistry>>
     /// Credit-flow backpressure window for the shared persistent Bun TS Plugin Host.
     pub bun_credits: std.sync.Shared<std.sync.Mutex<ext.CreditWindow>>
+    /// Separate credit-flow backpressure window for native Blood `pkg/lua` Code Mode.
+    pub lua_credits: std.sync.Shared<std.sync.Mutex<ext.CreditWindow>>
     /// Supervised persistent Bun TS Plugin Host over direct kernel stdin/stdout pipes (`linear` `agent.StdioRpc`).
     pub bun_host: std.sync.Shared<std.sync.Mutex<Option<agent.StdioRpc>>>
     /// Names the database for good; see `store.Store.get_or_create_environment_id`.
@@ -243,6 +245,7 @@ pub fn FalqRuntime.open(
         }),
         plugin_schemas: std.sync.Shared.new_mutex<ext.PluginSchemaRegistry>(ext.PluginSchemaRegistry.new()),
         bun_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
+        lua_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
         bun_host: std.sync.Shared.new_mutex<Option<agent.StdioRpc>>(.None),
         environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,
@@ -310,6 +313,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         builtin_modules: fx.builtin_modules.share(),
         plugin_schemas: fx.plugin_schemas.share(),
         bun_credits: fx.bun_credits.share(),
+        lua_credits: fx.lua_credits.share(),
         bun_host: fx.bun_host.share(),
         environment_id: fx.environment_id.clone(),
         is_owner: false,
@@ -553,7 +557,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, live_hub, hot_kv, builtin_modules, plugin_schemas, bun_credits, bun_host, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, live_hub, hot_kv, builtin_modules, plugin_schemas, bun_credits, lua_credits, bun_host, .. } = move fx
     std.sync.Shared.release_mutex_with<Option<agent.StdioRpc>>(move bun_host) { move opt =>
         match move opt {
             .Some(rpc) => agent.StdioRpc.close(move rpc)
@@ -568,6 +572,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
     std.sync.Shared.release_mutex<ext.BuiltinModuleRegistry>(move builtin_modules)
     std.sync.Shared.release_mutex<ext.PluginSchemaRegistry>(move plugin_schemas)
     std.sync.Shared.release_mutex<ext.CreditWindow>(move bun_credits)
+    std.sync.Shared.release_mutex<ext.CreditWindow>(move lua_credits)
     agent.ExtSnapshotStore.close(move ext_snapshots)
     std.sync.Shared.release_atomic<u64>(move telemetry_tier)
     store.GitStatusCache.close(move git_status)

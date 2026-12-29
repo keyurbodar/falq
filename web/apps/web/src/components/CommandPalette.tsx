@@ -267,6 +267,10 @@ import {
 } from "./CommandPaletteThreadItems";
 import { useCommandPaletteThemeItems } from "./CommandPaletteThemeItems";
 import {
+  FALQ_MODULES_GROUP,
+  useCommandPaletteFalqModulesItem,
+} from "./CommandPaletteFalqModules";
+import {
   PORT_FORWARD_GROUP_PREFIX,
   useCommandPalettePortForwardItem,
 } from "./CommandPalettePortForwardItems";
@@ -619,6 +623,7 @@ function OpenCommandPaletteDialog(props: {
     activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
   );
   const { changeThemeItem, changeAppearanceItem } = useCommandPaletteThemeItems();
+  const falqModulesItem = useCommandPaletteFalqModulesItem(open);
   const portForwardItem = useCommandPalettePortForwardItem({
     activeThread: activeThread ?? null,
     query: deferredQuery,
@@ -1924,6 +1929,7 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push(changeThemeItem);
   actionItems.push(changeAppearanceItem);
+  if (falqModulesItem) actionItems.push(falqModulesItem);
 
   actionItems.push({
     kind: "action",
@@ -2021,7 +2027,9 @@ function OpenCommandPaletteDialog(props: {
                 ? changeThemeItem.groups
                 : currentView?.groups[0]?.value === "appearance"
                   ? changeAppearanceItem.groups
-                  : (currentView?.groups ?? rootGroups);
+                  : currentView?.groups[0]?.value === FALQ_MODULES_GROUP && falqModulesItem
+                    ? falqModulesItem.groups
+                    : (currentView?.groups ?? rootGroups);
 
   const isLinkedThreadSearch =
     linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;

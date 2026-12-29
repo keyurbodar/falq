@@ -69,6 +69,7 @@ priv fn init_mirror_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails 
     let _ = db.exec("CREATE TABLE IF NOT EXISTS mirror_pending_cards (call_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL DEFAULT 0)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS offline_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, op_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, prompt TEXT NOT NULL, created_at_ms INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS mirror_themes (id TEXT PRIMARY KEY, spec_json TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS mirror_live_rows (table_id INTEGER NOT NULL, scope TEXT NOT NULL, row_id TEXT NOT NULL, sort_key INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL DEFAULT '{}', seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (table_id, scope, row_id))")?
 }
 
 pub fn LocalMirror.open_memory() -> LocalMirror needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
@@ -309,9 +310,6 @@ pub fn LocalMirror.apply_live_commit(mut m: LocalMirror, commit: live.CommitReco
     if cur.epoch == commit.epoch && cur.seq > 0u64 && commit.seq > cur.seq + 1u64 {
         return .NeedsResync
     }
-    let _ = m.db.exec(
-        "CREATE TABLE IF NOT EXISTS mirror_live_rows (table_id INTEGER NOT NULL, scope TEXT NOT NULL, row_id TEXT NOT NULL, sort_key INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL DEFAULT '{}', seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (table_id, scope, row_id))",
-    )?
     match commit.op {
         .Delete => {
             let p: Vec<bsqlite.OwnedVal> = [.Int(commit.table.to_i64()), sql_text(commit.scope), sql_text(commit.row_id)]
@@ -337,9 +335,6 @@ pub fn LocalMirror.apply_live_commit(mut m: LocalMirror, commit: live.CommitReco
 }
 
 pub fn LocalMirror.list_live_rows(mut m: LocalMirror, table_id: u32, scope: str) -> Vec<live.WindowRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = m.db.exec(
-        "CREATE TABLE IF NOT EXISTS mirror_live_rows (table_id INTEGER NOT NULL, scope TEXT NOT NULL, row_id TEXT NOT NULL, sort_key INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL DEFAULT '{}', seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (table_id, scope, row_id))",
-    )?
     let p: Vec<bsqlite.OwnedVal> = [.Int(table_id.to_i64()), sql_text(scope)]
     let rs = m.db.query_params(
         "SELECT row_id, sort_key, payload_json, seq FROM mirror_live_rows WHERE table_id = ? AND scope = ? ORDER BY sort_key DESC, row_id ASC",

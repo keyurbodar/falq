@@ -46,6 +46,10 @@ interface ViewEntry {
   readonly viewId: number;
   readonly orderAtom: Atom.Writable<ReadonlyArray<string>>;
   readonly rows: Map<string, Atom.Writable<LiveRowRecord | null>>;
+  readonly viewListeners: Set<() => void>;
+  readonly rowListeners: Map<string, Set<() => void>>;
+  snapshot: ReadonlyArray<LiveRowRecord>;
+  version: number;
   epoch: number;
   refCount: number;
   readCount: number;
@@ -68,6 +72,7 @@ export interface LiveGridBridge {
   readonly rowAtom: (viewId: number, rowId: string) => Atom.Atom<LiveRowRecord | null>;
   readonly readOrder: (viewId: number) => ReadonlyArray<string>;
   readonly readRow: (viewId: number, rowId: string) => LiveRowRecord | null;
+  readonly readRowsSnapshot: (viewId: number) => ReadonlyArray<LiveRowRecord>;
   readonly seedView: (
     viewId: number,
     rows: ReadonlyArray<{ readonly row_id: string; readonly payload_json: string; readonly version?: number }>,
@@ -79,6 +84,8 @@ export interface LiveGridBridge {
   readonly sweepLinger: (nowMs?: number) => ReadonlyArray<number>;
   readonly flushExtApply: () => void;
   readonly subscribe: (listener: () => void) => () => void;
+  readonly subscribeView: (viewId: number, listener: () => void) => () => void;
+  readonly subscribeRow: (viewId: number, rowId: string, listener: () => void) => () => void;
   readonly unusedViews: () => ReadonlyArray<number>;
   readonly stats: () => LiveGridStats;
 }
@@ -95,7 +102,38 @@ export function createLiveGridBridge(
   const now = options?.now ?? (() => Date.now());
   const views = new Map<number, ViewEntry>();
   const subscribers = new Set<() => void>();
-  const notify = () => {
+  const rebuildSnapshot = (entry: ViewEntry): void => {
+    const order = registry.get(entry.orderAtom);
+    const next: LiveRowRecord[] = [];
+    for (const id of order) {
+      const atom = entry.rows.get(id);
+      if (atom) {
+        const rec = registry.get(atom);
+        if (rec !== null) next.push(rec);
+      }
+    }
+    entry.version += 1;
+    entry.snapshot = Object.freeze(next);
+  };
+  const notifyView = (entry: ViewEntry, changedRowId?: string): void => {
+    rebuildSnapshot(entry);
+    if (changedRowId !== undefined) {
+      const rl = entry.rowListeners.get(changedRowId);
+      if (rl) {
+        for (const fn of rl) fn();
+      }
+    } else {
+      for (const rl of entry.rowListeners.values()) {
+        for (const fn of rl) fn();
+      }
+    }
+    for (const fn of entry.viewListeners) fn();
+    for (const fn of subscribers) fn();
+  };
+  const notifyAll = (): void => {
+    for (const entry of views.values()) {
+      for (const fn of entry.viewListeners) fn();
+    }
     for (const fn of subscribers) fn();
   };
 
@@ -114,6 +152,10 @@ export function createLiveGridBridge(
           Atom.withLabel(`falq.live.order.${viewId}`),
         ),
         rows: new Map(),
+        viewListeners: new Set(),
+        rowListeners: new Map(),
+        snapshot: Object.freeze([]),
+        version: 0,
         epoch: 0,
         refCount: 0,
         readCount: 0,
@@ -168,6 +210,11 @@ export function createLiveGridBridge(
       entry.readCount += 1;
       return registry.get(ensureRowAtom(entry, rowId));
     },
+    readRowsSnapshot(viewId) {
+      const entry = ensureView(viewId);
+      entry.readCount += 1;
+      return entry.snapshot;
+    },
     seedView(viewId, rows, epoch = 0) {
       const entry = ensureView(viewId);
       if (epoch > entry.epoch) entry.epoch = epoch;
@@ -185,7 +232,7 @@ export function createLiveGridBridge(
       }
       registry.set(entry.orderAtom, nextOrder);
       orderAtomWrites += 1;
-      notify();
+      notifyView(entry);
     },
     applySplice(splice) {
       const entry = ensureView(splice.view_id);
@@ -225,7 +272,7 @@ export function createLiveGridBridge(
           seq: splice.seq,
         });
         rowAtomWrites += 1;
-        notify();
+        notifyView(entry, splice.row_id);
         return;
       }
 
@@ -241,7 +288,7 @@ export function createLiveGridBridge(
           registry.set(entry.orderAtom, nextOrder);
           orderAtomWrites += 1;
         }
-        notify();
+        notifyView(entry, splice.row_id);
         return;
       }
 
@@ -259,7 +306,7 @@ export function createLiveGridBridge(
         filtered.splice(clamped, 0, splice.row_id);
         registry.set(entry.orderAtom, filtered);
         orderAtomWrites += 1;
-        notify();
+        notifyView(entry, splice.row_id);
         return;
       }
 
@@ -270,7 +317,7 @@ export function createLiveGridBridge(
         entry.rows.clear();
         registry.set(entry.orderAtom, []);
         orderAtomWrites += 1;
-        notify();
+        notifyView(entry);
       }
     },
     acquireHold(viewId, lingerMs = DEFAULT_LINGER_MS) {
@@ -315,12 +362,34 @@ export function createLiveGridBridge(
           options?.onEvictView?.(id);
         }
       }
-      notify();
+      notifyAll();
     },
     subscribe(listener) {
       subscribers.add(listener);
       return () => {
         subscribers.delete(listener);
+      };
+    },
+    subscribeView(viewId, listener) {
+      const entry = ensureView(viewId);
+      entry.viewListeners.add(listener);
+      return () => {
+        entry.viewListeners.delete(listener);
+      };
+    },
+    subscribeRow(viewId, rowId, listener) {
+      const entry = ensureView(viewId);
+      let set = entry.rowListeners.get(rowId);
+      if (!set) {
+        set = new Set();
+        entry.rowListeners.set(rowId, set);
+      }
+      set.add(listener);
+      return () => {
+        const cur = entry.rowListeners.get(rowId);
+        if (!cur) return;
+        cur.delete(listener);
+        if (cur.size === 0) entry.rowListeners.delete(rowId);
       };
     },
     unusedViews() {

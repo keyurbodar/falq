@@ -100,26 +100,6 @@ pub fn lua_long_string_literal(raw: str) -> str {
     "[${eqs}[${raw}]${eqs}]"
 }
 
-/// Supervised handle to the ONE shared persistent Bun loopback HTTP host owned by `FalqRuntime`.
-@derive(std.Json, Eq, Show)
-pub struct BunHostHandle {
-    pub pid: i64 = 0i64
-    pub port: u16 = 0u16
-    pub token: str = ""
-}
-
-/// Private `0700` ready-file path under `data_dir/run/plugin-host.json`.
-pub fn bun_host_ready_path(data_dir: str) -> str {
-    let base = if data_dir.trim().is_empty() { "/tmp/falq-plugins" } else { data_dir.trim() }
-    "${base}/run/plugin-host.json"
-}
-
-/// Private `0700` Unix socket path under `data_dir/run/plugin-host.sock`.
-pub fn bun_host_socket_path(data_dir: str) -> str {
-    let base = if data_dir.trim().is_empty() { "/tmp/falq-plugins" } else { data_dir.trim() }
-    "${base}/run/plugin-host.sock"
-}
-
 @derive(std.Json, Eq, Show)
 pub struct LuaCodeModeReply {
     pub ok: bool = true
@@ -130,10 +110,19 @@ pub struct LuaCodeModeReply {
     pub error: str = ""
 }
 
-/// Native Blood `pkg/lua` execution (<1ms cold start, zero WASM/QuickJS overhead!):
-/// - `uncapped = false` (LLM Code Mode): bounded `2M` steps / `32 MiB` safety sandbox
+/// Native Blood `pkg/lua` Code Mode execution (<1ms cold start, zero WASM/QuickJS overhead!):
+/// - Injects `INPUT_JSON` plus live Falq OS snapshot helpers (`falq.threads_json`, `falq.modules_json`,
+///   `falq.tasks_json`, `falq.call(tool)`) so LLM scripts inspect/aggregate live OS state in 1 turn.
+/// - `uncapped = false` (LLM Code Mode): bounded `2M` steps / `32 MiB` safety sandbox.
 /// - `uncapped = true` (Owner micro-script): generous `100M` steps / `256 MiB` uncapped owner mode.
-pub fn eval_lua_script(code: str, input_json: str = "{}", uncapped: bool = false) -> LuaCodeModeReply needs { std.sys.Clock, std.sys.Random } {
+pub fn eval_lua_script(
+    code: str,
+    input_json: str = "{}",
+    uncapped: bool = false,
+    threads_json: str = "[]",
+    modules_json: str = "[]",
+    tasks_json: str = "[]",
+) -> LuaCodeModeReply needs { std.sys.Clock, std.sys.Random } {
     let t0 = std.sys.Clock.wall().ns
     let limits = if uncapped {
         lua.Limits {
@@ -160,7 +149,23 @@ pub fn eval_lua_script(code: str, input_json: str = "{}", uncapped: bool = false
         .Ok(v) => move v
         .Err(e) => return LuaCodeModeReply { ok: false, mode: mode_name, steps_budget: limits.max_steps, error: e.message }
     }
-    let wrapped = "local INPUT_JSON = ${lua_long_string_literal(input_json)}\n${code}"
+    let t_lit = lua_long_string_literal(threads_json)
+    let m_lit = lua_long_string_literal(modules_json)
+    let k_lit = lua_long_string_literal(tasks_json)
+    let prelude = "local INPUT_JSON = ${lua_long_string_literal(input_json)}\n"
+    prelude.push("local falq = {\n")
+    prelude.push("  input_json = INPUT_JSON,\n")
+    prelude.push("  threads_json = ${t_lit},\n")
+    prelude.push("  modules_json = ${m_lit},\n")
+    prelude.push("  tasks_json = ${k_lit},\n")
+    prelude.push("  call = function(tool)\n")
+    prelude.push("    if tool == 'list_threads' then return ${t_lit} end\n")
+    prelude.push("    if tool == 'list_modules' then return ${m_lit} end\n")
+    prelude.push("    if tool == 'list_tasks' then return ${k_lit} end\n")
+    prelude.push("    return '{\"error\":\"unknown_tool\"}'\n")
+    prelude.push("  end,\n")
+    prelude.push("}\n")
+    let wrapped = "${prelude}${code}"
     let eval_res = try vm.eval(wrapped)
     let elapsed_us = (std.sys.Clock.wall().ns - t0) / 1000i64
     match eval_res {

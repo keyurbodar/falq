@@ -1220,6 +1220,11 @@ pub fn dispatch_review_annotation_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    if route_id >= ROUTE_REVIEW_ANNOTATIONS_LIST && route_id <= ROUTE_REVIEW_ATTRIBUTION_POST {
+        if !check_builtin_module_enabled(fx, "review") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'review' is disabled"))
+        }
+    }
     match route_id {
         ROUTE_REVIEW_ANNOTATIONS_LIST => .Some(handle_review_annotations_list(fx, req))
         ROUTE_REVIEW_ANNOTATIONS_CREATE => .Some(handle_review_annotations_create(fx, req))

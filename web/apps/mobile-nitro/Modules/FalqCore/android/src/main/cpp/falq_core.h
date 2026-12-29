@@ -34,6 +34,11 @@ extern int64_t falq_vt_render_cells(const uint8_t *vt_bytes_ptr, size_t vt_bytes
 extern int64_t falq_vt_render_html(const uint8_t *vt_bytes_ptr, size_t vt_bytes_len, uint32_t cols, uint32_t rows, uint8_t *out_ptr, size_t out_len);
 extern int64_t falq_vt_render_plain(const uint8_t *vt_bytes_ptr, size_t vt_bytes_len, uint32_t cols, uint32_t rows, uint8_t *out_ptr, size_t out_len);
 extern int64_t falq_ws_resume_url(const uint8_t *base_url_bytes_ptr, size_t base_url_bytes_len, uint64_t epoch, uint64_t seq, uint8_t *out_ptr, size_t out_len);
+extern uint64_t falq_live_hash_scope(const uint8_t *scope_bytes_ptr, size_t scope_bytes_len);
+extern uint32_t falq_live_plugin_table_id(const uint8_t *plugin_bytes_ptr, size_t plugin_bytes_len, const uint8_t *table_bytes_ptr, size_t table_bytes_len);
+extern int64_t falq_live_replica_apply(const uint8_t *req_bytes_ptr, size_t req_bytes_len, uint8_t *out_ptr, size_t out_len);
+extern int64_t falq_live_pack_splice(const uint8_t *json_bytes_ptr, size_t json_bytes_len, uint8_t *out_ptr, size_t out_len);
+extern int64_t falq_live_unpack_splice(const uint8_t *packed_bytes_ptr, size_t packed_bytes_len, uint8_t *out_ptr, size_t out_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

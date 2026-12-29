@@ -6,5 +6,6 @@ Package {
         Dep { name: "live" }
         Dep { name: "durable" }
         Dep { name: "lua", source: .Blood }
+        Dep { name: "semver", source: .Blood }
     ]
 }

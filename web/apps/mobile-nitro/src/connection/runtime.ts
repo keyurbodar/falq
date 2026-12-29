@@ -195,7 +195,15 @@ function findServerEventEnvelope(
         candidate === "thread_issue_linked" ||
         candidate === "review_annotations_updated" ||
         candidate === "review_attribution_updated" ||
-        candidate === "worktree_checkpoint_updated"
+        candidate === "worktree_checkpoint_updated" ||
+        candidate === "live_splice" ||
+        candidate === "pull_request_refreshed" ||
+        candidate === "todo_updated" ||
+        candidate === "context_handoff" ||
+        candidate === "subagent_progress" ||
+        candidate === "preview_event" ||
+        candidate === "workspace_changed" ||
+        candidate === "worktree_setup"
       ) {
         return { name: candidate, payload: value.data ?? value.payload ?? value.params ?? value };
       }
@@ -248,6 +256,14 @@ export function dispatchLiveFalqWsEvent(
       !rawData.includes("config_reloaded") &&
       !rawData.includes("extensions_build_error") &&
       !rawData.includes("thread_issue_linked") &&
+      !rawData.includes("live_splice") &&
+      !rawData.includes("pull_request_refreshed") &&
+      !rawData.includes("todo_updated") &&
+      !rawData.includes("context_handoff") &&
+      !rawData.includes("subagent_progress") &&
+      !rawData.includes("preview_event") &&
+      !rawData.includes("workspace_changed") &&
+      !rawData.includes("worktree_setup") &&
       !rawData.includes("review_annotations_updated") &&
       !rawData.includes("review_attribution_updated") &&
       !rawData.includes("worktree_checkpoint_updated")

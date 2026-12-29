@@ -14,17 +14,19 @@ test "ext: BuiltinModuleRegistry toggles and tracks in_use cleanly" {
 }
 
 test "ext: PluginSchemaRegistry registers declarative tables & maps to pkg/live TableId" {
-    let reg = PluginSchemaRegistry.new()
-    let decl = PluginSchemaDecl {
-        plugin_id: "bots-os",
-        title: "Bots OS",
-        tables: [PluginTableDef { name: "bots", sort_col: "updated_at_ms", columns: ["name", "status", "last_run"] }],
-        preferences: [PluginPrefDef { key: "poll_ms", label: "Poll Interval (ms)", kind: "number", default_json: "5000" }],
-        actions: [PluginActionDef { name: "spawn_bot", mutates_tables: ["bots"] }],
+    provide { std.sys.Random.Live } {
+        let reg = PluginSchemaRegistry.new()
+        let decl = PluginSchemaDecl {
+            plugin_id: "bots-os",
+            title: "Bots OS",
+            tables: [PluginTableDef { name: "bots", sort_col: "updated_at_ms", columns: ["name", "status", "last_run"] }],
+            preferences: [PluginPrefDef { key: "poll_ms", label: "Poll Interval (ms)", kind: "number", default_json: "5000" }],
+            actions: [PluginActionDef { name: "spawn_bot", mutates_tables: ["bots"] }],
+        }
+        let ids = reg.register(decl)
+        assert ids is .Ok(list) && list.len() == 1u64 && list[0u64] >= live.TABLE_PLUGIN_BASE
+        assert reg.get("bots-os") is .Some(found) && found.title == "Bots OS"
     }
-    let ids = reg.register(decl)
-    assert ids is .Ok(list) && list.len() == 1u64 && list[0u64] >= live.TABLE_PLUGIN_BASE
-    assert reg.get("bots-os") is .Some(found) && found.title == "Bots OS"
 }
 
 test "ext: CreditWindow enforces strict backpressure and restores credits" {
@@ -57,24 +59,26 @@ test "ext: SemVer api_range negotiation, SlotMap schema updates, and source docs
     assert satisfies_api_range("^1.0.0")
     assert satisfies_api_range("1.x")
     assert satisfies_api_range(">=1.0.0")
+    assert satisfies_api_range("=1.0.0")
     assert !satisfies_api_range("^2")
     assert !satisfies_api_range(">=2.0.0")
+    assert !satisfies_api_range("=1.2.0")
 
-    let reg = PluginSchemaRegistry.new()
-    assert reg.register(PluginSchemaDecl { plugin_id: "bad-ver", api_range: "^2" }) is .Err(_)
-    assert reg.register(PluginSchemaDecl { plugin_id: "demo", title: "V1", api_range: "^1" }) is .Ok(_)
-    assert reg.register(PluginSchemaDecl { plugin_id: "demo", title: "V2", api_range: "^1.0" }) is .Ok(_)
-    assert reg.list().len() == 1u64
-    match reg.get("demo") {
-        .Some(d) => assert d.title == "V2"
-        .None => assert false
-    }
+    provide { std.sys.Random.Live, std.sys.MemFs } {
+        let reg = PluginSchemaRegistry.new()
+        assert reg.register(PluginSchemaDecl { plugin_id: "bad-ver", api_range: "^2" }) is .Err(_)
+        assert reg.register(PluginSchemaDecl { plugin_id: "demo", title: "V1", api_range: "^1" }) is .Ok(_)
+        assert reg.register(PluginSchemaDecl { plugin_id: "demo", title: "V2", api_range: "^1.0" }) is .Ok(_)
+        assert reg.list().len() == 1u64
+        match reg.get("demo") {
+            .Some(d) => assert d.title == "V2"
+            .None => assert false
+        }
 
-    assert classify_source_spec("git:https://github.com/acme/plugin.git") == "git"
-    assert classify_source_spec("npm:@acme/plugin") == "npm"
-    assert classify_source_spec("/home/u/.falq/plugins/demo") == "folder"
+        assert classify_source_spec("git:https://github.com/acme/plugin.git") == "git"
+        assert classify_source_spec("npm:@acme/plugin") == "npm"
+        assert classify_source_spec("/home/u/.falq/plugins/demo") == "folder"
 
-    provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/demo-plugin/docs")?
         std.sys.Fs.write("/demo-plugin/README.md", std.bytes.of_str("# Demo Plugin\nLive docs."))?
         std.sys.Fs.write("/demo-plugin/docs/guide.md", std.bytes.of_str("# Guide\nZero WS."))?

@@ -131,4 +131,46 @@ describe("Falq LiveGrid AtomRegistry bridge (counted-work & render budgets)", ()
     expect(bridge.readRow(42, "r1")?.payload).toEqual({ title: "AfterRestart" });
     expect(bridge.stats().noopSkips).toBeGreaterThanOrEqual(1);
   });
+
+  it("delivers view-scoped and row-scoped notifications on in-place update without global fan-out", () => {
+    const registry = AtomRegistry.make();
+    const bridge = createLiveGridBridge(registry);
+    bridge.seedView(1, [
+      { row_id: "r1", payload_json: '{"title":"One"}', version: 1 },
+      { row_id: "r2", payload_json: '{"title":"Two"}', version: 1 },
+    ], 1);
+    bridge.seedView(2, [{ row_id: "other", payload_json: '{"title":"Other"}', version: 1 }], 1);
+
+    let view1Calls = 0;
+    let view2Calls = 0;
+    let r1Calls = 0;
+    let r2Calls = 0;
+    bridge.subscribeView(1, () => { view1Calls += 1; });
+    bridge.subscribeView(2, () => { view2Calls += 1; });
+    bridge.subscribeRow(1, "r1", () => { r1Calls += 1; });
+    bridge.subscribeRow(1, "r2", () => { r2Calls += 1; });
+
+    const snapBefore = bridge.readRowsSnapshot(1);
+    bridge.applySplice({
+      view_id: 1,
+      epoch: 1,
+      seq: 2,
+      op: "update",
+      row_id: "r2",
+      index: 1,
+      old_index: 1,
+      payload_json: '{"title":"Two UPDATED"}',
+      total_rows: 2,
+    });
+    const snapAfter = bridge.readRowsSnapshot(1);
+
+    // Snapshot identity MUST change on in-place update so useSyncExternalStore NEVER drops updates!
+    expect(snapAfter).not.toBe(snapBefore);
+    expect(snapAfter[1]?.payload).toEqual({ title: "Two UPDATED" });
+    // Strict view-scoped & row-scoped isolation: ZERO fan-out to view 2 or sibling row r1!
+    expect(view1Calls).toBe(1);
+    expect(view2Calls).toBe(0);
+    expect(r2Calls).toBe(1);
+    expect(r1Calls).toBe(0);
+  });
 });

@@ -35,6 +35,13 @@ extern "C" {
       uint8_t* out_ptr, uint64_t out_len);
   int64_t falq_md_render_html(const uint8_t* ptr, uint64_t len, uint8_t* out_ptr, uint64_t out_len);
   int64_t falq_mermaid_render_svg(const uint8_t* ptr, uint64_t len, uint8_t* out_ptr, uint64_t out_len);
+  uint64_t falq_live_hash_scope(const uint8_t* ptr, uint64_t len);
+  uint32_t falq_live_plugin_table_id(
+      const uint8_t* plugin_ptr, uint64_t plugin_len,
+      const uint8_t* table_ptr, uint64_t table_len);
+  int64_t falq_live_replica_apply(const uint8_t* req_ptr, uint64_t req_len, uint8_t* out_ptr, uint64_t out_len);
+  int64_t falq_live_pack_splice(const uint8_t* json_ptr, uint64_t json_len, uint8_t* out_ptr, uint64_t out_len);
+  int64_t falq_live_unpack_splice(const uint8_t* packed_ptr, uint64_t packed_len, uint8_t* out_ptr, uint64_t out_len);
 }
 
 namespace {
@@ -175,5 +182,57 @@ Java_sh_falq_core_FalqCoreBridge_nativeRenderMermaidSvg(JNIEnv* env, jclass, jst
   std::string s = fromJString(env, source);
   return invokeGrowing(env, std::max<size_t>(8192u, s.size() * 8u), [&](uint8_t* out, uint64_t cap) {
     return falq_mermaid_render_svg(reinterpret_cast<const uint8_t*>(s.data()), s.size(), out, cap);
+  });
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_sh_falq_core_FalqCoreBridge_nativeLiveHashScope(JNIEnv* env, jclass, jstring scope) {
+  std::string s = fromJString(env, scope);
+  return static_cast<jlong>(falq_live_hash_scope(reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_sh_falq_core_FalqCoreBridge_nativeLivePluginTableId(JNIEnv* env, jclass, jstring pluginId, jstring tableName) {
+  std::string p = fromJString(env, pluginId);
+  std::string t = fromJString(env, tableName);
+  return static_cast<jint>(falq_live_plugin_table_id(
+      reinterpret_cast<const uint8_t*>(p.data()), p.size(),
+      reinterpret_cast<const uint8_t*>(t.data()), t.size()));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_sh_falq_core_FalqCoreBridge_nativeLiveReplicaApply(JNIEnv* env, jclass, jstring reqJson) {
+  std::string r = fromJString(env, reqJson);
+  return invokeGrowing(env, std::max<size_t>(1024u, r.size() * 2u), [&](uint8_t* out, uint64_t cap) {
+    return falq_live_replica_apply(reinterpret_cast<const uint8_t*>(r.data()), r.size(), out, cap);
+  });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_sh_falq_core_FalqCoreBridge_nativeLivePackSplice(JNIEnv* env, jclass, jstring jsonStr) {
+  std::string j = fromJString(env, jsonStr);
+  size_t cap = std::max<size_t>(512u, j.size() + 64u);
+  while (cap <= MAX_OUT_BYTES) {
+    std::vector<uint8_t> buf(cap);
+    int64_t n = falq_live_pack_splice(reinterpret_cast<const uint8_t*>(j.data()), j.size(), buf.data(), cap);
+    if (n >= 0) {
+      jbyteArray arr = env->NewByteArray(static_cast<jsize>(n));
+      if (arr && n > 0) env->SetByteArrayRegion(arr, 0, static_cast<jsize>(n), reinterpret_cast<const jbyte*>(buf.data()));
+      return arr;
+    }
+    if (n != ERR_BUFFER_TOO_SMALL) return nullptr;
+    cap *= 2u;
+  }
+  return nullptr;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_sh_falq_core_FalqCoreBridge_nativeLiveUnpackSplice(JNIEnv* env, jclass, jbyteArray packed) {
+  if (!packed) return nullptr;
+  jsize len = env->GetArrayLength(packed);
+  std::vector<uint8_t> in(static_cast<size_t>(len));
+  if (len > 0) env->GetByteArrayRegion(packed, 0, len, reinterpret_cast<jbyte*>(in.data()));
+  return invokeGrowing(env, std::max<size_t>(1024u, static_cast<size_t>(len) * 3u), [&](uint8_t* out, uint64_t cap) {
+    return falq_live_unpack_splice(in.data(), in.size(), out, cap);
   });
 }

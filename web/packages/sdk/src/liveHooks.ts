@@ -1,18 +1,32 @@
 /**
  * Reactive LiveGrid & Declarative Preference hooks for `@falq/sdk` plugins (Web + Android).
  *
- * Plugins call `useLiveQuery(bridge, viewId)`, `usePreHold(bridge, viewId)`, or
- * `usePreference(client, pluginId, key)` — zero WebSocket setup, zero polling loops,
- * O(1) row-only re-renders powered by Blood `pkg/live` + Effect `AtomRegistry`.
+ * - `useLiveQuery(bridge, viewId)` subscribes STRICTLY to `viewId` (`subscribeView`) and reads
+ *   `readRowsSnapshot(viewId)` (stable frozen reference that changes on `insert`, `update`, `move`,
+ *   `remove`, and `reset` — NEVER drops in-place `"update"` splices and NEVER fans out globally!).
+ * - `useLiveRow(bridge, viewId, rowId)` subscribes STRICTLY to `(viewId, rowId)` (`subscribeRow`)
+ *   for true O(1) single-row re-renders!
+ * - `usePreHold(bridge)` warms a view on pointer-down / press-in for 0ms opens.
+ * - `usePreference(client, pluginId, key, fallback)` reads & persists declarative `[preferences]`.
  */
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+
+export interface LiveRowRecordLike {
+  readonly rowId: string;
+  readonly payload: unknown;
+  readonly epoch: number;
+  readonly seq: number;
+}
 
 export interface LiveQueryBridgeLike {
   readonly readOrder: (viewId: number) => ReadonlyArray<string>;
-  readonly readRow: (viewId: number, rowId: string) => { readonly payload: unknown } | null;
+  readonly readRow: (viewId: number, rowId: string) => LiveRowRecordLike | null;
+  readonly readRowsSnapshot?: (viewId: number) => ReadonlyArray<LiveRowRecordLike>;
   readonly acquireHold: (viewId: number, lingerMs?: number) => () => void;
   readonly preHold: (viewId: number, lingerMs?: number) => void;
   readonly subscribe?: (listener: () => void) => () => void;
+  readonly subscribeView?: (viewId: number, listener: () => void) => () => void;
+  readonly subscribeRow?: (viewId: number, rowId: string, listener: () => void) => () => void;
 }
 
 export interface PluginPrefsClientLike {
@@ -26,9 +40,13 @@ export interface PluginPrefsClientLike {
   ) => Promise<unknown>;
 }
 
+const EMPTY_RECORDS: ReadonlyArray<LiveRowRecordLike> = Object.freeze([]);
+const EMPTY_ROWS: ReadonlyArray<unknown> = Object.freeze([]);
+
 /**
  * Acquires a bounded-LRU LiveGrid view hold for `viewId` and returns materialized rows.
- * Releases into linger cache on unmount so instant Back navigation hits warm 0ms state.
+ * Updates cleanly on EVERY `"update"`, `"insert"`, `"move"`, `"remove"`, and `"reset"` splice
+ * with view-scoped subscriptions (zero unrelated view re-renders!).
  */
 export function useLiveQuery<Row = Record<string, unknown>>(
   bridge: LiveQueryBridgeLike | null | undefined,
@@ -40,23 +58,47 @@ export function useLiveQuery<Row = Record<string, unknown>>(
     return bridge.acquireHold(viewId, lingerMs);
   }, [bridge, viewId, lingerMs]);
 
-  const order = useSyncExternalStore(
-    (onStoreChange) => (bridge?.subscribe ? bridge.subscribe(onStoreChange) : () => undefined),
-    () => (bridge && viewId !== null ? bridge.readOrder(viewId) : EMPTY_ORDER),
-    () => EMPTY_ORDER,
+  const records = useSyncExternalStore(
+    (onStoreChange) => {
+      if (!bridge || viewId === null) return () => undefined;
+      if (bridge.subscribeView) return bridge.subscribeView(viewId, onStoreChange);
+      if (bridge.subscribe) return bridge.subscribe(onStoreChange);
+      return () => undefined;
+    },
+    () => {
+      if (!bridge || viewId === null) return EMPTY_RECORDS;
+      if (bridge.readRowsSnapshot) return bridge.readRowsSnapshot(viewId);
+      return EMPTY_RECORDS;
+    },
+    () => EMPTY_RECORDS,
   );
 
-  if (!bridge || viewId === null || order.length === 0) return EMPTY_ROWS as ReadonlyArray<Row>;
-  const out: Row[] = [];
-  for (const rowId of order) {
-    const rec = bridge.readRow(viewId, rowId);
-    if (rec !== null) out.push(rec.payload as Row);
-  }
-  return out;
+  return useMemo(() => {
+    if (records.length === 0) return EMPTY_ROWS as ReadonlyArray<Row>;
+    return records.map((rec) => rec.payload as Row);
+  }, [records]);
 }
 
-const EMPTY_ORDER: ReadonlyArray<string> = Object.freeze([]);
-const EMPTY_ROWS: ReadonlyArray<unknown> = Object.freeze([]);
+/**
+ * Subscribes strictly to ONE row `(viewId, rowId)` — O(1) render work, zero sibling re-renders!
+ */
+export function useLiveRow<Row = Record<string, unknown>>(
+  bridge: LiveQueryBridgeLike | null | undefined,
+  viewId: number | null,
+  rowId: string | null,
+): Row | null {
+  const rec = useSyncExternalStore(
+    (onStoreChange) => {
+      if (!bridge || viewId === null || rowId === null) return () => undefined;
+      if (bridge.subscribeRow) return bridge.subscribeRow(viewId, rowId, onStoreChange);
+      if (bridge.subscribeView) return bridge.subscribeView(viewId, onStoreChange);
+      return () => undefined;
+    },
+    () => (bridge && viewId !== null && rowId !== null ? bridge.readRow(viewId, rowId) : null),
+    () => null,
+  );
+  return rec ? (rec.payload as Row) : null;
+}
 
 /**
  * Pre-warms a LiveGrid view on pointer-down / press-in so opening the view is 0ms instant.

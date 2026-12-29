@@ -651,9 +651,12 @@ async function main() {
   actions: {
     spawn_bot(args, ctx) {
       const id = String(args.id || "bot-1");
-      const row = { name: String(args.name || "Alpha"), status: "running", version: ${ver}, poll_ms: ctx.prefs.poll_ms ?? 5000 };
+      const existingCount = ctx.table("bots").rows().length;
+      const row = { name: String(args.name || "Alpha"), status: "booting", version: ${ver}, poll_ms: ctx.prefs.poll_ms ?? 5000, prev_count: existingCount };
+      // Mutate same row twice (upsert + db.patch) to verify coalesced atomic tx & read-your-own-writes!
       ctx.table("bots").upsert(id, row, ctx.now());
-      return { spawned: id, version: ${ver}, gen: ctx.generation };
+      const patched = ctx.db.patch("bots", id, { status: "running" }, ctx.now());
+      return { spawned: id, version: ${ver}, gen: ctx.generation, status: patched.status, prev_count: existingCount };
     },
   },
 };\n`,
@@ -705,7 +708,7 @@ async function main() {
       const act2 = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/bots-os/action/spawn_bot", {
         args: { id: "bot-alpha", name: "AlphaBot v2" },
       });
-      assert(act2.status === 200 && act2.json?.result_json?.includes('"version":2'), `v2 action not reflected after hot reload: ${act2.text}`);
+      assert(act2.status === 200 && act2.json?.result_json?.includes('"version":2') && act2.json?.result_json?.includes('"prev_count":1'), `v2 action or live rows_json not reflected: ${act2.text}`);
 
       const statsAfter = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/live/stats");
       assert((statsAfter.json?.hot_kv?.hits ?? 0) >= 1, `expected HotKvCache hits >= 1, got ${statsAfter.text}`);
@@ -713,14 +716,21 @@ async function main() {
     });
 
     // ------------------------------------------------------------------------
-    // FLOW 16: Native Blood pkg/lua Code Mode (<1ms) + Magpie Built-In Module Enforcement (503)
+    // FLOW 16: Native Blood pkg/lua Code Mode (<1ms + live falq.call) + Magpie Module Enforcement (503)
     // ------------------------------------------------------------------------
-    await flow("Flow 16: Native Blood pkg/lua Code Mode (<1ms) + Magpie Module Enforcement (503 gate)", async () => {
+    await flow("Flow 16: Native Blood pkg/lua Code Mode (<1ms + live falq.call) + Magpie Module Enforcement (503 gate)", async () => {
       const lua = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/codemode/lua", {
-        code: "local s = 0 for i = 1, 200 do s = s + i end return { sum = s }",
+        code: "local s = 0 for i = 1, 200 do s = s + i end local mods = falq.call('list_modules') local thr = falq.call('list_threads') return { sum = s, has_mods = string.find(mods, 'lua_codemode', 1, true) ~= nil, has_threads = string.find(thr, 't-alpha-main', 1, true) ~= nil }",
         uncapped: false,
       });
-      assert(lua.status === 200 && lua.json?.ok === true && lua.json?.result_json?.includes('"sum":20100'), `Lua Code Mode failed: ${lua.status} ${lua.text}`);
+      assert(
+        lua.status === 200 &&
+          lua.json?.ok === true &&
+          lua.json?.result_json?.includes('"sum":20100') &&
+          lua.json?.result_json?.includes('"has_mods":true') &&
+          lua.json?.result_json?.includes('"has_threads":true'),
+        `Lua Code Mode falq.call failed: ${lua.status} ${lua.text}`,
+      );
 
       const mods = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/modules");
       assert(mods.status === 200 && (mods.json?.modules?.length ?? 0) >= 10, `modules list failed: ${mods.text}`);
@@ -766,37 +776,50 @@ async function main() {
     });
 
     // ------------------------------------------------------------------------
-    // FLOW 18: Plugin Source Tracker + SemVer ^1 Negotiation + Live README/docs/*.md Agent Indexing
+    // FLOW 18: Plugin Source Tracker (REAL git clone + git pull SHA diff + SemVer ^1 + live docs)
     // ------------------------------------------------------------------------
-    await flow("Flow 18: Plugin Source Tracker (SemVer ^1 negotiation + live README/docs/*.md indexing)", async () => {
-      // Incompatible SemVer range (`^2`) MUST be rejected with 400!
+    await flow("Flow 18: Plugin Source Tracker (REAL git clone/pull SHA diff + SemVer ^1 + live README/docs)", async () => {
+      // Incompatible SemVer range (`^2`) MUST be rejected with 400 (Blood pkg/semver)!
       const badVer = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/sources/install", {
         plugin_id: "future-plugin",
         api_range: "^2",
       });
       assert(badVer.status === 400, `expected 400 on incompatible ^2 api_range, got ${badVer.status} ${badVer.text}`);
 
-      const botsDir = path.join(nodeA.dataDir, "plugins", "bots-os");
-      fs.writeFileSync(path.join(botsDir, "README.md"), "# Bots OS\nManaged by Falq Plugin Source Tracker.\n");
-      fs.mkdirSync(path.join(botsDir, "docs"), { recursive: true });
-      fs.writeFileSync(path.join(botsDir, "docs", "usage.md"), "# Usage\nCall spawn_bot.\n");
+      // Create a REAL upstream git plugin repo with commit 1, install via `git:`, then commit 2 & pull!
+      const upstreamRepo = path.join(tmpDir, "upstream-git-plugin");
+      fs.mkdirSync(path.join(upstreamRepo, "docs"), { recursive: true });
+      fs.writeFileSync(path.join(upstreamRepo, "README.md"), "# Git Plugin v1\nInstalled via git clone.\n");
+      fs.writeFileSync(path.join(upstreamRepo, "docs", "usage.md"), "# Usage\nCall run.\n");
+      fs.writeFileSync(path.join(upstreamRepo, "index.ts"), "export default { id: 'git-demo', title: 'Git Demo', actions: {} };\n");
+      execFileSync("git", ["init", "-q"], { cwd: upstreamRepo });
+      execFileSync("git", ["config", "user.email", "e2e@falq.dev"], { cwd: upstreamRepo });
+      execFileSync("git", ["config", "user.name", "Falq E2E"], { cwd: upstreamRepo });
+      execFileSync("git", ["add", "."], { cwd: upstreamRepo });
+      execFileSync("git", ["commit", "-q", "-m", "v1"], { cwd: upstreamRepo });
 
       const inst = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/sources/install", {
-        plugin_id: "bots-os",
-        source_spec: botsDir,
+        plugin_id: "git-demo",
+        source_spec: `git:${upstreamRepo}`,
         api_range: "^1",
       });
-      assert(inst.status === 200 && inst.json?.docs_count === 2, `source install failed: ${inst.status} ${inst.text}`);
+      assert(inst.status === 200 && inst.json?.docs_count === 2 && inst.json?.source?.pinned_sha?.length >= 7, `git source install failed: ${inst.status} ${inst.text}`);
+      const sha1 = inst.json.source.pinned_sha;
+
+      // Push commit 2 into upstream repo -> update MUST git pull --ff-only and report old_sha -> new_sha!
+      fs.writeFileSync(path.join(upstreamRepo, "README.md"), "# Git Plugin v2\nUpdated via git pull.\n");
+      execFileSync("git", ["add", "README.md"], { cwd: upstreamRepo });
+      execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: upstreamRepo });
+
+      const upd = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/sources/git-demo/update", {});
+      assert(upd.status === 200 && upd.json?.updated === true && upd.json?.old_sha === sha1 && upd.json?.new_sha !== sha1, `git source pull diff failed: ${upd.text}`);
 
       const list = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/sources");
-      assert(list.status === 200 && (list.json?.sources || []).some((s) => s.plugin_id === "bots-os"), `source list failed: ${list.text}`);
+      assert(list.status === 200 && (list.json?.sources || []).some((s) => s.plugin_id === "git-demo"), `source list failed: ${list.text}`);
 
-      const docs = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/sources/bots-os/docs");
-      assert(docs.status === 200 && (docs.json?.docs?.length ?? 0) === 2, `live plugin docs failed: ${docs.text}`);
-
-      const upd = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/sources/bots-os/update", {});
-      assert(upd.status === 200 && upd.json?.docs_count === 2, `source update failed: ${upd.text}`);
-      return `semver(^2->400,^1->200) docs=${docs.json.docs.length} sources=${list.json.sources.length}`;
+      const docs = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/sources/git-demo/docs");
+      assert(docs.status === 200 && (docs.json?.docs?.length ?? 0) === 2 && docs.json.docs[0].content.includes("v2"), `live plugin docs after pull failed: ${docs.text}`);
+      return `semver(^2->400,^1->200) gitPull=${sha1}->${upd.json.new_sha} docs=2`;
     });
 
     // ------------------------------------------------------------------------

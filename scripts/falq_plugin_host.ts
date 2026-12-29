@@ -90,10 +90,21 @@ function buildSchemaFromDef(pluginId: string, absPath: string, def: Record<strin
   // Support `@falq/sdk` `defineFalqPlugin(...)` (`schemaPayload`) directly!
   if (def.__falqPlugin === true && typeof def.schemaPayload === "object" && def.schemaPayload !== null) {
     const sp = def.schemaPayload as Record<string, unknown>;
+    const rawActions = Array.isArray(sp.actions) ? sp.actions : [];
+    const actions = rawActions.map((a) =>
+      typeof a === "string"
+        ? { name: a }
+        : typeof a === "object" && a !== null
+          ? a
+          : { name: String(a) },
+    );
     return {
       ...sp,
       plugin_id: pluginId,
       entry: absPath,
+      version: typeof sp.version === "string" ? sp.version : "1.0.0",
+      api_range: typeof sp.api_range === "string" ? sp.api_range : "^1",
+      actions,
     };
   }
   const rawPrefs = Array.isArray(def.preferences) ? def.preferences : [];
@@ -241,8 +252,37 @@ async function invokePluginAction(params: Record<string, unknown>): Promise<Reco
   const rawPrefs = typeof params.prefs_json === "string" ? JSON.parse(params.prefs_json || "{}") : (params.prefs ?? {});
   const existingRows =
     typeof params.rows_json === "string"
-      ? (JSON.parse(params.rows_json || "{}") as Record<string, unknown[]>)
+      ? (JSON.parse(params.rows_json || "{}") as Record<string, Array<{ row_id?: string; payload_json?: string; sort_key?: number }>>)
       : {};
+
+  const parseRowPayload = (entry: { row_id?: string; payload_json?: string } | undefined): Record<string, unknown> | null => {
+    if (!entry) return null;
+    try {
+      const parsed = typeof entry.payload_json === "string" ? JSON.parse(entry.payload_json || "{}") : {};
+      return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const getRow = (tableName: string, rowId: string): Record<string, unknown> | null => {
+    const id = String(rowId);
+    // Reflect uncommitted in-action mutations first (read-your-own-writes inside the action!).
+    for (let i = mutations.length - 1; i >= 0; i -= 1) {
+      const m = mutations[i]!;
+      if (m.table === tableName && m.row_id === id) {
+        if (m.op === "delete") return null;
+        try {
+          return JSON.parse(m.payload_json || "{}") as Record<string, unknown>;
+        } catch {
+          return {};
+        }
+      }
+    }
+    const list = Array.isArray(existingRows[tableName]) ? existingRows[tableName]! : [];
+    const found = list.find((r) => String(r?.row_id ?? "") === id);
+    return parseRowPayload(found);
+  };
 
   const ctx = {
     pluginId,
@@ -250,28 +290,58 @@ async function invokePluginAction(params: Record<string, unknown>): Promise<Reco
     generation: loaded.generation,
     prefs: rawPrefs,
     now: () => Date.now(),
+    db: {
+      get(tableName: string, rowId: string) {
+        return getRow(tableName, rowId);
+      },
+      patch(tableName: string, rowId: string, partial: Record<string, unknown>, sortKey = Date.now()) {
+        const cur = getRow(tableName, rowId) ?? {};
+        const merged = { ...cur, ...(partial ?? {}) };
+        mutations.push({
+          table: tableName,
+          op: "upsert",
+          row_id: String(rowId),
+          sort_key: Number.isFinite(sortKey) ? Math.trunc(sortKey) : Date.now(),
+          payload_json: JSON.stringify(merged),
+        });
+        return merged;
+      },
+      upsert(tableName: string, rowId: string, payload: Record<string, unknown>, sortKey = Date.now()) {
+        mutations.push({
+          table: tableName,
+          op: "upsert",
+          row_id: String(rowId),
+          sort_key: Number.isFinite(sortKey) ? Math.trunc(sortKey) : Date.now(),
+          payload_json: JSON.stringify(payload ?? {}),
+        });
+      },
+      delete(tableName: string, rowId: string) {
+        mutations.push({
+          table: tableName,
+          op: "delete",
+          row_id: String(rowId),
+          sort_key: 0,
+          payload_json: "{}",
+        });
+      },
+    },
     table(tableName: string) {
       return {
+        get(rowId: string) {
+          return getRow(tableName, rowId);
+        },
+        patch(rowId: string, partial: Record<string, unknown>, sortKey = Date.now()) {
+          return ctx.db.patch(tableName, rowId, partial, sortKey);
+        },
         upsert(rowId: string, payload: Record<string, unknown>, sortKey = Date.now()) {
-          mutations.push({
-            table: tableName,
-            op: "upsert",
-            row_id: String(rowId),
-            sort_key: Number.isFinite(sortKey) ? Math.trunc(sortKey) : Date.now(),
-            payload_json: JSON.stringify(payload ?? {}),
-          });
+          ctx.db.upsert(tableName, rowId, payload, sortKey);
         },
         delete(rowId: string) {
-          mutations.push({
-            table: tableName,
-            op: "delete",
-            row_id: String(rowId),
-            sort_key: 0,
-            payload_json: "{}",
-          });
+          ctx.db.delete(tableName, rowId);
         },
         rows(): ReadonlyArray<unknown> {
-          return Array.isArray(existingRows[tableName]) ? existingRows[tableName]! : [];
+          const list = Array.isArray(existingRows[tableName]) ? existingRows[tableName]! : [];
+          return list.map((r) => ({ id: r.row_id, ...(parseRowPayload(r) ?? {}) }));
         },
       };
     },

@@ -591,7 +591,12 @@ pub fn dispatch_wave1_route(
         ROUTE_WAVE1_GUEST_SHARES_LIST => .Some(handle_wave1_guest_shares_list(fx))
         ROUTE_WAVE1_GUEST_SHARES_DELETE => .Some(handle_wave1_guest_shares_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_WAVE1_MCP_TOOLS_CALL => .Some(handle_wave1_mcp_tools_call(fx, req))
-        ROUTE_WAVE1_OTLP_TRACES => .Some(handle_wave1_otlp_traces(fx, req))
+        ROUTE_WAVE1_OTLP_TRACES => {
+            if !check_builtin_module_enabled(fx, "telemetry") {
+                return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'telemetry' is disabled"))
+            }
+            .Some(handle_wave1_otlp_traces(fx, req))
+        }
         ROUTE_WAVE1_WORKTREES_LIST => .Some(handle_wave1_worktrees_list(fx))
         ROUTE_WAVE1_THEME_GET => .Some(handle_wave1_theme_get(fx))
         _ => .None

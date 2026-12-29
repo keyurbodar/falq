@@ -55,9 +55,13 @@ export interface DefinePluginSpec<
   readonly title: string;
   readonly description?: string;
   readonly version?: string;
+  /** SemVer 2.0.0 host API range (default `"^1"`), validated by Blood `pkg/semver`. */
+  readonly api?: string;
   readonly tables?: ReadonlyArray<PluginTableSpec>;
   readonly preferences?: ReadonlyArray<PluginPreferenceSpec>;
   readonly actions?: Actions;
+  readonly tools?: Readonly<Record<string, { readonly description: string; readonly input?: Record<string, unknown> }>>;
+  readonly workflows?: ReadonlyArray<string>;
   readonly docs?: ReadonlyArray<string>;
 }
 
@@ -71,6 +75,8 @@ export interface DefinedPlugin<
   readonly schemaPayload: {
     readonly plugin_id: string;
     readonly title: string;
+    readonly version: string;
+    readonly api_range: string;
     readonly tables: ReadonlyArray<{
       readonly name: string;
       readonly sort_col: string;
@@ -112,6 +118,8 @@ export function defineFalqPlugin<
     schemaPayload: {
       plugin_id: spec.id,
       title: spec.title,
+      version: spec.version ?? "1.0.0",
+      api_range: spec.api ?? "^1",
       tables,
       preferences,
       actions,

@@ -25,4 +25,9 @@ object FalqCoreBridge {
   @JvmStatic external fun nativeDiffUnified(oldText: String, newText: String, contextLines: Int): String?
   @JvmStatic external fun nativeMdRenderHtml(markdown: String): String?
   @JvmStatic external fun nativeRenderMermaidSvg(source: String): String?
+  @JvmStatic external fun nativeLiveHashScope(scope: String): Long
+  @JvmStatic external fun nativeLivePluginTableId(pluginId: String, tableName: String): Int
+  @JvmStatic external fun nativeLiveReplicaApply(reqJson: String): String?
+  @JvmStatic external fun nativeLivePackSplice(jsonStr: String): ByteArray?
+  @JvmStatic external fun nativeLiveUnpackSplice(packed: ByteArray): String?
 }

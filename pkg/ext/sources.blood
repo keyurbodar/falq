@@ -71,14 +71,84 @@ pub fn index_plugin_docs(plugin_dir: str) -> Vec<PluginDocFile> needs { std.sys.
     out
 }
 
-/// Classifies a plugin source specifier (`git:...`, `https://...`, `npm:...`, or local folder path).
+/// Classifies a plugin source specifier (`git:...`, `https://...`, `file://...`, `npm:...`, or local folder path).
 pub fn classify_source_spec(spec: str) -> str {
     let s = spec.trim()
-    if s.starts_with("git:") || s.starts_with("https://") || s.starts_with("http://") || s.ends_with(".git") {
+    if s.starts_with("git:") || s.starts_with("https://") || s.starts_with("http://") || s.starts_with("file://") || s.ends_with(".git") {
         return "git"
     }
     if s.starts_with("npm:") {
         return "npm"
     }
     "folder"
+}
+
+/// Strips optional `git:` prefix and validates that a git clone target cannot inject CLI options.
+pub fn normalize_git_clone_url(spec: str) -> Result<str, str> {
+    let s = spec.trim()
+    let url = if s.starts_with("git:") { s[4u64..s.len()].trim() } else { s }
+    if url.is_empty() || url.starts_with("-") {
+        return .Err("invalid git source URL")
+    }
+    for bad in ["\n", "\r", "\0"] {
+        if url.contains(bad) { return .Err("git source URL contains control bytes") }
+    }
+    .Ok(url)
+}
+
+/// Clones a git plugin repository into `dest_dir` (shallow `--depth 1`, rejecting option injection).
+pub fn clone_git_source(spec: str, dest_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let url = match normalize_git_clone_url(spec) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let git_dir = std.path.join(dest_dir, ".git")
+    if std.sys.Fs.exists(git_dir) ?? false {
+        return pull_git_source(dest_dir)
+    }
+    let res = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["clone", "--depth", "1", "--", url, dest_dir.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000u64,
+    })
+    match res {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                .Ok(resolve_git_head_sha(dest_dir))
+            } else {
+                .Err("git clone failed: ${out.stderr.trim()}")
+            }
+        }
+        .Err(e) => .Err("git clone error: ${std.text.show(e)}")
+    }
+}
+
+/// Fast-forward pulls an installed git plugin repository and returns the updated short HEAD SHA.
+pub fn pull_git_source(dest_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(std.path.join(dest_dir, ".git")) ?? false) {
+        return .Ok(resolve_git_head_sha(dest_dir))
+    }
+    let res = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["pull", "--ff-only"],
+        cwd: dest_dir.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000u64,
+    })
+    match res {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                .Ok(resolve_git_head_sha(dest_dir))
+            } else {
+                .Err("git pull failed: ${out.stderr.trim()}")
+            }
+        }
+        .Err(e) => .Err("git pull error: ${std.text.show(e)}")
+    }
 }

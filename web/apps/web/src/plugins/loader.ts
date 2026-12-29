@@ -33,6 +33,7 @@ export interface FalqSdkGlobal {
   readonly namedContext: typeof FalqSdk.namedContext;
   readonly defineFalqPlugin: typeof FalqSdk.defineFalqPlugin;
   readonly useLiveQuery: typeof FalqSdk.useLiveQuery;
+  readonly useLiveRow: typeof FalqSdk.useLiveRow;
   readonly usePreference: typeof FalqSdk.usePreference;
   readonly usePreHold: typeof FalqSdk.usePreHold;
   /** The `sdk` that `setup` gets, for the extension whose `setup` is running and no other. */
@@ -73,6 +74,7 @@ export function installSdkGlobal(): FalqSdkGlobal {
     namedContext: FalqSdk.namedContext,
     defineFalqPlugin: FalqSdk.defineFalqPlugin,
     useLiveQuery: FalqSdk.useLiveQuery,
+    useLiveRow: FalqSdk.useLiveRow,
     usePreference: FalqSdk.usePreference,
     usePreHold: FalqSdk.usePreHold,
     createSdk: (extId) => {

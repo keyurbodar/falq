@@ -1842,6 +1842,16 @@ pub fn dispatch_wave3_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    if route_id >= ROUTE_W3_PREVIEW_SESSIONS_LIST && route_id <= ROUTE_W3_PREVIEW_STATUS {
+        if !check_builtin_module_enabled(fx, "preview") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'preview' is disabled"))
+        }
+    }
+    if route_id == ROUTE_W3_SERVER_OTLP_CHECK || route_id == ROUTE_W3_SERVER_TELEMETRY_TIER {
+        if !check_builtin_module_enabled(fx, "telemetry") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'telemetry' is disabled"))
+        }
+    }
     match route_id {
         ROUTE_W3_ACP_PROVIDERS_LIST => .Some(handle_w3_acp_providers_list(fx))
         ROUTE_W3_ACP_PROVIDERS_SAVE => .Some(handle_w3_acp_providers_save(fx, req))

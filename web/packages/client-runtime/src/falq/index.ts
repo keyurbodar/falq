@@ -24,7 +24,14 @@ export {
   falqPlatformOs,
   falqSessionState,
 } from "./mapping.ts";
-export { fetchFalqDescriptor, getFalqClientForEnvironment, makeFalqTransport } from "./session.ts";
+export {
+  fetchFalqDescriptor,
+  getFalqClientForEnvironment,
+  getFalqLiveBridgeForEnvironment,
+  getFalqLiveClientForEnvironment,
+  makeFalqTransport,
+} from "./session.ts";
+export { falqEnvironments } from "./registry.ts";
 export { FalqBlob } from "./blobSchema.ts";
 export {
   type FalqBinarySection,

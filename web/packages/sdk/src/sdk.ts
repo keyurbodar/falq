@@ -175,6 +175,27 @@ export interface ExtensionInfo {
   readonly versionHash: string;
 }
 
+/** Bound LiveGrid & Declarative Plugin OS API injected into every plugin's `sdk.live`. */
+export interface FalqPluginLiveApi {
+  readonly useLiveQuery: <Row = Record<string, unknown>>(
+    viewId: number | null,
+    lingerMs?: number,
+  ) => ReadonlyArray<Row>;
+  readonly useLiveRow: <Row = Record<string, unknown>>(
+    viewId: number | null,
+    rowId: string | null,
+  ) => Row | null;
+  readonly usePreHold: (lingerMs?: number) => (viewId: number) => void;
+  readonly usePreference: <T = unknown>(
+    key: string,
+    fallback: T,
+  ) => readonly [T, (next: T) => Promise<void>];
+  readonly invokeAction: (
+    action: string,
+    args?: Readonly<Record<string, unknown>>,
+  ) => Promise<Record<string, unknown>>;
+}
+
 /** What an extension's `setup` gets. Everything registered through it belongs to the extension. */
 export interface FalqPluginSdk {
   readonly apiVersion: string;
@@ -246,6 +267,8 @@ export interface FalqPluginSdk {
   readonly use: UseTopic;
   readonly commands: CommandRunner;
   readonly pageSlot: CreatePageSlot;
+  /** Bound LiveGrid (`useLiveQuery`, `useLiveRow`, `usePreHold`), declarative preferences, & TS plugin actions. */
+  readonly live?: FalqPluginLiveApi;
 
   /** Falq's own buttons, dialogs and so on. */
   readonly ui: FalqUi;

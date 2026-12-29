@@ -837,11 +837,11 @@ priv fn w4_post_remote_peer_json(
             return .Err("invalid characters in peer bearer token")
         }
         tmp_cfg = std.path.join(hdr_dir, "peer-post-hdr-${seq}.cfg")
-        if (try std.sys.write_text(tmp_cfg, "header = \"Authorization: Bearer ${post.token}\"\n")).is_ok() {
+        if write_private(tmp_cfg, "header = \"Authorization: Bearer ${post.token}\"\n") {
             args.push("-K")
             args.push(tmp_cfg.clone())
         } else {
-            tmp_cfg = ""
+            return .Err("failed to write private 0600 peer auth config")
         }
     }
     defer {
@@ -1116,7 +1116,7 @@ priv fn handle_w4_thread_handoff_start(
     if departed_row is .Some(dep) {
         let _ = emit_live_commit(fx, live.CommitRecord {
             table: live.TABLE_THREADS,
-            scope: "",
+            scope: dep.cwd.clone(),
             row_id: dep.id.clone(),
             op: .Upsert,
             changed_cols: live.THREAD_COL_STATUS | live.THREAD_COL_UPDATED_AT,

@@ -939,6 +939,15 @@ export class FalqStore {
       case "local_servers_updated":
         this.setLocalServers(event.data.servers, event.data.scanned_at_ms || this.#now());
         return;
+      case "preview_event":
+        this.#coalescer?.invalidate("/api/v1/preview/");
+        return;
+      case "peer_links_updated":
+        this.#coalescer?.invalidate("/api/v1/peer-links");
+        return;
+      case "device_state_updated":
+        this.#coalescer?.invalidate("/api/v1/devices");
+        return;
       case "machine_status_changed": {
         const { machine_id: id, status } = event.data;
         const machines = this.#catalog.machines.map((machine) =>

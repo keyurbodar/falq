@@ -4664,6 +4664,35 @@ const eventParsers = {
       action: str(o, "action", "linked"),
     };
   },
+  preview_event: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      action: str(o, "action"),
+      session_id: str(o, "session_id") || str(o, "sessionId") || str(o, "id"),
+      session: isObj(o.session) ? o.session : null,
+      status: isObj(o.status) ? o.status : null,
+      raw: o,
+    };
+  },
+  peer_links_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      action: str(o, "action"),
+      peer_id: str(o, "peer_id") || str(o, "peerId") || str(o, "environment_id") || str(o, "environmentId"),
+      thread_id: str(o, "thread_id") || str(o, "threadId"),
+      raw: o,
+    };
+  },
+  device_state_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      action: str(o, "action"),
+      device_id: str(o, "device_id") || str(o, "deviceId") || str(o, "id"),
+      host_id: str(o, "host_id") || str(o, "hostId"),
+      revision: num(o, "revision", 0),
+      raw: o,
+    };
+  },
 } as const;
 
 type EventParsers = typeof eventParsers;

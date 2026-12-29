@@ -2916,6 +2916,290 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         "/api/v1/hosts/boundary/check",
         { method: "POST", json: input },
       ),
+
+    // ---- Wave 3B: ACP Registry & Provider Auth ----
+    acpRegistryProvidersList: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/acp-registry/providers",
+      ),
+    acpRegistryProviderSave: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/acp-registry/providers",
+        { method: "POST", json: input },
+      ),
+    acpRegistryProviderDelete: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/acp-registry/providers/${segment(id)}`,
+        { method: "DELETE" },
+      ),
+    acpRegistryProviderLogout: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/acp-registry/providers/${segment(id)}/logout`,
+        { method: "POST", json: {} },
+      ),
+    acpRegistryProviderAcceptUrlAuth: (id: string, input?: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/acp-registry/providers/${segment(id)}/accept-url-auth`,
+        { method: "POST", json: input ?? {} },
+      ),
+    providerAuthStart: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/providers/auth/start",
+        { method: "POST", json: input },
+      ),
+    providerAuthRespond: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/providers/auth/respond",
+        { method: "POST", json: input },
+      ),
+    providerAuthComplete: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/providers/auth/complete",
+        { method: "POST", json: input },
+      ),
+    providerAuthCancel: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/providers/auth/cancel",
+        { method: "POST", json: input },
+      ),
+    providerAuthLogout: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/providers/auth/logout",
+        { method: "POST", json: input },
+      ),
+    providerInstallCancel: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/providers/install/cancel",
+        { method: "POST", json: input },
+      ),
+    providerInstallDelete: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/providers/install/${segment(id)}`,
+        { method: "DELETE" },
+      ),
+
+    // ---- Wave 3B: Pure GitHub Source Control Auth ----
+    sourceControlGithubAccess: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/source-control/github/access",
+      ),
+    sourceControlGithubSignInStart: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/source-control/github/signin/start",
+        { method: "POST", json: input },
+      ),
+    sourceControlGithubSignInWait: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/source-control/github/signin/wait",
+        { method: "POST", json: input },
+      ),
+    sourceControlGithubSignInCancel: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/source-control/github/signin/cancel",
+        { method: "POST", json: input },
+      ),
+
+    // ---- Wave 3B: Preview Browser Sessions ----
+    previewSessionsList: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/preview/sessions",
+      ),
+    previewSessionCreate: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/preview/sessions",
+        { method: "POST", json: input },
+      ),
+    previewSessionPatch: (id: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/preview/sessions/${segment(id)}`,
+        { method: "PATCH", json: input },
+      ),
+    previewSessionDelete: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/preview/sessions/${segment(id)}`,
+        { method: "DELETE" },
+      ),
+    previewProfilesClear: (input?: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/preview/profiles/clear",
+        { method: "POST", json: input ?? {} },
+      ),
+    previewStatusReport: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/preview/status",
+        { method: "POST", json: input },
+      ),
+
+    // ---- Wave 3B: Server, Process & Observability Diagnostics ----
+    serverProbe: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/server/probe",
+      ),
+    serverClientError: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/server/client-error",
+        { method: "POST", json: input },
+      ),
+    serverProcessesHistory: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/server/processes/history",
+        query === undefined ? undefined : { query },
+      ),
+    serverProcessesSignal: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/server/processes/signal",
+        { method: "POST", json: input },
+      ),
+    serverOtlpCheck: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/server/otlp/check",
+        { method: "POST", json: input },
+      ),
+    serverTelemetryTier: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/server/telemetry-tier",
+        { method: "POST", json: input },
+      ),
+    serverRuntimeModeLimits: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/server/runtime-mode-limits",
+      ),
+    serverWrappedHistory: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/server/wrapped-history",
+      ),
+    listModels: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/models",
+      ),
+    mobileLatest: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/mobile/latest",
+      ),
+
+    // ---- Wave 4A: Cross-Machine peerLinks.* ----
+    peerLinksListHttp: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/peer-links",
+      ),
+    peerLinksLink: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/peer-links/link",
+        { method: "POST", json: input },
+      ),
+    peerLinksUnlink: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/peer-links/unlink",
+        { method: "POST", json: input },
+      ),
+    peerLinksPairClient: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/peer-links/pair-client",
+        { method: "POST", json: input },
+      ),
+    peerLinksPairLink: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/peer-links/pair-link",
+        { method: "POST", json: input },
+      ),
+    peerLinksThreadHistory: (peerId: string, threadId: string, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/peer-links/${segment(peerId)}/threads/${segment(threadId)}/history`,
+        query === undefined ? undefined : { query },
+      ),
+    peerLinksThreadItem: (peerId: string, threadId: string, itemId: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/peer-links/${segment(peerId)}/threads/${segment(threadId)}/items/${segment(itemId)}`,
+      ),
+
+    // ---- Wave 4A: Device Controller ----
+    devicesList: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/devices",
+        query === undefined ? undefined : { query },
+      ),
+    devicesConfigure: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/devices/configure",
+        { method: "POST", json: input },
+      ),
+    devicesTestHost: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/devices/test-host",
+        { method: "POST", json: input },
+      ),
+    deviceOpen: (id: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/devices/${segment(id)}/open`,
+        { method: "POST", json: input },
+      ),
+    deviceClose: (id: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/devices/${segment(id)}/close`,
+        { method: "POST", json: input },
+      ),
+    deviceShutdown: (id: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/devices/${segment(id)}/shutdown`,
+        { method: "POST", json: input },
+      ),
+    deviceAction: (id: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/devices/${segment(id)}/action`,
+        { method: "POST", json: input },
+      ),
+    deviceDetail: (id: string, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/devices/${segment(id)}/detail`,
+        query === undefined ? undefined : { query },
+      ),
   };
 }
 

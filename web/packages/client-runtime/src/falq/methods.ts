@@ -87,6 +87,9 @@ import { cloneHandlers } from "./clones.ts";
 import { diagnosticsHandlers } from "./diagnostics.ts";
 import { githubIssueHandlers } from "./githubIssues.ts";
 import { orcaParityHandlers } from "./orcaParity.ts";
+import { previewAndDeviceHandlers } from "./previewAndDevices.ts";
+import { providerAuthHandlers } from "./providerAuth.ts";
+import { serverAndPeerHandlers } from "./serverAndPeers.ts";
 import { workflowHandlers } from "./workflows.ts";
 import {
   createFalqWorktree,
@@ -1105,6 +1108,9 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     ...diagnosticsHandlers(context),
     ...githubIssueHandlers(context),
     ...workflowHandlers(context),
+    ...providerAuthHandlers(context),
+    ...previewAndDeviceHandlers(context),
+    ...serverAndPeerHandlers(context),
 
     // ---- server ----
     [WS_METHODS.serverGetConfig]: () => Effect.sync(() => store.config()),

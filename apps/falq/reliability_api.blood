@@ -124,6 +124,8 @@ priv struct HostBoundaryCheckReply {
     pub contact_state: str
     pub withdraws_cached_state: bool
     pub host_match: bool
+    pub allows_respawn: bool = false
+    pub allows_cleanup: bool = false
     pub reason: str
 }
 
@@ -382,6 +384,7 @@ priv fn handle_hibernation_sweep(fx: FalqRuntime, req: http.Request) -> http.Res
     let extra_fg = if body.is_object() { rel_json_str_list(body, "foreground_threads") } else { [] }
     let extra_unsettled = if body.is_object() { rel_json_str_list(body, "unsettled_dispatch_threads") } else { [] }
     let extra_keystrokes = if body.is_object() { rel_json_str_list(body, "recent_keystroke_threads") } else { [] }
+    let live_hosts = if body.is_object() { rel_json_str_list(body, "live_hosts") } else { [] }
 
     // Gather foreground threads from live Web & Mobile device presence (60s window).
     let fg_threads: Vec<str> = extra_fg
@@ -477,6 +480,24 @@ priv fn handle_hibernation_sweep(fx: FalqRuntime, req: http.Request) -> http.Res
             kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "recent_keystrokes" })
             continue
         }
+        // Host boundary gate: unreachable remote hosts are ALWAYS `unverifiable` (never `exited`),
+        // so hibernation sweep refuses cleanup/respawn on unverified remote hosts.
+        let mid = t.machine_id.trim()
+        let is_local_host = mid.is_empty() || mid.lower() == "local"
+        let host_contact = if is_local_host || live_hosts.contains(mid) {
+            agent.HostContactState.Live
+        } else {
+            agent.HostContactState.Unverifiable
+        }
+        let host_verdict = agent.evaluate_liveness_verdict(host_contact, agent.LivenessProbeObservation {
+            listing_complete: host_contact == .Live,
+            present_in_listing: false,
+            explicit_exit_reported: false,
+        })
+        if !agent.HostLivenessVerdict.allows_cleanup(host_verdict, false) || !agent.HostLivenessVerdict.allows_respawn(host_verdict) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "host_unverifiable" })
+            continue
+        }
 
         hibernated.push(t.id.clone())
     }
@@ -490,9 +511,46 @@ priv fn handle_hibernation_sweep(fx: FalqRuntime, req: http.Request) -> http.Res
     })
 }
 
-// ---- Handlers: Stall Watchdog / Hang Diagnostics Ring Buffer ----
+// ---- Handlers: Stall Watchdog / Hang Diagnostics Ring Buffer (`telemetry.db` with meta fallback) ----
 
-priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs } {
+priv fn rel_data_dir(fx: FalqRuntime) -> str {
+    let from_ext = std.sync.Shared.with_mutex<ExtHostState, str>(fx.ext_host) { mut st =>
+        st.data_dir.trim()
+    }
+    if !from_ext.is_empty() && from_ext != ".falq" {
+        return from_ext
+    }
+    if !fx.home_dir.trim().is_empty() {
+        return default_ext_data_dir(fx.home_dir)
+    }
+    ""
+}
+
+priv fn hang_row_to_incident(row: store.HangEventRow) -> HangIncident {
+    HangIncident {
+        id: row.id.clone(),
+        component: row.component.clone(),
+        duration_ms: row.duration_ms,
+        tier: row.tier.clone(),
+        stack_summary: row.stack_summary.clone(),
+        thread_id: row.thread_id.clone(),
+        timestamp_ms: row.timestamp_ms,
+    }
+}
+
+priv fn hang_incident_to_row(inc: HangIncident) -> store.HangEventRow {
+    store.HangEventRow {
+        id: inc.id.clone(),
+        component: inc.component.clone(),
+        duration_ms: inc.duration_ms,
+        tier: inc.tier.clone(),
+        stack_summary: inc.stack_summary.clone(),
+        thread_id: inc.thread_id.clone(),
+        timestamp_ms: inc.timestamp_ms,
+    }
+}
+
+priv fn rel_load_hangs_meta(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs } {
     let raw: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
         (try s.get_meta(HANG_INCIDENTS_META_KEY)).ok() ?? .None
     }
@@ -505,7 +563,7 @@ priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs 
     }
 }
 
-priv fn rel_save_hangs(fx: FalqRuntime, incidents: Vec<HangIncident>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn rel_save_hangs_meta(fx: FalqRuntime, incidents: Vec<HangIncident>) -> Result<(), str> needs { std.sys.Fs } {
     let encoded = std.json.encode(incidents)
     std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
         match try s.set_meta(HANG_INCIDENTS_META_KEY, encoded) {
@@ -515,7 +573,54 @@ priv fn rel_save_hangs(fx: FalqRuntime, incidents: Vec<HangIncident>) -> Result<
     }
 }
 
-priv fn handle_diagnostics_hangs_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs, std.sys.Clock } {
+    let data_dir = rel_data_dir(fx)
+    if !data_dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(data_dir)).is_ok() {
+            let db_path = std.path.join(data_dir, "telemetry.db")
+            if (try store.TelemetryStore.open(db_path)) is .Ok(ts) {
+                defer store.TelemetryStore.close(move ts)
+                let rows = (try ts.list_hangs(HANG_RING_BUFFER_MAX.to_i64())).ok() ?? []
+                return [hang_row_to_incident(r) for r in rows]
+            }
+        }
+    }
+    rel_load_hangs_meta(fx)
+}
+
+priv fn rel_record_hang(fx: FalqRuntime, inc: HangIncident) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let data_dir = rel_data_dir(fx)
+    if !data_dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(e) {
+            return .Err("failed to create telemetry data_dir: ${std.text.show(e)}")
+        }
+        let db_path = std.path.join(data_dir, "telemetry.db")
+        let ts = match try store.TelemetryStore.open(db_path) {
+            .Ok(t) => t
+            .Err(e) => return .Err("failed to open telemetry.db: ${std.text.show(e)}")
+        }
+        defer store.TelemetryStore.close(move ts)
+        if (try ts.record_hang(hang_incident_to_row(inc))) is .Err(e) {
+            return .Err("failed to record hang in telemetry.db: ${std.text.show(e)}")
+        }
+        let rows = (try ts.list_hangs(HANG_RING_BUFFER_MAX.to_i64())).ok() ?? []
+        return .Ok(rows.len())
+    }
+    let incidents = rel_load_hangs_meta(fx)
+    incidents.push(inc.clone())
+    let bounded: Vec<HangIncident> = if incidents.len() > HANG_RING_BUFFER_MAX {
+        let drop_n = incidents.len() - HANG_RING_BUFFER_MAX
+        [incidents[i].clone() for i in drop_n..incidents.len()]
+    } else {
+        incidents
+    }
+    if rel_save_hangs_meta(fx, bounded) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(bounded.len())
+}
+
+priv fn handle_diagnostics_hangs_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let incidents = rel_load_hangs(fx)
     http.Response.json(200u16, HangDiagnosticsListReply {
         ok: true,
@@ -556,10 +661,9 @@ priv fn handle_diagnostics_hangs_record(fx: FalqRuntime, req: http.Request) -> h
         return http.Response.error_json(400u16, "invalid_tier", "tier must be 'warning', 'stall', or 'fatal'")
     }
     let now_ms = rel_json_i64(body, "timestamp_ms") ?? rel_now_ms()
-    let incidents = rel_load_hangs(fx)
     let id = rel_json_str(body, "id")
     if id.is_empty() {
-        id = "hang-${now_ms}-${incidents.len() + 1u64}"
+        id = "hang-${now_ms}-${std.sync.next_unique_id()}"
     }
     let inc = HangIncident {
         id: id,
@@ -570,21 +674,14 @@ priv fn handle_diagnostics_hangs_record(fx: FalqRuntime, req: http.Request) -> h
         thread_id: rel_json_str(body, "thread_id"),
         timestamp_ms: now_ms,
     }
-    incidents.push(inc.clone())
-    // Enforce bounded ring buffer of last 50 incidents.
-    let bounded: Vec<HangIncident> = if incidents.len() > HANG_RING_BUFFER_MAX {
-        let drop_n = incidents.len() - HANG_RING_BUFFER_MAX
-        [incidents[i].clone() for i in drop_n..incidents.len()]
-    } else {
-        incidents
-    }
-    if rel_save_hangs(fx, bounded) is .Err(e) {
-        return http.Response.error_json(500u16, "db_error", e)
+    let total = match rel_record_hang(fx, inc.clone()) {
+        .Ok(n) => n
+        .Err(e) => return http.Response.error_json(500u16, "db_error", e)
     }
     http.Response.json(200u16, HangDiagnosticsRecordReply {
         ok: true,
         incident: inc,
-        total: bounded.len(),
+        total: total,
     })
 }
 
@@ -803,8 +900,14 @@ priv fn handle_hosts_boundary_check(req: http.Request) -> http.Response {
     }
 
     let host_match = true
+    let can_respawn = agent.HostLivenessVerdict.allows_respawn(verdict)
+    let can_cleanup = agent.HostLivenessVerdict.allows_cleanup(verdict, force_override)
     let decision = agent.check_host_boundary_action(action, verdict, force_override)
-    let allowed = decision.allowed
+    let allowed = match action.trim().lower() {
+        "respawn" => can_respawn && decision.allowed
+        "cleanup" | "delete" => can_cleanup && decision.allowed
+        _ => decision.allowed
+    }
     let reason = decision.reason
 
     if !target_machine.is_empty() {
@@ -825,6 +928,8 @@ priv fn handle_hosts_boundary_check(req: http.Request) -> http.Response {
         contact_state: agent.HostContactState.as_str(contact),
         withdraws_cached_state: agent.HostContactState.withdraws_cached_state(contact),
         host_match: host_match,
+        allows_respawn: can_respawn && host_match,
+        allows_cleanup: can_cleanup && host_match,
         reason: reason,
     })
 }

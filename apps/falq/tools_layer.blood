@@ -777,9 +777,21 @@ priv fn read_image(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) ->
     .Some(redact(fx, img.note))
 }
 
+/// Enforces the strict 3-state execution host boundary before running any host-local tool on this machine.
+/// Refuses silent fallback to `"local"` when a turn targets a remote `machine_id`.
+priv fn enforce_local_host_boundary(job: agent.TurnJob, tool: str) fails { agent.ToolError } {
+    let target_machine = job.options.machine_id.trim()
+    if !target_machine.is_empty() {
+        if agent.assert_execution_host_matches(target_machine, "local") is .Err(msg) {
+            fail tool_error(tool, msg)
+        }
+    }
+}
+
 /// Runs a tool that works on this machine's files, or answers `.None` for any other. Replies are not
 /// redacted yet. In a turn with a `work_root`, the tools that take several paths refuse any that leads out of it.
 priv fn run_file_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner } fails { agent.ToolError } {
+    enforce_local_host_boundary(job, call.name)?
     match call.name {
         "read_file" => {
             let key = file_key(agent.arg_req_str(tool_args(call)?, "path")?)
@@ -1001,8 +1013,11 @@ priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, wo
     if run_shared_tool(fx, job, call)? is .Some(out) {
         return out
     }
-    if !is_remote && run_file_tool(fx, job, work_root, call)? is .Some(out) {
-        return out
+    if !is_remote {
+        enforce_local_host_boundary(job, call.name)?
+        if run_file_tool(fx, job, work_root, call)? is .Some(out) {
+            return out
+        }
     }
     agent.ToolRunner.execute(call)?
 }
@@ -1794,6 +1809,7 @@ priv fn run_server_tool(
     }
     let sink_thread = event_thread(job)
     if call.name == "bash" && !is_remote {
+        enforce_local_host_boundary(job, call.name)?
         let a = tool_args(call)?
         let cmd_str = agent.arg_req_str(a, "command")?
         let cwd_str = agent.arg_str(a, "cwd")?
@@ -1985,11 +2001,14 @@ priv fn run_server_tool(
     if is_remote && (call.name == "checkpoint" || call.name == "rewind") {
         fail tool_error(call.name, "checkpoints cover files on the server only, not on a remote machine")
     }
-    if !is_remote && read_image(fx, job, call)? is .Some(image) {
-        return image
-    }
-    if !is_remote && run_file_tool(fx, job, work_root, call)? is .Some(out) {
-        return redact_reply(fx, call.name, out)
+    if !is_remote {
+        enforce_local_host_boundary(job, call.name)?
+        if read_image(fx, job, call)? is .Some(image) {
+            return image
+        }
+        if run_file_tool(fx, job, work_root, call)? is .Some(out) {
+            return redact_reply(fx, call.name, out)
+        }
     }
     redact_reply(fx, call.name, agent.ToolRunner.execute(call)?)
 }

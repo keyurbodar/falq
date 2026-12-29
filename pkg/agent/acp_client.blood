@@ -678,6 +678,8 @@ pub struct AcpSessionSnapshot {
     pub supports_images: bool = false
     /// What the agent can do: its own word where it gave one, else what is known of its harness.
     pub capabilities: HarnessCapabilities = HarnessCapabilities {}
+    /// Canonical ACP dialect capabilities resolved for this harness (resumable session, nested subagents, mid-turn steer, question cards).
+    pub dialect: AcpDialectCapabilities = resolve_acp_dialect("")
     /// The model that ran the latest turn, which may differ from `model`.
     pub executed_model: str = ""
     /// How full the context window is; 0 of 0 when the agent never said.
@@ -897,6 +899,7 @@ pub fn AcpSession.snapshot(s: AcpSession) -> AcpSessionSnapshot {
         available_models: s.available_models.clone(),
         supports_images: s.agent.images,
         capabilities: s.capabilities(),
+        dialect: s.dialect.clone(),
         executed_model: s.executed_model.clone(),
         used_tokens: s.used_tokens,
         max_tokens: s.max_tokens,
@@ -908,9 +911,9 @@ pub fn AcpSession.snapshot(s: AcpSession) -> AcpSessionSnapshot {
 
 priv fn AcpSession.capabilities(s: AcpSession) -> HarnessCapabilities {
     HarnessCapabilities {
-        native_steer: !s.flavor.steer_extension_method.is_empty(),
+        native_steer: !s.flavor.steer_extension_method.is_empty() || s.dialect.mid_turn_steer,
         native_fork: s.can_fork(),
-        session_resume: s.agent.resume || s.agent.load_session,
+        session_resume: s.agent.resume || s.agent.load_session || s.dialect.resumable_session,
         session_close: s.agent.close,
         mcp_http: s.takes_http_mcp(),
         mcp_over_acp: s.agent.mcp_acp,
@@ -3470,4 +3473,32 @@ priv fn run_acp_turn_on(
         .Ok(out) => out
         .Err(e) => fail e
     }
+}
+
+test "acp session snapshot carries canonical dialect capabilities and preserves legacy json decode" {
+    let default_snap = AcpSessionSnapshot { session_id: "s-default" }
+    assert default_snap.dialect.harness_id == "acp"
+    assert !default_snap.dialect.nested_subagents
+    assert !default_snap.dialect.resumable_session
+
+    let claude_dialect = resolve_acp_dialect("claude-code")
+    let snap = AcpSessionSnapshot {
+        session_id: "s-claude",
+        dialect: claude_dialect.clone(),
+    }
+    assert snap.dialect.harness_id == "claude"
+    assert snap.dialect.resumable_session
+    assert snap.dialect.nested_subagents
+    assert snap.dialect.mid_turn_steer
+    assert snap.dialect.question_cards
+
+    let encoded = std.json.encode(snap)
+    let decoded = std.json.decode<AcpSessionSnapshot>(encoded)?
+    assert decoded.dialect == claude_dialect
+
+    // Legacy JSON snapshots without `dialect` still decode cleanly with safe defaults.
+    let legacy = std.json.decode<AcpSessionSnapshot>("{\"session_id\":\"s-legacy\",\"mode\":\"plan\"}")?
+    assert legacy.session_id == "s-legacy"
+    assert legacy.mode == "plan"
+    assert legacy.dialect.harness_id == "acp"
 }

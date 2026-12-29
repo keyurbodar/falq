@@ -94,6 +94,8 @@ test "reliability hibernation policy clamping and 7-gate sweep" {
             // Gate 7 fail: keystrokes/visit after done
             s.upsert_thread(make_test_thread("t-typed", "TypedAfterDone", "/repo", "pi", "local", "done", old_ms, old_ms, old_ms + 5000i64))?
             let _ = s.db.exec("UPDATE threads SET last_visited_at_ms = ${old_ms + 5000i64}, last_run_completed_at_ms = ${old_ms} WHERE id = 't-typed'")?
+            // Host boundary fail: remote thread whose host is unreachable -> ALWAYS unverifiable (never exited)
+            s.upsert_thread(make_test_thread("t-remote-unreach", "RemoteUnreachable", "/srv/repo", "claude", "vps-unreach-1", "done", old_ms, old_ms, old_ms - 1000i64))?
         }
 
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-hib")?)
@@ -157,6 +159,17 @@ test "reliability hibernation policy clamping and 7-gate sweep" {
             assert sb.contains("\"active_child_subagents\"")
             assert sb.contains("\"unsettled_dispatches\"")
             assert sb.contains("\"recent_keystrokes\"")
+            assert sb.contains("\"host_unverifiable\"")
+
+            // When remote host is explicitly reported live, it passes the host boundary check
+            let sweep_live = srv.call(
+                http.TestReq.post("/api/v1/hibernation/sweep")
+                    .header("Content-Type", "application/json")
+                    .body_text("{\"now_ms\":${now_ms},\"live_hosts\":[\"vps-unreach-1\"]}"),
+            )
+            assert sweep_live.status == 200u16
+            let slb = sweep_live.body_text()?
+            assert slb.contains("\"t-remote-unreach\"") && slb.contains("\"t-eligible\"")
         }
     }
 }
@@ -209,6 +222,18 @@ test "reliability hang diagnostics bounded 50-entry ring buffer, cross-host sess
             let hb = hangs.body_text()?
             assert hb.contains("\"count\":50") && hb.contains("\"h-55\"") && !hb.contains("\"h-1\"")
 
+            // Verify hangs persisted in <data_dir>/telemetry.db and falq.db meta was untouched
+            let telemetry_db_path = "${home}/.falq/telemetry.db"
+            assert std.sys.Fs.exists(telemetry_db_path)?
+            let ts = store.TelemetryStore.open(telemetry_db_path)?
+            defer store.TelemetryStore.close(move ts)
+            let db_hangs = ts.list_hangs(50i64)?
+            assert db_hangs.len() == 50u64
+            let meta_untouched: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s =>
+                (try s.get_meta("hang_incidents_json")).ok() ?? .None
+            }
+            assert meta_untouched is .None
+
             // Cross-host session search returns untruncated first_prompt + machine_id
             let search = srv.call(http.TestReq.get("/api/v1/search/sessions?q=kubernetes&harness=codex"))
             assert search.status == 200u16
@@ -247,6 +272,79 @@ test "reliability hang diagnostics bounded 50-entry ring buffer, cross-host sess
             assert chk_mismatch.status == 200u16
             let cm = chk_mismatch.body_text()?
             assert cm.contains("\"allowed\":false") && cm.contains("\"host_match\":false")
+            assert cm.contains("\"allows_respawn\":false") && cm.contains("\"allows_cleanup\":false")
+        }
+    }
+}
+
+test "reliability hang diagnostics falls back to meta when data_dir is empty" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-mem")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, "jwt-mem", 2u64, .None, store.Config.default_config(), "", "", "", agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+
+        provide { ReliabilityTestApp(cell), http.Exchange.FromApp } {
+            let srv = http.TestServer.new()?
+            let rec = srv.call(
+                http.TestReq.post("/api/v1/diagnostics/hangs/record")
+                    .header("Content-Type", "application/json")
+                    .body_text("{\"id\":\"h-mem-1\",\"component\":\"http_pool\",\"duration_ms\":7000,\"tier\":\"stall\"}"),
+            )
+            assert rec.status == 200u16
+            let hangs = srv.call(http.TestReq.get("/api/v1/diagnostics/hangs"))
+            assert hangs.status == 200u16 && hangs.body_text()?.contains("\"h-mem-1\"")
+        }
+    }
+}
+
+priv layer BoundaryStubTools: agent.ToolRunner {
+    fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
+        fail agent.ToolError { tool: call.name.clone(), message: "unexpected local fallback" }
+    }
+}
+
+test "reliability tools_layer blocks local bash and read_file fallback when turn targets remote machine" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, agent.Embedder.None, BoundaryStubTools } {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-host")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, "jwt-host", 2u64, .None, store.Config.default_config(), "", "", "", agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+
+        let remote_job = agent.TurnJob {
+            turn_id: "turn-remote-1",
+            thread_id: "thr-remote-1",
+            op_id: "op-1",
+            prompt: "check remote host",
+            options: agent.TurnOptions { machine_id: "vps-eu-1" },
+        }
+
+        provide { FalqServerTools(cell, remote_job, false, "", "", ActivePlugins {}, "") } {
+            let bash_res = try agent.ToolRunner.execute(agent.ToolCall {
+                id: "c-bash",
+                name: "bash",
+                args_json: "{\"command\":\"echo should_not_run\"}",
+            })
+            assert bash_res is .Err(e) && e.message.contains("execution host boundary violation")
+
+            let read_res = try agent.ToolRunner.execute(agent.ToolCall {
+                id: "c-read",
+                name: "read_file",
+                args_json: "{\"path\":\"/etc/hosts\"}",
+            })
+            assert read_res is .Err(e) && e.message.contains("execution host boundary violation")
         }
     }
 }

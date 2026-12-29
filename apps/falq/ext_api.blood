@@ -65,9 +65,9 @@ priv const ROUTE_EXT_LOCAL_SYNC_GET: u32 = 10001u32
 priv const ROUTE_EXT_LOCAL_SYNC_POST: u32 = 10002u32
 priv const ROUTE_EXT_APP_SHELL: u32 = 10003u32
 priv const ROUTE_MOBILE_LATEST: u32 = 10004u32
-priv const ROUTE_OS_DIR_STATUS: u32 = 9900u32
-priv const ROUTE_OS_DIR_RECOVER: u32 = 9901u32
-priv const ROUTE_OS_SIDE_CHAT_PROMOTE: u32 = 9902u32
+priv const ROUTE_OS_DIR_STATUS: u32 = 10085u32
+priv const ROUTE_OS_DIR_RECOVER: u32 = 10086u32
+priv const ROUTE_OS_SIDE_CHAT_PROMOTE: u32 = 10087u32
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64

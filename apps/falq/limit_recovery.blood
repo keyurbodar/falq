@@ -4,11 +4,11 @@
 /// Route IDs: `9905u32..9907u32` (disjoint from all other modules).
 namespace falq
 
-// ---- Route IDs (9905..9907) ----
+// ---- Route IDs (10088..10090, disjoint from middleware/api_control 9900..9949) ----
 
-pub const ROUTE_LIMIT_RECOVERY_GET: u32 = 9905u32
-pub const ROUTE_LIMIT_RECOVERY_SET: u32 = 9906u32
-pub const ROUTE_COMPACTION_OVERRIDE: u32 = 9907u32
+pub const ROUTE_LIMIT_RECOVERY_GET: u32 = 10088u32
+pub const ROUTE_LIMIT_RECOVERY_SET: u32 = 10089u32
+pub const ROUTE_COMPACTION_OVERRIDE: u32 = 10090u32
 
 /// Prefix for `falq_meta` keys storing per-thread `ThreadLimitRecovery` JSON.
 pub const LIMIT_RECOVERY_META_PREFIX: str = "thread_limit_recovery:"

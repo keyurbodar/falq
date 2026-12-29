@@ -1085,6 +1085,135 @@ function entryHttpBaseUrl(entry: ConnectionCatalogEntry): string | null {
   return null;
 }
 
+export interface LocalModeSnapshot {
+  readonly extId: string;
+  readonly snapshot: JsonValue;
+  readonly updatedAtMs: number;
+  readonly schemaVersion?: number;
+  readonly deviceId?: string;
+}
+
+export interface PushLocalModeSnapshotParams {
+  readonly connection: MobileServerConnection;
+  readonly extId: string;
+  readonly snapshot: JsonValue;
+  readonly updatedAtMs?: number;
+  readonly schemaVersion?: number;
+  readonly deviceId?: string;
+}
+
+export interface PushLocalModeSnapshotResult {
+  readonly ok: boolean;
+  readonly extId: string;
+  readonly updatedAtMs: number;
+}
+
+export interface PullLocalModeSnapshotParams {
+  readonly connection: MobileServerConnection;
+  readonly extId: string;
+  readonly sinceMs?: number;
+}
+
+/**
+ * Pushes a local on-device Mode SQLite snapshot to the connected Falq server via
+ * `POST /api/v1/extensions/{id}/local-sync` with Bearer authentication.
+ */
+export async function pushLocalModeSnapshot(
+  params: PushLocalModeSnapshotParams,
+): Promise<PushLocalModeSnapshotResult> {
+  const base = normalizedBase(params.connection.httpBaseUrl);
+  const extId = params.extId.trim();
+  if (!base || !extId) {
+    throw new Error("pushLocalModeSnapshot requires a valid server URL and extension id.");
+  }
+  const fetcher = params.connection.fetchFn ?? platformFetch;
+  const updatedAtMs = params.updatedAtMs ?? Date.now();
+  const response = await fetcher(
+    `${base}/api/v1/extensions/${encodeURIComponent(extId)}/local-sync`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(params.connection.bearerToken),
+      body: JSON.stringify({
+        snapshot: params.snapshot,
+        updated_at_ms: updatedAtMs,
+        ...(params.schemaVersion === undefined ? {} : { schema_version: params.schemaVersion }),
+        ...(params.deviceId ? { device_id: params.deviceId } : {}),
+      }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to push local snapshot for "${extId}" (${response.status})`);
+  }
+  let serverUpdatedAtMs = updatedAtMs;
+  try {
+    const text = await response.text();
+    if (text.trim().length > 0) {
+      const parsed: unknown = JSON.parse(text);
+      if (isRecord(parsed) && typeof parsed.updated_at_ms === "number") {
+        serverUpdatedAtMs = parsed.updated_at_ms;
+      }
+    }
+  } catch {
+    // Keep client-supplied updatedAtMs when server returns an empty or non-JSON 2xx response.
+  }
+  return { ok: true, extId, updatedAtMs: serverUpdatedAtMs };
+}
+
+/**
+ * Pulls the latest stored local Mode snapshot from the connected Falq server via
+ * `GET /api/v1/extensions/{id}/local-sync` with Bearer authentication.
+ * Returns `null` if no snapshot exists yet (HTTP 404 or 204).
+ */
+export async function pullLocalModeSnapshot(
+  params: PullLocalModeSnapshotParams,
+): Promise<LocalModeSnapshot | null> {
+  const base = normalizedBase(params.connection.httpBaseUrl);
+  const extId = params.extId.trim();
+  if (!base || !extId) {
+    throw new Error("pullLocalModeSnapshot requires a valid server URL and extension id.");
+  }
+  const fetcher = params.connection.fetchFn ?? platformFetch;
+  const query =
+    params.sinceMs !== undefined && Number.isFinite(params.sinceMs)
+      ? `?since_ms=${encodeURIComponent(String(Math.trunc(params.sinceMs)))}`
+      : "";
+  const response = await fetcher(
+    `${base}/api/v1/extensions/${encodeURIComponent(extId)}/local-sync${query}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(params.connection.bearerToken),
+    },
+  );
+  if (response.status === 404 || response.status === 204) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(`Failed to pull local snapshot for "${extId}" (${response.status})`);
+  }
+  const parsed: unknown = await response.json();
+  if (!isRecord(parsed)) return null;
+  const snapshot: JsonValue =
+    parsed.snapshot !== undefined ? (parsed.snapshot as JsonValue) : (parsed as JsonValue);
+  const updatedAtMs =
+    typeof parsed.updated_at_ms === "number" && Number.isFinite(parsed.updated_at_ms)
+      ? parsed.updated_at_ms
+      : typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
+        ? parsed.updatedAtMs
+        : 0;
+  const schemaVersion =
+    typeof parsed.schema_version === "number" && Number.isFinite(parsed.schema_version)
+      ? parsed.schema_version
+      : undefined;
+  const deviceId = nonEmptyText(parsed.device_id) ?? undefined;
+  return {
+    extId,
+    snapshot,
+    updatedAtMs,
+    ...(schemaVersion === undefined ? {} : { schemaVersion }),
+    ...(deviceId === undefined ? {} : { deviceId }),
+  };
+}
+
 /**
  * Effect Layer that automatically fetches `GET /api/v1/extensions?surface=mobile` from connected
  * Falq environments and keeps the mobile extension host synced.

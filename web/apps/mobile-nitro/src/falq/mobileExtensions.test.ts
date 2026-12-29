@@ -4,10 +4,27 @@ vi.mock("nitro-ui-core", () => ({
   Platform: { OS: "android", select: (obj: Record<string, unknown>) => obj.android },
 }));
 vi.mock("nitro-ui-renderer", () => ({
+  Appearance: { setColorScheme: () => undefined },
   ScrollView: () => null,
   Text: () => null,
   TextInput: () => null,
   View: () => null,
+}));
+vi.mock("app-t3voice", () => ({
+  T3Voice: class {
+    preferredLocales() {
+      return ["en-US"];
+    }
+  },
+}));
+vi.mock("../platform/native.ts", () => ({
+  t3Platform: () => ({
+    readCacheFileSync: () => undefined,
+    writeCacheFile: async () => undefined,
+  }),
+}));
+vi.mock("../i18n/messages.ts", () => ({
+  applyLanguage: async () => undefined,
 }));
 vi.mock("app-falqcore", () => ({
   getFalqCoreNative: () => null,
@@ -28,15 +45,28 @@ import {
   MOBILE_CRASH_LIMIT,
   MobileExtensionHost,
   parseMobileExtensionEvent,
+  pullLocalModeSnapshot,
+  pushLocalModeSnapshot,
   readMobileExtensionListing,
   SealedSurfaceError,
   validateMobileThemeJson,
 } from "./mobileExtensions.ts";
 import {
   createMobileOsProxy,
+  createMobilePluginSdk,
   installMobileSdkGlobal,
+  LocalDbUnavailableError,
   MobileCapabilityDeniedError,
+  MobileTopicStore,
 } from "./mobileSdk.ts";
+import { PageSlotStore, PluginRegistry } from "@falq/client-runtime/plugins";
+import {
+  exportPreferencesForSync,
+  mergeSyncedPreferences,
+  readPreferences,
+  savePreferences,
+} from "../state/preferences.ts";
+import { DEFAULT_PREFERENCES } from "../state/preferences.logic.ts";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -469,5 +499,191 @@ describe("zero-reload hot-swap, PageSlotStore preservation, and CrashGuard", () 
     expect(matched?.params["*"]).toBe("today");
 
     host.dispose();
+  });
+});
+
+describe("LocalModeDb SDK bridge and server local-sync snapshots", () => {
+  it("wires sdk.db.localQuery and sdk.db.localExec to FalqOS.localDbQuery/localDbExec and handles missing bridge", async () => {
+    const registry = new PluginRegistry();
+    const registrations = registry.stage({
+      id: "journal",
+      versionHash: "v1",
+      topoOrder: 0,
+      caps: new Set(["kv"]),
+      trustScope: "user",
+    });
+    const dummyTransport = {
+      rpc: async () => null,
+      dbQuery: async () => ({ rows: [] }),
+      dbExec: async () => ({ rows: [] }),
+      http: async () => new Response(""),
+      coreCall: async () => null,
+    };
+
+    const dbCalls: Array<{ fn: string; modeId: string; sql: string; paramsJson: string }> = [];
+    const sdkWithNative = createMobilePluginSdk({
+      registrations,
+      rawCaps: new Set(["db"]),
+      pageSlots: new PageSlotStore(),
+      topics: new MobileTopicStore(),
+      transport: dummyTransport,
+      resolveOsNative: () => ({
+        localDbQuery: (modeId, sql, paramsJson) => {
+          dbCalls.push({ fn: "localDbQuery", modeId, sql, paramsJson });
+          return JSON.stringify([{ id: 1, body: "entry" }]);
+        },
+        localDbExec: (modeId, sql, paramsJson) => {
+          dbCalls.push({ fn: "localDbExec", modeId, sql, paramsJson });
+          return JSON.stringify({ ok: true, changes: 1, lastInsertRowId: 42 });
+        },
+      }),
+    });
+
+    const queryRes = await sdkWithNative.db.localQuery("SELECT * FROM entries WHERE id = ?", [1]);
+    expect(queryRes).toEqual({ rows: [{ id: 1, body: "entry" }] });
+
+    const execRes = await sdkWithNative.db.localExec("INSERT INTO entries(body) VALUES (?)", ["hi"]);
+    expect(execRes).toEqual({ rows: [], rowsAffected: 1, lastInsertRowid: 42 });
+    expect(dbCalls).toEqual([
+      { fn: "localDbQuery", modeId: "journal", sql: "SELECT * FROM entries WHERE id = ?", paramsJson: "[1]" },
+      { fn: "localDbExec", modeId: "journal", sql: "INSERT INTO entries(body) VALUES (?)", paramsJson: '["hi"]' },
+    ]);
+
+    // Missing native FalqOS throws LocalDbUnavailableError cleanly.
+    const sdkWithoutNative = createMobilePluginSdk({
+      registrations,
+      rawCaps: new Set(["db"]),
+      pageSlots: new PageSlotStore(),
+      topics: new MobileTopicStore(),
+      transport: dummyTransport,
+      resolveOsNative: () => null,
+    });
+    await expect(sdkWithoutNative.db.localQuery("SELECT 1")).rejects.toBeInstanceOf(
+      LocalDbUnavailableError,
+    );
+    await expect(sdkWithoutNative.db.localExec("DELETE FROM entries")).rejects.toBeInstanceOf(
+      LocalDbUnavailableError,
+    );
+  });
+
+  it("pushes and pulls local Mode snapshots via POST/GET /api/v1/extensions/{id}/local-sync with Bearer auth", async () => {
+    const requests: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
+    let stored: Record<string, unknown> | null = null;
+
+    const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? "GET";
+      const auth = new Headers(init?.headers).get("Authorization");
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      requests.push({ url, method, auth, body });
+
+      if (method === "POST") {
+        stored = body as Record<string, unknown>;
+        return jsonResponse({ ok: true, updated_at_ms: (body as Record<string, unknown>).updated_at_ms });
+      }
+      if (!stored) return new Response("Not Found", { status: 404 });
+      return jsonResponse(stored);
+    }) as typeof globalThis.fetch;
+
+    const connection = {
+      httpBaseUrl: "https://falq.ts.net/",
+      bearerToken: "fk_sync_token",
+      fetchFn,
+    };
+
+    expect(await pullLocalModeSnapshot({ connection, extId: "journal" })).toBeNull();
+
+    const pushed = await pushLocalModeSnapshot({
+      connection,
+      extId: "journal",
+      snapshot: { tables: { entries: [{ id: 1, text: "offline note" }] } },
+      updatedAtMs: 1_750_000_123_456,
+      schemaVersion: 2,
+      deviceId: "pixel-9",
+    });
+    expect(pushed).toEqual({ ok: true, extId: "journal", updatedAtMs: 1_750_000_123_456 });
+
+    const pulled = await pullLocalModeSnapshot({
+      connection,
+      extId: "journal",
+      sinceMs: 1_750_000_000_000,
+    });
+    expect(pulled).toEqual({
+      extId: "journal",
+      snapshot: { tables: { entries: [{ id: 1, text: "offline note" }] } },
+      updatedAtMs: 1_750_000_123_456,
+      schemaVersion: 2,
+      deviceId: "pixel-9",
+    });
+
+    expect(requests.map((r) => ({ url: r.url, method: r.method, auth: r.auth }))).toEqual([
+      {
+        url: "https://falq.ts.net/api/v1/extensions/journal/local-sync",
+        method: "GET",
+        auth: "Bearer fk_sync_token",
+      },
+      {
+        url: "https://falq.ts.net/api/v1/extensions/journal/local-sync",
+        method: "POST",
+        auth: "Bearer fk_sync_token",
+      },
+      {
+        url: "https://falq.ts.net/api/v1/extensions/journal/local-sync?since_ms=1750000000000",
+        method: "GET",
+        auth: "Bearer fk_sync_token",
+      },
+    ]);
+  });
+});
+
+describe("preferences sync round-trip helpers", () => {
+  it("exports mobile preferences for settings_json and merges remote updates without clobbering newer local choices", async () => {
+    await savePreferences(
+      {
+        theme: "dark",
+        baseFontSize: 18,
+        codeWordBreak: true,
+        streamingHapticsEnabled: true,
+      },
+      2_000,
+    );
+
+    const exported = exportPreferencesForSync(readPreferences(), 2_000);
+    expect(exported.version).toBe(1);
+    expect(exported.values.theme).toBe("dark");
+    expect(exported.values.baseFontSize).toBe(18);
+    expect(exported.fieldUpdatedAt.theme).toBe(2_000);
+
+    // Simulate round-tripping through bin/falq's settings_json where:
+    // - `theme` is OLDER remotely (1_000 < local 2_000) -> must NOT clobber local "dark"
+    // - `baseFontSize` is NEWER remotely (3_000 > local 2_000) -> MUST apply (20)
+    // - `followUpBehavior` is invalid ("bogus") -> MUST be ignored cleanly
+    const settingsJson = JSON.stringify({
+      mobilePreferences: {
+        version: 1,
+        updatedAtMs: 1_500,
+        fieldUpdatedAt: {
+          theme: 1_000,
+          baseFontSize: 3_000,
+          followUpBehavior: 3_000,
+          language: 3_000,
+        },
+        values: {
+          theme: "light",
+          baseFontSize: 20,
+          followUpBehavior: "bogus",
+          language: "de",
+        },
+      },
+    });
+
+    const merged = mergeSyncedPreferences(settingsJson);
+    expect(merged.skippedStaleKeys).toContain("theme");
+    expect(merged.appliedKeys).toContain("baseFontSize");
+    expect(merged.appliedKeys).toContain("language");
+    expect(merged.preferences.theme).toBe("dark");
+    expect(merged.preferences.baseFontSize).toBe(20);
+    expect(merged.preferences.language).toBe("de");
+    expect(merged.preferences.followUpBehavior).toBe(DEFAULT_PREFERENCES.followUpBehavior);
   });
 });

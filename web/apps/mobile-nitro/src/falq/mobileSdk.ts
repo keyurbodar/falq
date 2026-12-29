@@ -62,8 +62,24 @@ export interface MobileOsFallbackResult {
 }
 
 export interface FalqOsNativeModule {
-  invoke(namespace: string, method: string, paramsJson: string): Promise<string> | string;
+  invoke?(namespace: string, method: string, paramsJson: string): Promise<string> | string;
   hasCapability?(capability: string): boolean;
+  localDbQuery?(modeId: string, sql: string, paramsJson: string): Promise<string> | string;
+  localDbExec?(modeId: string, sql: string, paramsJson: string): Promise<string> | string;
+  queryModeDb?(modeId: string, sql: string, paramsJson: string): string;
+  execModeDb?(modeId: string, sql: string, paramsJson: string): string;
+}
+
+export class LocalDbUnavailableError extends Error {
+  override readonly name = "LocalDbUnavailableError";
+  readonly extId: string;
+
+  constructor(extId: string, method: "localQuery" | "localExec") {
+    super(
+      `LocalModeDb native bridge (FalqOS.localDbQuery / localDbExec) is unavailable for extension "${extId}" during sdk.db.${method}.`,
+    );
+    this.extId = extId;
+  }
 }
 
 export class MobileCapabilityDeniedError extends Error {
@@ -135,9 +151,13 @@ const MOBILE_OS_NAMESPACES: readonly MobileOsNamespace[] = [
 ];
 
 function getLinkedFalqOsNative(): FalqOsNativeModule | null {
-  const candidate = globalThis.__FALQ_OS_NATIVE__;
-  if (candidate && typeof candidate.invoke === "function") {
-    return candidate;
+  const fromNative = globalThis.__FALQ_OS_NATIVE__;
+  if (fromNative && typeof fromNative === "object") {
+    return fromNative;
+  }
+  const fromBridge = (globalThis as { readonly __FALQ_OS_BRIDGE__?: unknown }).__FALQ_OS_BRIDGE__;
+  if (fromBridge && typeof fromBridge === "object") {
+    return fromBridge as FalqOsNativeModule;
   }
   return null;
 }
@@ -181,7 +201,7 @@ export function createMobileOsProxy(
       throw new MobileCapabilityDeniedError(capName, extId, `call os.${namespace}.${method}`);
     }
     const native = resolveNative();
-    if (!native) {
+    if (!native || typeof native.invoke !== "function") {
       return {
         ok: false,
         available: false,
@@ -200,7 +220,8 @@ export function createMobileOsProxy(
   const namespaceApi = (namespace: MobileOsNamespace): MobileOsNamespaceApi =>
     Object.freeze({
       get available(): boolean {
-        return hasMobileOsCap(frozenCaps, namespace) && resolveNative() !== null;
+        const native = resolveNative();
+        return hasMobileOsCap(frozenCaps, namespace) && native !== null && typeof native.invoke === "function";
       },
       invoke: <Result = JsonValue>(method: string, params?: JsonValue) =>
         invoke<Result>(namespace, method, params),
@@ -208,7 +229,8 @@ export function createMobileOsProxy(
 
   const api: Record<string, unknown> = {
     get available(): boolean {
-      return resolveNative() !== null;
+      const native = resolveNative();
+      return native !== null && typeof native.invoke === "function";
     },
     capabilities: frozenCaps,
     invoke,
@@ -358,6 +380,8 @@ export interface FalqMobilePluginSdk {
   readonly db: {
     readonly query: (sql: string, params?: readonly JsonValue[]) => Promise<MobileDbResult>;
     readonly exec: (sql: string, params?: readonly JsonValue[]) => Promise<MobileDbResult>;
+    readonly localQuery: (sql: string, params?: readonly JsonValue[]) => Promise<MobileDbResult>;
+    readonly localExec: (sql: string, params?: readonly JsonValue[]) => Promise<MobileDbResult>;
   };
   readonly http: (path: string, init?: RequestInit) => Promise<Response>;
   readonly core: MobileCoreServices;
@@ -549,6 +573,58 @@ export function createMobilePluginSdk({
     component: ComponentType<ModalComponentProps<Props>>,
   ) => registrations.addModal(id, component);
 
+  const resolveOs = resolveOsNative ?? getLinkedFalqOsNative;
+
+  const parseLocalQueryResult = (raw: string): MobileDbResult => {
+    if (!raw || raw.trim().length === 0) return { rows: [] };
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return { rows: parsed as readonly Readonly<Record<string, JsonValue>>[] };
+    }
+    if (typeof parsed === "object" && parsed !== null && Array.isArray((parsed as Record<string, unknown>).rows)) {
+      return {
+        rows: (parsed as Record<string, unknown>).rows as readonly Readonly<Record<string, JsonValue>>[],
+      };
+    }
+    return { rows: [] };
+  };
+
+  const parseLocalExecResult = (raw: string): MobileDbResult => {
+    if (!raw || raw.trim().length === 0) return { rows: [] };
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { rows: [] };
+    }
+    const rec = parsed as Record<string, unknown>;
+    const rows = Array.isArray(rec.rows)
+      ? (rec.rows as readonly Readonly<Record<string, JsonValue>>[])
+      : [];
+    const rowsAffected =
+      typeof rec.rowsAffected === "number"
+        ? rec.rowsAffected
+        : typeof rec.changes === "number"
+          ? rec.changes
+          : undefined;
+    const lastInsertRowid =
+      typeof rec.lastInsertRowid === "number"
+        ? rec.lastInsertRowid
+        : typeof rec.lastInsertRowId === "number"
+          ? rec.lastInsertRowId
+          : undefined;
+    return {
+      rows,
+      ...(rowsAffected === undefined ? {} : { rowsAffected }),
+      ...(lastInsertRowid === undefined ? {} : { lastInsertRowid }),
+    };
+  };
+
+  const requireLocalDbCap = (action: string): void => {
+    if (rawCaps.has("db") || rawCaps.has("local_db") || registrations.meta.caps.has("kv")) {
+      return;
+    }
+    requireRawCap("db", action);
+  };
+
   return Object.freeze<FalqMobilePluginSdk>({
     apiVersion: API_VERSION,
     extension: Object.freeze({ id: extId, versionHash }),
@@ -573,6 +649,26 @@ export function createMobilePluginSdk({
         }
         requireRawCap("db", "run sdk.db.exec");
         return transport.dbExec(extId, sql, params);
+      },
+      localQuery: async (sql: string, params: readonly JsonValue[] = []) => {
+        requireLocalDbCap("run sdk.db.localQuery");
+        const native = resolveOs();
+        const queryFn = native?.localDbQuery ?? native?.queryModeDb;
+        if (!native || typeof queryFn !== "function") {
+          throw new LocalDbUnavailableError(extId, "localQuery");
+        }
+        const raw = await queryFn.call(native, extId, sql, JSON.stringify(params));
+        return parseLocalQueryResult(raw);
+      },
+      localExec: async (sql: string, params: readonly JsonValue[] = []) => {
+        requireLocalDbCap("run sdk.db.localExec");
+        const native = resolveOs();
+        const execFn = native?.localDbExec ?? native?.execModeDb;
+        if (!native || typeof execFn !== "function") {
+          throw new LocalDbUnavailableError(extId, "localExec");
+        }
+        const raw = await execFn.call(native, extId, sql, JSON.stringify(params));
+        return parseLocalExecResult(raw);
       },
     }),
     http: async (path: string, init?: RequestInit) => {

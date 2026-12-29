@@ -380,6 +380,7 @@ priv fn write_guarded(
             if (try std.sys.write_text(key, text)) is .Err(_) {
                 fail tool_error(tool, "failed to write '${target.path}'")
             }
+            record_ai_line_attribution(fx, job, key, before, text)
         }
         next
     }
@@ -392,6 +393,54 @@ priv fn write_guarded(
             guard_finish_file_write(fx, job.turn_id, key, .None)
             fail e
         }
+    }
+}
+
+priv fn record_ai_line_attribution(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    abs_path: str,
+    before: Option<str>,
+    after: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let new_lines: Vec<str> = [ln.clone() for ln in std.text.lines(after)]
+    if new_lines.is_empty() {
+        return
+    }
+    let start_line: i64 = 1i64
+    let end_line: i64 = new_lines.len().to_i64()
+    if before is .Some(old) {
+        let old_lines: Vec<str> = [ln.clone() for ln in std.text.lines(old)]
+        let pref: u64 = 0u64
+        while pref < old_lines.len() && pref < new_lines.len() && old_lines[pref] == new_lines[pref] {
+            pref += 1u64
+        }
+        let suff: u64 = 0u64
+        while suff + pref < old_lines.len() && suff + pref < new_lines.len() && old_lines[old_lines.len() - 1u64 - suff] == new_lines[new_lines.len() - 1u64 - suff] {
+            suff += 1u64
+        }
+        let eff_start = pref + 1u64
+        let eff_end = if new_lines.len() > suff { new_lines.len() - suff } else { eff_start }
+        start_line = eff_start.to_i64()
+        end_line = if eff_end >= eff_start { eff_end.to_i64() } else { start_line }
+    }
+    let now_ms = wall_ms()
+    let worktree = std.path.parent(abs_path) ?? ""
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let params: Vec<bsqlite.OwnedVal> = [
+            .Text(std.bytes.of_str(worktree)),
+            .Text(std.bytes.of_str(abs_path)),
+            .Int(start_line),
+            .Int(end_line),
+            .Text(std.bytes.of_str("ai")),
+            .Text(std.bytes.of_str(job.thread_id)),
+            .Text(std.bytes.of_str(job.turn_id)),
+            .Int(now_ms),
+        ]
+        (try s.db.exec_params(
+            "INSERT OR REPLACE INTO review_line_attributions (worktree, file_path, line_start, line_end, author, thread_id, turn_id, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params.view_of(),
+        )).is_ok()
     }
 }
 

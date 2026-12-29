@@ -530,19 +530,35 @@ priv fn handle_wave1_theme_get(fx: FalqRuntime) -> http.Response needs { std.sys
     for t in themes {
         let _ = seen.insert(t.id.clone())
     }
-    let ext_cfg = extensions_config(fx, "")
-    let scanned = agent.scan_surface_extensions("", fx.home_dir, ext_cfg).extensions
-    for e in scanned {
-        if !e.theme.file.is_empty() && !seen.contains(e.id) {
-            let _ = seen.insert(e.id.clone())
-            let label = if e.name.trim().is_empty() { e.id.clone() } else { e.name.trim() }
-            themes.push(Wave1ThemeEntry {
-                id: e.id.clone(),
-                name: label,
-                builtin: false,
-                enabled: e.enabled,
-                source: "extension",
-            })
+    if fx.ext_snapshots.current_epoch() > 0u64 {
+        let snap = fx.ext_snapshots.snapshot()
+        for (eid, entry) in snap.entries.entries() {
+            if entry.kind == "theme" && !seen.contains(eid) {
+                let _ = seen.insert(eid.clone())
+                themes.push(Wave1ThemeEntry {
+                    id: eid.clone(),
+                    name: eid.clone(),
+                    builtin: false,
+                    enabled: entry.enabled,
+                    source: "extension",
+                })
+            }
+        }
+    } else {
+        let ext_cfg = extensions_config(fx, "")
+        let scanned = agent.scan_surface_extensions("", fx.home_dir, ext_cfg).extensions
+        for e in scanned {
+            if !e.theme.file.is_empty() && !seen.contains(e.id) {
+                let _ = seen.insert(e.id.clone())
+                let label = if e.name.trim().is_empty() { e.id.clone() } else { e.name.trim() }
+                themes.push(Wave1ThemeEntry {
+                    id: e.id.clone(),
+                    name: label,
+                    builtin: false,
+                    enabled: e.enabled,
+                    source: "extension",
+                })
+            }
         }
     }
     http.Response.json(200u16, Wave1ThemeListReply {

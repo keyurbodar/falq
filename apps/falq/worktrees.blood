@@ -187,7 +187,7 @@ priv fn set_up_task_worktree(fx: FalqRuntime, job: agent.TurnJob, path: str) nee
         return
     }
     let repo = if worktree_at(path) is .Some(w) { w.repo } else { path.clone() }
-    let project = worktree_project(fx, WorktreeRequest { repo_dir: repo })
+    let project = worktree_project(fx, WorktreeRequest { repo_dir: repo.clone() })
     if project is .Some(p) && !p.setup_script.trim().is_empty() {
         let ev = WorktreeSetupEvent { project_id: p.id.clone(), path: path.clone(), thread_id: job.thread_id.clone(), status: "started" }
         announce_setup(fx, ev)
@@ -197,6 +197,36 @@ priv fn set_up_task_worktree(fx: FalqRuntime, job: agent.TurnJob, path: str) nee
             return
         }
         announce_setup(fx, WorktreeSetupEvent { status: "completed", exit_code: .Some(0i64), ..ev })
+    }
+    // Also execute `falq.yaml` setup commands ONLY when explicitly approved via `POST /api/v1/worktrees/layout/approve`.
+    let canonical_repo = (try std.sys.Fs.resolve(repo)).ok() ?? repo.clone()
+    let approved_raw = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        (try s.get_meta("worktree_layout_approved:${canonical_repo}")).ok() ?? .None
+    }
+    if approved_raw is .Some(raw_json) && !raw_json.trim().is_empty() {
+        let approved_cmds: Set<str> = Set.new()
+        if (try std.json.Value.parse(raw_json)) is .Ok(v) {
+            if v.get_view("commands") is .Some(.List { items }) {
+                for item in items.view_of() {
+                    if item.as_str() is .Some(c) && !c.trim().is_empty() {
+                        let _ = approved_cmds.insert(c.trim().clone())
+                    }
+                }
+            }
+        }
+        let yaml_path = std.path.join(canonical_repo, "falq.yaml")
+        let yaml_opt: Option<str> = try std.sys.Fs.read_text(yaml_path)
+        if yaml_opt is .Some(yaml_txt) && parse_falq_yaml(yaml_txt) is .Ok(parsed) {
+            let clean_cmd = parsed.setup_script.trim()
+            if !clean_cmd.is_empty() && approved_cmds.contains(clean_cmd) {
+                let ran = provide { RuntimeProcessTracker(fx.processes, fx.children, job.turn_id) } { run_task_setup(fx, job, path, clean_cmd) }
+                if ran is .Err(why) {
+                    let pid = if project is .Some(p) { p.id.clone() } else { "" }
+                    announce_setup(fx, WorktreeSetupEvent { project_id: pid, path: path.clone(), thread_id: job.thread_id.clone(), status: "failed", error: redact(fx, why) })
+                    return
+                }
+            }
+        }
     }
     std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
         while (s.recv_workflow_mail(job.thread_id, NOTE_SETUP_DUE) ?? .None) is .Some(_) {}

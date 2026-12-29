@@ -475,6 +475,7 @@ export interface FalqAnswerInput {
 export interface FalqSecretAnswerOptions {
   readonly values?: Readonly<Record<string, string>>;
   readonly declined?: boolean;
+  readonly reference?: { readonly provider: string; readonly reference: string };
 }
 
 export interface FalqLinkAnswerInput {
@@ -842,6 +843,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       readonly url: string;
       readonly parent_dir?: string;
       readonly name?: string;
+      readonly subdirectory?: string;
     }) =>
       optional(
         "cloning a repository",
@@ -1234,10 +1236,21 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       "reclaiming storage",
       request(Wire.parseFalqStorageStats, "/api/v1/storage/reclaim", { method: "POST" }),
     ),
-    setVaultSecret: (key: string, value: string) =>
+    setVaultSecret: (
+      key: string,
+      value: string,
+      options?: { readonly reference?: string | { readonly provider: string; readonly reference: string } },
+    ) =>
       optional(
         "storing secrets",
-        accepted(Wire.parseFalqOk, "/api/v1/vault/set", { method: "POST", json: { key, value } }),
+        accepted(Wire.parseFalqOk, "/api/v1/vault/set", {
+          method: "POST",
+          json: {
+            key,
+            value,
+            ...(options?.reference !== undefined ? { reference: options.reference } : {}),
+          },
+        }),
       ),
     deleteVaultSecret: (key: string) =>
       accepted(Wire.parseFalqOk, `/api/v1/vault/${segment(key)}`, { method: "DELETE" }),
@@ -1347,6 +1360,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         readonly share_id: string;
         readonly author_name: string;
         readonly content: string;
+        readonly attachment_ids?: ReadonlyArray<string>;
       },
     ) =>
       optional(
@@ -1454,6 +1468,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           value,
           ...(options?.values !== undefined ? { values: options.values } : {}),
           ...(options?.declined === true ? { declined: true } : {}),
+          ...(options?.reference !== undefined ? { reference: options.reference } : {}),
         },
       }),
     linkAnswer: (id: string, input: FalqLinkAnswerInput) =>
@@ -1492,6 +1507,10 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       accepted(Wire.parseFalqOk, `/api/v1/subagents/${segment(taskId)}/cancel`, { method: "POST" }),
 
     harnesses: request(Wire.parseFalqHarnesses, "/api/v1/harnesses"),
+    upsertHarness: (input: Record<string, unknown>) =>
+      accepted(Wire.parseFalqOk, "/api/v1/harnesses", { method: "POST", json: input }),
+    deleteHarness: (id: string) =>
+      accepted(Wire.parseFalqOk, `/api/v1/harnesses/${segment(id)}`, { method: "DELETE" }),
     probeHarness: (id: string) =>
       optional(
         "probing an agent",
@@ -1834,6 +1853,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       readonly branch: string;
       readonly base_ref?: string;
       readonly reset_existing?: boolean;
+      readonly machine_id?: string;
     }) => accepted(Wire.parseFalqOk, git("worktree/create"), { method: "POST", json: input }),
     /** Without `force`, git keeps a worktree that has uncommitted changes. */
     gitRemoveWorktree: (repo_dir: string, path: string, force: boolean) =>
@@ -2655,6 +2675,142 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
         "/api/v1/worktrees/config",
         query === undefined ? undefined : { query },
+      ),
+    approveWorktreeLayout: (input: {
+      readonly cwd: string;
+      readonly commands: ReadonlyArray<Record<string, unknown>>;
+    }) =>
+      accepted(Wire.parseFalqOk, "/api/v1/worktrees/layout/approve", {
+        method: "POST",
+        json: input,
+      }),
+    answerFeedback: (
+      threadId: string,
+      input: {
+        readonly request_id: string;
+        readonly rating?: number;
+        readonly comment?: string;
+        readonly answer?: string;
+        readonly dismissed?: boolean;
+        readonly include_conversation?: boolean;
+      },
+    ) =>
+      accepted(Wire.parseFalqOk, thread(threadId, "/feedback-answer"), {
+        method: "POST",
+        json: input,
+      }),
+    adoptHandoff: (
+      threadId: string,
+      input: {
+        readonly handoff_id?: string;
+        readonly target_project_id?: string;
+        readonly target_cwd?: string;
+        readonly model?: string;
+      } = {},
+    ) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        thread(threadId, "/handoff/adopt"),
+        { method: "POST", json: input },
+      ),
+    updateMcpAppContext: (
+      threadId: string,
+      input: {
+        readonly server: string;
+        readonly uri?: string;
+        readonly context: unknown;
+      },
+    ) =>
+      accepted(Wire.parseFalqOk, thread(threadId, "/mcp-app-context"), {
+        method: "POST",
+        json: input,
+      }),
+    linkThreadIssue: (
+      threadId: string,
+      input: {
+        readonly repository?: string;
+        readonly host?: string;
+        readonly number: number;
+        readonly url?: string;
+        readonly title?: string;
+      },
+    ) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        thread(threadId, "/issues/link"),
+        { method: "POST", json: input },
+      ),
+    unlinkThreadIssue: (
+      threadId: string,
+      input: {
+        readonly repository?: string;
+        readonly host?: string;
+        readonly number: number;
+      },
+    ) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        thread(threadId, "/issues/unlink"),
+        { method: "POST", json: input },
+      ),
+    setThreadToolOverrides: (threadId: string, overrides: unknown) =>
+      accepted(Wire.parseFalqOk, thread(threadId, "/tool-overrides"), {
+        method: "POST",
+        json: { overrides },
+      }),
+    autoSettleThread: (threadId: string, input: { readonly reason?: string } = {}) =>
+      accepted(Wire.parseFalqOk, thread(threadId, "/auto-settle"), {
+        method: "POST",
+        json: input,
+      }),
+    detachThreadSession: (
+      threadId: string,
+      input: { readonly provider_session_id?: string; readonly reason?: string } = {},
+    ) =>
+      accepted(Wire.parseFalqOk, thread(threadId, "/session/detach"), {
+        method: "POST",
+        json: input,
+      }),
+    mcpDiscovered: request(
+      (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+      "/api/v1/mcp/discovered",
+    ),
+    mcpIcons: request(
+      (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+      "/api/v1/mcp/icons",
+    ),
+    prListStats: (payload: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/pull-requests/list-stats",
+        { method: "POST", json: payload },
+      ),
+    prFilterOptions: (payload: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/pull-requests/filter-options",
+        { method: "POST", json: payload },
+      ),
+    prReportState: (payload: Record<string, unknown>) =>
+      accepted(Wire.parseFalqOk, "/api/v1/pull-requests/report-state", {
+        method: "POST",
+        json: payload,
+      }),
+    listWebhookDeliveries: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/webhooks/${segment(id)}/deliveries`,
+      ),
+    getWebhookDelivery: (deliveryId: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/webhooks/deliveries/${segment(deliveryId)}`,
+      ),
+    rotateWebhookToken: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/webhooks/${segment(id)}/rotate-token`,
+        { method: "POST", json: {} },
       ),
 
     // Plugin & Theme System 2.0

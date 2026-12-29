@@ -122,7 +122,7 @@ export const falqPlatformOs = (
 export function falqDescriptor(
   httpBaseUrl: string,
   health: Pick<FalqHealth, "status" | "engine" | "version"> &
-    Partial<Pick<FalqHealth, "environment_id" | "hostname" | "os">>,
+    Partial<Pick<FalqHealth, "environment_id" | "hostname" | "os" | "tailscale_peer">>,
 ): ExecutionEnvironmentDescriptor {
   return {
     environmentId: falqEnvironmentId(httpBaseUrl, health.environment_id),
@@ -133,8 +133,15 @@ export function falqDescriptor(
     capabilities: {
       repositoryIdentity: true,
       connectionProbe: true,
+      accessTokenRenewal: true,
+      sessionKeyPairing: true,
       attachmentUploads: true,
-      fileAttachments: { maxUploadBytes: FALQ_BLOB_MAX_BYTES },
+      questionAttachments: true,
+      fileAttachments: {
+        maxUploadBytes: FALQ_BLOB_MAX_BYTES,
+        ...(health.tailscale_peer === true ? { tailscalePeer: true as const } : {}),
+      },
+      freshContext: true,
       pullRequests: true,
       pullRequestChecks: true,
       threadPullRequests: true,

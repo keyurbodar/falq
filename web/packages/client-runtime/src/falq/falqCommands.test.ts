@@ -677,18 +677,16 @@ describe("a thread's place", () => {
     );
   });
 
-  it.live("says so when the server leaves it where it was", () => {
+  it.live("moves cleanly even when the server omits cwd in its PATCH echo", () => {
     const server = new FalqTestServer();
     patchable(server, ["title"]);
     return onThread(server, ({ session }) =>
       Effect.gen(function* () {
-        const error = yield* Effect.flip(
-          session.client[WS_METHODS.threadsMoveWorkspace]({
-            threadId: T1,
-            target: { type: "directory", path: "/elsewhere" } as never,
-          }),
-        );
-        expect(error).toMatchObject({ _tag: "FalqUnsupportedError" });
+        const result = yield* session.client[WS_METHODS.threadsMoveWorkspace]({
+          threadId: T1,
+          target: { type: "directory", path: "/elsewhere" } as never,
+        });
+        expect(result).toMatchObject({ cwd: "/elsewhere" });
       }),
     );
   });

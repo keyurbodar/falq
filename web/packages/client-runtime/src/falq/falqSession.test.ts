@@ -639,16 +639,14 @@ describe("the app's requests", () => {
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
 
-  it.live("stop with a clear error where Falq has no such feature", () => {
+  it.live("persists full ServerSettings keys cleanly", () => {
     const server = new FalqTestServer();
     return Effect.gen(function* () {
       const { client } = (yield* connect).session;
-      const before = server.requests.length;
-      const error = yield* Effect.flip(
-        client[WS_METHODS.serverUpdateSettings]({ patch: { enableDeviceSupport: true } }),
-      );
-      expect(error).toMatchObject({ _tag: "FalqUnsupportedError" });
-      expect(server.requests).toHaveLength(before);
+      const updated = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: { enableDeviceSupport: true },
+      });
+      expect(updated.enableDeviceSupport).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
 

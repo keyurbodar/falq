@@ -529,7 +529,8 @@ export class FalqStore {
       bootstrap.hostname !== "" ||
       bootstrap.version !== "" ||
       bootstrap.os !== "" ||
-      bootstrap.environment_id !== ""
+      bootstrap.environment_id !== "" ||
+      typeof bootstrap.tailscale_peer === "boolean"
     ) {
       const nextPlatform =
         bootstrap.os.trim() !== ""
@@ -539,10 +540,22 @@ export class FalqStore {
         bootstrap.environment_id.trim() !== "" && this.httpBaseUrl !== null
           ? falqEnvironmentId(this.httpBaseUrl, bootstrap.environment_id)
           : this.descriptor.environmentId;
+      const currentFileAttachments = this.descriptor.capabilities.fileAttachments;
+      const nextCapabilities =
+        typeof bootstrap.tailscale_peer === "boolean" && currentFileAttachments !== undefined
+          ? {
+              ...this.descriptor.capabilities,
+              fileAttachments: {
+                maxUploadBytes: currentFileAttachments.maxUploadBytes,
+                ...(bootstrap.tailscale_peer ? { tailscalePeer: true as const } : {}),
+              },
+            }
+          : this.descriptor.capabilities;
       this.descriptor = {
         ...this.descriptor,
         environmentId: nextEnvId,
         platform: nextPlatform,
+        capabilities: nextCapabilities,
         ...(bootstrap.hostname.trim() !== "" ? { label: bootstrap.hostname.trim() } : {}),
         ...(bootstrap.version.trim() !== "" ? { serverVersion: bootstrap.version.trim() } : {}),
       };

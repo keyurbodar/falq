@@ -205,9 +205,54 @@ export function pullRequestHandlers(context: {
         truncated: false,
         nextCursors: {},
       }),
-    [WS_METHODS.pullRequestsListStats]: () => Effect.succeed({ stats: [] }),
-    [WS_METHODS.pullRequestsFilterOptions]: () =>
-      Effect.succeed({ labels: [], authors: [], references: [], truncated: false }),
+    [WS_METHODS.pullRequestsListStats]: (input) => {
+      const first = input.refs[0];
+      const cwd = first !== undefined ? store.project(first.projectId)?.cwd : undefined;
+      return client
+        .prListStats({
+          refs: input.refs,
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(first !== undefined ? { repository: first.repository } : {}),
+          ...(first?.host !== undefined ? { host: first.host } : {}),
+        })
+        .pipe(
+          Effect.map((raw) => ({
+            stats: (Array.isArray(raw.stats) ? raw.stats : []) as Array<
+              import("@falq/contracts/pullRequest").PullRequestDiffStat
+            >,
+          })),
+          Effect.catch(() => Effect.succeed({ stats: [] })),
+        );
+    },
+    [WS_METHODS.pullRequestsFilterOptions]: (input) => {
+      const projectId = input.projectId ?? input.projectIds?.[0];
+      const cwd = projectId !== undefined ? store.project(projectId)?.cwd : undefined;
+      return client
+        .prFilterOptions({
+          kind: input.kind,
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(input.host !== undefined ? { host: input.host } : {}),
+          ...(input.query !== undefined ? { query: input.query } : {}),
+          ...(input.sigil !== undefined ? { sigil: input.sigil } : {}),
+        })
+        .pipe(
+          Effect.map((raw) => ({
+            labels: (Array.isArray(raw.labels) ? raw.labels : []) as Array<
+              import("@falq/contracts/pullRequest").PullRequestLabel
+            >,
+            authors: (Array.isArray(raw.authors) ? raw.authors : []) as Array<
+              import("@falq/contracts/pullRequest").PullRequestActor
+            >,
+            references: (Array.isArray(raw.references) ? raw.references : []) as Array<
+              import("@falq/contracts/pullRequest").PullRequestReferenceCandidate
+            >,
+            truncated: raw.truncated === true,
+          })),
+          Effect.catch(() =>
+            Effect.succeed({ labels: [], authors: [], references: [], truncated: false }),
+          ),
+        );
+    },
     [WS_METHODS.pullRequestsReviewGuide]: (input) =>
       client
         .githubPrGuide(input.number, {
@@ -609,7 +654,17 @@ export function pullRequestHandlers(context: {
         .prInvalidate(input.reference === undefined ? input : { ...input, reference: withCwd(input.reference) })
         .pipe(Effect.asVoid, Effect.mapError(prOpError("invalidate")));
     },
-    [WS_METHODS.pullRequestsReportState]: () => Effect.void,
+    [WS_METHODS.pullRequestsReportState]: (input) =>
+      client
+        .prReportState({
+          state: input.state,
+          reference: withCwd(input.reference),
+          ...(input.isDraft !== undefined ? { isDraft: input.isDraft } : {}),
+        })
+        .pipe(
+          Effect.asVoid,
+          Effect.catch(() => Effect.void),
+        ),
 
     // ---- live refresh streams ----
     [WS_METHODS.pullRequestsSubscribeRefreshes]: (input) =>

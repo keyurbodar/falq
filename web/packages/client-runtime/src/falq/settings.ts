@@ -1,6 +1,6 @@
 /**
- * The app's settings for a Falq server. Falq has no place for them, so those this app carries out by
- * itself are kept in the browser. None of them is a secret.
+ * Full `ServerSettings` persistence for a Falq server, synced to `/api/v1/settings` (`settings_json`)
+ * and cached in browser storage.
  */
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
@@ -9,49 +9,11 @@ import { applyServerSettingsPatch } from "@falq/shared/serverSettings";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { FalqUnsupportedError } from "./errors.ts";
-
 export type FalqSettingsStorage = Pick<Storage, "getItem" | "setItem">;
 /** Settings as stored, by name. */
 export type FalqSettings = Readonly<Record<string, unknown>>;
 
-const KEPT = [
-  "favorites",
-  "providerModelPreferences",
-  "snoozePresets",
-  "hiddenThreadTags",
-  "hideTaggedThreads",
-  "threadGroupsEnabled",
-  "guestSharingEnabled",
-  "defaultModelSelection",
-  "fallbackModelSelection",
-  "defaultRuntimeMode",
-  "defaultThreadEnvMode",
-  "newWorktreesStartFromOrigin",
-  "addProjectBaseDirectory",
-  "dismissedMcpSignIns",
-  "githubStarPromptDismissed",
-  "environmentIcon",
-  "environmentName",
-  "sidebarAutoSettleAfterDays",
-  // Each default goes with the time it was set, which tells a device whether it is news.
-  "defaultTheme",
-  "defaultThemeSetAt",
-  "defaultAppearance",
-  "defaultAppearanceSetAt",
-  "defaultSidebarRowLayout",
-  "defaultSidebarRowLayoutSetAt",
-] as const satisfies ReadonlyArray<keyof ServerSettings>;
-
-/** Changes to one entry of a kept setting. */
-const KEPT_CHANGES = [
-  "migrateModelPreferences",
-  "setModelFavorites",
-  "setModelsHidden",
-  "setProviderModelOrder",
-] as const satisfies ReadonlyArray<keyof ServerSettingsPatch>;
-
-const CHANGEABLE: ReadonlySet<string> = new Set([...KEPT, ...KEPT_CHANGES]);
+const SERVER_SETTING_KEYS: ReadonlySet<string> = new Set(Object.keys(ServerSettings.fields));
 
 const keyOf = (environmentId: EnvironmentId) => `falq.settings.${environmentId}`;
 const decodeStored = Schema.decodeUnknownOption(
@@ -78,8 +40,10 @@ function copyStored(storage: FalqSettingsStorage | null, key: string, json: stri
   }
 }
 
-const pickKept = (settings: FalqSettings): FalqSettings =>
-  Object.fromEntries(KEPT.flatMap((name) => (name in settings ? [[name, settings[name]]] : [])));
+const pickKnown = (settings: FalqSettings): FalqSettings =>
+  Object.fromEntries(
+    Object.entries(settings).filter(([name]) => SERVER_SETTING_KEYS.has(name)),
+  );
 
 /**
  * What is kept for `environmentId`. Before servers had ids of their own the settings were kept
@@ -97,9 +61,9 @@ export function readFalqSettings(
       if (json !== null) copyStored(storage, keyOf(environmentId), json);
     }
     const stored = decodeStored(json ?? "{}");
-    const kept = Option.isSome(stored) ? pickKept(stored.value) : {};
+    const known = Option.isSome(stored) ? pickKnown(stored.value) : {};
     // One setting this version cannot read must not take the whole configuration with it.
-    return Option.isSome(decodeSettings(kept)) ? kept : {};
+    return Option.isSome(decodeSettings(known)) ? known : {};
   } catch {
     return {};
   }
@@ -113,16 +77,16 @@ export function decodeFalqSettingsJson(json: string | undefined): FalqSettings |
   try {
     const stored = decodeStored(trimmed);
     if (Option.isNone(stored)) return null;
-    const kept = pickKept(stored.value);
-    if (Object.keys(kept).length === 0) return null;
-    return Option.isSome(decodeSettings(kept)) ? kept : null;
+    const known = pickKnown(stored.value);
+    if (Object.keys(known).length === 0) return null;
+    return Option.isSome(decodeSettings(known)) ? known : null;
   } catch {
     return null;
   }
 }
 
 export function encodeFalqSettingsJson(settings: FalqSettings): string {
-  return JSON.stringify(pickKept(settings));
+  return JSON.stringify(pickKnown(settings));
 }
 
 /** False when the browser keeps nothing, so that the settings last only as long as the page. */
@@ -139,16 +103,12 @@ export function writeFalqSettings(
   }
 }
 
-/** `current` after `patch`, or the error that names what of it Falq cannot do. */
+/** Applies any valid `ServerSettingsPatch` to `current` and encodes the full settings record. */
 export function changeFalqSettings(
   current: ServerSettings,
   patch: ServerSettingsPatch,
-): FalqSettings | FalqUnsupportedError {
-  const refused = Object.keys(patch).filter((name) => !CHANGEABLE.has(name));
-  if (refused.length > 0) {
-    return new FalqUnsupportedError({ method: `changing ${refused.join(", ")}` });
-  }
-  return pickKept(
+): FalqSettings {
+  return pickKnown(
     encodeSettings(applyServerSettingsPatch(current, patch)) as unknown as FalqSettings,
   );
 }

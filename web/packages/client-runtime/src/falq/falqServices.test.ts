@@ -216,8 +216,9 @@ describe("scheduled tasks", () => {
     );
   });
 
-  it.live("are refused where Falq would do something else", () => {
+  it.live("are refused on invalid edits and support fresh_session + gateScript", () => {
     const server = routines(routine("r1"));
+    server.on("POST /api/v1/threads", () => ({ ok: true }));
     return withSession(server, (client) =>
       Effect.gen(function* () {
         const refused = (change: object) =>
@@ -226,12 +227,25 @@ describe("scheduled tasks", () => {
             Effect.map((error) => error.message),
           );
         expect(yield* refused({ title: "Task r1" })).toContain("already named");
-        expect(yield* refused({ schedule: { type: "webhook" } })).toContain("webhook");
-        expect(yield* refused({ threadMode: "fresh_session" })).toContain("session");
-        expect(yield* refused({ gateScript: "test -f x" })).toContain("decides about a run");
         expect(yield* refused({ id: "gone", requireExisting: true })).toContain("no longer");
         expect(server.requested("POST /api/v1/routines")).toHaveLength(0);
-        expect(server.requested("POST /api/v1/threads")).toHaveLength(0);
+
+        const created = yield* client[WS_METHODS.scheduledTasksUpsert]({
+          ...draft,
+          title: "Fresh Guarded",
+          threadMode: "fresh_session",
+          gateScript: "test -f x",
+        });
+        expect(created.task.threadMode).toBe("fresh_session");
+        expect(created.task.gateScript).toBe("test -f x");
+        expect(bodies(server, "POST /api/v1/routines")).toMatchObject([
+          {
+            name: "Fresh Guarded",
+            session_mode: "fresh",
+            guard_command: "test -f x",
+            interval_ms: 3_600_000,
+          },
+        ]);
       }),
     );
   });
@@ -798,19 +812,18 @@ describe("the app's settings", () => {
     });
   });
 
-  it.live("never hold what Falq itself would have to act on", () => {
+  it.live("accepts full ServerSettings keys without refusal", () => {
     const storage = memory();
     return withSession(
       new FalqTestServer(),
       (client) =>
         Effect.gen(function* () {
-          const error = yield* Effect.flip(
-            client[WS_METHODS.serverUpdateSettings]({
-              patch: { threadGroupsEnabled: true, enableDeviceSupport: true },
-            }),
-          );
-          expect(error.message).toContain("enableDeviceSupport");
-          expect(storage.kept.size).toBe(0);
+          const settings = yield* client[WS_METHODS.serverUpdateSettings]({
+            patch: { threadGroupsEnabled: true, enableDeviceSupport: true },
+          });
+          expect(settings.threadGroupsEnabled).toBe(true);
+          expect(settings.enableDeviceSupport).toBe(true);
+          expect(storage.kept.size).toBe(1);
         }),
       storage,
     );

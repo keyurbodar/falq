@@ -1046,6 +1046,28 @@ export function diagnosticsHandlers(context: {
           ),
         ),
 
-    [WS_METHODS.mcpAppsUpdateModelContext]: () => Effect.void,
+    [WS_METHODS.mcpAppsUpdateModelContext]: (input) =>
+      client
+        .updateMcpAppContext(input.conversationThreadId ?? input.threadId, {
+          server: input.itemId,
+          context: {
+            itemId: input.itemId,
+            ...(input.content !== undefined ? { content: input.content } : {}),
+            ...(input.structuredContent !== undefined
+              ? { structuredContent: input.structuredContent }
+              : {}),
+          },
+        })
+        .pipe(
+          Effect.asVoid,
+          Effect.mapError(
+            (cause) =>
+              new McpAppRequestError({
+                threadId: input.threadId,
+                reason: "request-failed",
+                cause,
+              }),
+          ),
+        ),
   };
 }

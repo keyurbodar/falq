@@ -5,7 +5,7 @@ import { WS_METHODS } from "@falq/contracts/rpc";
 import * as Effect from "effect/Effect";
 
 import type { FalqClient } from "./client.ts";
-import { falqRejection, FalqUnsupportedError } from "./errors.ts";
+import { falqRejection } from "./errors.ts";
 import { type Handlers, listening } from "./rpc.ts";
 import type { FalqStore } from "./store.ts";
 import type { FalqEvent, FalqProject } from "./wire.ts";
@@ -138,12 +138,18 @@ export function cloneHandlers(context: {
     readonly title: string;
     readonly url: string;
     readonly destinationPath: string;
+    readonly subdirectory?: string | undefined;
   }) {
-    const { projectId, title, url } = input;
+    const { projectId, title, url, subdirectory } = input;
     const { parent, name } = splitPath(input.destinationPath);
     starting += 1;
     const reply = yield* client
-      .cloneProject({ url, parent_dir: parent, name })
+      .cloneProject({
+        url,
+        parent_dir: parent,
+        name,
+        ...(subdirectory !== undefined ? { subdirectory } : {}),
+      })
       .pipe(Effect.ensuring(Effect.sync(() => (starting -= 1))));
     const path = reply.path || input.destinationPath;
     const remoteUrl = publicUrl(url);
@@ -178,11 +184,6 @@ export function cloneHandlers(context: {
 
   return {
     [WS_METHODS.projectCloneStart]: Effect.fnUntraced(function* (input) {
-      if (input.subdirectory !== undefined) {
-        return yield* new FalqUnsupportedError({
-          method: "opening a folder of a cloned repository",
-        });
-      }
       const url = falqCloneUrl(input);
       if (url === null) return yield* falqRejection("Enter the address of the repository.");
       return yield* begin({ ...input, url });

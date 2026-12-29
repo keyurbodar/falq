@@ -656,6 +656,7 @@ export interface FalqHealth {
   /** The server's machine, for its name and icon in the app. */
   readonly hostname: string;
   readonly os: string;
+  readonly tailscale_peer?: boolean;
 }
 
 export const parseFalqHealth: FalqParser<FalqHealth> = (raw) => {
@@ -667,6 +668,7 @@ export const parseFalqHealth: FalqParser<FalqHealth> = (raw) => {
     environment_id: str(o, "environment_id"),
     hostname: str(o, "hostname"),
     os: str(o, "os", "linux"),
+    ...(typeof o.tailscale_peer === "boolean" ? { tailscale_peer: o.tailscale_peer } : {}),
   };
 };
 
@@ -3427,6 +3429,8 @@ export interface FalqBootstrap {
   readonly environment_id: string;
   /** Server-persisted UI settings JSON; omitted or "{}" on older/fresh servers. */
   readonly settings_json?: string;
+  /** True when the server sees this peer directly over Tailscale. */
+  readonly tailscale_peer?: boolean;
 }
 
 export const parseFalqBootstrap: FalqParser<FalqBootstrap> = (raw) => {
@@ -3468,6 +3472,7 @@ export const parseFalqBootstrap: FalqParser<FalqBootstrap> = (raw) => {
     scratch_workspace_root: str(o, "scratch_workspace_root"),
     projects_dir: str(o, "projects_dir"),
     environment_id: str(o, "environment_id"),
+    ...(typeof o.tailscale_peer === "boolean" ? { tailscale_peer: o.tailscale_peer } : {}),
     ...(settings_json !== "" ? { settings_json } : {}),
   };
 };
@@ -3964,10 +3969,20 @@ export interface FalqRoutine {
   readonly thread_id: string;
   readonly timezone_offset_min: number;
   readonly last_output: string;
+  readonly interval_ms?: number;
+  readonly one_shot?: boolean;
+  readonly run_at_ms?: number;
+  readonly session_mode?: string;
+  readonly guard_command?: string;
 }
 
 export const parseFalqRoutine: FalqParser<FalqRoutine> = (raw) => {
   const o = obj(raw);
+  const interval_ms = typeof o.interval_ms === "number" ? o.interval_ms : undefined;
+  const one_shot = typeof o.one_shot === "boolean" ? o.one_shot : undefined;
+  const run_at_ms = typeof o.run_at_ms === "number" ? o.run_at_ms : undefined;
+  const session_mode = typeof o.session_mode === "string" && o.session_mode !== "" ? o.session_mode : undefined;
+  const guard_command = typeof o.guard_command === "string" && o.guard_command !== "" ? o.guard_command : undefined;
   return {
     id: reqStr(o, "id"),
     name: str(o, "name"),
@@ -3982,6 +3997,11 @@ export const parseFalqRoutine: FalqParser<FalqRoutine> = (raw) => {
     thread_id: str(o, "thread_id"),
     timezone_offset_min: num(o, "timezone_offset_min"),
     last_output: str(o, "last_output"),
+    ...(interval_ms !== undefined ? { interval_ms } : {}),
+    ...(one_shot !== undefined ? { one_shot } : {}),
+    ...(run_at_ms !== undefined ? { run_at_ms } : {}),
+    ...(session_mode !== undefined ? { session_mode } : {}),
+    ...(guard_command !== undefined ? { guard_command } : {}),
   };
 };
 

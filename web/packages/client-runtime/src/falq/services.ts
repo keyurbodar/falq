@@ -1,7 +1,9 @@
 /** The app's requests to a Falq server that are about no single thread: projects, tools, storage. */
+import type { AgentMcpServer } from "@falq/contracts/agentTools";
 import { GuestShareId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
 import { GuestShareCreateError, type GuestShareListResult } from "@falq/contracts/guestShare";
 import { ProviderMcpSignInError } from "@falq/contracts/provider";
+import { ProviderDriverKind } from "@falq/contracts/providerInstance";
 import { WS_METHODS } from "@falq/contracts/rpc";
 import {
   DatabaseReclaimError,
@@ -188,8 +190,56 @@ export function serviceHandlers(context: {
       completeMcpSignIn(server, callbackUrl),
     [WS_METHODS.mcpGatewaySignOut]: ({ server }) =>
       client.deleteVaultSecret(mcpVaultKey(server)).pipe(Effect.asVoid),
-    // These are servers an agent has of its own, for the app to offer to add. Falq reads none.
-    [WS_METHODS.toolsAgentMcpServers]: () => Effect.succeed({ servers: [] }),
+    [WS_METHODS.toolsAgentMcpServers]: () =>
+      client.mcpDiscovered.pipe(
+        Effect.map((raw) => {
+          const items = Array.isArray(raw.servers) ? raw.servers : [];
+          const servers: Array<AgentMcpServer> = [];
+          for (const item of items) {
+            if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+            const rec = item as Record<string, unknown>;
+            const name = typeof rec.name === "string" ? rec.name.trim() : "";
+            if (name === "") continue;
+            const source = typeof rec.source === "string" && rec.source.trim() !== "" ? rec.source.trim() : "falq";
+            const rawTransport = typeof rec.transport === "string" ? rec.transport.toLowerCase() : "";
+            const command = typeof rec.command === "string" ? rec.command.trim() : "";
+            const url = typeof rec.url === "string" ? rec.url.trim() : "";
+            const args = Array.isArray(rec.args)
+              ? rec.args.filter((arg): arg is string => typeof arg === "string")
+              : [];
+            const transport =
+              rawTransport === "http" || (rawTransport === "" && url !== "")
+                ? url !== ""
+                  ? { type: "http" as const, url, headers: [] }
+                  : undefined
+                : command !== ""
+                  ? { type: "stdio" as const, command, args, env: [] }
+                  : undefined;
+            const driverKind =
+              source.toLowerCase().includes("claude")
+                ? "claudeAgent"
+                : source.toLowerCase().includes("codex")
+                  ? "codex"
+                  : "adk";
+            servers.push({
+              name,
+              ...(transport !== undefined ? { transport } : {}),
+              ...(rawTransport === "sse" ? { unsupported: "sse" as const } : {}),
+              valuesToEnter: [],
+              dropped: [],
+              sources: [
+                {
+                  agent: source,
+                  driver: ProviderDriverKind.make(driverKind),
+                  file: typeof rec.file === "string" && rec.file.trim() !== "" ? rec.file : `~/.${source}/mcp.json`,
+                },
+              ],
+            });
+          }
+          return { servers };
+        }),
+        Effect.catch(() => Effect.succeed({ servers: [] })),
+      ),
 
     // ---- storage ----
     [WS_METHODS.serverGetDatabaseStorage]: () =>
@@ -215,24 +265,41 @@ export function serviceHandlers(context: {
 
     // ---- settings and secrets ----
     [WS_METHODS.serverGetSettings]: () => Effect.sync(() => store.config().settings),
-    [WS_METHODS.serverUpdateSettings]: ({ patch, providerInstanceMutation }) =>
-      Effect.suspend(() => {
-        if (providerInstanceMutation !== undefined) {
-          return Effect.fail(new FalqUnsupportedError({ method: "changing an agent's settings" }));
+    [WS_METHODS.serverUpdateSettings]: Effect.fnUntraced(function* ({
+      patch,
+      providerInstanceMutation,
+    }) {
+      if (providerInstanceMutation !== undefined) {
+        if (providerInstanceMutation.operation === "remove") {
+          yield* client.deleteHarness(providerInstanceMutation.instanceId);
+        } else {
+          yield* client.upsertHarness({
+            id: providerInstanceMutation.instanceId,
+            ...providerInstanceMutation.instance,
+          });
         }
-        const current = decodeSettings(store.settings);
-        const next = changeFalqSettings(current, patch);
-        if (next instanceof FalqUnsupportedError) return Effect.fail(next);
-        store.setSettings(next);
-        context.saveSettings(next);
-        return Effect.succeed(store.config().settings);
-      }),
-    [WS_METHODS.secretsStorePasted]: Effect.fnUntraced(function* (input) {
-      if (!("value" in input)) {
-        return yield* new FalqUnsupportedError({ method: "secret references" });
       }
+      const current = decodeSettings(store.settings);
+      const next = changeFalqSettings(current, patch);
+      store.setSettings(next);
+      context.saveSettings(next);
+      return store.config().settings;
+    }),
+    [WS_METHODS.secretsStorePasted]: Effect.fnUntraced(function* (input) {
       const key = `pasted:${crypto.randomUUID()}`;
-      yield* client.setVaultSecret(key, input.value);
+      if ("value" in input) {
+        const isRef = input.value.startsWith("op://");
+        yield* client.setVaultSecret(
+          key,
+          input.value,
+          isRef ? { reference: input.value } : undefined,
+        );
+        return { file: `vault:${key}` };
+      }
+      const refValue = input.reference.reference;
+      yield* client.setVaultSecret(key, refValue, {
+        reference: { provider: input.reference.provider, reference: refValue },
+      });
       return { file: `vault:${key}` };
     }),
     [WS_METHODS.guestShareCreate]: Effect.fnUntraced(function* ({ threadId }) {

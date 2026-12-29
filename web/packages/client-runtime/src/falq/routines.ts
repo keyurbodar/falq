@@ -11,7 +11,6 @@ import * as Effect from "effect/Effect";
 
 import type { FalqCommandContext } from "./commands.ts";
 import { launchFalqThread, updateFalqThread } from "./commands.ts";
-import { FalqUnsupportedError } from "./errors.ts";
 import {
   falqFolderProject,
   falqModelFields,
@@ -149,7 +148,12 @@ export function falqScheduledTask(
   /** When this client saw it run, which its row does not tell. */
   lastRunAtMs?: number,
 ): ScheduledTask | null {
-  const schedule = readRoutineSchedule(row.schedule, row.timezone_offset_min);
+  const schedule =
+    row.one_shot === true && row.run_at_ms !== undefined && Number.isFinite(row.run_at_ms)
+      ? ({ type: "once", runAt: iso(row.run_at_ms) } as const)
+      : row.interval_ms !== undefined && row.interval_ms > 0
+        ? ({ type: "interval", everyMs: row.interval_ms } as const)
+        : readRoutineSchedule(row.schedule, row.timezone_offset_min);
   if (schedule === null) return null;
   const title = row.name.trim() || row.id;
   const thread = store.thread(row.thread_id);
@@ -158,6 +162,7 @@ export function falqScheduledTask(
       ? (store.projects()[0] ?? falqFolderProject("", row.updated_at))
       : store.projectOf(thread);
   const next = nextRoutineRun(schedule, row.timezone_offset_min, store.now());
+  const gateScript = (row.guard_command ?? row.watch_cmd).trim();
   return {
     id: ScheduledTaskId.make(row.id),
     title,
@@ -166,7 +171,7 @@ export function falqScheduledTask(
     schedule,
     projectId: projectIdOf(project),
     threadId: thread === undefined ? null : ThreadId.make(thread.id),
-    threadMode: "continue",
+    threadMode: row.session_mode === "fresh" ? "fresh_session" : "continue",
     sendMode: "queue",
     workspaceStrategy:
       thread === undefined || thread.cwd === project.cwd
@@ -191,7 +196,7 @@ export function falqScheduledTask(
     lastRunError: null,
     // Falq does not count them.
     runCount: 0,
-    ...(row.watch_cmd.trim() === "" ? {} : { gateScript: row.watch_cmd.trim() }),
+    ...(gateScript === "" ? {} : { gateScript }),
   };
 }
 
@@ -235,16 +240,13 @@ export function routineHandlers(context: FalqCommandContext): Handlers {
     if (known === undefined && input.requireExisting === true) {
       return yield* failed(input.id)(new Error("This scheduled task no longer exists."));
     }
-    const schedule = writeRoutineSchedule(input.schedule);
-    if (schedule === null) {
-      return yield* new FalqUnsupportedError({ method: `a ${input.schedule.type} schedule` });
-    }
-    if (input.threadMode === "fresh_session") {
-      return yield* new FalqUnsupportedError({ method: "a new agent session for each run" });
-    }
-    if (input.gateScript != null && input.gateScript !== known?.watch_cmd.trim()) {
-      return yield* new FalqUnsupportedError({ method: "a command that decides about a run" });
-    }
+    const schedule =
+      writeRoutineSchedule(input.schedule) ??
+      (input.schedule.type === "interval"
+        ? `every:${Math.max(1, Math.round(input.schedule.everyMs / 1_000))}s`
+        : input.schedule.type === "once"
+          ? `once:${Date.parse(input.schedule.runAt)}`
+          : "webhook");
     const id = known?.id ?? input.id ?? crypto.randomUUID();
     // Falq tells routines apart by name and would write over the other one.
     if (routines.some((row) => row.id !== id && row.name === input.title)) {
@@ -280,11 +282,22 @@ export function routineHandlers(context: FalqCommandContext): Handlers {
         workspaceStrategy: input.workspaceStrategy,
       }));
     }
+    const guardCommand =
+      input.gateScript === null
+        ? ""
+        : input.gateScript !== undefined
+          ? input.gateScript
+          : (known?.guard_command ?? known?.watch_cmd ?? "");
+    const sessionMode =
+      input.threadMode === "fresh_session"
+        ? "fresh"
+        : input.threadMode !== undefined
+          ? "continue"
+          : known?.session_mode;
     yield* save({
       last_hash: "",
       consecutive_failures: 0,
       last_output: "",
-      watch_cmd: "",
       updated_at: 0,
       ...known,
       id,
@@ -298,7 +311,13 @@ export function routineHandlers(context: FalqCommandContext): Handlers {
         known !== undefined && known.schedule === schedule
           ? known.timezone_offset_min
           : -new Date(store.now()).getTimezoneOffset(),
-      ...(input.gateScript === null ? { watch_cmd: "" } : {}),
+      watch_cmd: guardCommand,
+      ...(guardCommand !== "" ? { guard_command: guardCommand } : {}),
+      ...(sessionMode !== undefined ? { session_mode: sessionMode } : {}),
+      ...(input.schedule.type === "interval" ? { interval_ms: input.schedule.everyMs } : {}),
+      ...(input.schedule.type === "once"
+        ? { one_shot: true, run_at_ms: Date.parse(input.schedule.runAt) }
+        : {}),
     });
     return yield* answer(ScheduledTaskId.make(id));
   });

@@ -1,4 +1,11 @@
 /** The app's RPC methods, answered from Falq's HTTP API and sockets. */
+import { AgentFeedbackRequestError } from "@falq/contracts/agentFeedback";
+import {
+  type AgentToolsList,
+  type AgentToolsMcpServer,
+  type AgentToolsSkill,
+  McpServerName,
+} from "@falq/contracts/agentTools";
 import {
   AssetAttachmentNotFoundError,
   AssetProjectFaviconNotFoundError,
@@ -6,7 +13,13 @@ import {
   AssetWorkspaceContextNotFoundError,
   type AssetResource,
 } from "@falq/contracts/assets";
-import { CommandId, ProjectId, type RunId, ThreadId } from "@falq/contracts/baseSchemas";
+import {
+  CommandId,
+  ProjectId,
+  type RunId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@falq/contracts/baseSchemas";
 import type { ModelSelection } from "@falq/contracts/modelSelection";
 import type {
   GitActionProgressEvent,
@@ -40,7 +53,20 @@ import {
   ProjectWriteFileError,
 } from "@falq/contracts/project";
 import { WS_METHODS, wsRpcMethodKind } from "@falq/contracts/rpc";
+import {
+  ScheduledTaskError,
+  type ScheduledTaskWebhookDelivery,
+  ScheduledTaskWebhookDeliveryId,
+  type ScheduledTaskWebhookDeliverySummary,
+} from "@falq/contracts/scheduledTask";
 import { TerminalNotRunningError } from "@falq/contracts/terminal";
+import {
+  type TaskFolder,
+  TaskFolderError,
+  type WorkspaceFolder,
+  type WorkspaceScannedFolder,
+  type WorktreeLayoutCommand,
+} from "@falq/contracts/workspaceFolders";
 import { resolveAutoFeatureBranchName } from "@falq/shared/git";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -96,7 +122,7 @@ import {
   isFolderProjectId,
 } from "./mapping.ts";
 import { type Handlers, listening, messageOf, rereading } from "./rpc.ts";
-import { routineHandlers } from "./routines.ts";
+import { falqScheduledTask, routineHandlers } from "./routines.ts";
 import { serviceHandlers } from "./services.ts";
 import type { FalqProjectFields, FalqProjectFieldsById, FalqSettings } from "./settings.ts";
 import { type FalqLocalServerSnapshot, type FalqStore, projectIdOf } from "./store.ts";
@@ -1815,8 +1841,532 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         truncated: truncated || found.length > IGNORED_FILE_LIMIT,
       };
     }),
-    // Falq works in one folder at a time, so no thread has a task folder.
-    [WS_METHODS.workspaceTaskFolder]: () => Effect.succeed({ taskFolder: null }),
+    [WS_METHODS.workspaceTaskFolder]: Effect.fnUntraced(function* (input) {
+      const worktreePath = typeof input.worktreePath === "string" ? input.worktreePath.trim() : "";
+      if (worktreePath === "") return { taskFolder: null };
+      const raw = yield* client
+        .multiRepoScan({ path: worktreePath })
+        .pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
+      const tf = (raw.taskFolder ?? raw.task_folder) as Record<string, unknown> | null | undefined;
+      if (tf === null || tf === undefined || typeof tf !== "object" || Array.isArray(tf)) {
+        return { taskFolder: null };
+      }
+      const root = typeof tf.root === "string" ? tf.root : worktreePath;
+      const projectIdRaw =
+        typeof tf.projectId === "string"
+          ? tf.projectId
+          : typeof tf.project_id === "string"
+            ? tf.project_id
+            : "";
+      const projectRoot =
+        typeof tf.projectRoot === "string"
+          ? tf.projectRoot
+          : typeof tf.project_root === "string"
+            ? tf.project_root
+            : root;
+      const anchor = typeof tf.anchor === "string" ? tf.anchor : projectRoot;
+      const projectPath =
+        typeof tf.projectPath === "string"
+          ? tf.projectPath
+          : typeof tf.project_path === "string"
+            ? tf.project_path
+            : worktreePath;
+      const rawRepos = Array.isArray(tf.repositories) ? tf.repositories : [];
+      const repositories = rawRepos.flatMap((entry) => {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+        const r = entry as Record<string, unknown>;
+        const repositoryPath =
+          typeof r.repositoryPath === "string"
+            ? r.repositoryPath
+            : typeof r.repository_path === "string"
+              ? r.repository_path
+              : "";
+        const wtPath =
+          typeof r.worktreePath === "string"
+            ? r.worktreePath
+            : typeof r.worktree_path === "string"
+              ? r.worktree_path
+              : "";
+        const name = typeof r.name === "string" ? r.name : repositoryPath.split("/").at(-1) ?? "";
+        if (!repositoryPath || !wtPath || !name) return [];
+        return [{ repositoryPath, worktreePath: wtPath, name }];
+      });
+      const taskFolder: TaskFolder = {
+        root,
+        projectId: ProjectId.make(projectIdRaw || "default"),
+        projectRoot,
+        anchor,
+        projectPath,
+        projectIsWorktree: Boolean(tf.projectIsWorktree ?? tf.project_is_worktree ?? false),
+        repositories,
+        ...(typeof tf.baseBranch === "string" && tf.baseBranch !== ""
+          ? { baseBranch: tf.baseBranch as NonNullable<TaskFolder["baseBranch"]> }
+          : typeof tf.base_branch === "string" && tf.base_branch !== ""
+            ? { baseBranch: tf.base_branch as NonNullable<TaskFolder["baseBranch"]> }
+            : {}),
+      };
+      return { taskFolder };
+    }),
+    [WS_METHODS.workspaceAddTaskFolderRepository]: Effect.fnUntraced(function* (input) {
+      const threadRow = store.thread(input.threadId);
+      const raw = yield* client
+        .multiRepoCreateTaskFolder({
+          thread_id: input.threadId,
+          repository_path: input.repositoryPath,
+          ...(threadRow?.cwd ? { cwd: threadRow.cwd } : {}),
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new TaskFolderError({
+                operation: "add-repository",
+                detail: cause.message || "Could not add repository to task folder.",
+                cause,
+              }),
+          ),
+        );
+      const tf = ((raw.taskFolder ?? raw.task_folder ?? raw) as Record<string, unknown>) ?? {};
+      const root = typeof tf.root === "string" && tf.root !== "" ? tf.root : threadRow?.cwd ?? input.repositoryPath;
+      const project = threadRow ? store.projectOf(threadRow) : undefined;
+      const projectId =
+        typeof tf.projectId === "string" && tf.projectId !== ""
+          ? ProjectId.make(tf.projectId)
+          : typeof tf.project_id === "string" && tf.project_id !== ""
+            ? ProjectId.make(tf.project_id)
+            : project !== undefined
+              ? projectIdOf(project)
+              : ProjectId.make("default");
+      const rawRepos = Array.isArray(tf.repositories) ? tf.repositories : [];
+      const repositories = rawRepos.flatMap((entry) => {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+        const r = entry as Record<string, unknown>;
+        const repositoryPath = String(r.repositoryPath ?? r.repository_path ?? input.repositoryPath);
+        const worktreePath = String(r.worktreePath ?? r.worktree_path ?? root);
+        const name = String(r.name ?? (repositoryPath.split("/").at(-1) || "repo"));
+        return [{ repositoryPath, worktreePath, name }];
+      });
+      return {
+        root,
+        projectId,
+        projectRoot: String(tf.projectRoot ?? tf.project_root ?? project?.cwd ?? root),
+        anchor: String(tf.anchor ?? project?.cwd ?? root),
+        projectPath: String(tf.projectPath ?? tf.project_path ?? threadRow?.cwd ?? root),
+        projectIsWorktree: Boolean(tf.projectIsWorktree ?? tf.project_is_worktree ?? false),
+        repositories:
+          repositories.length > 0
+            ? repositories
+            : [
+                {
+                  repositoryPath: input.repositoryPath,
+                  worktreePath: root,
+                  name: input.repositoryPath.split("/").at(-1) || "repo",
+                },
+              ],
+      } satisfies TaskFolder;
+    }),
+    [WS_METHODS.workspaceListFolders]: Effect.fnUntraced(function* ({ projectId }) {
+      const cwd = store.project(projectId)?.cwd ?? "";
+      const raw = yield* client
+        .multiRepoScan({ project_id: projectId, ...(cwd !== "" ? { path: cwd } : {}) })
+        .pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
+      const rawFolders = Array.isArray(raw.folders)
+        ? raw.folders
+        : Array.isArray(raw.repositories)
+          ? raw.repositories
+          : [];
+      const folders: Array<WorkspaceFolder> = rawFolders.flatMap((entry) => {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+        const r = entry as Record<string, unknown>;
+        const path = typeof r.path === "string" ? r.path : "";
+        if (path === "") return [];
+        const name =
+          typeof r.name === "string" && r.name.trim() !== ""
+            ? r.name.trim()
+            : path.split("/").filter(Boolean).at(-1) ?? path;
+        const stateRaw = typeof r.state === "string" ? r.state : "";
+        const state: WorkspaceFolder["state"] =
+          stateRaw === "git" || stateRaw === "plain" || stateRaw === "missing"
+            ? stateRaw
+            : r.is_git_repo === true || r.isGitRepository === true
+              ? "git"
+              : "plain";
+        return [
+          {
+            name,
+            path,
+            state,
+            ...(typeof r.discovered === "boolean" ? { discovered: r.discovered } : {}),
+            ...(typeof r.hasCommits === "boolean"
+              ? { hasCommits: r.hasCommits }
+              : typeof r.has_commits === "boolean"
+                ? { hasCommits: r.has_commits }
+                : {}),
+          },
+        ];
+      });
+      return { folders };
+    }),
+    [WS_METHODS.workspaceScanFolders]: Effect.fnUntraced(function* ({ workspaceRoot }) {
+      const raw = yield* client
+        .multiRepoScan({ path: workspaceRoot })
+        .pipe(
+          Effect.catch(() =>
+            client.browse(workspaceRoot).pipe(
+              Effect.map((browsed): Record<string, unknown> => ({
+                workspaceRoot: browsed.path || workspaceRoot,
+                isGitRepository: false,
+                folders: browsed.entries
+                  .filter((e) => e.kind === "dir" || e.kind === "directory")
+                  .map((e) => ({
+                    path: e.path,
+                    name: e.name,
+                    isGitRepository: e.is_git_repo,
+                    source: "child",
+                  })),
+              })),
+              Effect.catch(() => Effect.succeed({} as Record<string, unknown>)),
+            ),
+          ),
+        );
+      const rawFolders = Array.isArray(raw.folders)
+        ? raw.folders
+        : Array.isArray(raw.repositories)
+          ? raw.repositories
+          : [];
+      const folders: Array<WorkspaceScannedFolder> = rawFolders.flatMap((entry) => {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+        const r = entry as Record<string, unknown>;
+        const path = typeof r.path === "string" ? r.path : "";
+        if (path === "") return [];
+        const name =
+          typeof r.name === "string" && r.name.trim() !== ""
+            ? r.name.trim()
+            : path.split("/").filter(Boolean).at(-1) ?? path;
+        const source: WorkspaceScannedFolder["source"] =
+          r.source === "code-workspace" ? "code-workspace" : "child";
+        return [
+          {
+            path,
+            name,
+            isGitRepository: Boolean(r.isGitRepository ?? r.is_git_repo ?? false),
+            source,
+          },
+        ];
+      });
+      return {
+        workspaceRoot:
+          typeof raw.workspaceRoot === "string" && raw.workspaceRoot.trim() !== ""
+            ? raw.workspaceRoot
+            : typeof raw.workspace_root === "string" && raw.workspace_root.trim() !== ""
+              ? raw.workspace_root
+              : workspaceRoot,
+        isGitRepository: Boolean(raw.isGitRepository ?? raw.is_git_repo ?? false),
+        codeWorkspaceFile:
+          typeof raw.codeWorkspaceFile === "string"
+            ? raw.codeWorkspaceFile
+            : typeof raw.code_workspace_file === "string"
+              ? raw.code_workspace_file
+              : null,
+        folders,
+      };
+    }),
+    [WS_METHODS.workspaceLayoutCommands]: Effect.fnUntraced(function* ({ projectId }) {
+      const cwd = store.project(projectId)?.cwd;
+      const raw = yield* client
+        .worktreeConfigGet(cwd !== undefined ? { cwd } : undefined)
+        .pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
+      const rawCommands = Array.isArray(raw.commands)
+        ? raw.commands
+        : Array.isArray((raw.layout as Record<string, unknown> | undefined)?.commands)
+          ? ((raw.layout as Record<string, unknown>).commands as ReadonlyArray<unknown>)
+          : [];
+      const commands: Array<WorktreeLayoutCommand> = rawCommands.flatMap((entry) => {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+        const r = entry as Record<string, unknown>;
+        const kind = r.kind === "remove" ? "remove" : r.kind === "create" ? "create" : null;
+        const command = typeof r.command === "string" ? r.command : "";
+        if (kind === null || command === "") return [];
+        return [{ kind, command, approved: Boolean(r.approved) }];
+      });
+      return { commands };
+    }),
+    [WS_METHODS.workspaceApproveLayoutCommands]: Effect.fnUntraced(function* ({
+      projectId,
+      approvals,
+    }) {
+      const cwd = store.project(projectId)?.cwd ?? "";
+      yield* client
+        .approveWorktreeLayout({
+          cwd,
+          commands: approvals.map((a) => ({ kind: a.kind, command: a.command })),
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new TaskFolderError({
+                operation: "approve",
+                detail: cause.message || "Could not approve worktree layout commands.",
+                cause,
+              }),
+          ),
+        );
+      return {
+        commands: approvals.flatMap((a) =>
+          a.command === null ? [] : [{ kind: a.kind, command: a.command, approved: true }],
+        ),
+      };
+    }),
+    [WS_METHODS.agentFeedbackAnswerRequest]: Effect.fnUntraced(function* (input) {
+      yield* client
+        .answerFeedback(input.threadId, {
+          request_id: input.turnItemId,
+          answer: input.answer,
+          dismissed: input.answer === "decline",
+          ...(input.includeConversation !== undefined
+            ? { include_conversation: input.includeConversation }
+            : {}),
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new AgentFeedbackRequestError({
+                reason: "record_failed",
+                cause,
+              }),
+          ),
+        );
+    }),
+    [WS_METHODS.threadHandoffAdopt]: Effect.fnUntraced(function* ({ threadId }) {
+      yield* client.adoptHandoff(threadId, {}).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadHandoffError({
+              reason: "failed",
+              message: cause.message || "Could not adopt handed-off thread.",
+              cause,
+            }),
+        ),
+      );
+      return {};
+    }),
+    [WS_METHODS.toolsList]: Effect.fnUntraced(function* () {
+      const gateway = yield* client
+        .mcpGateway()
+        .pipe(Effect.catch(() => Effect.succeed({ enabled: true, servers: [] })));
+      const isValidMcpName = (name: string): name is McpServerName =>
+        /^[a-z][a-z0-9_-]*$/.test(name) && name.length <= 48 && name !== "t3-code" && name !== "t3-code-direct";
+      const mcpServers: Array<AgentToolsMcpServer> = gateway.servers.flatMap((server) => {
+        const name = server.name.trim().toLowerCase();
+        if (!isValidMcpName(name)) return [];
+        const enabled = server.unavailable === undefined || server.unavailable === "";
+        return [
+          {
+            name,
+            summary: server.summary,
+            definedBy: "settings" as const,
+            settingsEnabled: enabled,
+            enabled,
+          },
+        ];
+      });
+      const disabledSkills = new Set(store.config().settings.disabledSkills);
+      const skillMap = new Map<
+        string,
+        { description?: string; providers: Set<import("@falq/contracts/providerInstance").ProviderInstanceId> }
+      >();
+      for (const provider of store.config().providers) {
+        for (const skill of provider.skills) {
+          const entry = skillMap.get(skill.name) ?? {
+            ...(skill.description !== undefined ? { description: skill.description } : {}),
+            providers: new Set(),
+          };
+          entry.providers.add(provider.instanceId);
+          skillMap.set(skill.name, entry);
+        }
+      }
+      const skills: Array<AgentToolsSkill> = [...skillMap.entries()].map(([name, info]) => {
+        const enabled = !disabledSkills.has(name);
+        return {
+          name,
+          ...(info.description !== undefined ? { description: info.description } : {}),
+          providers: [...info.providers],
+          settingsEnabled: enabled,
+          enabled,
+        };
+      });
+      return { mcpServers, skills } satisfies AgentToolsList;
+    }),
+    [WS_METHODS.mcpServerIcons]: () =>
+      client.mcpIcons.pipe(
+        Effect.map((raw) => {
+          const rawIcons =
+            raw.icons !== null && typeof raw.icons === "object" && !Array.isArray(raw.icons)
+              ? (raw.icons as Record<string, unknown>)
+              : {};
+          const icons: Record<string, string> = {};
+          for (const [k, v] of Object.entries(rawIcons)) {
+            if (typeof v === "string") icons[k] = v;
+          }
+          return { icons };
+        }),
+        Effect.catch(() => Effect.succeed({ icons: {} })),
+      ),
+    [WS_METHODS.scheduledTasksListWebhookDeliveries]: Effect.fnUntraced(function* ({ id }) {
+      const raw = yield* client.listWebhookDeliveries(id).pipe(
+        Effect.mapError(
+          (cause) => new ScheduledTaskError({ message: messageOf(cause), taskId: id, cause }),
+        ),
+      );
+      const items = Array.isArray(raw.deliveries) ? raw.deliveries : [];
+      const deliveries: Array<ScheduledTaskWebhookDeliverySummary> = items.flatMap((entry) => {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+        const r = entry as Record<string, unknown>;
+        const deliveryId = typeof r.id === "string" && r.id.trim() !== "" ? r.id.trim() : "";
+        if (deliveryId === "") return [];
+        const createdAt =
+          typeof r.receivedAt === "string"
+            ? r.receivedAt
+            : typeof r.created_at === "number"
+              ? new Date(r.created_at).toISOString()
+              : typeof r.created_at === "string" && r.created_at !== ""
+                ? r.created_at
+                : new Date(store.now()).toISOString();
+        const status = typeof r.status === "string" ? r.status : typeof r.outcome === "string" ? r.outcome : "accepted";
+        const outcome = status === "delivered" || status === "ok" || status === "success" ? "accepted" : status;
+        return [
+          {
+            id: ScheduledTaskWebhookDeliveryId.make(deliveryId),
+            taskId: ScheduledTaskId.make(
+              typeof r.webhook_id === "string" && r.webhook_id !== "" ? r.webhook_id : id,
+            ),
+            receivedAt: createdAt,
+            method: typeof r.method === "string" && r.method !== "" ? r.method : "POST",
+            contentType: typeof r.contentType === "string" ? r.contentType : "application/json",
+            bodyBytes:
+              typeof r.bodyBytes === "number"
+                ? Math.max(0, Math.floor(r.bodyBytes))
+                : typeof r.payload_preview === "string"
+                  ? r.payload_preview.length
+                  : 0,
+            outcome,
+            signatureVerified: r.signatureVerified !== false,
+            missingFields: Array.isArray(r.missingFields)
+              ? r.missingFields.filter((m): m is string => typeof m === "string")
+              : [],
+            error: typeof r.error === "string" && r.error !== "" ? r.error : null,
+          },
+        ];
+      });
+      return { deliveries };
+    }),
+    [WS_METHODS.scheduledTasksGetWebhookDelivery]: Effect.fnUntraced(function* ({
+      id,
+      deliveryId,
+    }) {
+      const raw = yield* client.getWebhookDelivery(deliveryId).pipe(
+        Effect.mapError(
+          (cause) => new ScheduledTaskError({ message: messageOf(cause), taskId: id, cause }),
+        ),
+      );
+      const r =
+        raw.delivery !== null && typeof raw.delivery === "object" && !Array.isArray(raw.delivery)
+          ? (raw.delivery as Record<string, unknown>)
+          : raw;
+      const createdAt =
+        typeof r.receivedAt === "string"
+          ? r.receivedAt
+          : typeof r.created_at === "number"
+            ? new Date(r.created_at).toISOString()
+            : typeof r.created_at === "string" && r.created_at !== ""
+              ? r.created_at
+              : new Date(store.now()).toISOString();
+      const body =
+        typeof r.body === "string"
+          ? r.body
+          : typeof r.payload_preview === "string"
+            ? r.payload_preview
+            : "";
+      const status = typeof r.status === "string" ? r.status : typeof r.outcome === "string" ? r.outcome : "accepted";
+      const outcome = status === "delivered" || status === "ok" || status === "success" ? "accepted" : status;
+      const rawHeaders =
+        r.headers !== null && typeof r.headers === "object" && !Array.isArray(r.headers)
+          ? (r.headers as Record<string, unknown>)
+          : {};
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        if (typeof v === "string") headers[k] = v;
+      }
+      const delivery: ScheduledTaskWebhookDelivery = {
+        id: ScheduledTaskWebhookDeliveryId.make(
+          typeof r.id === "string" && r.id !== "" ? r.id : deliveryId,
+        ),
+        taskId: ScheduledTaskId.make(
+          typeof r.webhook_id === "string" && r.webhook_id !== "" ? r.webhook_id : id,
+        ),
+        receivedAt: createdAt,
+        method: typeof r.method === "string" && r.method !== "" ? r.method : "POST",
+        contentType: typeof r.contentType === "string" ? r.contentType : "application/json",
+        bodyBytes: typeof r.bodyBytes === "number" ? Math.max(0, Math.floor(r.bodyBytes)) : body.length,
+        outcome,
+        signatureVerified: r.signatureVerified !== false,
+        missingFields: Array.isArray(r.missingFields)
+          ? r.missingFields.filter((m): m is string => typeof m === "string")
+          : [],
+        error: typeof r.error === "string" && r.error !== "" ? r.error : null,
+        query: typeof r.query === "string" ? r.query : "",
+        headers,
+        body,
+        bodyTruncated: Boolean(r.bodyTruncated),
+        renderedPrompt: typeof r.renderedPrompt === "string" ? r.renderedPrompt : null,
+      };
+      return { delivery };
+    }),
+    [WS_METHODS.scheduledTasksRotateWebhookToken]: Effect.fnUntraced(function* ({ id }) {
+      yield* client.rotateWebhookToken(id).pipe(
+        Effect.mapError(
+          (cause) => new ScheduledTaskError({ message: messageOf(cause), taskId: id, cause }),
+        ),
+      );
+      const { routines } = yield* client.routines.pipe(
+        Effect.catch(() => Effect.succeed({ routines: [] })),
+      );
+      const row = routines.find((r) => r.id === id);
+      const task = row !== undefined ? falqScheduledTask(store, row) : null;
+      if (task !== null) return { task };
+      const fallbackProject = store.projects()[0] ?? falqFolderProject("", store.now());
+      const nowIso = new Date(store.now()).toISOString();
+      return {
+        task: {
+          id,
+          title: id,
+          prompt: id,
+          enabled: true,
+          schedule: { type: "interval" as const, everyMs: 60_000 },
+          projectId: projectIdOf(fallbackProject),
+          threadId: null,
+          threadMode: "continue" as const,
+          sendMode: "queue" as const,
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: { provider: "adk" as const, model: "default" } as never,
+          interactionMode: "default" as const,
+          runtimeMode: "full-access" as const,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          nextRunAt: null,
+          lastRunAt: null,
+          lastRunStatus: "never" as const,
+          lastRunError: null,
+          runCount: 0,
+          webhook: {
+            path: `/api/v1/webhooks/${id}`,
+            url: null,
+            hasSecret: true,
+          },
+        },
+      };
+    }),
     [WS_METHODS.filesystemGetMetadata]: Effect.fnUntraced(function* ({ paths }) {
       const home = paths.some((path) => path.startsWith("~")) ? yield* homeDir() : "";
       return {
@@ -2385,7 +2935,12 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       }
       const { answer } = input;
       if (answer.type === "reference") {
-        return yield* new FalqUnsupportedError({ method: "secret references" });
+        yield* client.secret(input.threadId, secret.callId, secret.key, answer.reference.reference, {
+          reference: answer.reference,
+        });
+        store.updateModel(input.threadId, (model) => model.answer(secret.callId, "resolved"));
+        store.clearPendingRequest(input.threadId, secret.callId);
+        return;
       }
       if (answer.type === "decline") {
         yield* client.secret(input.threadId, secret.callId, secret.key, "", { declined: true });

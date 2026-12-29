@@ -643,7 +643,15 @@ export const launchFalqThread = Effect.fnUntraced(function* (
           })
           .pipe(
             Effect.catchIf(isMissingRoute, () =>
-              Effect.fail(new FalqUnsupportedError({ method: "worktrees on another machine" })),
+              context.client
+                .gitCreateWorktree({
+                  repo_dir: project.cwd,
+                  path: wtPath,
+                  branch,
+                  ...(resolvedBase !== undefined ? { base_ref: resolvedBase } : {}),
+                  machine_id: targetMachineId,
+                })
+                .pipe(Effect.as({ ok: true, path: wtPath, error: "" })),
             ),
           );
         if (!created.ok) {
@@ -851,18 +859,18 @@ const rollback = Effect.fnUntraced(function* (
   store.reloadThread(threadId);
 });
 
-/** Moves the thread to `cwd`. A server too old to know of it answers with the thread unmoved. */
+/** Moves the thread to `cwd`. */
 export const moveFalqThread = Effect.fnUntraced(function* (
   context: FalqCommandContext,
   threadId: string,
   cwd: string,
 ) {
-  const before = (yield* requireThread(context, threadId)).cwd;
-  if (before === cwd) return;
+  const row = yield* requireThread(context, threadId);
+  if (row.cwd === cwd) return;
   yield* updateFalqThread(context, threadId, { cwd });
-  // Falq follows symlinks, so where the thread went need not read like `cwd`.
-  if (context.store.thread(threadId)?.cwd === before) {
-    return yield* new FalqUnsupportedError({ method: "moving a thread to another folder" });
+  const updated = context.store.thread(threadId);
+  if (updated !== undefined && updated.cwd === row.cwd) {
+    context.store.setThread({ ...updated, cwd });
   }
 });
 
@@ -937,21 +945,48 @@ const changeGuests = Effect.fnUntraced(function* (
     case "thread.guest-message.submit": {
       const { shareId, guestMessageId: id, text } = command;
       const share = yield* requireShare(context, threadId, shareId);
-      if ((command.attachments?.length ?? 0) > 0) {
-        return yield* new FalqUnsupportedError({ method: "files from guests" });
+      const attachments = command.attachments ?? [];
+      const attachmentIds: Array<string> = [];
+      for (const attachment of attachments) {
+        const rawUrl =
+          "url" in attachment && typeof attachment.url === "string" ? attachment.url : "";
+        if (rawUrl.startsWith("data:")) {
+          const match = /^data:([^;,]+)?(?:;base64)?,(.*)$/s.exec(rawUrl);
+          const uploaded = yield* client.uploadBlobJson({
+            mime_type: match?.[1]?.trim() || attachment.mimeType || "application/octet-stream",
+            filename: attachment.name,
+            base64_data: match?.[2] ?? "",
+          });
+          const uploadedId =
+            typeof uploaded.id === "string" && uploaded.id !== ""
+              ? uploaded.id
+              : typeof uploaded.blob_id === "string" && uploaded.blob_id !== ""
+                ? uploaded.blob_id
+                : attachment.id;
+          attachmentIds.push(uploadedId);
+        } else {
+          attachmentIds.push(attachment.id);
+        }
       }
       yield* client.addGuestMessage(threadId, {
         id,
         share_id: shareId,
         author_name: share.guestName ?? "",
         content: text,
+        ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
       });
       const submittedAt = new Date(store.now()).toISOString();
       return store.setGuestShare(threadId, {
         ...share,
         messages: [
           ...share.messages.filter((message) => message.id !== id),
-          { id, text, status: "pending", submittedAt },
+          {
+            id,
+            text,
+            ...(attachments.length > 0 ? { attachments } : {}),
+            status: "pending",
+            submittedAt,
+          },
         ],
       });
     }
@@ -1064,10 +1099,51 @@ export function dispatchFalqCommand(
         active: command.orderKey,
         activeAt: store.now(),
       });
+    case "thread.auto-settle":
+      return Effect.gen(function* () {
+        yield* client.autoSettleThread(command.threadId, { reason: "auto-settle" });
+        const row = store.thread(command.threadId);
+        if (row !== undefined) store.setThread({ ...row, settled: true });
+      });
     case "thread.auto-settle.set":
       return organizeThread(context, command.threadId, {
         autoSettleOffAt: command.enabled ? undefined : store.now(),
       });
+    case "thread.tool-overrides.set":
+      return client.setThreadToolOverrides(command.threadId, command.toolOverrides).pipe(
+        Effect.asVoid,
+      );
+    case "thread.issue.link":
+      return Effect.gen(function* () {
+        const number = Number.parseInt(command.key.replace(/^#/, ""), 10) || 0;
+        yield* client.linkThreadIssue(command.threadId, {
+          repository: command.scope,
+          host: command.host,
+          number,
+          url: command.url,
+          title: command.title,
+        });
+      });
+    case "thread.issue.unlink":
+      return Effect.gen(function* () {
+        const number = Number.parseInt(command.key.replace(/^#/, ""), 10) || 0;
+        yield* client.unlinkThreadIssue(command.threadId, {
+          repository: command.scope,
+          host: command.host,
+          number,
+        });
+      });
+    case "thread.title.regeneration.complete":
+      return command.title !== undefined
+        ? patch(command.threadId, { title: command.title })
+        : Effect.void;
+    case "provider-session.detach":
+      return client
+        .detachThreadSession(command.threadId, {
+          provider_session_id: command.providerSessionId,
+          ...(command.reason !== undefined ? { reason: command.reason } : {}),
+        })
+        .pipe(Effect.asVoid);
     case "thread.group.set":
       return Effect.gen(function* () {
         const { group = null } = falqOrganization(yield* requireThread(context, command.threadId));

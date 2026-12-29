@@ -457,14 +457,18 @@ describe("Falq's machines", () => {
       });
     return withSession(server, (session) =>
       Effect.gen(function* () {
-        const refused = yield* Effect.flip(
-          launch(session, "t9", { type: "worktree", baseRef: "main" }),
-        );
-        expect(refused.message).toContain("worktrees on another machine");
-        expect(server.requested("POST /api/v1/threads")).toHaveLength(0);
+        // When machineGitWorktree returns 404, falls back to POST /api/v1/git/worktree/create with machine_id.
+        server.on("POST /api/v1/git/worktree/create", () => ({ ok: true }));
+        server.on("POST /api/v1/threads/t9/send", () => ({ ok: true }));
+        yield* launch(session, "t9", { type: "worktree", baseRef: "main" });
+        expect(bodies(server, "POST /api/v1/git/worktree/create")).toMatchObject([
+          { repo_dir: "/srv/app", machine_id: "vps", base_ref: "main" },
+        ]);
+        expect(server.requested("POST /api/v1/threads")).toHaveLength(1);
 
         yield* launch(session, "t8", { type: "root" }).pipe(Effect.ignore);
         expect(bodies(server, "POST /api/v1/threads")).toMatchObject([
+          { id: "t9", machine_id: "vps" },
           { id: "t8", machine_id: "vps", cwd: "/srv/app" },
         ]);
 
@@ -475,7 +479,7 @@ describe("Falq's machines", () => {
         ];
         const { resumed } = yield* launch(session, "t2", { type: "root" });
         expect(resumed).toBe(true);
-        expect(server.requested("POST /api/v1/threads")).toHaveLength(1);
+        expect(server.requested("POST /api/v1/threads")).toHaveLength(2);
 
         // When the server supports remote falq-node git worktree RPC, remote worktree launch succeeds!
         server.on("POST /api/v1/machines/vps/git/worktree", () => ({

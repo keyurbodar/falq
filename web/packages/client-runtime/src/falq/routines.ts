@@ -6,6 +6,7 @@ import {
   ScheduledTaskError,
   type ScheduledTaskSchedule,
   type ScheduledTaskUpsertInput,
+  type ScheduledTaskWebhookFilter,
 } from "@falq/contracts/scheduledTask";
 import * as Effect from "effect/Effect";
 
@@ -20,7 +21,7 @@ import {
 } from "./mapping.ts";
 import { type Handlers, messageOf, rereading } from "./rpc.ts";
 import { type FalqStore, projectIdOf } from "./store.ts";
-import type { FalqRoutine } from "./wire.ts";
+import type { FalqRoutine, FalqWebhookFilter } from "./wire.ts";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -142,18 +143,119 @@ export function nextRoutineRun(
   }
 }
 
+function mapWireWebhookFilters(
+  filters: ReadonlyArray<FalqWebhookFilter>,
+): ReadonlyArray<ScheduledTaskWebhookFilter> {
+  const out: Array<ScheduledTaskWebhookFilter> = [];
+  for (const f of filters) {
+    if (f.op === "exists") {
+      out.push({ path: f.path, op: "exists" });
+    } else if (f.op === "in") {
+      const list = Array.isArray(f.values)
+        ? f.values
+        : Array.isArray(f.value)
+          ? f.value
+          : [];
+      if (list.length > 0) {
+        out.push({ path: f.path, op: "in", value: [...list] });
+      }
+    } else {
+      out.push({
+        path: f.path,
+        op: f.op,
+        value: typeof f.value === "string" ? f.value : "",
+      });
+    }
+  }
+  return out;
+}
+
+function toWireWebhookFilters(
+  filters: ReadonlyArray<ScheduledTaskWebhookFilter>,
+): ReadonlyArray<FalqWebhookFilter> {
+  return filters.map((f): FalqWebhookFilter => {
+    if (f.op === "exists") {
+      return { path: f.path, op: "exists" };
+    }
+    if (f.op === "in") {
+      return { path: f.path, op: "in", value: [...f.value], values: [...f.value] };
+    }
+    return { path: f.path, op: f.op, value: f.value };
+  });
+}
+
+function isWebhookRoutine(row: FalqRoutine): boolean {
+  const sched = row.schedule.trim().toLowerCase();
+  return (
+    row.schedule_type === "webhook" ||
+    sched === "webhook" ||
+    sched.startsWith("webhook:") ||
+    row.filters !== undefined ||
+    row.dedupe !== undefined ||
+    row.signature !== undefined ||
+    row.maxDeliveryAgeMinutes !== undefined ||
+    row.webhook_path !== undefined
+  );
+}
+
+function decodeRoutineSchedule(row: FalqRoutine): ScheduledTaskSchedule | null {
+  if (isWebhookRoutine(row)) {
+    return {
+      type: "webhook",
+      signature:
+        row.signature != null
+          ? {
+              header: row.signature.header,
+              encoding: row.signature.encoding,
+              prefix: row.signature.prefix,
+            }
+          : null,
+      ...(row.maxDeliveryAgeMinutes !== undefined
+        ? { maxDeliveryAgeMinutes: row.maxDeliveryAgeMinutes }
+        : {}),
+      ...(row.dedupe !== undefined ? { dedupe: { ...row.dedupe } } : {}),
+      ...(row.filters !== undefined ? { filters: mapWireWebhookFilters(row.filters) } : {}),
+    };
+  }
+  const runAt = row.run_at ?? row.runAt;
+  if (row.schedule_type === "once" || (row.one_shot === true && (runAt !== undefined || row.run_at_ms !== undefined))) {
+    if (typeof runAt === "string" && runAt !== "") {
+      return { type: "once", runAt };
+    }
+    if (row.run_at_ms !== undefined && Number.isFinite(row.run_at_ms)) {
+      return { type: "once", runAt: iso(row.run_at_ms) };
+    }
+  }
+  const intervalMs = row.interval_ms ?? row.everyMs;
+  if (
+    (row.schedule_type === "interval" || row.schedule_type === undefined) &&
+    intervalMs !== undefined &&
+    intervalMs > 0
+  ) {
+    return { type: "interval", everyMs: intervalMs };
+  }
+  const timeOfDay = row.time_of_day ?? row.timeOfDay;
+  if (row.schedule_type === "fixed_time" && typeof timeOfDay === "string" && timeOfDay !== "") {
+    const weekdays =
+      row.weekdays !== undefined && row.weekdays.length > 0 && row.weekdays.length < 7
+        ? [...new Set(row.weekdays)].toSorted((a, b) => a - b)
+        : undefined;
+    return {
+      type: "fixed_time",
+      timeOfDay,
+      ...(weekdays !== undefined ? { weekdays } : {}),
+    };
+  }
+  return readRoutineSchedule(row.schedule, row.timezone_offset_min);
+}
+
 export function falqScheduledTask(
   store: FalqStore,
   row: FalqRoutine,
   /** When this client saw it run, which its row does not tell. */
   lastRunAtMs?: number,
 ): ScheduledTask | null {
-  const schedule =
-    row.one_shot === true && row.run_at_ms !== undefined && Number.isFinite(row.run_at_ms)
-      ? ({ type: "once", runAt: iso(row.run_at_ms) } as const)
-      : row.interval_ms !== undefined && row.interval_ms > 0
-        ? ({ type: "interval", everyMs: row.interval_ms } as const)
-        : readRoutineSchedule(row.schedule, row.timezone_offset_min);
+  const schedule = decodeRoutineSchedule(row);
   if (schedule === null) return null;
   const title = row.name.trim() || row.id;
   const thread = store.thread(row.thread_id);
@@ -161,8 +263,27 @@ export function falqScheduledTask(
     thread === undefined
       ? (store.projects()[0] ?? falqFolderProject("", row.updated_at))
       : store.projectOf(thread);
-  const next = nextRoutineRun(schedule, row.timezone_offset_min, store.now());
-  const gateScript = (row.guard_command ?? row.watch_cmd).trim();
+  const computedNext = nextRoutineRun(schedule, row.timezone_offset_min, store.now());
+  const breakerOpen = (row.breaker_open ?? row.breakerOpen) === true;
+  const serverNextRunAt = row.next_run_at ?? row.nextRunAt;
+  const nextRunAt =
+    !row.enabled || breakerOpen
+      ? null
+      : typeof serverNextRunAt === "string" && serverNextRunAt !== ""
+        ? serverNextRunAt
+        : serverNextRunAt === null
+          ? null
+          : computedNext !== null
+            ? iso(computedNext)
+            : null;
+  const gateScript = (row.guard_command ?? row.guardCommand ?? row.watch_cmd).trim();
+  const sessionMode = row.session_mode ?? row.sessionMode;
+  const failures = row.consecutive_failures || row.consecutiveFailures || 0;
+  const lastRunError = breakerOpen
+    ? row.last_output.trim() || "Circuit breaker open after consecutive failures."
+    : failures > 0 && row.last_output.trim() !== ""
+      ? row.last_output.trim()
+      : null;
   return {
     id: ScheduledTaskId.make(row.id),
     title,
@@ -171,7 +292,7 @@ export function falqScheduledTask(
     schedule,
     projectId: projectIdOf(project),
     threadId: thread === undefined ? null : ThreadId.make(thread.id),
-    threadMode: row.session_mode === "fresh" ? "fresh_session" : "continue",
+    threadMode: sessionMode === "fresh" ? "fresh_session" : "continue",
     sendMode: "queue",
     workspaceStrategy:
       thread === undefined || thread.cwd === project.cwd
@@ -185,18 +306,27 @@ export function falqScheduledTask(
     creationSource: "web",
     createdAt: iso(row.updated_at),
     updatedAt: iso(row.updated_at),
-    nextRunAt: row.enabled && next !== null ? iso(next) : null,
+    nextRunAt,
     lastRunAt: lastRunAtMs === undefined ? null : iso(lastRunAtMs),
     lastRunStatus:
-      row.consecutive_failures > 0
+      breakerOpen || failures > 0
         ? "failed"
         : lastRunAtMs !== undefined || row.last_hash !== ""
           ? "succeeded"
           : "never",
-    lastRunError: null,
+    lastRunError,
     // Falq does not count them.
     runCount: 0,
     ...(gateScript === "" ? {} : { gateScript }),
+    ...(schedule.type === "webhook"
+      ? {
+          webhook: {
+            path: row.webhook_path || `/api/v1/webhooks/${row.id}`,
+            url: row.webhook_url ?? null,
+            hasSecret: row.webhook_has_secret ?? row.signature != null,
+          },
+        }
+      : {}),
   };
 }
 
@@ -287,13 +417,89 @@ export function routineHandlers(context: FalqCommandContext): Handlers {
         ? ""
         : input.gateScript !== undefined
           ? input.gateScript
-          : (known?.guard_command ?? known?.watch_cmd ?? "");
-    const sessionMode =
+          : (known?.guard_command ?? known?.guardCommand ?? known?.watch_cmd ?? "");
+    const sessionMode: "fresh" | "reuse" | "continue" | undefined =
       input.threadMode === "fresh_session"
         ? "fresh"
         : input.threadMode !== undefined
-          ? "continue"
-          : known?.session_mode;
+          ? "reuse"
+          : (known?.session_mode ?? known?.sessionMode);
+
+    const buildScheduleFields = (): Partial<FalqRoutine> => {
+      if (input.schedule.type === "interval") {
+        return {
+          schedule_type: "interval",
+          interval_ms: input.schedule.everyMs,
+          everyMs: input.schedule.everyMs,
+        };
+      }
+      if (input.schedule.type === "fixed_time") {
+        return {
+          schedule_type: "fixed_time",
+          time_of_day: input.schedule.timeOfDay,
+          timeOfDay: input.schedule.timeOfDay,
+          ...(input.schedule.weekdays !== undefined
+            ? { weekdays: [...input.schedule.weekdays] }
+            : {}),
+        };
+      }
+      if (input.schedule.type === "once") {
+        return {
+          schedule_type: "once",
+          one_shot: true,
+          run_at_ms: Date.parse(input.schedule.runAt),
+          run_at: input.schedule.runAt,
+          runAt: input.schedule.runAt,
+        };
+      }
+      const filters =
+        input.schedule.filters !== undefined
+          ? toWireWebhookFilters(input.schedule.filters)
+          : known?.filters;
+      const dedupe =
+        input.schedule.dedupe !== undefined
+          ? {
+              ...(input.schedule.dedupe.replayKey !== undefined
+                ? { replayKey: input.schedule.dedupe.replayKey }
+                : {}),
+              ...(input.schedule.dedupe.coalesceKey !== undefined
+                ? { coalesceKey: input.schedule.dedupe.coalesceKey }
+                : {}),
+              ...(input.schedule.dedupe.coalesceWindowSeconds !== undefined
+                ? { coalesceWindowSeconds: input.schedule.dedupe.coalesceWindowSeconds }
+                : {}),
+            }
+          : known?.dedupe;
+      const maxDeliveryAgeMinutes =
+        input.schedule.maxDeliveryAgeMinutes !== undefined
+          ? input.schedule.maxDeliveryAgeMinutes
+          : known?.maxDeliveryAgeMinutes;
+      const signature =
+        input.schedule.signature !== undefined
+          ? input.schedule.signature === null
+            ? null
+            : {
+                header: input.schedule.signature.header,
+                encoding: input.schedule.signature.encoding,
+                prefix: input.schedule.signature.prefix,
+                ...(input.schedule.signature.secret !== undefined
+                  ? { secret: input.schedule.signature.secret }
+                  : {}),
+                ...(input.schedule.signature.secretRef !== undefined
+                  ? { secretRef: input.schedule.signature.secretRef }
+                  : {}),
+              }
+          : known?.signature;
+      return {
+        schedule_type: "webhook",
+        ...(filters !== undefined ? { filters } : {}),
+        ...(dedupe !== undefined ? { dedupe } : {}),
+        ...(maxDeliveryAgeMinutes !== undefined ? { maxDeliveryAgeMinutes } : {}),
+        ...(signature !== undefined ? { signature } : {}),
+      };
+    };
+    const scheduleFields = buildScheduleFields();
+
     yield* save({
       last_hash: "",
       consecutive_failures: 0,
@@ -312,12 +518,9 @@ export function routineHandlers(context: FalqCommandContext): Handlers {
           ? known.timezone_offset_min
           : -new Date(store.now()).getTimezoneOffset(),
       watch_cmd: guardCommand,
-      ...(guardCommand !== "" ? { guard_command: guardCommand } : {}),
-      ...(sessionMode !== undefined ? { session_mode: sessionMode } : {}),
-      ...(input.schedule.type === "interval" ? { interval_ms: input.schedule.everyMs } : {}),
-      ...(input.schedule.type === "once"
-        ? { one_shot: true, run_at_ms: Date.parse(input.schedule.runAt) }
-        : {}),
+      ...(guardCommand !== "" ? { guard_command: guardCommand, guardCommand } : {}),
+      ...(sessionMode !== undefined ? { session_mode: sessionMode, sessionMode } : {}),
+      ...scheduleFields,
     });
     return yield* answer(ScheduledTaskId.make(id));
   });
@@ -338,7 +541,14 @@ export function routineHandlers(context: FalqCommandContext): Handlers {
       }),
     [WS_METHODS.scheduledTasksUpsert]: upsert,
     [WS_METHODS.scheduledTasksSetEnabled]: Effect.fnUntraced(function* ({ id, enabled }) {
-      yield* save({ ...(yield* require(id)), enabled });
+      const existing = yield* require(id);
+      yield* save({
+        ...existing,
+        enabled,
+        ...(enabled && (existing.breaker_open === true || existing.breakerOpen === true)
+          ? { breaker_open: false, breakerOpen: false, consecutive_failures: 0, consecutiveFailures: 0 }
+          : {}),
+      });
       return yield* answer(id);
     }),
     [WS_METHODS.scheduledTasksDelete]: ({ id }) =>

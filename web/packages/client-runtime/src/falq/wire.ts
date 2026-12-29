@@ -3955,6 +3955,141 @@ export const parseFalqAcpRegistry: FalqParser<FalqAcpRegistry> = (raw) => ({
   }),
 });
 
+export interface FalqWebhookFilter {
+  readonly path: string;
+  readonly op: "equals" | "notEquals" | "startsWith" | "in" | "exists";
+  readonly value?: string | ReadonlyArray<string>;
+  readonly values?: ReadonlyArray<string>;
+}
+
+export interface FalqWebhookDedupe {
+  readonly replayKey?: string;
+  readonly coalesceKey?: string;
+  readonly coalesceWindowSeconds?: number;
+}
+
+export interface FalqWebhookSignature {
+  readonly header: string;
+  readonly encoding: "hex" | "base64";
+  readonly prefix: string;
+  readonly secret?: string;
+  readonly secretRef?: string;
+}
+
+function parseWebhookFilter(raw: unknown): FalqWebhookFilter | null {
+  if (!isObj(raw)) return null;
+  const path = str(raw, "path");
+  const opRaw = str(raw, "op");
+  if (path === "") return null;
+  if (opRaw === "exists") {
+    return { path, op: "exists" };
+  }
+  if (opRaw === "in") {
+    const rawList = Array.isArray(raw.values)
+      ? raw.values
+      : Array.isArray(raw.value)
+        ? raw.value
+        : [];
+    const list = rawList.filter((item): item is string => typeof item === "string");
+    return { path, op: "in", value: list, values: list };
+  }
+  if (opRaw === "equals" || opRaw === "notEquals" || opRaw === "startsWith") {
+    const value = typeof raw.value === "string" ? raw.value : "";
+    return { path, op: opRaw, value };
+  }
+  return null;
+}
+
+function parseWebhookFiltersField(raw: unknown): ReadonlyArray<FalqWebhookFilter> | undefined {
+  let source = raw;
+  if (typeof source === "string") {
+    if (source.trim() === "") return undefined;
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!Array.isArray(source)) return undefined;
+  const out: Array<FalqWebhookFilter> = [];
+  for (const item of source) {
+    const parsed = parseWebhookFilter(item);
+    if (parsed !== null) out.push(parsed);
+  }
+  return out;
+}
+
+function parseWebhookDedupeField(raw: unknown): FalqWebhookDedupe | undefined {
+  let source = raw;
+  if (typeof source === "string") {
+    if (source.trim() === "") return undefined;
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!isObj(source)) return undefined;
+  const replayKey =
+    typeof source.replayKey === "string" && source.replayKey !== ""
+      ? source.replayKey
+      : typeof source.replay_key === "string" && source.replay_key !== ""
+        ? source.replay_key
+        : undefined;
+  const coalesceKey =
+    typeof source.coalesceKey === "string" && source.coalesceKey !== ""
+      ? source.coalesceKey
+      : typeof source.coalesce_key === "string" && source.coalesce_key !== ""
+        ? source.coalesce_key
+        : undefined;
+  const rawWindow = source.coalesceWindowSeconds ?? source.coalesce_window_seconds;
+  const coalesceWindowSeconds =
+    typeof rawWindow === "number" && Number.isFinite(rawWindow) ? rawWindow : undefined;
+  if (replayKey === undefined && coalesceKey === undefined && coalesceWindowSeconds === undefined) {
+    return undefined;
+  }
+  return {
+    ...(replayKey !== undefined ? { replayKey } : {}),
+    ...(coalesceKey !== undefined ? { coalesceKey } : {}),
+    ...(coalesceWindowSeconds !== undefined ? { coalesceWindowSeconds } : {}),
+  };
+}
+
+function parseWebhookSignatureField(raw: unknown): FalqWebhookSignature | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  let source = raw;
+  if (typeof source === "string") {
+    if (source.trim() === "") return undefined;
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!isObj(source)) return undefined;
+  const header = str(source, "header");
+  if (header === "") return null;
+  const encodingRaw = str(source, "encoding", "hex");
+  const encoding: "hex" | "base64" = encodingRaw === "base64" ? "base64" : "hex";
+  const prefix = str(source, "prefix");
+  const secret =
+    typeof source.secret === "string" && source.secret !== "" ? source.secret : undefined;
+  const secretRef =
+    typeof source.secretRef === "string" && source.secretRef !== ""
+      ? source.secretRef
+      : typeof source.secret_ref === "string" && source.secret_ref !== ""
+        ? source.secret_ref
+        : undefined;
+  return {
+    header,
+    encoding,
+    prefix,
+    ...(secret !== undefined ? { secret } : {}),
+    ...(secretRef !== undefined ? { secretRef } : {}),
+  };
+}
+
 export interface FalqRoutine {
   readonly id: string;
   readonly name: string;
@@ -3969,20 +4104,164 @@ export interface FalqRoutine {
   readonly thread_id: string;
   readonly timezone_offset_min: number;
   readonly last_output: string;
+  readonly schedule_type?: "interval" | "fixed_time" | "once" | "cron" | "webhook";
   readonly interval_ms?: number;
+  readonly everyMs?: number;
+  readonly time_of_day?: string;
+  readonly timeOfDay?: string;
+  readonly weekdays?: ReadonlyArray<number>;
   readonly one_shot?: boolean;
   readonly run_at_ms?: number;
-  readonly session_mode?: string;
+  readonly run_at?: string;
+  readonly runAt?: string;
+  readonly session_mode?: "fresh" | "reuse" | "continue";
+  readonly sessionMode?: "fresh" | "reuse" | "continue";
   readonly guard_command?: string;
+  readonly guardCommand?: string;
+  readonly missed_policy?: "skip" | "run_once";
+  readonly missedPolicy?: "skip" | "run_once";
+  readonly max_failures?: number;
+  readonly maxFailures?: number;
+  readonly consecutiveFailures?: number;
+  readonly breaker_open?: boolean;
+  readonly breakerOpen?: boolean;
+  readonly next_run_at?: string | null;
+  readonly nextRunAt?: string | null;
+  readonly notify_policy?: "always" | "on_change" | "condition_met";
+  readonly notifyPolicy?: "always" | "on_change" | "condition_met";
+  readonly filters?: ReadonlyArray<FalqWebhookFilter>;
+  readonly dedupe?: FalqWebhookDedupe;
+  readonly maxDeliveryAgeMinutes?: number | null;
+  readonly signature?: FalqWebhookSignature | null;
+  readonly webhook_path?: string;
+  readonly webhook_url?: string | null;
+  readonly webhook_has_secret?: boolean;
 }
 
 export const parseFalqRoutine: FalqParser<FalqRoutine> = (raw) => {
   const o = obj(raw);
-  const interval_ms = typeof o.interval_ms === "number" ? o.interval_ms : undefined;
-  const one_shot = typeof o.one_shot === "boolean" ? o.one_shot : undefined;
-  const run_at_ms = typeof o.run_at_ms === "number" ? o.run_at_ms : undefined;
-  const session_mode = typeof o.session_mode === "string" && o.session_mode !== "" ? o.session_mode : undefined;
-  const guard_command = typeof o.guard_command === "string" && o.guard_command !== "" ? o.guard_command : undefined;
+  const rawScheduleType =
+    typeof o.schedule_type === "string"
+      ? o.schedule_type
+      : typeof o.scheduleType === "string"
+        ? o.scheduleType
+        : undefined;
+  const schedule_type =
+    rawScheduleType === "interval" ||
+    rawScheduleType === "fixed_time" ||
+    rawScheduleType === "once" ||
+    rawScheduleType === "cron" ||
+    rawScheduleType === "webhook"
+      ? rawScheduleType
+      : undefined;
+  const rawInterval = o.interval_ms ?? o.everyMs ?? o.every_ms;
+  const interval_ms =
+    typeof rawInterval === "number" && Number.isFinite(rawInterval) ? rawInterval : undefined;
+  const rawTimeOfDay = o.time_of_day ?? o.timeOfDay;
+  const time_of_day =
+    typeof rawTimeOfDay === "string" && rawTimeOfDay !== "" ? rawTimeOfDay : undefined;
+  const weekdays = Array.isArray(o.weekdays)
+    ? o.weekdays.filter(
+        (day): day is number =>
+          typeof day === "number" && Number.isInteger(day) && day >= 0 && day <= 6,
+      )
+    : undefined;
+  const rawOneShot = o.one_shot ?? o.oneShot;
+  const one_shot = typeof rawOneShot === "boolean" ? rawOneShot : undefined;
+  const rawRunAtMs = o.run_at_ms ?? o.runAtMs;
+  const run_at_ms =
+    typeof rawRunAtMs === "number" && Number.isFinite(rawRunAtMs) ? rawRunAtMs : undefined;
+  const rawRunAt = o.run_at ?? o.runAt;
+  const run_at = typeof rawRunAt === "string" && rawRunAt !== "" ? rawRunAt : undefined;
+  const rawSessionMode = o.session_mode ?? o.sessionMode;
+  const session_mode =
+    rawSessionMode === "fresh" || rawSessionMode === "reuse" || rawSessionMode === "continue"
+      ? rawSessionMode
+      : undefined;
+  const rawGuard = o.guard_command ?? o.guardCommand;
+  const guard_command =
+    typeof rawGuard === "string" && rawGuard !== "" ? rawGuard : undefined;
+  const rawMissed = o.missed_policy ?? o.missedPolicy;
+  const missed_policy =
+    rawMissed === "skip" || rawMissed === "run_once" ? rawMissed : undefined;
+  const rawMaxFailures = o.max_failures ?? o.maxFailures;
+  const max_failures =
+    typeof rawMaxFailures === "number" && Number.isFinite(rawMaxFailures)
+      ? rawMaxFailures
+      : undefined;
+  const rawConsecutive = o.consecutive_failures ?? o.consecutiveFailures;
+  const consecutive_failures =
+    typeof rawConsecutive === "number" && Number.isFinite(rawConsecutive) ? rawConsecutive : 0;
+  const rawBreakerOpen = o.breaker_open ?? o.breakerOpen;
+  const breaker_open = typeof rawBreakerOpen === "boolean" ? rawBreakerOpen : undefined;
+  const hasNextRunAt = "next_run_at" in o || "nextRunAt" in o;
+  const rawNextRunAt = o.next_run_at !== undefined ? o.next_run_at : o.nextRunAt;
+  const next_run_at = hasNextRunAt
+    ? rawNextRunAt === null
+      ? null
+      : typeof rawNextRunAt === "string"
+        ? rawNextRunAt
+        : undefined
+    : undefined;
+  const rawNotify = o.notify_policy ?? o.notifyPolicy;
+  const notify_policy =
+    rawNotify === "always" || rawNotify === "on_change" || rawNotify === "condition_met"
+      ? rawNotify
+      : undefined;
+  const filters = parseWebhookFiltersField(o.filters ?? o.webhook_filters ?? o.filters_json);
+  const dedupe = parseWebhookDedupeField(o.dedupe ?? o.webhook_dedupe ?? o.dedupe_json);
+  const hasMaxAge =
+    "maxDeliveryAgeMinutes" in o ||
+    "max_delivery_age_minutes" in o ||
+    "webhook_max_delivery_age_minutes" in o;
+  const rawMaxAge =
+    o.maxDeliveryAgeMinutes !== undefined
+      ? o.maxDeliveryAgeMinutes
+      : o.max_delivery_age_minutes !== undefined
+        ? o.max_delivery_age_minutes
+        : o.webhook_max_delivery_age_minutes;
+  const maxDeliveryAgeMinutes = hasMaxAge
+    ? rawMaxAge === null
+      ? null
+      : typeof rawMaxAge === "number" && Number.isFinite(rawMaxAge)
+        ? rawMaxAge
+        : undefined
+    : undefined;
+  const signature = parseWebhookSignatureField(
+    o.signature !== undefined
+      ? o.signature
+      : o.webhook_signature !== undefined
+        ? o.webhook_signature
+        : o.signature_json,
+  );
+  const webhookObj = isObj(o.webhook) ? o.webhook : null;
+  const webhook_path =
+    typeof o.webhook_path === "string" && o.webhook_path !== ""
+      ? o.webhook_path
+      : typeof o.webhookPath === "string" && o.webhookPath !== ""
+        ? o.webhookPath
+        : webhookObj !== null && typeof webhookObj.path === "string" && webhookObj.path !== ""
+          ? webhookObj.path
+          : undefined;
+  const rawWebhookUrl =
+    o.webhook_url !== undefined
+      ? o.webhook_url
+      : o.webhookUrl !== undefined
+        ? o.webhookUrl
+        : webhookObj?.url;
+  const webhook_url =
+    rawWebhookUrl === null
+      ? null
+      : typeof rawWebhookUrl === "string"
+        ? rawWebhookUrl
+        : undefined;
+  const rawHasSecret =
+    o.webhook_has_secret !== undefined
+      ? o.webhook_has_secret
+      : o.webhookHasSecret !== undefined
+        ? o.webhookHasSecret
+        : webhookObj?.hasSecret;
+  const webhook_has_secret = typeof rawHasSecret === "boolean" ? rawHasSecret : undefined;
   return {
     id: reqStr(o, "id"),
     name: str(o, "name"),
@@ -3991,17 +4270,33 @@ export const parseFalqRoutine: FalqParser<FalqRoutine> = (raw) => {
     prompt: str(o, "prompt"),
     last_hash: str(o, "last_hash"),
     enabled: flag(o, "enabled", true),
-    consecutive_failures: num(o, "consecutive_failures"),
+    consecutive_failures,
     updated_at: num(o, "updated_at"),
     watch_cmd: str(o, "watch_cmd"),
     thread_id: str(o, "thread_id"),
     timezone_offset_min: num(o, "timezone_offset_min"),
     last_output: str(o, "last_output"),
+    ...(schedule_type !== undefined ? { schedule_type } : {}),
     ...(interval_ms !== undefined ? { interval_ms } : {}),
+    ...(time_of_day !== undefined ? { time_of_day } : {}),
+    ...(weekdays !== undefined ? { weekdays } : {}),
     ...(one_shot !== undefined ? { one_shot } : {}),
     ...(run_at_ms !== undefined ? { run_at_ms } : {}),
+    ...(run_at !== undefined ? { run_at } : {}),
     ...(session_mode !== undefined ? { session_mode } : {}),
     ...(guard_command !== undefined ? { guard_command } : {}),
+    ...(missed_policy !== undefined ? { missed_policy } : {}),
+    ...(max_failures !== undefined ? { max_failures } : {}),
+    ...(breaker_open !== undefined ? { breaker_open } : {}),
+    ...(next_run_at !== undefined ? { next_run_at } : {}),
+    ...(notify_policy !== undefined ? { notify_policy } : {}),
+    ...(filters !== undefined ? { filters } : {}),
+    ...(dedupe !== undefined ? { dedupe } : {}),
+    ...(maxDeliveryAgeMinutes !== undefined ? { maxDeliveryAgeMinutes } : {}),
+    ...(signature !== undefined ? { signature } : {}),
+    ...(webhook_path !== undefined ? { webhook_path } : {}),
+    ...(webhook_url !== undefined ? { webhook_url } : {}),
+    ...(webhook_has_secret !== undefined ? { webhook_has_secret } : {}),
   };
 };
 
@@ -4011,6 +4306,72 @@ export interface FalqRoutines {
 
 export const parseFalqRoutines: FalqParser<FalqRoutines> = (raw) => ({
   routines: arr(obj(raw), "routines", parseFalqRoutine),
+});
+
+export interface FalqWebhook {
+  readonly id: string;
+  readonly name: string;
+  readonly prompt: string;
+  readonly thread_id: string;
+  readonly enabled: boolean;
+  readonly updated_at: number;
+  readonly path?: string;
+  readonly url?: string | null;
+  readonly has_secret?: boolean;
+  readonly filters?: ReadonlyArray<FalqWebhookFilter>;
+  readonly dedupe?: FalqWebhookDedupe;
+  readonly maxDeliveryAgeMinutes?: number | null;
+  readonly signature?: FalqWebhookSignature | null;
+}
+
+export const parseFalqWebhook: FalqParser<FalqWebhook> = (raw) => {
+  const o = obj(raw);
+  const filters = parseWebhookFiltersField(o.filters ?? o.webhook_filters ?? o.filters_json);
+  const dedupe = parseWebhookDedupeField(o.dedupe ?? o.webhook_dedupe ?? o.dedupe_json);
+  const hasMaxAge = "maxDeliveryAgeMinutes" in o || "max_delivery_age_minutes" in o;
+  const rawMaxAge =
+    o.maxDeliveryAgeMinutes !== undefined ? o.maxDeliveryAgeMinutes : o.max_delivery_age_minutes;
+  const maxDeliveryAgeMinutes = hasMaxAge
+    ? rawMaxAge === null
+      ? null
+      : typeof rawMaxAge === "number" && Number.isFinite(rawMaxAge)
+        ? rawMaxAge
+        : undefined
+    : undefined;
+  const signature = parseWebhookSignatureField(
+    o.signature !== undefined ? o.signature : o.signature_json,
+  );
+  const path = str(o, "path");
+  const url = o.url === null ? null : typeof o.url === "string" ? o.url : undefined;
+  const has_secret =
+    typeof o.has_secret === "boolean"
+      ? o.has_secret
+      : typeof o.hasSecret === "boolean"
+        ? o.hasSecret
+        : undefined;
+  return {
+    id: reqStr(o, "id"),
+    name: str(o, "name"),
+    prompt: str(o, "prompt"),
+    thread_id: str(o, "thread_id") || str(o, "threadId"),
+    enabled: flag(o, "enabled", true),
+    updated_at: num(o, "updated_at"),
+    ...(path !== "" ? { path } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(has_secret !== undefined ? { has_secret } : {}),
+    ...(filters !== undefined ? { filters } : {}),
+    ...(dedupe !== undefined ? { dedupe } : {}),
+    ...(maxDeliveryAgeMinutes !== undefined ? { maxDeliveryAgeMinutes } : {}),
+    ...(signature !== undefined ? { signature } : {}),
+  };
+};
+
+export interface FalqWebhooks {
+  readonly webhooks: ReadonlyArray<FalqWebhook>;
+}
+
+export const parseFalqWebhooks: FalqParser<FalqWebhooks> = (raw) => ({
+  webhooks: arr(obj(raw), "webhooks", parseFalqWebhook),
 });
 
 // ---- Live WS Events ----
@@ -4694,6 +5055,44 @@ const eventParsers = {
       raw: o,
     };
   },
+  workflow_runs_changed: (raw: unknown) => {
+    const o = obj(raw);
+    const closed = arr(o, "closed", (item) => {
+      const c = obj(item);
+      return {
+        runId: str(c, "runId") || str(c, "run_id"),
+        name: str(c, "name"),
+      };
+    });
+    const countsRaw = isObj(o.counts) ? o.counts : null;
+    const counts =
+      countsRaw !== null
+        ? {
+            needsYou:
+              typeof countsRaw.needsYou === "number" && !Number.isNaN(countsRaw.needsYou)
+                ? countsRaw.needsYou
+                : num(countsRaw, "needs_you", 0),
+            active: num(countsRaw, "active", 0),
+            total: num(countsRaw, "total", 0),
+          }
+        : null;
+    const unlistedRaw = isObj(o.unlisted) ? o.unlisted : null;
+    const unlisted =
+      unlistedRaw !== null
+        ? {
+            runs: num(unlistedRaw, "runs", 0),
+            questions: num(unlistedRaw, "questions", 0),
+          }
+        : undefined;
+    return {
+      runs: unknownArr(o, "runs"),
+      removed: strArr(o, "removed"),
+      questions: unknownArr(o, "questions"),
+      closed,
+      counts,
+      ...(unlisted !== undefined ? { unlisted } : {}),
+    };
+  },
 } as const;
 
 type EventParsers = typeof eventParsers;
@@ -4895,6 +5294,10 @@ export type FalqExtensionEvent = Extract<
 >;
 
 export type FalqRoutineAlertEvent = Extract<FalqEvent, { readonly event: "routine_alert" }>["data"];
+export type FalqWorkflowRunsChangedEvent = Extract<
+  FalqEvent,
+  { readonly event: "workflow_runs_changed" }
+>["data"];
 export type FalqExtensionBuildErrorEvent = Extract<
   FalqEvent,
   { readonly event: "extensions_build_error" }

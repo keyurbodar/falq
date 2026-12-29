@@ -1616,6 +1616,22 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         "running a routine now",
         accepted(Wire.parseFalqOk, `/api/v1/routines/${segment(id)}/run`, { method: "POST" }),
       ),
+    webhooks: request(Wire.parseFalqWebhooks, "/api/v1/webhooks"),
+    saveWebhook: (row: Wire.FalqWebhook) =>
+      accepted(Wire.parseFalqOk, "/api/v1/webhooks", { method: "POST", json: row }),
+    deleteWebhook: (id: string) =>
+      optional(
+        "deleting a webhook",
+        accepted(Wire.parseFalqOk, `/api/v1/webhooks/${segment(id)}`, { method: "DELETE" }),
+      ),
+    triggerWebhook: (id: string, payload?: Record<string, unknown>) =>
+      optional(
+        "triggering a webhook",
+        accepted(Wire.parseFalqOk, `/api/v1/webhooks/${segment(id)}/trigger`, {
+          method: "POST",
+          json: payload ?? {},
+        }),
+      ),
     threadDiff: (id: string) => request(Wire.parseFalqDiff, thread(id, "/diff")),
     turnDiff: (turnId: string) =>
       request(Wire.parseFalqDiff, `/api/v1/checkpoints/${segment(turnId)}/diff`),
@@ -2465,7 +2481,17 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         "/api/v1/workflows",
         { method: "POST", json: input },
       ),
-    workflowStart: (id: string, input?: Record<string, unknown>) =>
+    workflowStart: (
+      id: string,
+      input?: {
+        readonly payload?: unknown;
+        readonly idempotencyKey?: string;
+        readonly title?: string;
+        readonly steps?: ReadonlyArray<unknown>;
+        readonly definition?: unknown;
+        readonly [key: string]: unknown;
+      },
+    ) =>
       request(
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
         `/api/v1/workflows/${segment(id)}/start`,
@@ -2483,7 +2509,14 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         `/api/v1/workflows/${segment(runId)}/answer`,
         { method: "POST", json: input },
       ),
-    workflowCancel: (runId: string, input?: Record<string, unknown>) =>
+    workflowCancel: (
+      runId: string,
+      input?: {
+        readonly reason?: string;
+        readonly unsafe?: boolean;
+        readonly [key: string]: unknown;
+      },
+    ) =>
       request(
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
         `/api/v1/workflows/${segment(runId)}/cancel`,
@@ -2503,8 +2536,8 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     workflowSaveDefinition: (input: { readonly name: string; readonly source: string }) =>
       request(
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
-        "/api/v1/workflows/definitions",
-        { method: "POST", json: input },
+        `/api/v1/workflows/definitions/${segment(input.name)}`,
+        { method: "PUT", json: { name: input.name, source: input.source, content: input.source } },
       ),
     workflowDeleteDefinition: (name: string) =>
       request(

@@ -104,6 +104,7 @@ import {
   type FalqThreadSnapshot,
   falqThreadChannel,
   type FalqTurn,
+  type FalqWorkflowRunsChangedEvent,
   parseFalqBootstrap,
   parseFalqThreadSnapshot,
   readJsonRecord,
@@ -286,6 +287,7 @@ export class FalqStore {
   readonly #systemPressureListeners = new Set<Listener<Record<string, unknown>>>();
   readonly #routineAlerts: Array<FalqRoutineAlertEvent> = [];
   readonly #routineAlertListeners = new Set<Listener<FalqRoutineAlertEvent>>();
+  readonly #workflowRunsChangedListeners = new Set<Listener<FalqWorkflowRunsChangedEvent>>();
   readonly #extensionBuildErrors: Array<FalqExtensionBuildErrorEvent> = [];
   readonly #extensionBuildErrorListeners = new Set<Listener<FalqExtensionBuildErrorEvent>>();
   readonly #threadLinkedIssues = new Map<string, Set<number>>();
@@ -1013,6 +1015,10 @@ export class FalqStore {
         return;
       case "routine_alert":
         this.pushRoutineAlert(event.data);
+        return;
+      case "workflow_runs_changed":
+        this.#coalescer?.invalidate("/api/v1/workflows");
+        this.emitWorkflowRunsChanged(event.data);
         return;
       case "mcp_tools_changed":
       case "mcp_reloaded":
@@ -2168,6 +2174,15 @@ export class FalqStore {
   listenRoutineAlerts(listener: Listener<FalqRoutineAlertEvent>): () => void {
     this.#routineAlertListeners.add(listener);
     return () => void this.#routineAlertListeners.delete(listener);
+  }
+
+  emitWorkflowRunsChanged(delta: FalqWorkflowRunsChangedEvent): void {
+    for (const listener of this.#workflowRunsChangedListeners) listener(delta);
+  }
+
+  listenWorkflowRunsChanged(listener: Listener<FalqWorkflowRunsChangedEvent>): () => void {
+    this.#workflowRunsChangedListeners.add(listener);
+    return () => void this.#workflowRunsChangedListeners.delete(listener);
   }
 
   extensionBuildErrors(): ReadonlyArray<FalqExtensionBuildErrorEvent> {

@@ -227,6 +227,15 @@ export function pullRequestHandlers(context: {
                 ? String(raw.currentHeadSha ?? raw.current_head_sha)
                 : null,
           })),
+          Effect.catchIf(
+            (error) => error.status === 404,
+            () =>
+              Effect.succeed<PullRequestReviewGuideResult>({
+                guide: null,
+                run: null,
+                currentHeadSha: null,
+              }),
+          ),
           Effect.mapError(prOpError("reviewGuide")),
         ),
     [WS_METHODS.pullRequestsGenerateReviewGuide]: (input) =>

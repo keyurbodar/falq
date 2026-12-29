@@ -105,6 +105,15 @@ pub fn Store.list_guest_shares(mut s: Store, thread_id: str = "") -> Vec<GuestSh
     [decode_guest_share(r.vals.view_of()) for r in rs.rows]
 }
 
+/// Lists all active (non-revoked) guest share links across all threads, newest first.
+pub fn Store.list_all_guest_shares(mut s: Store) -> Vec<GuestShareRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares WHERE revoked = 0 ORDER BY created_at_ms DESC",
+        [],
+    )?
+    [decode_guest_share(r.vals.view_of()) for r in rs.rows]
+}
+
 /// Marks a guest share link revoked by its `share_id`; returns false when unknown or already revoked.
 pub fn Store.revoke_guest_share(mut s: Store, share_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(share_id)]
@@ -112,6 +121,11 @@ pub fn Store.revoke_guest_share(mut s: Store, share_id: str) -> bool needs { std
         "UPDATE guest_shares SET revoked = 1 WHERE share_id = ? AND revoked = 0",
         params.view_of(),
     )? > 0i64
+}
+
+/// Marks a guest share link revoked by its `share_id` without requiring a thread id; returns false when unknown or already revoked.
+pub fn Store.revoke_guest_share_by_id(mut s: Store, share_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.revoke_guest_share(share_id)?
 }
 
 /// Stores a guest comment message for a shared thread.

@@ -774,3 +774,302 @@ priv fn evaluate_stateful_routine_and_record(
         summary: summary,
     })
 }
+
+// ---- Workflow Definitions & About (`GET /api/v1/workflows/about`, `GET/POST/PUT/DELETE /api/v1/workflows/definitions`) ----
+
+priv const MAX_WORKFLOW_DEF_BYTES: u64 = 524_288u64
+
+@derive(std.Json, Eq, Show)
+pub struct WorkflowAboutReply {
+    pub ok: bool = true
+    pub enabled: bool = true
+    pub definitions_dir: str = ""
+    pub run_counts: WorkflowCounts
+    pub supported_extensions: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkflowDefinitionEntry {
+    pub name: str
+    pub path: str
+    pub kind: str
+    pub size_bytes: u64 = 0u64
+    pub updated_at_ms: i64 = 0i64
+    pub content: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkflowDefinitionsListReply {
+    pub ok: bool = true
+    pub definitions: Vec<WorkflowDefinitionEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkflowDefinitionReply {
+    pub ok: bool = true
+    pub definition: WorkflowDefinitionEntry
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkflowDefinitionDeleteReply {
+    pub ok: bool = true
+    pub deleted: bool = false
+    pub name: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkflowDefinitionWriteReq {
+    pub name: str = ""
+    pub content: str = ""
+    pub kind: str = ""
+}
+
+priv fn wf_resolve_data_dir(fx: FalqRuntime, ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) -> str {
+    let from_arg = std.sync.Shared.with_mutex<ExtHostState, str>(ext_host) { mut st =>
+        st.data_dir.clone()
+    }
+    if !from_arg.is_empty() {
+        return from_arg
+    }
+    let from_fx = std.sync.Shared.with_mutex<ExtHostState, str>(fx.ext_host) { mut st =>
+        st.data_dir.clone()
+    }
+    if !from_fx.is_empty() {
+        return from_fx
+    }
+    default_ext_data_dir(fx.home_dir)
+}
+
+priv fn wf_definitions_dir(fx: FalqRuntime, ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) -> str {
+    std.path.join(wf_resolve_data_dir(fx, ext_host), "workflows")
+}
+
+priv fn wf_def_kind_for_name(name: str) -> Option<str> {
+    let lower = name.lower()
+    if lower.ends_with(".js") {
+        .Some("js")
+    } else if lower.ends_with(".ts") {
+        .Some("ts")
+    } else if lower.ends_with(".toml") {
+        .Some("toml")
+    } else {
+        .None
+    }
+}
+
+/// Validates and normalizes a workflow definition filename, rejecting traversal, separators, null bytes, and unsupported extensions.
+pub fn sanitize_workflow_def_name(raw_name: str, kind_hint: str = "") -> Result<(str, str), str> {
+    let name = raw_name.trim()
+    if name.is_empty() || name.len() > 160u64 {
+        return .Err("definition name must be 1..160 characters")
+    }
+    if name.starts_with(".") || name.contains("..") {
+        return .Err("definition name must not start with '.' or contain '..'")
+    }
+    for b in std.bytes.of_str(name) {
+        if b == 0u8 || b == '/' || b == '\\' || b < 32u8 || b == 127u8 {
+            return .Err("definition name contains forbidden path or control characters")
+        }
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return .Err("definition name may only contain letters, digits, '.', '-', and '_'")
+        }
+    }
+    if wf_def_kind_for_name(name) is .Some(k) {
+        return .Ok((name.clone(), k))
+    }
+    let hint = kind_hint.trim().lower()
+    if hint == "js" || hint == "ts" || hint == "toml" {
+        return .Ok(("${name}.${hint}", hint))
+    }
+    if !name.contains(".") {
+        return .Ok(("${name}.toml", "toml"))
+    }
+    .Err("unsupported workflow definition extension; expected .js, .ts, or .toml")
+}
+
+priv fn read_workflow_def_file(dir: str, name: str, kind: str) -> Option<WorkflowDefinitionEntry> needs { std.sys.Fs } {
+    let full = std.path.join(dir, name)
+    let st = (try std.sys.Fs.stat(full)).ok() ?? return .None
+    if st.kind != .File || st.len > MAX_WORKFLOW_DEF_BYTES {
+        return .None
+    }
+    let content = (try std.sys.Fs.read_text(full)).ok() ?? return .None
+    .Some(WorkflowDefinitionEntry {
+        name: name.clone(),
+        path: full,
+        kind: kind.clone(),
+        size_bytes: st.len,
+        updated_at_ms: st.modified.ns / 1_000_000i64,
+        content: content,
+    })
+}
+
+priv fn scan_workflow_defs_dir(dir: str, mut out: Vec<WorkflowDefinitionEntry>, mut seen: Set<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") || entry.name.contains("..") {
+            continue
+        }
+        let .Some(kind) = wf_def_kind_for_name(entry.name) else { continue }
+        if seen.contains(entry.name) {
+            continue
+        }
+        if read_workflow_def_file(dir, entry.name, kind) is .Some(item) {
+            let _ = seen.insert(entry.name.clone())
+            out.push(item)
+        }
+    }
+}
+
+/// `GET /api/v1/workflows/about`: reports workflow engine status, definitions directory, run counts, and supported extensions.
+pub fn handle_workflows_about(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+) -> http.Response needs { std.sys.Fs } {
+    let res: Result<Vec<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
+        try list_workflow_rows(mut s)
+    }
+    let counts = match res {
+        .Ok(rows) => compute_workflow_counts(rows.view_of())
+        .Err(_) => WorkflowCounts {}
+    }
+    let defs_dir = wf_definitions_dir(fx, ext_host)
+    http.Response.json(200u16, WorkflowAboutReply {
+        ok: true,
+        enabled: true,
+        definitions_dir: defs_dir,
+        run_counts: counts,
+        supported_extensions: [".js", ".ts", ".toml"],
+    })
+}
+
+/// `GET /api/v1/workflows/definitions`: scans `<data_dir>/workflows` and optional `?cwd=.../.falq/workflows`.
+pub fn handle_workflows_definitions_list(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let defs: Vec<WorkflowDefinitionEntry> = []
+    let seen: Set<str> = Set.new()
+    let defs_dir = wf_definitions_dir(fx, ext_host)
+    scan_workflow_defs_dir(defs_dir, mut defs, mut seen)
+    let cwd = query_value(req, "cwd").trim()
+    if !cwd.is_empty() && !cwd.contains("..") && !cwd.contains("\0") {
+        let local_dir = std.path.join(std.path.join(cwd, ".falq"), "workflows")
+        scan_workflow_defs_dir(local_dir, mut defs, mut seen)
+    }
+    defs.sort_by { a, b => a.name.cmp(b.name) }
+    http.Response.json(200u16, WorkflowDefinitionsListReply { ok: true, definitions: defs })
+}
+
+/// `POST /api/v1/workflows/definitions`: creates or saves a workflow definition file in `<data_dir>/workflows`.
+pub fn handle_workflows_definitions_create(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let body = std.json.decode_bytes<WorkflowDefinitionWriteReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let (clean_name, kind) = match sanitize_workflow_def_name(body.name, body.kind) {
+        .Ok(pair) => pair
+        .Err(msg) => return http.Response.error_json(400u16, "invalid_name", msg)
+    }
+    if body.content.len() > MAX_WORKFLOW_DEF_BYTES {
+        return http.Response.error_json(413u16, "payload_too_large", "workflow definition exceeds 512 KiB")
+    }
+    let defs_dir = wf_definitions_dir(fx, ext_host)
+    if (try std.sys.Fs.make_dir_all(defs_dir)) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", std.text.show(e))
+    }
+    let full = std.path.join(defs_dir, clean_name)
+    if (try std.sys.write_text(full, body.content)) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", std.text.show(e))
+    }
+    let entry = read_workflow_def_file(defs_dir, clean_name, kind) ?? WorkflowDefinitionEntry {
+        name: clean_name,
+        path: full,
+        kind: kind,
+        size_bytes: body.content.len(),
+        updated_at_ms: 0i64,
+        content: body.content,
+    }
+    http.Response.json(201u16, WorkflowDefinitionReply { ok: true, definition: entry })
+}
+
+/// `GET /api/v1/workflows/definitions/{name}`: reads a single workflow definition from `<data_dir>/workflows`.
+pub fn handle_workflows_definitions_get(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    raw_name: str,
+) -> http.Response needs { std.sys.Fs } {
+    let (clean_name, kind) = match sanitize_workflow_def_name(raw_name) {
+        .Ok(pair) => pair
+        .Err(msg) => return http.Response.error_json(400u16, "invalid_name", msg)
+    }
+    let defs_dir = wf_definitions_dir(fx, ext_host)
+    match read_workflow_def_file(defs_dir, clean_name, kind) {
+        .Some(entry) => http.Response.json(200u16, WorkflowDefinitionReply { ok: true, definition: entry })
+        .None => http.Response.error_json(404u16, "not_found", "workflow definition '${clean_name}' not found")
+    }
+}
+
+/// `PUT /api/v1/workflows/definitions/{name}`: updates an existing (or creates a named) workflow definition.
+pub fn handle_workflows_definitions_put(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    raw_name: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let body = std.json.decode_bytes<WorkflowDefinitionWriteReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let (clean_name, kind) = match sanitize_workflow_def_name(raw_name, body.kind) {
+        .Ok(pair) => pair
+        .Err(msg) => return http.Response.error_json(400u16, "invalid_name", msg)
+    }
+    if body.content.len() > MAX_WORKFLOW_DEF_BYTES {
+        return http.Response.error_json(413u16, "payload_too_large", "workflow definition exceeds 512 KiB")
+    }
+    let defs_dir = wf_definitions_dir(fx, ext_host)
+    if (try std.sys.Fs.make_dir_all(defs_dir)) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", std.text.show(e))
+    }
+    let full = std.path.join(defs_dir, clean_name)
+    if (try std.sys.write_text(full, body.content)) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", std.text.show(e))
+    }
+    let entry = read_workflow_def_file(defs_dir, clean_name, kind) ?? WorkflowDefinitionEntry {
+        name: clean_name,
+        path: full,
+        kind: kind,
+        size_bytes: body.content.len(),
+        updated_at_ms: 0i64,
+        content: body.content,
+    }
+    http.Response.json(200u16, WorkflowDefinitionReply { ok: true, definition: entry })
+}
+
+/// `DELETE /api/v1/workflows/definitions/{name}`: removes a workflow definition file from `<data_dir>/workflows`.
+pub fn handle_workflows_definitions_delete(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    raw_name: str,
+) -> http.Response needs { std.sys.Fs } {
+    let (clean_name, _kind) = match sanitize_workflow_def_name(raw_name) {
+        .Ok(pair) => pair
+        .Err(msg) => return http.Response.error_json(400u16, "invalid_name", msg)
+    }
+    let defs_dir = wf_definitions_dir(fx, ext_host)
+    let full = std.path.join(defs_dir, clean_name)
+    if !(std.sys.Fs.exists(full) ?? false) {
+        return http.Response.error_json(404u16, "not_found", "workflow definition '${clean_name}' not found")
+    }
+    if (try std.sys.Fs.remove(full)) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", std.text.show(e))
+    }
+    http.Response.json(200u16, WorkflowDefinitionDeleteReply { ok: true, deleted: true, name: clean_name })
+}

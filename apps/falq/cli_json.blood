@@ -257,6 +257,46 @@ pub fn parse_worktree_cli_args(args: [str]) -> Result<WorktreeCliArgs, str> {
     .Ok(out)
 }
 
+@derive(Eq, Show)
+pub struct CliHttpRequestSpec {
+    pub method: str
+    pub path: str
+    pub body: str = ""
+}
+
+pub fn cli_worktree_request(parsed: WorktreeCliArgs) -> Option<CliHttpRequestSpec> {
+    match parsed.action {
+        "list" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/worktrees" })
+        "checkpoint" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.worktree.is_empty() { w.field_str("worktree", parsed.worktree) }
+            if !parsed.comment.is_empty() { w.field_str("comment", parsed.comment) }
+            if !parsed.status.is_empty() { w.field_str("status", parsed.status) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/worktrees/checkpoints", body: w.finish() })
+        }
+        "cleanup-preview" => {
+            let path = if parsed.worktree.is_empty() {
+                "/api/v1/worktrees/cleanup/preview"
+            } else {
+                "/api/v1/worktrees/cleanup/preview?worktree=${cj_url_encode(parsed.worktree)}"
+            }
+            .Some(CliHttpRequestSpec { method: "GET", path: path })
+        }
+        "cleanup-run" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.worktree.is_empty() { w.field_str("worktree", parsed.worktree) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/worktrees/cleanup/run", body: w.finish() })
+        }
+        "preserved" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/worktrees/preserved-branches" })
+        "ports" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/worktrees/ports" })
+        _ => .None
+    }
+}
+
 pub fn run_cli_worktree(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let parsed = match parse_worktree_cli_args(args) {
         .Ok(p) => p
@@ -266,35 +306,9 @@ pub fn run_cli_worktree(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std
         let _ = cj_print("${WORKTREE_USAGE}\n")
         return 0i32
     }
-    match parsed.action {
-        "list" => cj_emit_http_result(cli_http_json("GET", "/api/v1/worktrees"), parsed.json)
-        "checkpoint" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            if !parsed.worktree.is_empty() { w.field_str("worktree", parsed.worktree) }
-            if !parsed.comment.is_empty() { w.field_str("comment", parsed.comment) }
-            if !parsed.status.is_empty() { w.field_str("status", parsed.status) }
-            w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/worktrees/checkpoint", w.finish()), parsed.json)
-        }
-        "cleanup-preview" => {
-            let path = if parsed.worktree.is_empty() {
-                "/api/v1/worktrees/cleanup/preview"
-            } else {
-                "/api/v1/worktrees/cleanup/preview?worktree=${cj_url_encode(parsed.worktree)}"
-            }
-            cj_emit_http_result(cli_http_json("GET", path), parsed.json)
-        }
-        "cleanup-run" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            if !parsed.worktree.is_empty() { w.field_str("worktree", parsed.worktree) }
-            w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/worktrees/cleanup/run", w.finish()), parsed.json)
-        }
-        "preserved" => cj_emit_http_result(cli_http_json("GET", "/api/v1/worktrees/preserved"), parsed.json)
-        "ports" => cj_emit_http_result(cli_http_json("GET", "/api/v1/worktrees/ports"), parsed.json)
-        _ => cj_emit_usage(parsed.json, WORKTREE_USAGE)
+    match cli_worktree_request(parsed) {
+        .Some(spec) => cj_emit_http_result(cli_http_json(spec.method, spec.path, spec.body), parsed.json)
+        .None => cj_emit_usage(parsed.json, WORKTREE_USAGE)
     }
 }
 
@@ -483,15 +497,7 @@ pub fn parse_review_cli_args(args: [str]) -> Result<ReviewCliArgs, str> {
     .Ok(out)
 }
 
-pub fn run_cli_review(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let parsed = match parse_review_cli_args(args) {
-        .Ok(p) => p
-        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${REVIEW_USAGE}", 2i32)
-    }
-    if parsed.help {
-        let _ = cj_print("${REVIEW_USAGE}\n")
-        return 0i32
-    }
+pub fn cli_review_request(parsed: ReviewCliArgs) -> Option<CliHttpRequestSpec> {
     match parsed.action {
         "annotations" => {
             let path = if parsed.thread.is_empty() {
@@ -499,7 +505,7 @@ pub fn run_cli_review(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
             } else {
                 "/api/v1/review/annotations?thread=${cj_url_encode(parsed.thread)}"
             }
-            cj_emit_http_result(cli_http_json("GET", path), parsed.json)
+            .Some(CliHttpRequestSpec { method: "GET", path: path })
         }
         "annotate" => {
             let w = std.json.Writer.new()
@@ -510,21 +516,22 @@ pub fn run_cli_review(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
             if parsed.end > 0u64 { w.field_u64("end_line", parsed.end) }
             w.field_str("body", parsed.body)
             w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/review/annotations", w.finish()), parsed.json)
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/review/annotations", body: w.finish() })
         }
         "resolve" => {
             let w = std.json.Writer.new()
             w.begin_object()
+            w.field_str("status", "resolved")
             if !parsed.thread.is_empty() { w.field_str("thread_id", parsed.thread) }
             w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/review/annotations/${cj_url_encode(parsed.id)}/resolve", w.finish()), parsed.json)
+            .Some(CliHttpRequestSpec { method: "PATCH", path: "/api/v1/review/annotations/${cj_url_encode(parsed.id)}", body: w.finish() })
         }
         "send-batch" => {
             let w = std.json.Writer.new()
             w.begin_object()
             if !parsed.thread.is_empty() { w.field_str("thread_id", parsed.thread) }
             w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/review/send-batch", w.finish()), parsed.json)
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/review/annotations/send-batch", body: w.finish() })
         }
         "attribution" => {
             let q: Vec<str> = []
@@ -535,9 +542,24 @@ pub fn run_cli_review(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
             } else {
                 "/api/v1/review/attribution?${std.text.join(q, "&")}"
             }
-            cj_emit_http_result(cli_http_json("GET", path), parsed.json)
+            .Some(CliHttpRequestSpec { method: "GET", path: path })
         }
-        _ => cj_emit_usage(parsed.json, REVIEW_USAGE)
+        _ => .None
+    }
+}
+
+pub fn run_cli_review(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_review_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${REVIEW_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${REVIEW_USAGE}\n")
+        return 0i32
+    }
+    match cli_review_request(parsed) {
+        .Some(spec) => cj_emit_http_result(cli_http_json(spec.method, spec.path, spec.body), parsed.json)
+        .None => cj_emit_usage(parsed.json, REVIEW_USAGE)
     }
 }
 
@@ -803,6 +825,21 @@ priv fn cj_build_theme_seed_json(parsed: ThemeCliArgs) -> str {
     w.finish()
 }
 
+pub fn cli_theme_request(parsed: ThemeCliArgs) -> Option<CliHttpRequestSpec> {
+    match parsed.action {
+        "list" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/theme" })
+        "set" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("theme", parsed.theme_id)
+            if !parsed.mode.is_empty() { w.field_str("appearance", parsed.mode) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/theme", body: w.finish() })
+        }
+        _ => .None
+    }
+}
+
 pub fn run_cli_theme(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let parsed = match parse_theme_cli_args(args) {
         .Ok(p) => p
@@ -813,14 +850,12 @@ pub fn run_cli_theme(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sy
         return 0i32
     }
     match parsed.action {
-        "list" => cj_emit_http_result(cli_http_json("GET", "/api/v1/themes"), parsed.json)
-        "set" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("theme", parsed.theme_id)
-            if !parsed.mode.is_empty() { w.field_str("appearance", parsed.mode) }
-            w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/theme", w.finish()), parsed.json)
+        "list" | "set" => {
+            if cli_theme_request(parsed) is .Some(spec) {
+                cj_emit_http_result(cli_http_json(spec.method, spec.path, spec.body), parsed.json)
+            } else {
+                cj_emit_usage(parsed.json, THEME_USAGE)
+            }
         }
         "derive" => {
             let seed_text = cj_build_theme_seed_json(parsed)
@@ -1101,6 +1136,29 @@ pub fn parse_hibernation_cli_args(args: [str]) -> Result<HibernationCliArgs, str
     .Ok(out)
 }
 
+pub fn cli_hibernation_request(parsed: HibernationCliArgs) -> Option<CliHttpRequestSpec> {
+    match parsed.action {
+        "status" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/hibernation/policy" })
+        "enable" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("enabled", true)
+            if parsed.idle_minutes > 0u64 { w.field_u64("idle_minutes", parsed.idle_minutes) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/hibernation/policy", body: w.finish() })
+        }
+        "disable" => .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/hibernation/policy", body: "{\"enabled\":false}" })
+        "sweep" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if parsed.idle_minutes > 0u64 { w.field_u64("idle_minutes", parsed.idle_minutes) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/hibernation/sweep", body: w.finish() })
+        }
+        _ => .None
+    }
+}
+
 pub fn run_cli_hibernation(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let parsed = match parse_hibernation_cli_args(args) {
         .Ok(p) => p
@@ -1110,23 +1168,8 @@ pub fn run_cli_hibernation(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, 
         let _ = cj_print("${HIBERNATION_USAGE}\n")
         return 0i32
     }
-    match parsed.action {
-        "status" => cj_emit_http_result(cli_http_json("GET", "/api/v1/hibernation/status"), parsed.json)
-        "enable" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            if parsed.idle_minutes > 0u64 { w.field_u64("idle_minutes", parsed.idle_minutes) }
-            w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/hibernation/enable", w.finish()), parsed.json)
-        }
-        "disable" => cj_emit_http_result(cli_http_json("POST", "/api/v1/hibernation/disable", "{}"), parsed.json)
-        "sweep" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            if parsed.idle_minutes > 0u64 { w.field_u64("idle_minutes", parsed.idle_minutes) }
-            w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/hibernation/sweep", w.finish()), parsed.json)
-        }
-        _ => cj_emit_usage(parsed.json, HIBERNATION_USAGE)
+    match cli_hibernation_request(parsed) {
+        .Some(spec) => cj_emit_http_result(cli_http_json(spec.method, spec.path, spec.body), parsed.json)
+        .None => cj_emit_usage(parsed.json, HIBERNATION_USAGE)
     }
 }

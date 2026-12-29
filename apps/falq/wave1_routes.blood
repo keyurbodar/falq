@@ -1,0 +1,586 @@
+/// Wave 1A Zero-404 Backend Routes:
+/// - `GET /api/v1/guest-shares` & `DELETE /api/v1/guest-shares/{share_id}`
+/// - `POST /api/v1/mcp/tools/call`
+/// - `POST /api/observability/v1/traces`
+/// - `GET /api/v1/worktrees`
+/// - `GET /api/v1/theme`
+namespace falq
+
+// Disjoint route IDs in 9835..9849 (skipping usage_limits 9840..9842 and workflow definitions 9844..9849).
+priv const ROUTE_WAVE1_GUEST_SHARES_LIST: u32 = 9835u32
+priv const ROUTE_WAVE1_GUEST_SHARES_DELETE: u32 = 9836u32
+priv const ROUTE_WAVE1_MCP_TOOLS_CALL: u32 = 9837u32
+priv const ROUTE_WAVE1_OTLP_TRACES: u32 = 9838u32
+priv const ROUTE_WAVE1_WORKTREES_LIST: u32 = 9839u32
+priv const ROUTE_WAVE1_THEME_GET: u32 = 9843u32
+
+priv const MAX_OTLP_BODY_BYTES: u64 = 262_144u64
+priv const MAX_OTLP_SPANS_PER_REQ: u64 = 64u64
+priv const GIT_WORKTREE_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+// ---- 1. Top-Level Guest Shares (`GET /api/v1/guest-shares`, `DELETE /api/v1/guest-shares/{share_id}`) ----
+
+@derive(std.Json)
+pub struct Wave1GuestSharesReply {
+    pub ok: bool = true
+    pub shares: Vec<GuestShareSummary> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave1GuestShareRevokeReply {
+    pub ok: bool = true
+    pub revoked: bool = false
+    pub share_id: str = ""
+}
+
+priv fn handle_wave1_guest_shares_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    let read: Result<Vec<store.GuestShareRow>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
+        try s.list_all_guest_shares()
+    }
+    match read {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(rows) => {
+            let active: Vec<GuestShareSummary> = []
+            for r in rows {
+                if !r.revoked && (r.expires_at_ms <= 0i64 || now_ms < r.expires_at_ms) {
+                    active.push(to_guest_summary(r))
+                }
+            }
+            http.Response.json(200u16, Wave1GuestSharesReply { ok: true, shares: active })
+        }
+    }
+}
+
+priv fn handle_wave1_guest_shares_delete(fx: FalqRuntime, raw_share_id: str) -> http.Response needs { std.sys.Fs } {
+    let share_id = raw_share_id.trim()
+    if share_id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "share_id is required")
+    }
+    let res: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+        try s.revoke_guest_share_by_id(share_id)
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(false) => http.Response.error_json(404u16, "not_found", "guest share '${share_id}' not found or already revoked")
+        .Ok(true) => http.Response.json(200u16, Wave1GuestShareRevokeReply { ok: true, revoked: true, share_id: share_id })
+    }
+}
+
+// ---- 2. Direct MCP Tool Call (`POST /api/v1/mcp/tools/call`) ----
+
+@derive(std.Json, Eq, Show)
+pub struct Wave1McpContentItem {
+    pub r#type: str = "text"
+    pub text: str = ""
+}
+
+priv fn build_mcp_call_success_response(raw_text: str) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", raw_text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("is_error", false)
+    w.key("result")
+    match try std.json.Value.parse(raw_text) {
+        .Ok(v) => w.value(v)
+        .Err(_) => w.str(raw_text)
+    }
+    w.end_object()
+    json_raw_response(200u16, w.finish())
+}
+
+priv fn mcp_error_status(msg: str) -> u16 {
+    let lower = msg.lower()
+    if lower.contains("unknown") || lower.contains("not found") || lower.contains("no mcp server") || lower.contains("not configured") {
+        404u16
+    } else {
+        400u16
+    }
+}
+
+priv fn handle_wave1_mcp_tools_call(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools } {
+    let raw_body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "request body must be valid UTF-8")
+    }
+    let val = std.json.Value.parse(raw_body) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    if !val.is_object() {
+        return http.Response.error_json(400u16, "bad_request", "JSON object body is required")
+    }
+    let server = if val.get_view("server") is .Some(sv) { (sv.as_str() ?? "").trim() } else { "" }
+    let tool_from_tool = if val.get_view("tool") is .Some(tv) { (tv.as_str() ?? "").trim() } else { "" }
+    let tool_from_name = if val.get_view("name") is .Some(nv) { (nv.as_str() ?? "").trim() } else { "" }
+    let tool_name = if !tool_from_tool.is_empty() { tool_from_tool } else { tool_from_name }
+    if tool_name.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "tool or name is required")
+    }
+    let args_json = match val.get_view("arguments") {
+        .Some(av) => {
+            if av.is_null() {
+                "{}"
+            } else if av.is_str() {
+                let s = (av.as_str() ?? "").trim()
+                if s.is_empty() { "{}" } else { s }
+            } else {
+                std.json.encode(av)
+            }
+        }
+        .None => "{}"
+    }
+
+    let server_lower = server.lower()
+    if server_lower.is_empty() || server_lower == "falq" || server_lower == "orchestrator" {
+        let now_ms = wall_ms()
+        let call = agent.ToolCall {
+            id: "wave1-mcp:${now_ms}:${std.sync.next_unique_id()}",
+            name: tool_name.clone(),
+            args_json: args_json,
+        }
+        let job = agent.TurnJob {
+            turn_id: "wave1-direct",
+            thread_id: "",
+            op_id: "wave1-direct",
+            prompt: "",
+            created_at: now_ms,
+        }
+        let ran: Result<str, agent.ToolError> = try {
+            if run_ext_agent_tool(fx, "", call)? is .Some(ext_out) {
+                redact_json(fx, ext_out)
+            } else if run_orchestrator_catalog_tool(fx, job, "", call)? is .Some(cat_out) {
+                redact_json(fx, cat_out)
+            } else {
+                run_orchestrator_tool(fx, job, call, true)?
+            }
+        }
+        return match ran {
+            .Ok(text) => build_mcp_call_success_response(text)
+            .Err(e) => {
+                let msg = redact(fx, e.message)
+                let status = mcp_error_status(msg)
+                let code = if status == 404u16 { "not_found" } else { "tool_error" }
+                http.Response.error_json(status, code, msg)
+            }
+        }
+    }
+
+    match try agent.McpTools.call(server, tool_name, args_json) {
+        .Ok(out) => build_mcp_call_success_response(redact(fx, out))
+        .Err(e) => {
+            let msg = redact(fx, e.message)
+            let status = mcp_error_status(msg)
+            let code = if status == 404u16 { "not_found" } else { "mcp_tool_error" }
+            http.Response.error_json(status, code, msg)
+        }
+    }
+}
+
+// ---- 3. OTLP Web Client Trace Ingestion (`POST /api/observability/v1/traces`) ----
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Wave1OtlpTracesReply {
+    pub ok: bool = true
+    pub accepted: u64 = 0u64
+}
+
+priv struct OtlpSpanSample {
+    pub route: str
+    pub status: i64
+    pub duration_ms: i64
+    pub timestamp_ms: i64
+}
+
+priv fn parse_json_i64_flexible(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_str() is .Some(s) {
+        return (try std.text.parse_i64(s.trim())).ok()
+    }
+    .None
+}
+
+priv fn extract_otlp_span_sample(span: std.json.Value, fallback_now_ms: i64) -> Option<OtlpSpanSample> {
+    if !span.is_object() {
+        return .None
+    }
+    let name = if span.get_view("name") is .Some(nv) { (nv.as_str() ?? "").trim() } else { "" }
+    let route_raw = if !name.is_empty() {
+        name
+    } else if span.get_view("route") is .Some(rv) {
+        (rv.as_str() ?? "").trim()
+    } else {
+        "client.span"
+    }
+    let route = if route_raw.len() > 160u64 { route_raw[0u64..160u64].clone() } else { route_raw }
+
+    let status_code = 200i64
+    if span.get_view("status") is .Some(sv) {
+        if sv.as_i64() is .Some(code) {
+            status_code = code
+        } else if sv.is_object() && sv.get_view("code") is .Some(cv) {
+            let c = parse_json_i64_flexible(cv) ?? 0i64
+            // OTLP StatusCode: 2 = ERROR -> map to 500, otherwise 200.
+            status_code = if c == 2i64 { 500i64 } else { 200i64 }
+        }
+    }
+
+    let start_ns = if span.get_view("startTimeUnixNano") is .Some(sv) { parse_json_i64_flexible(sv) ?? 0i64 } else { 0i64 }
+    let end_ns = if span.get_view("endTimeUnixNano") is .Some(ev) { parse_json_i64_flexible(ev) ?? 0i64 } else { 0i64 }
+
+    let duration_ms = if span.get_view("duration_ms") is .Some(dv) {
+        parse_json_i64_flexible(dv) ?? 0i64
+    } else if end_ns > start_ns && start_ns > 0i64 {
+        (end_ns - start_ns) / 1_000_000i64
+    } else {
+        let start_ms = if span.get_view("start_time_ms") is .Some(sv) { parse_json_i64_flexible(sv) ?? 0i64 } else { 0i64 }
+        let end_ms = if span.get_view("end_time_ms") is .Some(ev) { parse_json_i64_flexible(ev) ?? 0i64 } else { 0i64 }
+        if end_ms > start_ms && start_ms > 0i64 { end_ms - start_ms } else { 0i64 }
+    }
+    if duration_ms < 0i64 {
+        duration_ms = 0i64
+    }
+
+    let ts_ms = if span.get_view("timestamp_ms") is .Some(tv) {
+        parse_json_i64_flexible(tv) ?? fallback_now_ms
+    } else if end_ns > 0i64 {
+        end_ns / 1_000_000i64
+    } else if start_ns > 0i64 {
+        start_ns / 1_000_000i64
+    } else {
+        fallback_now_ms
+    }
+
+    .Some(OtlpSpanSample {
+        route: route,
+        status: status_code,
+        duration_ms: duration_ms,
+        timestamp_ms: ts_ms,
+    })
+}
+
+priv fn collect_otlp_samples(root: std.json.Value, fallback_now_ms: i64) -> Vec<OtlpSpanSample> {
+    let out: Vec<OtlpSpanSample> = []
+    if !root.is_object() {
+        return out
+    }
+    // OTLP JSON format: resourceSpans[].scopeSpans[].spans[]
+    if root.get_view("resourceSpans") is .Some(.List { items: rlist }) {
+        for rs in rlist.view_of() {
+            if out.len() >= MAX_OTLP_SPANS_PER_REQ {
+                break
+            }
+            if rs.get_view("scopeSpans") is .Some(.List { items: slist }) {
+                for ss in slist.view_of() {
+                    if out.len() >= MAX_OTLP_SPANS_PER_REQ {
+                        break
+                    }
+                    if ss.get_view("spans") is .Some(.List { items: spans }) {
+                        for sp in spans.view_of() {
+                            if out.len() >= MAX_OTLP_SPANS_PER_REQ {
+                                break
+                            }
+                            if extract_otlp_span_sample(sp, fallback_now_ms) is .Some(sample) {
+                                out.push(sample)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Simple `{ spans: [...] }` format
+    if root.get_view("spans") is .Some(.List { items: spans }) {
+        for sp in spans.view_of() {
+            if out.len() >= MAX_OTLP_SPANS_PER_REQ {
+                break
+            }
+            if extract_otlp_span_sample(sp, fallback_now_ms) is .Some(sample) {
+                out.push(sample)
+            }
+        }
+    }
+    out
+}
+
+priv fn wave1_data_dir(fx: FalqRuntime) -> str {
+    let from_fx = std.sync.Shared.with_mutex<ExtHostState, str>(fx.ext_host) { mut st =>
+        st.data_dir.clone()
+    }
+    if !from_fx.is_empty() {
+        return from_fx
+    }
+    default_ext_data_dir(fx.home_dir)
+}
+
+priv fn handle_wave1_otlp_traces(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = req.body_bytes()
+    if bytes.is_empty() || bytes.len() > MAX_OTLP_BODY_BYTES {
+        return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
+    }
+    let raw = match try std.text.from_utf8_slice(bytes) {
+        .Ok(s) => s
+        .Err(_) => return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
+    }
+    let root = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(_) => return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
+    }
+    let samples = collect_otlp_samples(root, wall_ms())
+    if samples.is_empty() {
+        return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
+    }
+    let data_dir = wave1_data_dir(fx)
+    if (try std.sys.Fs.make_dir_all(data_dir)).is_err() {
+        return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
+    }
+    let telemetry_path = std.path.join(data_dir, "telemetry.db")
+    let ts = match try store.TelemetryStore.open(telemetry_path) {
+        .Ok(t) => t
+        .Err(_) => return http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: 0u64 })
+    }
+    defer store.TelemetryStore.close(move ts)
+    let accepted = 0u64
+    for s in samples {
+        if (try ts.record_latency(s.route, s.status, s.duration_ms, s.timestamp_ms)).is_ok() {
+            accepted += 1u64
+        }
+    }
+    http.Response.json(200u16, Wave1OtlpTracesReply { ok: true, accepted: accepted })
+}
+
+// ---- 4. Active Worktrees List (`GET /api/v1/worktrees`) ----
+
+@derive(std.Json, Eq, Show)
+pub struct Wave1WorktreeItem {
+    pub project_id: str
+    pub project_name: str
+    pub path: str
+    pub branch: str = ""
+    pub head: str = ""
+    pub bare: bool = false
+    pub detached: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave1WorktreesListReply {
+    pub ok: bool = true
+    pub worktrees: Vec<Wave1WorktreeItem> = []
+}
+
+priv fn parse_git_worktrees_for_project(project_id: str, project_name: str, stdout: str) -> Vec<Wave1WorktreeItem> {
+    let out: Vec<Wave1WorktreeItem> = []
+    let cur_path = ""
+    let cur_head = ""
+    let cur_branch = ""
+    let cur_bare = false
+    let cur_detached = false
+    let has_cur = false
+    for raw_line in std.text.split(stdout, "\n") {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            if has_cur && !cur_path.is_empty() {
+                out.push(Wave1WorktreeItem {
+                    project_id: project_id.clone(),
+                    project_name: project_name.clone(),
+                    path: cur_path.clone(),
+                    branch: cur_branch.clone(),
+                    head: cur_head.clone(),
+                    bare: cur_bare,
+                    detached: cur_detached,
+                })
+                cur_path = ""
+                cur_head = ""
+                cur_branch = ""
+                cur_bare = false
+                cur_detached = false
+                has_cur = false
+            }
+            continue
+        }
+        if line.starts_with("worktree ") {
+            if has_cur && !cur_path.is_empty() {
+                out.push(Wave1WorktreeItem {
+                    project_id: project_id.clone(),
+                    project_name: project_name.clone(),
+                    path: cur_path.clone(),
+                    branch: cur_branch.clone(),
+                    head: cur_head.clone(),
+                    bare: cur_bare,
+                    detached: cur_detached,
+                })
+                cur_head = ""
+                cur_branch = ""
+                cur_bare = false
+                cur_detached = false
+            }
+            cur_path = line[9u64..line.len()].trim()
+            has_cur = true
+        } else if line.starts_with("HEAD ") {
+            cur_head = line[5u64..line.len()].trim()
+        } else if line.starts_with("branch ") {
+            let b = line[7u64..line.len()].trim()
+            cur_branch = if b.starts_with("refs/heads/") { b[11u64..b.len()].clone() } else { b }
+        } else if line == "bare" {
+            cur_bare = true
+        } else if line == "detached" {
+            cur_detached = true
+        }
+    }
+    if has_cur && !cur_path.is_empty() {
+        out.push(Wave1WorktreeItem {
+            project_id: project_id.clone(),
+            project_name: project_name.clone(),
+            path: cur_path,
+            branch: cur_branch,
+            head: cur_head,
+            bare: cur_bare,
+            detached: cur_detached,
+        })
+    }
+    out
+}
+
+priv fn handle_wave1_worktrees_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    let projects: Result<Vec<store.ProjectRow>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ProjectRow>, bsqlite.Error>>(fx.db) { mut s =>
+        try s.list_projects()
+    }
+    let rows = match projects {
+        .Ok(p) => p
+        .Err(e) => return http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+    let items: Vec<Wave1WorktreeItem> = []
+    for p in rows {
+        let cwd = p.cwd.trim()
+        if cwd.is_empty() || !(std.sys.Fs.exists(cwd) ?? false) {
+            continue
+        }
+        let res = try std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["worktree", "list", "--porcelain"],
+            cwd: cwd,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: GIT_WORKTREE_TIMEOUT_NS,
+        })
+        if res is .Ok(out) && (out.status is .Code { code: 0u8 }) {
+            let parsed = parse_git_worktrees_for_project(p.id, p.name, out.stdout)
+            for item in parsed {
+                items.push(item.clone())
+            }
+        }
+    }
+    http.Response.json(200u16, Wave1WorktreesListReply { ok: true, worktrees: items })
+}
+
+// ---- 5. Theme List (`GET /api/v1/theme`) ----
+
+@derive(std.Json, Eq, Show)
+pub struct Wave1ThemeEntry {
+    pub id: str
+    pub name: str
+    pub builtin: bool = false
+    pub enabled: bool = true
+    pub source: str = "builtin"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave1ThemeListReply {
+    pub ok: bool = true
+    pub active: str = "default"
+    pub appearance: str = "system"
+    pub themes: Vec<Wave1ThemeEntry> = []
+}
+
+priv fn handle_wave1_theme_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = fx.current_config()
+    let active = if cfg.ui.theme.trim().is_empty() { "default" } else { cfg.ui.theme.trim() }
+    let appearance = "system"
+    let settings_raw: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        (try s.get_meta(WEB_SETTINGS_KEY)).ok() ?? .None
+    }
+    if settings_raw is .Some(raw) && !raw.trim().is_empty() {
+        if (try std.json.Value.parse(raw)) is .Ok(v) && v.is_object() {
+            if v.get_view("theme") is .Some(tv) {
+                let t = (tv.as_str() ?? "").trim()
+                if !t.is_empty() { active = t }
+            }
+            if v.get_view("appearance") is .Some(av) {
+                let a = (av.as_str() ?? "").trim()
+                if !a.is_empty() { appearance = a }
+            }
+        }
+    }
+
+    let themes: Vec<Wave1ThemeEntry> = [
+        Wave1ThemeEntry { id: "default", name: "Default", builtin: true, enabled: true, source: "builtin" },
+        Wave1ThemeEntry { id: "material-you", name: "Material You", builtin: true, enabled: true, source: "builtin" },
+        Wave1ThemeEntry { id: "dark", name: "Dark", builtin: true, enabled: true, source: "builtin" },
+        Wave1ThemeEntry { id: "light", name: "Light", builtin: true, enabled: true, source: "builtin" },
+        Wave1ThemeEntry { id: "system", name: "System", builtin: true, enabled: true, source: "builtin" },
+    ]
+    let seen: Set<str> = Set.new()
+    for t in themes {
+        let _ = seen.insert(t.id.clone())
+    }
+    let ext_cfg = extensions_config(fx, "")
+    let scanned = agent.scan_surface_extensions("", fx.home_dir, ext_cfg).extensions
+    for e in scanned {
+        if !e.theme.file.is_empty() && !seen.contains(e.id) {
+            let _ = seen.insert(e.id.clone())
+            let label = if e.name.trim().is_empty() { e.id.clone() } else { e.name.trim() }
+            themes.push(Wave1ThemeEntry {
+                id: e.id.clone(),
+                name: label,
+                builtin: false,
+                enabled: e.enabled,
+                source: "extension",
+            })
+        }
+    }
+    http.Response.json(200u16, Wave1ThemeListReply {
+        ok: true,
+        active: active,
+        appearance: appearance,
+        themes: themes,
+    })
+}
+
+// ---- Exported Router Registration & Dispatch ----
+
+/// Registers Wave 1A routes on `b` using collision-free route IDs (`9835..9839`, `9843`).
+pub fn add_wave1_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/guest-shares", ROUTE_WAVE1_GUEST_SHARES_LIST, policy)?
+    b.add(.Delete, "/api/v1/guest-shares/{share_id}", ROUTE_WAVE1_GUEST_SHARES_DELETE, policy)?
+    b.add(.Post, "/api/v1/mcp/tools/call", ROUTE_WAVE1_MCP_TOOLS_CALL, policy)?
+    b.add(.Post, "/api/observability/v1/traces", ROUTE_WAVE1_OTLP_TRACES, policy)?
+    b.add(.Get, "/api/v1/worktrees", ROUTE_WAVE1_WORKTREES_LIST, policy)?
+    b.add(.Get, "/api/v1/theme", ROUTE_WAVE1_THEME_GET, policy)?
+}
+
+/// Dispatches a matched Wave 1A route, returning `.Some(response)` when `route_id` belongs to this module, or `.None` otherwise.
+pub fn dispatch_wave1_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools } {
+    match route_id {
+        ROUTE_WAVE1_GUEST_SHARES_LIST => .Some(handle_wave1_guest_shares_list(fx))
+        ROUTE_WAVE1_GUEST_SHARES_DELETE => .Some(handle_wave1_guest_shares_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_WAVE1_MCP_TOOLS_CALL => .Some(handle_wave1_mcp_tools_call(fx, req))
+        ROUTE_WAVE1_OTLP_TRACES => .Some(handle_wave1_otlp_traces(fx, req))
+        ROUTE_WAVE1_WORKTREES_LIST => .Some(handle_wave1_worktrees_list(fx))
+        ROUTE_WAVE1_THEME_GET => .Some(handle_wave1_theme_get(fx))
+        _ => .None
+    }
+}

@@ -112,3 +112,48 @@ test "cli_json plugin check validates declarative panel locally and fails on inv
         }
     }
 }
+
+test "cli_json Wave 1A fixed route paths match backend endpoints" {
+    // 1. worktree list -> GET /api/v1/worktrees
+    let .Ok(wt_list) = parse_worktree_cli_args(["list"]) else { assert false; return }
+    assert cli_worktree_request(wt_list) is .Some(r1) && r1.method == "GET" && r1.path == "/api/v1/worktrees"
+
+    // 2. worktree checkpoint -> POST /api/v1/worktrees/checkpoints
+    let .Ok(wt_cp) = parse_worktree_cli_args(["checkpoint", "--worktree", "/tmp/wt", "--comment", "ok"]) else { assert false; return }
+    assert cli_worktree_request(wt_cp) is .Some(r2) && r2.method == "POST" && r2.path == "/api/v1/worktrees/checkpoints"
+
+    // 3. worktree preserved -> GET /api/v1/worktrees/preserved-branches
+    let .Ok(wt_pres) = parse_worktree_cli_args(["preserved"]) else { assert false; return }
+    assert cli_worktree_request(wt_pres) is .Some(r3) && r3.method == "GET" && r3.path == "/api/v1/worktrees/preserved-branches"
+
+    // 4. review resolve -> PATCH /api/v1/review/annotations/{id} with {"status":"resolved"}
+    let .Ok(rv_res) = parse_review_cli_args(["resolve", "--id", "ann-42"]) else { assert false; return }
+    let .Some(r4) = cli_review_request(rv_res) else { assert false; return }
+    assert r4.method == "PATCH" && r4.path == "/api/v1/review/annotations/ann-42"
+    let r4_json = std.json.Value.parse(r4.body)?
+    assert r4_json.get_view("status") is .Some(st) && (st.as_str() ?? "") == "resolved"
+
+    // 5. review send-batch -> POST /api/v1/review/annotations/send-batch
+    let .Ok(rv_batch) = parse_review_cli_args(["send-batch", "--thread", "thr-7"]) else { assert false; return }
+    assert cli_review_request(rv_batch) is .Some(r5) && r5.method == "POST" && r5.path == "/api/v1/review/annotations/send-batch"
+
+    // 6. theme list -> GET /api/v1/theme
+    let .Ok(th_list) = parse_theme_cli_args(["list"]) else { assert false; return }
+    assert cli_theme_request(th_list) is .Some(r6) && r6.method == "GET" && r6.path == "/api/v1/theme"
+
+    // 7. hibernation status -> GET /api/v1/hibernation/policy
+    let .Ok(hb_status) = parse_hibernation_cli_args(["status"]) else { assert false; return }
+    assert cli_hibernation_request(hb_status) is .Some(r7) && r7.method == "GET" && r7.path == "/api/v1/hibernation/policy"
+
+    // 8. hibernation enable -> POST /api/v1/hibernation/policy with enabled: true
+    let .Ok(hb_enable) = parse_hibernation_cli_args(["enable", "--idle-minutes", "15"]) else { assert false; return }
+    let .Some(r8) = cli_hibernation_request(hb_enable) else { assert false; return }
+    assert r8.method == "POST" && r8.path == "/api/v1/hibernation/policy"
+    let r8_json = std.json.Value.parse(r8.body)?
+    assert r8_json.get_view("enabled") is .Some(en) && (en.as_bool() ?? false)
+    assert r8_json.get_view("idle_minutes") is .Some(im) && (im.as_i64() ?? 0i64) == 15i64
+
+    // 9. hibernation disable -> POST /api/v1/hibernation/policy with {"enabled":false}
+    let .Ok(hb_disable) = parse_hibernation_cli_args(["disable"]) else { assert false; return }
+    assert cli_hibernation_request(hb_disable) is .Some(r9) && r9.method == "POST" && r9.path == "/api/v1/hibernation/policy" && r9.body == "{\"enabled\":false}"
+}

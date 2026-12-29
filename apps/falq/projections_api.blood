@@ -25,6 +25,13 @@ priv const ROUTE_PARITY_HOME_WIDGETS_DELETE: u32 = 9813u32
 priv const ROUTE_PARITY_TRIAGE: u32 = 9814u32
 priv const ROUTE_PARITY_STORAGE_CLEANUP_GET: u32 = 9815u32
 priv const ROUTE_PARITY_STORAGE_CLEANUP_POST: u32 = 9816u32
+// Workflow definitions & about routes in disjoint Wave 1A block (9844..9849).
+priv const ROUTE_PARITY_WORKFLOWS_ABOUT: u32 = 9844u32
+priv const ROUTE_PARITY_WORKFLOWS_DEFS_LIST: u32 = 9845u32
+priv const ROUTE_PARITY_WORKFLOWS_DEFS_CREATE: u32 = 9846u32
+priv const ROUTE_PARITY_WORKFLOWS_DEFS_GET: u32 = 9847u32
+priv const ROUTE_PARITY_WORKFLOWS_DEFS_PUT: u32 = 9848u32
+priv const ROUTE_PARITY_WORKFLOWS_DEFS_DELETE: u32 = 9849u32
 
 priv const HOME_WIDGETS_META_KEY: str = "home_widgets_json"
 
@@ -558,6 +565,12 @@ pub fn add_parity_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fa
     b.add(.Get, "/api/v1/secrets/check", ROUTE_PARITY_SECRETS_CHECK, policy)?
     b.add(.Get, "/api/v1/workflows", ROUTE_PARITY_WORKFLOWS_LIST, policy)?
     b.add(.Get, "/api/v1/workflows/counts", ROUTE_PARITY_WORKFLOWS_COUNTS, policy)?
+    b.add(.Get, "/api/v1/workflows/about", ROUTE_PARITY_WORKFLOWS_ABOUT, policy)?
+    b.add(.Get, "/api/v1/workflows/definitions", ROUTE_PARITY_WORKFLOWS_DEFS_LIST, policy)?
+    b.add(.Post, "/api/v1/workflows/definitions", ROUTE_PARITY_WORKFLOWS_DEFS_CREATE, policy)?
+    b.add(.Get, "/api/v1/workflows/definitions/{name}", ROUTE_PARITY_WORKFLOWS_DEFS_GET, policy)?
+    b.add(.Put, "/api/v1/workflows/definitions/{name}", ROUTE_PARITY_WORKFLOWS_DEFS_PUT, policy)?
+    b.add(.Delete, "/api/v1/workflows/definitions/{name}", ROUTE_PARITY_WORKFLOWS_DEFS_DELETE, policy)?
     b.add(.Post, "/api/v1/workflows", ROUTE_PARITY_WORKFLOWS_CREATE, policy)?
     b.add(.Get, "/api/v1/workflows/{id}", ROUTE_PARITY_WORKFLOWS_GET, policy)?
     b.add(.Post, "/api/v1/workflows/{id}/start", ROUTE_PARITY_WORKFLOWS_START, policy)?
@@ -577,7 +590,7 @@ pub fn add_parity_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fa
 pub fn dispatch_parity_route(
     route_id: u32,
     fx: FalqRuntime,
-    _ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
 ) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match route_id {
@@ -585,6 +598,12 @@ pub fn dispatch_parity_route(
         ROUTE_PARITY_SECRETS_CHECK => .Some(handle_secrets_check(fx))
         ROUTE_PARITY_WORKFLOWS_LIST => .Some(handle_workflows_list(fx))
         ROUTE_PARITY_WORKFLOWS_COUNTS => .Some(handle_workflows_counts(fx))
+        ROUTE_PARITY_WORKFLOWS_ABOUT => .Some(handle_workflows_about(fx, ext_host))
+        ROUTE_PARITY_WORKFLOWS_DEFS_LIST => .Some(handle_workflows_definitions_list(fx, ext_host, req))
+        ROUTE_PARITY_WORKFLOWS_DEFS_CREATE => .Some(handle_workflows_definitions_create(fx, ext_host, req))
+        ROUTE_PARITY_WORKFLOWS_DEFS_GET => .Some(handle_workflows_definitions_get(fx, ext_host, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_WORKFLOWS_DEFS_PUT => .Some(handle_workflows_definitions_put(fx, ext_host, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_PARITY_WORKFLOWS_DEFS_DELETE => .Some(handle_workflows_definitions_delete(fx, ext_host, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_PARITY_WORKFLOWS_CREATE => .Some(handle_workflows_create(fx, req))
         ROUTE_PARITY_WORKFLOWS_GET => .Some(handle_workflows_get(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_PARITY_WORKFLOWS_START => .Some(handle_workflows_start(fx, decode_path_segment(req.param(0u64) ?? "")))

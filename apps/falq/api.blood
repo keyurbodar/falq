@@ -600,7 +600,7 @@ pub layer FalqApiLive(
         if reply.ok && !reply.turn_id.is_empty() && !reply.deduplicated && reply.phase == "queued" {
             let now_ms = wall_ms()
             let _ = std.sync.Shared.with_mutex<store.Store, Result<i64, bsqlite.Error>>(db_ref) { mut s =>
-                let _ = try backfill_timeline(mut s, id)
+                let _ = (try backfill_timeline(mut s, id)).is_ok()
                 try s.append_turn_item(store.TurnItemRow {
                     id: "${reply.turn_id}:user",
                     thread_id: id.clone(),

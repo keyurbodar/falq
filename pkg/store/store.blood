@@ -969,7 +969,7 @@ priv fn write_blob_to_disk(db_path: str, final_path: str, id: str, data: [u8]) -
     if written.is_ok() {
         true
     } else {
-        let _ = try std.sys.Fs.remove(tmp_path)
+        let _ = (try std.sys.Fs.remove(tmp_path)).is_ok()
         std.sys.Fs.exists(final_path) ?? false
     }
 }
@@ -1034,7 +1034,7 @@ pub fn Store.delete_blob(mut s: Store, id: str) needs { std.sys.Fs } fails { bsq
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     let _ = s.db.exec_params("DELETE FROM blobs WHERE id = ?", params.view_of())?
     if s.blob_disk_path(id) is .Some(disk_path) {
-        let _ = try std.sys.Fs.remove(disk_path)
+        let _ = (try std.sys.Fs.remove(disk_path)).is_ok()
     }
 }
 

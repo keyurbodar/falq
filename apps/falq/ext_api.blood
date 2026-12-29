@@ -65,6 +65,9 @@ priv const ROUTE_EXT_LOCAL_SYNC_GET: u32 = 10001u32
 priv const ROUTE_EXT_LOCAL_SYNC_POST: u32 = 10002u32
 priv const ROUTE_EXT_APP_SHELL: u32 = 10003u32
 priv const ROUTE_MOBILE_LATEST: u32 = 10004u32
+priv const ROUTE_OS_DIR_STATUS: u32 = 9900u32
+priv const ROUTE_OS_DIR_RECOVER: u32 = 9901u32
+priv const ROUTE_OS_SIDE_CHAT_PROMOTE: u32 = 9902u32
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
@@ -2263,6 +2266,9 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     b.add(.Get, "/api/v1/extensions/{id}/local-sync", ROUTE_EXT_LOCAL_SYNC_GET, policy)?
     b.add(.Post, "/api/v1/extensions/{id}/local-sync", ROUTE_EXT_LOCAL_SYNC_POST, http.RoutePolicy { body_plan: plan, max_body: .Some(LOCAL_SYNC_MAX_BODY_BYTES) })?
     b.add(.Get, "/api/v1/mobile/latest", ROUTE_MOBILE_LATEST, policy)?
+    b.add(.Get, "/api/v1/projects/directory-status", ROUTE_OS_DIR_STATUS, policy)?
+    b.add(.Post, "/api/v1/projects/recover-directory", ROUTE_OS_DIR_RECOVER, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/side-chats/{side_id}/promote", ROUTE_OS_SIDE_CHAT_PROMOTE, policy)?
     add_parity_routes(mut b, policy)?
     add_github_ext_routes(mut b, policy)?
     add_usage_limits_routes(mut b, policy)?
@@ -2296,19 +2302,21 @@ pub layer FalqExtApi(
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req)
+        provide { agent.AcpSessions.None } {
+            handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req)
+        }
     }
 }
 
 /// Handles extension, sync, GitHub, workflow, projection, usage-limits, review, worktree-ops,
-/// plugin-catalog, and reliability endpoints over the inner `http.App`.
+/// plugin-catalog, reliability, and OS-parity endpoints over the inner `http.App`.
 pub fn handle_falq_ext_request(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
     mut req: http.Request,
-) -> http.Response needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
         match req.route_id {
             ROUTE_EXT_AUTH_CREATE => {
                 let fx = FalqRuntime.from_cell(cell)
@@ -2479,7 +2487,11 @@ pub fn handle_falq_ext_request(
                 defer FalqRuntime.close(move fx)
                 handle_ext_lua_ui_action(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_SYNC_SYSTEM_PRESSURE => handle_system_pressure()
+            ROUTE_SYNC_SYSTEM_PRESSURE => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_system_pressure(fx)
+            }
             ROUTE_SYNC_SETTINGS_SCHEMA => handle_settings_schema()
             ROUTE_SYNC_SETTINGS_PATCH => {
                 let fx = FalqRuntime.from_cell(cell)
@@ -2556,6 +2568,41 @@ pub fn handle_falq_ext_request(
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_mobile_latest(fx)
+            }
+            ROUTE_OS_DIR_STATUS => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                let path = query_value(req, "path")
+                match try directory_status_for(fx, path) {
+                    .Ok(rep) => http.Response.json(200u16, rep)
+                    .Err(http.Answered { answer }) => answer
+                }
+            }
+            ROUTE_OS_DIR_RECOVER => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                let body = std.json.decode_bytes<RecoverDirectoryRequest>(req.body_bytes()) catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+                }
+                match try recover_directory_for(fx, body) {
+                    .Ok(rep) => http.Response.json(200u16, rep)
+                    .Err(http.Answered { answer }) => answer
+                }
+            }
+            ROUTE_OS_SIDE_CHAT_PROMOTE => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                let tid = decode_path_segment(req.param(0u64) ?? "")
+                let sid = decode_path_segment(req.param(1u64) ?? "")
+                let asked = SideChatPromoteRequest {}
+                let raw = req.body_bytes()
+                if !raw.is_empty() {
+                    asked = (try std.json.decode<SideChatPromoteRequest>(std.text.from_utf8_lossy(raw))).ok() ?? return http.Response.error_json(400u16, "invalid_body", "the body must be a JSON object")
+                }
+                match try promote_side_chat_to_thread(fx, tid, sid, asked) {
+                    .Ok(rep) => http.Response.json(200u16, rep)
+                    .Err(http.Answered { answer }) => answer
+                }
             }
             _ => {
                 if req.route_id >= 9800u32 && req.route_id <= 9899u32 {

@@ -314,7 +314,7 @@ priv layer FalqServeWorker(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
-): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         provide { FalqCombinedApp } {
             .Reply(handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req))

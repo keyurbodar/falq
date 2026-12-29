@@ -133,9 +133,22 @@ priv fn pause_before_harness_retry(attempt: u64) -> bool needs { std.sys.Clock, 
     !stop_requested()
 }
 
+/// Returns true when an ACP turn failed on a cold-start transport EOF/pipe close rather than
+/// a permanent auth or missing-binary error.
+pub fn is_acp_transport_eof(e: agent.LlmError) -> bool {
+    if e.status != 502u64 {
+        return false
+    }
+    let low = e.message.lower()
+    if low.contains("not found") || low.contains("enoent") || low.contains("permission denied") || low.contains("unauthorized") || low.contains("401") {
+        return false
+    }
+    low.contains("acp agent closed") || low.contains("eof") || low.contains("exited") || low.contains("broken pipe") || low.contains("stopped responding")
+}
+
 /// Runs `t` in its harness, reporting to the event sink in scope, and remembers the provider session so the next turn
-/// resumes it. A turn of which nothing came out yet is tried again: once with a new session told of the thread when the
-/// provider lost the old one, and a few times when the provider is busy.
+/// resumes it. A turn of which nothing came out yet is tried again: once on cold-start transport EOF, once with a new
+/// session told of the thread when the provider lost the old one, and a few times when the provider is busy.
 pub fn run_external_turn(
     t: ExternalTurn,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
@@ -148,6 +161,7 @@ pub fn run_external_turn(
     provide { SqliteTurnAbort(db_ref, t.turn_id.clone()) } {
         let attempt: u64 = 0u64
         let is_reset = false
+        let cold_eof_retried = false
         loop {
             let tried: Result<agent.ExternalTurnResult, agent.LlmError> = provide { NotingEventSink(seen), NotingTurnControl(seen) } { try run_harness_once(run, session_id, is_reset) }
             let e = match tried {
@@ -164,6 +178,12 @@ pub fn run_external_turn(
             // Even when it is too late for this turn, the next one must not meet the same dead session.
             if what.reset_session && !t.fresh_context { remember_turn_session(db_ref, t, "") }
             let is_final = e.status == agent.TURN_CANCELLED_STATUS || e.status == 504u64 || was_seen(seen) || stop_requested()
+            let is_fresh_acp = session_id.is_empty() || t.fresh_context || is_reset
+            if !is_final && !cold_eof_retried && is_fresh_acp && is_acp_transport_eof(e) {
+                cold_eof_retried = true
+                if !pause_before_harness_retry(0u64) { fail agent.turn_cancelled() }
+                continue
+            }
             if is_final || !what.retryable { fail e }
             if what.reset_session {
                 if is_reset { fail e }
@@ -179,10 +199,9 @@ pub fn run_external_turn(
 }
 
 /// Compact, prompt-cache-friendly Falq OS context header injected once on fresh external harness sessions
-/// so every harness knows it runs inside Falq and uses 1-call MCP control tools instead of grepping source
-/// or editing external CLI configs.
+/// so every harness knows it runs inside Falq and uses 2-tier MCP tools + CLI-first ops cleanly.
 pub fn falq_harness_instructions() -> str {
-    "<falq_instructions>\nYou are running inside Falq (a cross-platform agent OS with live Web and native Android clients).\n- Core real-time MCP tools (1-call, zero reload): `falq_set_theme`, `falq_settings_patch`, `falq_open_mode`, `falq_app_state`, plus `phone_*` when an Android device is connected.\n- CLI-first operations (prefer these over grepping source or editing external configs): run `falq worktree|thread|review|plugin|theme|schedule|search|doctor|computer ... --json`.\n- Build-less cross-platform panels (`ui: \"components\"`) and themes can be validated with `falq plugin check` and derived with `falq theme derive --surface <hex> --accent <hex> --json`.\n- For any additional deferred tools, call `falq_tool_search` and `falq_tool_call`.\n</falq_instructions>"
+    "<falq_instructions>\nYou are running inside Falq (a cross-platform agent OS with live Web and native Android clients).\n- Core eager MCP tools: `delegate_task`, `task_status`, `orchestrator_capabilities`, `falq_tool_search`, `falq_tool_call`, live UI control (`falq_set_theme`, `falq_settings_patch`, `falq_open_mode`, `falq_app_state`), plus `phone_*` when an Android device is connected.\n- Deferred building & orchestration MCP packs (discover via `falq_tool_search`, invoke via `falq_tool_call`): threads/queues/projects, worktrees & checkpoints, PRs (`pull_request_create`, `link_pull_request`, `link_issue`, `pr_review_guide`, `ci_logs`), review annotations, headless preview browser, `html_preview`/`html_render`, schedules, docs/memory, and `request_secret`.\n- CLI-first admin & authoring ops (prefer over grepping source or editing external configs): `falq plugin|theme|doctor|search|worktree|thread|review|schedule|computer ... --json` (validate panels with `falq plugin check`, derive WCAG themes with `falq theme derive --surface <hex> --accent <hex> --json`).\n</falq_instructions>"
 }
 
 /// Prepends `<falq_instructions>` once per fresh harness session (prompt-cache preserving across follow-up turns).

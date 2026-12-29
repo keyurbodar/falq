@@ -30,6 +30,97 @@ pub const MCP_BRIDGE_TOKEN_ENV: str = "FALQ_MCP_BRIDGE_TOKEN"
 pub const MCP_BRIDGE_HEADERS_ENV: str = "FALQ_MCP_BRIDGE_HEADERS"
 /// How long another machine gets for one `fs/*` request.
 priv const ACP_REMOTE_FS_MS: u64 = 30000u64
+/// Maximum number of stderr lines retained per ACP session for abnormal-exit diagnostics.
+pub const ACP_STDERR_RING_MAX_LINES: u64 = 40u64
+
+/// Returns true when `line` looks like a JSON-RPC object frame (starts with `{` after trimming whitespace/BOM).
+/// Non-JSON preamble/banner lines printed by CLIs before JSON-RPC frames return false and are safely ignored.
+pub fn acp_is_jsonrpc_line(line: str) -> bool {
+    let trimmed = line.trim()
+    let clean = trimmed.strip_prefix("\u{feff}") ?? trimmed
+    clean.trim().starts_with("{")
+}
+
+/// Parses one stdout line from an ACP process, ignoring non-JSON preamble/banner lines instead of failing.
+pub fn acp_parse_stdout_frame(line: str) -> Option<jsonrpc.Message> {
+    let trimmed = line.trim()
+    let clean = (trimmed.strip_prefix("\u{feff}") ?? trimmed).trim()
+    if !clean.starts_with("{") {
+        return .None
+    }
+    match try jsonrpc.parse_message_bytes_with(std.bytes.of_str(clean).view_of(), jsonrpc.Options { max_payload_bytes: 16777216u64 }) {
+        .Ok(msg) => .Some(msg)
+        .Err(_) => .None
+    }
+}
+
+/// Bounded 40-line ring buffer of stderr/diagnostic lines from a child ACP process.
+@derive(Eq, Show)
+pub struct AcpStderrRing {
+    priv lines: Vec<str> = []
+}
+
+pub fn AcpStderrRing.new() -> AcpStderrRing { AcpStderrRing {} }
+
+pub fn AcpStderrRing.line_count(r: AcpStderrRing) -> u64 { r.lines.len() }
+
+pub fn AcpStderrRing.lines_cloned(r: AcpStderrRing) -> Vec<str> { r.lines.clone() }
+
+pub fn AcpStderrRing.push_chunk(mut r: AcpStderrRing, text: str) {
+    let clean = strip_ansi(text)
+    for raw in clean.lines() {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        r.lines.push(line.clone())
+        if r.lines.len() > ACP_STDERR_RING_MAX_LINES {
+            let excess = r.lines.len() - ACP_STDERR_RING_MAX_LINES
+            r.lines = r.lines.slice(excess, r.lines.len())
+        }
+    }
+}
+
+pub fn AcpStderrRing.summary(r: AcpStderrRing) -> str {
+    if r.lines.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(r.lines, " | ")
+    if joined.len() <= 1200u64 {
+        joined
+    } else {
+        joined[joined.len() - 1200u64..joined.len()].clone()
+    }
+}
+
+/// Returns a concise actionable hint when an ACP process fails due to auth, missing binary, or rate limit.
+pub fn acp_close_diagnostic_hint(program: str, detail: str) -> str {
+    let low = detail.lower()
+    if low.contains("enoent") || low.contains("command not found") || low.contains("no such file") || low.contains("not found") {
+        return " (hint: verify '${program}' is installed and on PATH)"
+    }
+    if low.contains("unauthorized") || low.contains("401") || low.contains("not logged in") || low.contains("login required") || low.contains("authentication") || low.contains("invalid api key") || low.contains("expired token") {
+        return " (hint: check harness authentication or run login)"
+    }
+    if low.contains("429") || low.contains("rate limit") || low.contains("rate_limit") || low.contains("too many requests") || low.contains("usage limit") || low.contains("quota") {
+        return " (hint: provider rate/usage limit reached; retry after reset)"
+    }
+    ""
+}
+
+/// Builds a concise `LlmError` with up to 40 buffered stderr lines and actionable hints when an ACP process exits abnormally.
+pub fn acp_format_close_error(program: str, reason: str, mut ring: AcpStderrRing) -> LlmError {
+    ring.push_chunk(reason)
+    let tail = ring.summary()
+    let combined = if tail.is_empty() { reason.clone() } else { tail.clone() }
+    let hint = acp_close_diagnostic_hint(program, combined)
+    let msg = if tail.is_empty() {
+        "acp agent closed: ${reason}${hint}"
+    } else {
+        "acp agent closed (${program}): ${tail}${hint}"
+    }
+    LlmError { status: 502u64, message: msg }
+}
 
 /// Whether the turn running now has been asked to stop.
 pub service TurnAbort {
@@ -448,15 +539,21 @@ priv fn acp_parse_update(params_json: str) -> (str, AcpUpdate) fails { std.json.
     let c = std.json.Cursor.new(std.bytes.of_str(params_json))
     let u = c.field("update")?
     let body = u.decode<std.json.Value>()?
+    let kind_raw = u.str_or("sessionUpdate", "")?
+    let kind = if !kind_raw.is_empty() { kind_raw } else { acp_first_str(body, ["sessionUpdate", "type", "event", "kind"]) }
+    let call_id_raw = u.str_or("toolCallId", "")?
+    let call_id = if !call_id_raw.is_empty() { call_id_raw } else { acp_first_str(body, ["toolCallId", "call_id", "callId"]) }
+    let cmds_raw = acp_raw_field(u, "availableCommands")?
+    let commands_json = if !cmds_raw.is_empty() { cmds_raw } else { acp_raw_field(u, "commands")? }
     let update = AcpUpdate {
-        kind: u.str_or("sessionUpdate", "")?,
+        kind: kind,
         text: if body.get_view("content") is .Some(content) { acp_content_text(content) } else { "" },
-        call_id: u.str_or("toolCallId", "")?,
+        call_id: call_id,
         title: u.str_or("title", "")?,
         status: u.str_or("status", "")?,
         input_json: acp_raw_field(u, "rawInput")?,
         entries_json: acp_raw_field(u, "entries")?,
-        commands_json: acp_raw_field(u, "availableCommands")?,
+        commands_json: commands_json,
         is_replay: acp_is_replay(c)? || acp_is_replay(u)?,
         body: body,
     }
@@ -470,16 +567,29 @@ priv struct AcpExtraUsage {
     pub reasoning_tokens: i64 = 0i64
 }
 
+priv fn acp_first_i64(v: std.json.Value, keys: [str]) -> i64 {
+    for key in keys {
+        if v.get_view(key) is .Some(x) {
+            if x.as_i64() is .Some(n) {
+                return n
+            }
+            if x.as_f64() is .Some(f) {
+                return f.to_i64()
+            }
+        }
+    }
+    0i64
+}
+
 priv fn acp_usage(u: std.json.Value) -> (TokenUsage, AcpExtraUsage) {
     let usage = TokenUsage {
-        input_tokens: acp_field_i64(u, "inputTokens"),
-        output_tokens: acp_field_i64(u, "outputTokens"),
-        cache_read_tokens: acp_field_i64(u, "cachedReadTokens"),
+        input_tokens: acp_first_i64(u, ["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]),
+        output_tokens: acp_first_i64(u, ["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]),
+        cache_read_tokens: acp_first_i64(u, ["cachedReadTokens", "cacheReadTokens", "cache_read_tokens", "cached_read_tokens", "cachedInputTokens", "cached_input_tokens"]),
     }
-    let reasoning = acp_field_i64(u, "thoughtTokens")
     (usage, AcpExtraUsage {
-        cache_write_tokens: acp_field_i64(u, "cachedWriteTokens"),
-        reasoning_tokens: if reasoning == 0i64 { acp_field_i64(u, "reasoningTokens") } else { reasoning },
+        cache_write_tokens: acp_first_i64(u, ["cachedWriteTokens", "cacheWriteTokens", "cache_write_tokens", "cached_write_tokens"]),
+        reasoning_tokens: acp_first_i64(u, ["thoughtTokens", "reasoningTokens", "reasoning_tokens", "thought_tokens"]),
     })
 }
 
@@ -492,8 +602,12 @@ priv fn acp_parse_prompt_result(raw: str) -> (str, TokenUsage, AcpExtraUsage, st
 
 /// The model a message says it came from, in itself or its `_meta`.
 priv fn acp_model_of(v: std.json.Value) -> str {
-    let own = acp_first_str(v, ["executedModel", "model"])
-    if own.is_empty() && v.get_view("_meta") is .Some(meta) { acp_first_str(meta, ["executedModel", "model"]) } else { own }
+    let own = acp_first_str(v, ["executedModel", "executed_model", "model", "modelId", "model_id"])
+    if own.is_empty() && v.get_view("_meta") is .Some(meta) {
+        acp_first_str(meta, ["executedModel", "executed_model", "model", "modelId", "model_id"])
+    } else {
+        own
+    }
 }
 
 /// A price in millionths of a US dollar: a bare number, or `{amount, currency}`. `.None` for another currency.
@@ -633,6 +747,9 @@ pub struct AcpSession {
     priv last_goal_json: str = ""
     priv agent: AcpAgentInfo = AcpAgentInfo { protocol_version: 0i64 }
     priv flavor: HarnessFlavor = HarnessFlavor { id: "" }
+    priv dialect: AcpDialectCapabilities = resolve_acp_dialect("")
+    priv program: str = ""
+    priv stderr_ring: AcpStderrRing = AcpStderrRing.new()
     /// What the session was started for; see [[AcpSession.fits]].
     priv started: HarnessSessionFingerprint = HarnessSessionFingerprint { harness_id: "", cwd: "", runtime_mode: "", interaction_mode: "" }
     /// The `mcpServers` the session was opened with.
@@ -682,6 +799,14 @@ pub const ACP_EVENT_SESSION: str = "acp_session_update"
 pub const ACP_EVENT_USAGE: str = "usage_updated"
 /// `{session_id, goal}`: the agent's active/paused/completed goal state, or `null` when cleared.
 pub const ACP_EVENT_GOAL: str = "goal_updated"
+/// `{session_id, ...}`: provider rate-limit / quota notice normalized across ACP dialects.
+pub const ACP_EVENT_RATE_LIMIT: str = "rate_limit_updated"
+/// `{session_id, ...}`: nested subagent lifecycle update normalized across ACP dialects.
+pub const ACP_EVENT_SUBAGENT: str = "subagent_updated"
+/// `{session_id, ...}`: proposed implementation plan card emitted by an ACP harness.
+pub const ACP_EVENT_PROPOSED_PLAN: str = "proposed_plan"
+/// `{session_id, ...}`: user input / question card request emitted by an ACP harness.
+pub const ACP_EVENT_USER_INPUT: str = "user_input_requested"
 /// One changed file of a tool call: an ACP `{type: "diff", path, oldText, newText}` and a newline. The
 /// event's `call_id` is the tool call's.
 pub const ACP_EVENT_DIFF: str = "tool_diff"
@@ -1672,7 +1797,7 @@ priv fn AcpSession.await_setup(mut s: AcpSession, id: jsonrpc.Id, deadline: u64)
             .Idle => {}
             .Closed { reason } => {
                 s.healthy = false
-                fail LlmError { status: 502u64, message: "acp agent closed: ${reason}" }
+                fail s.closed_error(reason)
             }
             .Message { message } => match message {
                 .Request { request } => s.refuse(request)
@@ -2300,6 +2425,9 @@ pub fn AcpSession.start_on(move rpc: StdioRpc, req: AcpTurnRequest, machine_id: 
         machine_id: machine_id.clone(),
         running: std.BTreeMap.new(),
         flavor: resolve_harness_flavor(req.harness),
+        dialect: resolve_acp_dialect(req.harness),
+        program: req.launch.program.clone(),
+        stderr_ring: AcpStderrRing.new(),
         started: acp_fingerprint(req, machine_id),
     }
     let opened: Result<(), LlmError> = try s.handshake(req)
@@ -2504,9 +2632,13 @@ priv fn AcpSession.absorb_state(mut s: AcpSession, u: AcpUpdate) -> Option<AcpSt
             .Some(.Settings)
         }
         "usage_update" => {
-            for (key, older) in [("used", "usedTokens"), ("size", "maxTokens")] {
-                let n = if acp_offers(u.body, key) { acp_field_i64(u.body, key) } else { acp_field_i64(u.body, older) }
-                if key == "used" { s.used_tokens = n } else { s.max_tokens = n }
+            let used = acp_first_i64(u.body, ["used", "usedTokens", "used_tokens", "inputTokens", "input_tokens"])
+            let size = acp_first_i64(u.body, ["size", "maxTokens", "max_tokens", "contextWindow", "context_window"])
+            if used > 0i64 || acp_offers(u.body, "used") || acp_offers(u.body, "usedTokens") || acp_offers(u.body, "used_tokens") {
+                s.used_tokens = used
+            }
+            if size > 0i64 || acp_offers(u.body, "size") || acp_offers(u.body, "maxTokens") || acp_offers(u.body, "max_tokens") {
+                s.max_tokens = size
             }
             if u.body.get_view("cost") is .Some(cost) && acp_cost_micro_usd(cost) is .Some(total) {
                 if s.cost_base is .None {
@@ -2616,21 +2748,86 @@ priv fn AcpSession.on_update(mut s: AcpSession, params_json: str, mut turn: AcpT
             s.on_terminal_output(u, acp_field_str(output, "data"), true)
         }
         "token_usage" => {
-            if u.body.get_view("usage") is .Some(spent) {
-                let (usage, extra) = acp_usage(spent)
-                turn.live_usage = turn.live_usage.plus(usage)
-                turn.live_extra = turn.live_extra.plus(extra)
-            }
+            let spent = if u.body.get_view("usage") is .Some(v) { v.to_owned() } else { u.body.clone() }
+            let (usage, extra) = acp_usage(spent)
+            turn.live_usage = turn.live_usage.plus(usage)
+            turn.live_extra = turn.live_extra.plus(extra)
             let model = acp_model_of(u.body)
             if !model.is_empty() {
                 s.executed_model = model
             }
         }
+        "rate_limit_update" | "rate_limit" | "rate_limits" | "quota_warning" | "quota_exceeded" => {
+            s.emit_dialect_card_event(ACP_EVENT_RATE_LIMIT, u.body)
+        }
+        "subagent_update" | "subagent_start" | "subagent_end" | "subagent_spawn" | "subagent_complete" => {
+            s.emit_dialect_card_event(ACP_EVENT_SUBAGENT, u.body)
+        }
+        "proposed_plan" => {
+            if !u.entries_json.is_empty() {
+                s.last_plan_json = u.entries_json.clone()
+            }
+            EventSink.emit(.ToolOutputDelta {
+                call_id: "acp:${s.session_id}",
+                name: ACP_EVENT_PROPOSED_PLAN.clone(),
+                chunk: acp_state_payload(s.session_id, "plan", u.body.encode()),
+                is_stderr: false,
+            })
+        }
+        "user_input_request" | "question" | "ask_user_question" | "request_user_input" => {
+            s.emit_dialect_card_event(ACP_EVENT_USER_INPUT, u.body)
+        }
         "state_update" => if s.agent.protocol_version >= ACP_PROTOCOL_V2 {
             turn.on_state(u.body)
         }
-        _ => {}
+        _ => {
+            if normalize_acp_dialect_payload(s.dialect.harness_id, u.body.encode()) is .Some(norm) {
+                match norm.kind {
+                    "rate_limit" => s.emit_dialect_card_event(ACP_EVENT_RATE_LIMIT, u.body)
+                    "subagent_start" | "subagent_end" => s.emit_dialect_card_event(ACP_EVENT_SUBAGENT, u.body)
+                    "question" => s.emit_dialect_card_event(ACP_EVENT_USER_INPUT, u.body)
+                    "context_usage" => {
+                        let used = acp_first_i64(u.body, ["used", "usedTokens", "used_tokens", "inputTokens", "input_tokens"])
+                        let size = acp_first_i64(u.body, ["size", "maxTokens", "max_tokens", "contextWindow", "context_window"])
+                        if used > 0i64 { s.used_tokens = used }
+                        if size > 0i64 { s.max_tokens = size }
+                        s.report(.Usage)
+                    }
+                    "todo" => if !u.entries_json.is_empty() {
+                        s.last_plan_json = u.entries_json.clone()
+                        s.report(.Plan)
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
+}
+
+priv fn AcpSession.emit_dialect_card_event(s: AcpSession, event_name: str, body: std.json.Value) needs { EventSink } {
+    let raw = body.encode()
+    let norm = normalize_acp_dialect_payload(s.dialect.harness_id, raw)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("session_id", s.session_id)
+    w.field_str("harness_id", s.dialect.harness_id)
+    if norm is .Some(n) {
+        w.key("normalized")
+        w.value(n)
+    }
+    let _ = (try w.field_raw("payload", raw)).is_ok()
+    w.end_object()
+    EventSink.emit(.ToolOutputDelta {
+        call_id: "acp:${s.session_id}",
+        name: event_name.clone(),
+        chunk: w.finish(),
+        is_stderr: false,
+    })
+}
+
+priv fn AcpSession.closed_error(mut s: AcpSession, reason: str) -> LlmError {
+    s.stderr_ring.push_chunk(s.rpc.log_tail())
+    acp_format_close_error(s.program, reason, mut s.stderr_ring)
 }
 
 /// Version 2: the agent says whether it works.
@@ -3077,7 +3274,7 @@ priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> Externa
             .Closed { reason } => {
                 s.healthy = false
                 s.emit_partial_usage(turn)
-                fail turn.stopping ?? LlmError { status: 502u64, message: "acp agent closed: ${reason}" }
+                fail turn.stopping ?? s.closed_error(reason)
             }
             .Message { message } => match message {
                 .Notification { notification } => if notification.method == "session/update" {

@@ -198,8 +198,16 @@ const DISPLAY_NAMES: Readonly<Record<string, string>> = {
   [FALQ_BUILTIN_HARNESS]: "Falq",
   claude: "Claude Code",
   codex: "Codex",
+  "codex-acp": "Codex (ACP)",
   opencode: "OpenCode",
   antigravity: "Antigravity",
+  pi: "Pi",
+  gemini: "Gemini CLI",
+  copilot: "GitHub Copilot",
+  cursor: "Cursor",
+  kiro: "Kiro",
+  amp: "Amp",
+  cline: "Cline",
 };
 
 const isInstanceId = Schema.is(ProviderInstanceId);
@@ -409,10 +417,17 @@ export function falqSkillsFromCommands(
 const KNOWN_EXTERNAL_HARNESSES: ReadonlySet<string> = new Set([
   "claude",
   "codex",
+  "codex-acp",
   "antigravity",
   "agy",
   "opencode",
   "pi",
+  "gemini",
+  "copilot",
+  "cursor",
+  "kiro",
+  "amp",
+  "cline",
 ]);
 
 export function falqSlashCommands(
@@ -474,17 +489,24 @@ export function falqProviders(input: {
   >;
   readonly usageLimitsByProvider?: Readonly<Record<string, ServerProviderUsageLimits>>;
   readonly checkedAtMs: number;
+  readonly cwd?: string;
 }): ReadonlyArray<ServerProvider> {
   // Agents publish their models as `<harness>/<id>`; the rest are API models Falq calls itself.
   const agents = new Set(
     input.harnesses.flatMap(({ id }) => (id === FALQ_BUILTIN_HARNESS ? [] : [id])),
   );
+  const allExternalHarnesses = new Set([
+    ...KNOWN_EXTERNAL_HARNESSES,
+    ...agents,
+    ...Object.keys(input.harness_commands ?? {}).filter((id) => id !== FALQ_BUILTIN_HARNESS),
+  ]);
   const ownerOf = (model: FalqModel) => {
     if (agents.has(model.owned_by)) return model.owned_by;
     if (agents.has(model.provider)) return model.provider;
     return FALQ_BUILTIN_HARNESS;
   };
   const skills = falqSkillsFromCommands(input.commands);
+  const fallbackCwd = input.cwd?.trim() ?? "";
   return input.harnesses.flatMap((harness): ReadonlyArray<ServerProvider> => {
     if (!isInstanceId(harness.id)) return [];
     const builtin = harness.id === FALQ_BUILTIN_HARNESS;
@@ -507,7 +529,32 @@ export function falqProviders(input: {
     const realModels = listed.filter((model) => model.slug !== FALQ_DEFAULT_MODEL);
     const defaultModelCapabilities =
       realModels.find((model) => model.capabilities !== null)?.capabilities ?? null;
-    const snapshots = input.workspaceSnapshots?.[harness.id];
+    const slashCommands = falqSlashCommands(
+      harness.id,
+      input.commands,
+      input.harness_commands,
+      allExternalHarnesses,
+    );
+    const slashCommandsPending =
+      (harness as FalqHarness & { readonly slash_commands_pending?: boolean })
+        .slash_commands_pending === true;
+    const rawSnapshots = input.workspaceSnapshots?.[harness.id];
+    const snapshots =
+      rawSnapshots !== undefined && rawSnapshots.length > 0
+        ? slashCommandsPending
+          ? rawSnapshots.map((snap) => ({ ...snap, slashCommandsPending: true }))
+          : rawSnapshots
+        : slashCommandsPending && fallbackCwd !== ""
+          ? [
+              {
+                cwd: fallbackCwd,
+                checkedAt: iso(input.checkedAtMs),
+                slashCommands,
+                slashCommandsPending: true,
+                skills,
+              },
+            ]
+          : undefined;
     const driver = driverOf(harness.id);
     const usageLimits =
       input.usageLimitsByProvider?.[harness.id] ??
@@ -541,12 +588,7 @@ export function falqProviders(input: {
           },
           ...realModels,
         ],
-        slashCommands: falqSlashCommands(
-          harness.id,
-          input.commands,
-          input.harness_commands,
-          new Set([...KNOWN_EXTERNAL_HARNESSES, ...agents]),
-        ),
+        slashCommands,
         skills,
         ...(snapshots !== undefined && snapshots.length > 0
           ? { workspaceSnapshots: snapshots }
@@ -650,6 +692,7 @@ export function falqServerConfig(input: {
       ? { usageLimitsByProvider: input.usageLimitsByProvider }
       : {}),
     checkedAtMs: input.bootstrap.server_time_ms,
+    cwd: input.cwd,
   });
   const base = decodeServerConfig({
     environment: input.descriptor,

@@ -20,7 +20,7 @@ priv fn orchestrator_catalog_eager_specs() -> Vec<agent.ToolSpec> {
     let out: Vec<agent.ToolSpec> = [
         agent.ToolSpec {
             name: FALQ_TOOL_SEARCH,
-            description: "Search Falq's deferred capability catalog by keyword or category (schedule, thread, queue, project, git, worktree, pr, doc, memory, mcp, machine, preview) to get exact tool names and JSON schemas for falq_tool_call.",
+            description: "Search Falq's deferred capability catalog by keyword or category (schedule, thread, queue, project, git, worktree, pr, review, doc, memory, mcp, machine, preview, html, secret) to get exact tool names and JSON schemas for falq_tool_call.",
             params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Keyword, tool name, or category (empty returns a summary of all categories).\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
         },
         agent.ToolSpec {
@@ -284,6 +284,16 @@ priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
             },
         },
         DeferredToolEntry {
+            category: "worktree",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "worktree_checkpoint",
+                description: "Upsert or list worktree checkpoint status (`todo`, `in-progress`, `in-review`, `completed`) and comment for a worktree path.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"upsert\",\"list\"]},\"worktree_path\":{\"type\":\"string\"},\"thread_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"todo\",\"in-progress\",\"in-review\",\"completed\"]},\"comment\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
             category: "pr",
             mutating: false,
             top_level_only: false,
@@ -298,9 +308,69 @@ priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
             mutating: true,
             top_level_only: false,
             spec: agent.ToolSpec {
+                name: "pull_request_create",
+                description: "Create a GitHub pull request via `gh pr create` in cwd and automatically link it to the current thread.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"base\":{\"type\":\"string\"},\"head\":{\"type\":\"string\"},\"draft\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"},\"thread_id\":{\"type\":\"string\"}},\"required\":[\"title\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "pr_review_guide",
+                description: "Generate or fetch a structured PR review guide (file breakdown, risk areas, review order) for a pull request URL or repo + number.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "ci_logs",
+                description: "Fetch bounded GitHub Actions CI logs for a workflow run_id or check details URL (`gh run view --log-failed` / `--log`).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"failed_only\":{\"type\":\"boolean\"},\"max_bytes\":{\"type\":\"integer\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
                 name: "link_pull_request",
                 description: "Link a pull request URL (`https://<host>/<owner>/<repo>/pull/<number>`) to a thread.",
                 params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"thread_id\":{\"type\":\"string\"}},\"required\":[\"url\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "link_issue",
+                description: "Link an issue URL (`https://<host>/<owner>/<repo>/issues/<number>`) to a thread.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"thread_id\":{\"type\":\"string\"}},\"required\":[\"url\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "review",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "review_annotations_list",
+                description: "List inline diff review annotations filtered by thread_id, file_path, or status (`open` or `resolved`).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"resolved\"]}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "review",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "review_annotations_send_batch",
+                description: "Batch open review annotations into a structured review prompt and optionally mark them resolved.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"},\"annotation_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"resolve_after\":{\"type\":\"boolean\"}}}",
             },
         },
 
@@ -425,6 +495,32 @@ priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
                 name: "preview_screenshot",
                 description: "Capture a PNG screenshot of a URL using headless Chromium into output_path.",
                 params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"output_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"url\",\"output_path\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "html_preview",
+                description: "Render an HTML snippet or local HTML file inline in the conversation as a sandboxed interactive preview card.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"html\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"height\":{\"type\":\"integer\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: false,
+            top_level_only: false,
+            spec: html_render_spec(),
+        },
+        DeferredToolEntry {
+            category: "secret",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "request_secret",
+                description: "Prompt the user with a secure secret input card (login, API token, PIN, pairing code, or sudo password) without exposing the secret in chat.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"env\",\"file\",\"value\"]}},\"required\":[\"key\",\"prompt\"]}",
             },
         },
         DeferredToolEntry {
@@ -584,8 +680,15 @@ priv fn execute_deferred_entry(
         "worktree_list" => run_deferred_worktree_list(thread_cwd, call)?
         "worktree_create" => run_deferred_worktree_create(thread_cwd, call)?
         "worktree_remove" => run_deferred_worktree_remove(thread_cwd, call)?
+        "worktree_checkpoint" => run_deferred_worktree_checkpoint(fx, job, thread_cwd, call)?
         "pull_request_list" => run_deferred_pr_list(fx, job, call)?
+        "pull_request_create" => run_deferred_pr_create(fx, job, thread_cwd, call)?
+        "pr_review_guide" => run_deferred_pr_review_guide(fx, call)?
+        "ci_logs" => run_deferred_ci_logs(fx, call)?
         "link_pull_request" => run_deferred_link_pr(fx, job, call)?
+        "link_issue" => run_deferred_link_issue(fx, job, call)?
+        "review_annotations_list" => run_deferred_review_annotations_list(fx, job, call)?
+        "review_annotations_send_batch" => run_deferred_review_annotations_send_batch(fx, job, call)?
         "doc_write" => run_deferred_doc_write(fx, job, call)?
         "doc_read" => run_deferred_doc_read(fx, call)?
         "doc_list" => run_deferred_doc_list(fx, call)?
@@ -598,6 +701,9 @@ priv fn execute_deferred_entry(
         "preview_status" => run_deferred_preview_status(fx)
         "preview_snapshot" => run_deferred_preview_snapshot(fx, call)?
         "preview_screenshot" => run_deferred_preview_screenshot(fx, call)?
+        "html_preview" => run_deferred_html_preview(fx, call)?
+        "html_render" => run_html_render(fx, call)?
+        "request_secret" => fail tool_error(name, "invoke the eager 'request_secret' tool directly so the interactive secret card waits for the user")
         "phone_bridge" => run_deferred_phone_bridge(fx, call)?
         _ => fail tool_error(name, "deferred tool '${name}' is not implemented")
     }
@@ -1193,6 +1299,331 @@ priv fn run_deferred_link_pr(fx: FalqRuntime, job: agent.TurnJob, call: agent.To
     if !linked { fail tool_error(call.name, "could not link pull request to thread '${tid}'") }
     publish_pr_refreshed(fx, p, "summary")
     "{\"ok\":true,\"url\":${std.json.encode(p.url())},\"thread_id\":${std.json.encode(tid)}}"
+}
+
+priv fn run_deferred_worktree_checkpoint(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    thread_cwd: str,
+    call: agent.ToolCall,
+) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let action = agent.arg_str(a, "action")?.trim().lower()
+    let raw_wt = agent.arg_str(a, "worktree_path")?.trim()
+    let wt = if !raw_wt.is_empty() { raw_wt } else { thread_cwd.clone() }
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let raw_status = agent.arg_str(a, "status")?.trim().lower()
+    let comment = agent.arg_str(a, "comment")?.trim()
+    if action == "list" || (action.is_empty() && raw_status.is_empty() && comment.is_empty()) {
+        let all = std.sync.Shared.with_mutex<store.Store, Result<Vec<WorktreeCheckpoint>, bsqlite.Error>>(fx.db) { mut s =>
+            try load_wt_checkpoints(mut s)
+        }
+        let rows = match all {
+            .Ok(list) => list
+            .Err(e) => fail tool_error(call.name, std.text.show(e))
+        }
+        let filtered: Vec<WorktreeCheckpoint> = []
+        for cp in rows {
+            if !raw_wt.is_empty() && cp.worktree_path != raw_wt { continue }
+            if !raw_tid.is_empty() && cp.thread_id != raw_tid { continue }
+            filtered.push(cp.clone())
+        }
+        return "{\"ok\":true,\"checkpoints\":${std.json.encode(filtered)}}"
+    }
+    if wt.is_empty() { fail tool_error(call.name, "'worktree_path' is required") }
+    let status = if raw_status.is_empty() { "in-progress" } else { raw_status }
+    if !is_valid_checkpoint_status(status) {
+        fail tool_error(call.name, "'status' must be todo, in-progress, in-review, or completed")
+    }
+    let cp = WorktreeCheckpoint {
+        worktree_path: wt.clone(),
+        thread_id: tid,
+        comment: comment,
+        status: status,
+        updated_at_ms: wall_ms(),
+    }
+    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let cur = load_wt_checkpoints(mut s)?
+            let replaced = for i in 0u64..cur.len() {
+                if cur[i].worktree_path == wt {
+                    cur[i] = cp.clone()
+                    break true
+                }
+            } else { false }
+            if !replaced { cur.push(cp.clone()) }
+            save_wt_checkpoints(mut s, cur)?
+        }
+    }
+    if saved is .Err(e) { fail tool_error(call.name, std.text.show(e)) }
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, WT_CHECKPOINT_EVENT, std.json.encode(cp))
+    "{\"ok\":true,\"checkpoint\":${std.json.encode(cp)}}"
+}
+
+priv fn run_deferred_pr_create(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    thread_cwd: str,
+    call: agent.ToolCall,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let title = agent.arg_req_str(a, "title")?.trim()
+    let body = agent.arg_str(a, "body")?
+    let base = agent.arg_str(a, "base")?.trim()
+    let head = agent.arg_str(a, "head")?.trim()
+    let draft = agent.arg_bool(a, "draft", false)?
+    let cwd = resolved_tool_cwd(thread_cwd, a)?
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let args: Vec<str> = ["pr", "create", "--title", title, "--body", body]
+    if !base.is_empty() {
+        args.push("--base")
+        args.push(base)
+    }
+    if !head.is_empty() {
+        args.push("--head")
+        args.push(head)
+    }
+    if draft { args.push("--draft") }
+    let (stdout, stderr, ok) = try {
+        run_gh(fx, args, cwd)?
+    } catch {
+        GhError { detail, .. } => fail tool_error(call.name, detail)
+    }
+    if !ok {
+        fail tool_error(call.name, clipped(if stderr.trim().is_empty() { stdout } else { stderr }, 1024u64))
+    }
+    let url = stdout.trim()
+    let refs = find_pr_refs(url)
+    if !refs.is_empty() {
+        let p = refs[0].clone()
+        let now_ms = wall_ms()
+        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            if (s.get_thread(tid) ?? .None) is .Some(row) {
+                let linked = s.link_thread_pr(store.ThreadPrLink {
+                    thread_id: tid.clone(),
+                    host: p.host.clone(),
+                    repository: p.repository.clone(),
+                    number: p.number,
+                    url: p.url(),
+                    repository_web_url: "https://${p.host}/${p.repository}",
+                    source: "agent",
+                    linked_at_ms: now_ms,
+                }, false) ?? false
+                if linked { publish_whole_thread(fx.hub, mut s, row) }
+                linked
+            } else {
+                false
+            }
+        }
+        publish_pr_refreshed(fx, p, "summary")
+    }
+    "{\"ok\":true,\"url\":${std.json.encode(url)},\"thread_id\":${std.json.encode(tid)}}"
+}
+
+priv fn run_deferred_pr_review_guide(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let url = agent.arg_str(a, "url")?.trim()
+    let repo = agent.arg_str(a, "repository")?.trim()
+    let number = agent.arg_i64(a, "number", 0i64)?
+    let host = "github.com"
+    if !url.is_empty() {
+        let refs = find_pr_refs(url)
+        if refs.is_empty() { fail tool_error(call.name, "invalid pull request URL '${url}'") }
+        host = refs[0].host.clone()
+        repo = refs[0].repository.clone()
+        number = refs[0].number
+    }
+    if repo.is_empty() || number <= 0i64 {
+        fail tool_error(call.name, "provide either 'url' or both 'repository' and positive 'number'")
+    }
+    let args: Vec<str> = [
+        "pr", "view", "${number}",
+        "--repo=${host}/${repo}",
+        "--json", "number,title,body,headRefOid,additions,deletions,changedFiles,files",
+    ]
+    let (stdout, stderr, ok) = try {
+        run_gh(fx, args)?
+    } catch {
+        GhError { detail, .. } => fail tool_error(call.name, detail)
+    }
+    if !ok {
+        fail tool_error(call.name, clipped(if stderr.trim().is_empty() { stdout } else { stderr }, 1024u64))
+    }
+    let pr = std.json.Value.parse(stdout) catch {
+        _ => fail tool_error(call.name, "could not parse GitHub PR response")
+    }
+    build_pr_guide_json(number, pr, false)
+}
+
+priv fn run_deferred_ci_logs(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let run_id = agent.arg_str(a, "run_id")?.trim()
+    let url = agent.arg_str(a, "url")?.trim()
+    let repo = agent.arg_str(a, "repository")?.trim()
+    let failed_only = agent.arg_bool(a, "failed_only", true)?
+    let max_raw = agent.arg_i64(a, "max_bytes", 32_768i64)?
+    let max_bytes: u64 = if max_raw <= 0i64 { 32_768u64 } else if max_raw > 131_072i64 { 131_072u64 } else { max_raw.to_u64() }
+    if run_id.is_empty() && !url.is_empty() {
+        run_id = extract_actions_run_id(url) ?? ""
+    }
+    if run_id.is_empty() {
+        fail tool_error(call.name, "provide 'run_id' or a GitHub Actions 'url' containing /actions/runs/<id>")
+    }
+    let args: Vec<str> = ["run", "view", run_id.clone(), if failed_only { "--log-failed" } else { "--log" }]
+    if !repo.is_empty() {
+        args.push("--repo=${repo}")
+    }
+    let (stdout, stderr, ok) = try {
+        run_gh(fx, args)?
+    } catch {
+        GhError { detail, .. } => fail tool_error(call.name, detail)
+    }
+    if !ok {
+        fail tool_error(call.name, clipped(if stderr.trim().is_empty() { stdout } else { stderr }, 1024u64))
+    }
+    let logs = clipped(stdout, max_bytes)
+    "{\"ok\":true,\"run_id\":${std.json.encode(run_id)},\"logs\":${std.json.encode(logs)}}"
+}
+
+priv fn run_deferred_link_issue(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    call: agent.ToolCall,
+) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let url = agent.arg_req_str(a, "url")?.trim()
+    if !valid_preview_url(url) || !url.contains("/issues/") {
+        fail tool_error(call.name, "provide a valid issue URL (https://<host>/<owner>/<repo>/issues/<number>)")
+    }
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let meta_key = "thread_linked_issues:${tid}"
+    let urls = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+        let cur_json = ((try s.get_meta(meta_key)).ok() ?? .None) ?? "[]"
+        let list = (try std.json.decode<Vec<str>>(cur_json)).ok() ?? []
+        if !list.contains(url) {
+            list.push(url.clone())
+            let _ = (try s.set_meta(meta_key, std.json.encode(list))).is_ok()
+        }
+        list
+    }
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_issue_linked", "{\"thread_id\":${std.json.encode(tid)},\"url\":${std.json.encode(url)}}")
+    "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"url\":${std.json.encode(url)},\"linked_issues\":${std.json.encode(urls)}}"
+}
+
+priv fn run_deferred_review_annotations_list(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    call: agent.ToolCall,
+) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let file_filter = agent.arg_str(a, "file_path")?.trim()
+    let status_filter = agent.arg_str(a, "status")?.trim().lower()
+    let loaded = std.sync.Shared.with_mutex<store.Store, Result<Vec<ReviewAnnotation>, bsqlite.Error>>(fx.db) { mut s =>
+        try load_review_annotations(mut s)
+    }
+    let all = match loaded {
+        .Ok(list) => list
+        .Err(e) => fail tool_error(call.name, std.text.show(e))
+    }
+    let out: Vec<ReviewAnnotation> = []
+    for ann in all {
+        if !tid.is_empty() && ann.thread_id != tid { continue }
+        if !file_filter.is_empty() && ann.file_path != file_filter { continue }
+        if !status_filter.is_empty() && ann.status != status_filter { continue }
+        out.push(ann.clone())
+    }
+    "{\"ok\":true,\"annotations\":${std.json.encode(out)}}"
+}
+
+priv fn run_deferred_review_annotations_send_batch(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    call: agent.ToolCall,
+) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_obj = (try std.json.Value.parse(call.args_json)).ok() ?? fail tool_error(call.name, "invalid json args")
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let resolve_after = agent.arg_bool(a, "resolve_after", false)?
+    let filter_ids: Vec<str> = if raw_obj.get_view("annotation_ids") is .Some(v) && v.is_array() {
+        agent.arg_str_vec(a, "annotation_ids")?
+    } else {
+        []
+    }
+    let now = wall_ms()
+    let res = std.sync.Shared.with_mutex<store.Store, Result<(Vec<ReviewAnnotation>, u64), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let cur = load_review_annotations(mut s)?
+            let selected: Vec<ReviewAnnotation> = []
+            let changed = false
+            for i in 0u64..cur.len() {
+                let ann = cur[i].clone()
+                if ann.status != "open" { continue }
+                if !tid.is_empty() && ann.thread_id != tid { continue }
+                if !filter_ids.is_empty() && !filter_ids.contains(ann.id) { continue }
+                selected.push(ann.clone())
+                if resolve_after {
+                    let next = ann
+                    next.status = "resolved"
+                    next.updated_at_ms = now
+                    cur[i] = next
+                    changed = true
+                }
+            }
+            if changed { save_review_annotations(mut s, cur)? }
+            (selected, cur.len())
+        }
+    }
+    let (selected, total) = match res {
+        .Ok(pair) => pair
+        .Err(e) => fail tool_error(call.name, std.text.show(e))
+    }
+    let prompt = build_batched_annotations_prompt(selected.view_of())
+    let ids = [ann.id.clone() for ann in selected]
+    if resolve_after && !ids.is_empty() {
+        publish_annotations_event(fx, "batch_resolved", tid, "", total)
+    }
+    "{\"ok\":true,\"count\":${ids.len()},\"annotation_ids\":${std.json.encode(ids)},\"prompt\":${std.json.encode(prompt)}}"
+}
+
+priv fn run_deferred_html_preview(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let html = agent.arg_str(a, "html")?
+    let path = agent.arg_str(a, "path")?.trim()
+    let title = agent.arg_str(a, "title")?.trim()
+    let height = agent.arg_u64(a, "height", HTML_RENDER_HEIGHT)?
+    if html.trim().is_empty() && !path.is_empty() {
+        if !std.path.is_abs(path) || path.contains("\0") {
+            fail tool_error(call.name, "'path' must be an absolute path")
+        }
+        let content = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail tool_error(call.name, "cannot read HTML file '${path}'")
+            std.Malformed { .. } => fail tool_error(call.name, "HTML file '${path}' is not UTF-8")
+        }
+        html = content
+        if title.is_empty() {
+            let parts = path.split("/")
+            title = if parts.is_empty() { "Preview" } else { parts[parts.len() - 1u64].clone() }
+        }
+    }
+    if html.trim().is_empty() {
+        fail tool_error(call.name, "provide either 'html' or 'path'")
+    }
+    if title.is_empty() { title = "HTML Preview" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("title", title)
+    w.field_str("html", html)
+    w.field_u64("height", height)
+    w.end_object()
+    run_html_render(fx, agent.ToolCall { id: call.id.clone(), name: HTML_RENDER_TOOL, args_json: w.finish() })?
 }
 
 // ---- Pack 4: Docs, Memory & Admin ----

@@ -273,3 +273,120 @@ test "neovim control plane MCP tools set theme, patch settings, open mode, and e
         assert expand_home_path("~", "/home/ubuntu/") == "/home/ubuntu"
     }
 }
+
+test "phase 1b expanded deferred MCP catalog exposes PR, CI, checkpoint, review annotations, html_preview, and secret tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        provide { OrchestratorDispatchLive(cell) } {
+            // All required building & orchestration tools are searchable via falq_tool_search.
+            let pr_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"pr\",\"limit\":30}")
+            assert !pr_search.is_error
+            for wanted in ["pull_request_create", "pr_review_guide", "ci_logs", "link_pull_request", "link_issue"] {
+                assert pr_search.text.contains(wanted)
+            }
+            let wt_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"checkpoint\",\"limit\":20}")
+            assert !wt_search.is_error && wt_search.text.contains("worktree_checkpoint")
+            let rev_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"review\",\"limit\":20}")
+            assert !rev_search.is_error && rev_search.text.contains("review_annotations_list") && rev_search.text.contains("review_annotations_send_batch")
+            let html_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"html\",\"limit\":20}")
+            assert !html_search.is_error && html_search.text.contains("html_preview") && html_search.text.contains("html_render")
+            let sec_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"secret\",\"limit\":20}")
+            assert !sec_search.is_error && sec_search.text.contains("request_secret")
+
+            // Execute worktree_checkpoint upsert + list.
+            let cp_set = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"worktree_checkpoint\",\"arguments\":{\"worktree_path\":\"/tmp/wt-1\",\"status\":\"in-review\",\"comment\":\"Ready for review\"}}")
+            assert !cp_set.is_error && cp_set.text.contains("\"status\":\"in-review\"")
+            let cp_list = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"worktree_checkpoint\",\"arguments\":{\"action\":\"list\",\"worktree_path\":\"/tmp/wt-1\"}}")
+            assert !cp_list.is_error && cp_list.text.contains("Ready for review")
+
+            // Execute link_issue.
+            let issue_res = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"link_issue\",\"arguments\":{\"url\":\"https://github.com/org/repo/issues/42\"}}")
+            assert !issue_res.is_error && issue_res.text.contains("issues/42")
+
+            // Execute review_annotations_list and review_annotations_send_batch.
+            let ann_list = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"review_annotations_list\",\"arguments\":{}}")
+            assert !ann_list.is_error && ann_list.text.contains("\"annotations\":")
+            let ann_batch = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"review_annotations_send_batch\",\"arguments\":{\"resolve_after\":false}}")
+            assert !ann_batch.is_error && ann_batch.text.contains("\"count\":0")
+
+            // Execute html_preview inline.
+            let prev = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"html_preview\",\"arguments\":{\"title\":\"Chart\",\"html\":\"<div>ok</div>\",\"height\":240}}")
+            assert !prev.is_error && prev.text.contains("htmlRender") && prev.text.contains("\"title\":\"Chart\"")
+        }
+
+        // Rich <falq_instructions> header documents eager + deferred + CLI ops.
+        let instr = falq_harness_instructions()
+        assert instr.contains("delegate_task") && instr.contains("falq_tool_search") && instr.contains("falq_tool_call")
+        assert instr.contains("pull_request_create") && instr.contains("html_preview") && instr.contains("falq plugin")
+    }
+}
+
+test "phase 1b slash command parsing, empty-probe retry TTL, and slash_commands_pending" {
+    // Variant 1: ACP availableCommands with input.hint and argumentHint/inputHint aliases.
+    let acp_v1 = parse_harness_commands("{\"availableCommands\":[{\"name\":\"/deploy\",\"description\":\"Deploy app\",\"input\":{\"hint\":\"env\"}},{\"name\":\"review\",\"description\":\"Review PR\",\"argumentHint\":\"pr-number\"},{\"name\":\"plan\",\"description\":\"Draft plan\",\"inputHint\":\"topic\"}]}")
+    assert acp_v1.len() == 3u64
+    assert acp_v1[0].name == "deploy" && acp_v1[0].input_hint == "env"
+    assert acp_v1[1].name == "review" && acp_v1[1].input_hint == "pr-number"
+    assert acp_v1[2].name == "plan" && acp_v1[2].input_hint == "topic"
+
+    // Variant 2: nested update.commands format.
+    let acp_v2 = parse_harness_commands("{\"update\":{\"commands\":[{\"name\":\"grill-me\",\"description\":\"Interview\",\"input\":{\"argumentHint\":\"feature\"}}]}}")
+    assert acp_v2.len() == 1u64 && acp_v2[0].name == "grill-me" && acp_v2[0].input_hint == "feature"
+
+    // Empty-probe retry TTL clamps 1-hour cache to 30 seconds when no commands are stored.
+    assert effective_probe_max_age_ms(3_600_000i64, false) == EMPTY_COMMANDS_RETRY_MS
+    assert effective_probe_max_age_ms(3_600_000i64, true) == 3_600_000i64
+    assert effective_probe_max_age_ms(10_000i64, false) == 10_000i64
+    assert effective_probe_max_age_ms(0i64, false) == 0i64
+
+    // status_reply sets slash_commands_pending when empty within retry window, false when populated.
+    let empty_row = store.ProviderStatusRow { harness_id: "antigravity", ok: true, payload_json: "{\"session_id\":\"s1\",\"commands_json\":\"[]\"}", probed_at_ms: 100_000i64 }
+    let r_pending = status_reply(empty_row, true, 110_000i64)
+    assert r_pending.slash_commands_pending
+    let r_expired = status_reply(empty_row, true, 200_000i64)
+    assert !r_expired.slash_commands_pending
+    let full_row = store.ProviderStatusRow { harness_id: "antigravity", ok: true, payload_json: "{\"session_id\":\"s1\",\"commands_json\":\"[{\\\"name\\\":\\\"plan\\\"}]\"}", probed_at_ms: 100_000i64 }
+    let r_ready = status_reply(full_row, true, 110_000i64)
+    assert !r_ready.slash_commands_pending && r_ready.commands.len() == 1u64
+}
+
+test "phase 1b ACP stray stdout tolerance, 40-line stderr ring buffer, and cold-start EOF classification" {
+    // Non-JSON CLI banners/preambles are ignored cleanly instead of failing.
+    assert !agent.acp_is_jsonrpc_line("Starting Antigravity CLI v1.2.3...")
+    assert !agent.acp_is_jsonrpc_line("Warning: experimental flag enabled")
+    assert !agent.acp_is_jsonrpc_line("")
+    assert agent.acp_parse_stdout_frame("Banner: ready on stdio") is .None
+    assert agent.acp_is_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}")
+    assert agent.acp_parse_stdout_frame("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}") is .Some(_)
+
+    // Bounded 40-line stderr ring buffer retains only the last 40 lines and adds diagnostic hints.
+    let ring = agent.AcpStderrRing.new()
+    for i in 0u64..55u64 {
+        ring.push_chunk("stderr line ${i}\n")
+    }
+    assert ring.line_count() == agent.ACP_STDERR_RING_MAX_LINES
+    let lines = ring.lines_cloned()
+    assert lines[0] == "stderr line 15"
+    assert lines[39] == "stderr line 54"
+
+    let auth_ring = agent.AcpStderrRing.new()
+    let auth_err = agent.acp_format_close_error("agy", "401 Unauthorized: login required", mut auth_ring)
+    assert auth_err.status == 502u64 && auth_err.message.contains("hint: check harness authentication")
+
+    let bin_ring = agent.AcpStderrRing.new()
+    let bin_err = agent.acp_format_close_error("missing-cli", "ENOENT: command not found", mut bin_ring)
+    assert bin_err.message.contains("hint: verify 'missing-cli' is installed")
+
+    let rl_ring = agent.AcpStderrRing.new()
+    let rl_err = agent.acp_format_close_error("codex", "429 Too Many Requests: rate limit exceeded", mut rl_ring)
+    assert rl_err.message.contains("hint: provider rate/usage limit reached")
+
+    // Cold-start EOF classifier retries transient pipe close, not auth/missing binary.
+    assert is_acp_transport_eof(agent.LlmError { status: 502u64, message: "acp agent closed (agy): agy exited" })
+    assert !is_acp_transport_eof(agent.LlmError { status: 502u64, message: "acp agent closed (agy): 401 unauthorized" })
+    assert !is_acp_transport_eof(agent.LlmError { status: 502u64, message: "acp agent closed (agy): ENOENT not found" })
+}

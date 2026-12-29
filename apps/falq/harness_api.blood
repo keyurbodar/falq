@@ -27,6 +27,8 @@ pub struct HarnessStatusReply {
     pub models: Vec<ModelInfo> = []
     /// What can be sent to it as `/name`.
     pub commands: Vec<HarnessSlashCommand> = []
+    /// True while the initial probe has not completed or returned empty commands within the short retry window.
+    pub slash_commands_pending: bool = false
 }
 
 /// What is kept of the probe of a harness that does not speak ACP.
@@ -38,9 +40,20 @@ priv struct ProbedProgram {
 }
 
 /// How long an agent may take after its session is open to announce the rest.
-priv const PROBE_GRACE_MS: u64 = 5_000u64
+priv const PROBE_GRACE_MS: u64 = 15_000u64
 /// How long a boot probe considers a cached provider status fresh (1 hour).
 priv const BOOT_PROBE_MAX_AGE_MS: i64 = 3_600_000i64
+/// Short retry TTL when a cached probe has empty slash commands so slow cold-boot harnesses recover quickly.
+pub const EMPTY_COMMANDS_RETRY_MS: i64 = 30_000i64
+
+/// Returns the effective cache TTL for a harness probe: when no slash commands were captured yet,
+/// clamp to [[EMPTY_COMMANDS_RETRY_MS]] (30s) instead of caching an empty command list for an hour.
+pub fn effective_probe_max_age_ms(max_age_ms: i64, has_commands: bool) -> i64 {
+    if max_age_ms <= 0i64 {
+        return 0i64
+    }
+    if has_commands { max_age_ms } else { std.num.min<i64>(max_age_ms, EMPTY_COMMANDS_RETRY_MS) }
+}
 
 /// Builds rich [[ModelInfo]] entries from an ACP session snapshot: prefers `configOptions[category=="model"]`
 /// (clean base model ids + display names) and attaches the effort levels and the current one of whatever option
@@ -320,7 +333,7 @@ priv fn config_harness_models(harness_id: str, ids: Vec<str>) -> Vec<ModelInfo> 
     } for m in ids if !m.is_empty()]
 }
 
-priv fn status_reply(row: store.ProviderStatusRow, cached: bool) -> HarnessStatusReply {
+priv fn status_reply(row: store.ProviderStatusRow, cached: bool, now_ms: i64 = 0i64) -> HarnessStatusReply {
     let snapshot = (try std.json.decode<agent.AcpSessionSnapshot>(row.payload_json)).ok()
     let program = std.json.decode<ProbedProgram>(row.payload_json) ?? ProbedProgram {}
     let models = if snapshot is .Some(s) {
@@ -328,6 +341,8 @@ priv fn status_reply(row: store.ProviderStatusRow, cached: bool) -> HarnessStatu
     } else {
         program.models.clone()
     }
+    let cmds = stored_commands(row.payload_json)
+    let pending = row.ok && cmds.is_empty() && (row.probed_at_ms == 0i64 || now_ms == 0i64 || now_ms - row.probed_at_ms <= EMPTY_COMMANDS_RETRY_MS)
     HarnessStatusReply {
         harness_id: row.harness_id.clone(),
         ok: row.ok,
@@ -337,7 +352,8 @@ priv fn status_reply(row: store.ProviderStatusRow, cached: bool) -> HarnessStatu
         snapshot: snapshot,
         version: program.version.clone(),
         models: models,
-        commands: stored_commands(row.payload_json),
+        commands: cmds,
+        slash_commands_pending: pending,
     }
 }
 
@@ -389,12 +405,17 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
     let known = std.sync.Shared.with_mutex<store.Store, Option<store.ProviderStatusRow>>(fx.db) { mut s => s.get_provider_status(id) ?? .None }
     // What an earlier version stored of a program says nothing of its commands.
     let is_acp = h.driver == "acp" || h.driver == "acp-jsonrpc"
-    if known is .Some(row) && body.max_age_ms > 0i64 && (is_acp || !row.ok || row.payload_json.contains("\"commands\":")) && wall_ms() - row.probed_at_ms <= body.max_age_ms {
-        let reply = status_reply(row, true)
-        if !reply.models.is_empty() {
-            offer_harness_catalog_models(fx, id, reply.models)
+    let now_ms = wall_ms()
+    if known is .Some(row) && body.max_age_ms > 0i64 && (is_acp || !row.ok || row.payload_json.contains("\"commands\":")) {
+        let has_cmds = !stored_commands(row.payload_json).is_empty()
+        let effective_ttl = effective_probe_max_age_ms(body.max_age_ms, has_cmds)
+        if now_ms - row.probed_at_ms <= effective_ttl {
+            let reply = status_reply(row, true, now_ms)
+            if !reply.models.is_empty() {
+                offer_harness_catalog_models(fx, id, reply.models)
+            }
+            return reply
         }
-        return reply
     }
     let cwd = idle_agent_cwd(fx, body.cwd)?
     let row = store.ProviderStatusRow { harness_id: id.clone(), ok: false, payload_json: "{}", probed_at_ms: wall_ms() }
@@ -434,7 +455,7 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
     }
     let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_provider_status(row)).is_ok() }
     announce_harness(fx.hub, id, row.ok, stored_commands(row.payload_json))
-    status_reply(row, false)
+    status_reply(row, false, wall_ms())
 }
 
 /// What the last probe of every configured harness found, for those that had one. Reads beside the writer where the

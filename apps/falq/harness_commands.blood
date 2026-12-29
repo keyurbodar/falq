@@ -40,17 +40,35 @@ priv fn commands_in(list: std.json.Value) -> Vec<HarnessSlashCommand> {
         let raw = item.as_str() ?? text_of(item, ["name"])
         let name = clipped(raw.strip_prefix("/") ?? raw.clone(), MAX_COMMAND_TEXT)
         if name.is_empty() || !seen.insert(name.clone()) { continue }
-        let hint = if item.get_view("input") is .Some(input) { text_of(input, ["hint"]) } else { "" }
+        let hint = if item.get_view("input") is .Some(input) { text_of(input, ["hint", "argumentHint", "inputHint", "input_hint"]) } else { "" }
         if hint.is_empty() { hint = text_of(item, ["argumentHint", "input_hint", "inputHint"]) }
         out.push(HarnessSlashCommand { name: name, description: clipped(text_of(item, ["description"]), MAX_COMMAND_TEXT), input_hint: clipped(hint, MAX_COMMAND_TEXT) })
     }
     out
 }
 
-/// [[commands_in]] of the JSON text `list`; none when it is no list.
+/// [[commands_in]] of the JSON text `list`; accepts either a bare array or an ACP `available_commands_update`
+/// object carrying `commands` or `availableCommands` (at top level or nested under `update`).
 pub fn parse_harness_commands(list: str) -> Vec<HarnessSlashCommand> {
     let v = std.json.Value.parse(list) ?? return []
-    commands_in(v)
+    if v.is_array() {
+        return commands_in(v)
+    }
+    if v.get_view("commands") is .Some(c) && c.is_array() {
+        return commands_in(c)
+    }
+    if v.get_view("availableCommands") is .Some(c) && c.is_array() {
+        return commands_in(c)
+    }
+    if v.get_view("update") is .Some(u) {
+        if u.get_view("commands") is .Some(c) && c.is_array() {
+            return commands_in(c)
+        }
+        if u.get_view("availableCommands") is .Some(c) && c.is_array() {
+            return commands_in(c)
+        }
+    }
+    []
 }
 
 /// The commands in Claude's answer to `initialize`; `.None` for any other line.
@@ -109,7 +127,14 @@ priv fn learn_harness_commands(
     announced: str,
 ) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let told = std.json.Value.parse(announced) ?? return
-    let .Some(list) = told.get_view("commands") else { return }
+    let list_opt: Option<std.json.Value> = if told.get_view("commands") is .Some(c) {
+        .Some(c.to_owned())
+    } else if told.get_view("availableCommands") is .Some(c) {
+        .Some(c.to_owned())
+    } else {
+        .None
+    }
+    let .Some(list) = list_opt else { return }
     let commands = commands_in(list)
     if commands.is_empty() { return }
     let saved = std.sync.Shared.with_mutex<store.Store, Option<bool>>(db) { mut s =>
@@ -187,18 +212,73 @@ priv struct SkillRoot {
 priv fn skill_roots(cwd: str, home: str) -> Vec<SkillRoot> {
     let out: Vec<SkillRoot> = []
     if !cwd.is_empty() {
-        for (dir, source) in [(".falq/skills", "falq"), (".agents/skills", "agents"), (".claude/skills", "claude"), (".gemini/skills", "antigravity"), (".codex/skills", "codex"), (".pi/skills", "pi")] {
+        for (dir, source) in [
+            (".falq/skills", "falq"),
+            (".agents/skills", "agents"),
+            (".claude/skills", "claude"),
+            (".gemini/skills", "antigravity"),
+            (".gemini/config/skills", "antigravity"),
+            (".codex/skills", "codex"),
+            (".pi/skills", "pi"),
+            (".pi/agent/skills", "pi"),
+        ] {
             out.push(SkillRoot { dir: std.path.join(cwd, dir), scope: "project", source: source.clone() })
         }
     }
     if !home.is_empty() {
         for (dir, source) in [
-            (".falq/skills", "falq"), (".agents/skills", "agents"), (".claude/skills", "claude"), (".gemini/config/skills", "antigravity"),
-            (".gemini/skills", "antigravity"), (".codex/skills", "codex"), (".pi/agent/skills", "pi"),
+            (".falq/skills", "falq"),
+            (".agents/skills", "agents"),
+            (".claude/skills", "claude"),
+            (".gemini/config/skills", "antigravity"),
+            (".gemini/skills", "antigravity"),
+            (".codex/skills", "codex"),
+            (".pi/skills", "pi"),
+            (".pi/agent/skills", "pi"),
         ] {
             out.push(SkillRoot { dir: std.path.join(home, dir), scope: "personal", source: source.clone() })
         }
         out.push(SkillRoot { dir: std.path.join(home, ".codex/skills/.system"), scope: "system", source: "codex" })
+    }
+    out
+}
+
+/// Data-driven list of workflow, prompt, and command file directories across all supported harnesses.
+priv fn command_roots(cwd: str, home: str) -> Vec<SkillRoot> {
+    let out: Vec<SkillRoot> = []
+    if !cwd.is_empty() {
+        for (dir, source) in [
+            (".agents/workflows", "agents"),
+            (".agent/workflows", "agents"),
+            (".claude/commands", "claude"),
+            (".gemini/commands", "gemini"),
+            (".codex/prompts", "codex"),
+            (".pi/prompts", "pi"),
+            (".pi/agent/prompts", "pi"),
+            (".opencode/commands", "opencode"),
+            (".cursor/commands", "cursor"),
+            (".github/prompts", "copilot"),
+        ] {
+            out.push(SkillRoot { dir: std.path.join(cwd, dir), scope: "project", source: source.clone() })
+        }
+    }
+    if !home.is_empty() {
+        for (dir, source) in [
+            (".agents/workflows", "agents"),
+            (".agent/workflows", "agents"),
+            (".claude/commands", "claude"),
+            (".gemini/antigravity/global_workflows", "antigravity"),
+            (".gemini/commands", "gemini"),
+            (".codex/prompts", "codex"),
+            (".pi/prompts", "pi"),
+            (".pi/agent/prompts", "pi"),
+            (".opencode/commands", "opencode"),
+            (".config/opencode/commands", "opencode"),
+            (".cursor/commands", "cursor"),
+            (".github/prompts", "copilot"),
+        ] {
+            out.push(SkillRoot { dir: std.path.join(home, dir), scope: "personal", source: source.clone() })
+        }
     }
     out
 }
@@ -225,7 +305,23 @@ priv fn front_matter_line(block: str, key: str) -> str {
     ""
 }
 
-/// Adds the Markdown files below `dir` as commands. One in a directory is called `directory:name`, as Claude does.
+/// Extracts a simple `key = "value"` string value from a TOML command file (such as `.gemini/commands/*.toml`).
+priv fn toml_line_value(text: str, key: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if (try trimmed.strip_prefix(key)) is .Ok(rest) {
+            let after = rest.trim()
+            if (try after.strip_prefix("=")) is .Ok(rhs) {
+                let v = rhs.trim()
+                let quoted = v.len() >= 2u64 && (v.starts_with("\"") && v.ends_with("\"") || v.starts_with("'") && v.ends_with("'"))
+                return if quoted { v[1u64..v.len() - 1u64].clone() } else { v }
+            }
+        }
+    }
+    ""
+}
+
+/// Adds Markdown (`.md`, `.prompt.md`) and TOML (`.toml`) command files below `dir`. Nested subdirectories use `directory:name`.
 priv fn add_command_files(root: SkillRoot, dir: str, prefix: str, level: u64, mut out: Vec<CatalogSkill>) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir) ?? return
     entries.sort_by { a, b => a.name.cmp(b.name) }
@@ -236,12 +332,40 @@ priv fn add_command_files(root: SkillRoot, dir: str, prefix: str, level: u64, mu
             if level < COMMAND_FILE_LEVELS && !e.name.starts_with(".") { add_command_files(root, path, "${prefix}${e.name}:", level + 1u64, mut out) }
             continue
         }
-        let .Ok(stem) = try e.name.strip_suffix(".md") else { continue }
+        let is_toml = false
+        let stem = if (try e.name.strip_suffix(".prompt.md")) is .Ok(s) {
+            s
+        } else if (try e.name.strip_suffix(".md")) is .Ok(s) {
+            s
+        } else if (try e.name.strip_suffix(".toml")) is .Ok(s) {
+            is_toml = true
+            s
+        } else {
+            continue
+        }
         // The file a link leads to is what is read; `path` stays the one in the directory.
         let .Some(text) = read_small_text(std.sys.Fs.resolve(path) ?? continue, MAX_COMMAND_FILE_BYTES) else { continue }
+        if is_toml {
+            let desc = toml_line_value(text, "description")
+            if desc.is_empty() { desc = toml_line_value(text, "prompt") }
+            let hint = toml_line_value(text, "argument-hint")
+            if hint.is_empty() { hint = toml_line_value(text, "input_hint") }
+            out.push(CatalogSkill {
+                name: "${prefix}${stem}",
+                description: clipped(desc, MAX_COMMAND_TEXT),
+                path: path,
+                scope: root.scope.clone(),
+                source: root.source.clone(),
+                kind: "command",
+                input_hint: clipped(hint, MAX_COMMAND_TEXT),
+            })
+            continue
+        }
         let doc = agent.parse_skill_markdown(text, path)
         let block = agent.split_frontmatter(text).yaml_block ?? ""
         let first = doc.body.lines().find({ line => !line.trim().is_empty() }) ?? ""
+        let hint = front_matter_line(block, "argument-hint")
+        if hint.is_empty() { hint = front_matter_line(block, "input-hint") }
         out.push(CatalogSkill {
             name: "${prefix}${stem}",
             description: clipped(if doc.meta.description.is_empty() { first } else { doc.meta.description }, MAX_COMMAND_TEXT),
@@ -249,7 +373,7 @@ priv fn add_command_files(root: SkillRoot, dir: str, prefix: str, level: u64, mu
             scope: root.scope.clone(),
             source: root.source.clone(),
             kind: "command",
-            input_hint: clipped(front_matter_line(block, "argument-hint"), MAX_COMMAND_TEXT),
+            input_hint: clipped(hint, MAX_COMMAND_TEXT),
         })
     }
 }
@@ -269,13 +393,25 @@ priv fn catalog_skills(cwd: str, home: str, bundled: Vec<str>) -> Vec<CatalogSki
         }
     }
     let files: Vec<CatalogSkill> = []
-    for (base, scope_name) in [(cwd.clone(), "project"), (home.clone(), "personal")] {
-        if base.is_empty() { continue }
-        let root = SkillRoot { dir: std.path.join(base, ".claude/commands"), scope: scope_name.clone(), source: "claude" }
+    for root in command_roots(cwd, home) {
         add_command_files(root, root.dir, "", 1u64, mut files)
     }
     for f in files { if seen.insert(f.path.clone()) { out.push(f.clone()) } }
     out
+}
+
+/// Whether a discovered skill or command file from `source` belongs to harness `harness_id`.
+priv fn skill_matches_harness(source: str, harness_id: str) -> bool {
+    if source == harness_id || source == "agents" || source == "falq" {
+        return true
+    }
+    if (source == "antigravity" && harness_id == "agy") || (source == "agy" && harness_id == "antigravity") {
+        return true
+    }
+    if source == "codex" && harness_id == "codex-acp" {
+        return true
+    }
+    false
 }
 
 /// What the harnesses offer for work in `cwd`, which must be an existing directory unless it is empty.
@@ -285,15 +421,16 @@ priv fn harness_catalog(fx: FalqRuntime, cwd: str) -> HarnessCatalogReply needs 
     let stored = decode_plugins(stored_plugin_rows(fx))
     let bundled = [e.skills_dir.clone() for e in enabled_extensions(installed.view_of(), stored.view_of()) if !e.skills_dir.is_empty()]
     let out = HarnessCatalogReply { cwd: dir.clone(), skills: catalog_skills(dir, fx.home_dir, bundled), harness_commands: harness_commands(fx) }
-    // Its probe ran in the home directory, so it never saw what the project has.
-    if fx.current_config().resolve_harness("claude") is .Some(_) {
-        let known = out.harness_commands.get_cloned("claude") ?? []
+    // Merge discovered project and personal command files cleanly for every configured harness.
+    for (hid, _) in fx.current_config().effective_harnesses() {
+        let known = out.harness_commands.get_cloned(hid) ?? []
         for s in out.skills {
-            if s.source == "claude" && (s.scope == "project" || s.kind == "command") && !known.any({ c => c.name == s.name }) {
+            let owns = skill_matches_harness(s.source, hid)
+            if owns && (s.kind == "command" || (s.source == hid && s.scope == "project")) && !known.any({ c => c.name == s.name }) {
                 known.push(HarnessSlashCommand { name: s.name.clone(), description: s.description.clone(), input_hint: s.input_hint.clone() })
             }
         }
-        if !known.is_empty() { out.harness_commands.insert("claude", known) }
+        if !known.is_empty() { out.harness_commands.insert(hid.clone(), known) }
     }
     out
 }

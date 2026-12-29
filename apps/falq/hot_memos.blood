@@ -56,9 +56,15 @@ priv fn installed_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> ne
 }
 
 /// What decides which harnesses are found.
-priv fn harness_setup(fx: FalqRuntime) -> str {
+priv fn harness_setup(fx: FalqRuntime) -> str needs { std.sys.Fs } {
     let out = ""
     for (id, h) in fx.current_config().effective_harnesses() { out.push("${id}\n${h.driver}\n${h.command}\n") }
+    let custom_raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+        (s.get_meta("custom_harnesses_json") ?? .None) ?? ""
+    }
+    if !custom_raw.is_empty() {
+        out.push("custom:\n${custom_raw}\n")
+    }
     out
 }
 
@@ -70,10 +76,43 @@ priv fn look_for_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> nee
     ]
     let configured = harness_setup(fx)
     let looked_ns = std.sys.Clock.now()
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert("adk")
     let env = std.sys.EnvMap.from([("PATH", child_path(agent.merge_child_env(fx.base_child_env.view_of(), [])))]) ?? return out
     provide { std.sys.Env.Fixed(move env) } {
         for (id, h) in fx.current_config().effective_harnesses() {
+            let _ = seen.insert(id.clone())
             out.push(agent.probe_harness_on_path(id, if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }, h.command))
+        }
+        let custom_raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+            (s.get_meta("custom_harnesses_json") ?? .None) ?? ""
+        }
+        if !custom_raw.trim().is_empty() {
+            if (try std.json.Value.parse(custom_raw)) is .Ok(.Object { keys, values }) {
+                for i in 0u64..keys.len() {
+                    let cid_str = keys[i].clone()
+                    let cv = values[i]
+                    if seen.contains(cid_str) { continue }
+                    let enabled = match cv.get_view("enabled") {
+                        .Some(.Bool(b)) => b
+                        _ => true
+                    }
+                    if !enabled { continue }
+                    let cmd = match cv.get_view("command") {
+                        .Some(s) => s.as_str() ?? ""
+                        _ => ""
+                    }
+                    let transport = match cv.get_view("transport") {
+                        .Some(s) => s.as_str() ?? "acp"
+                        _ => "acp"
+                    }
+                    let drv = if transport == "acp" { "acp-jsonrpc" } else { transport }
+                    if !cid_str.is_empty() && !cmd.is_empty() {
+                        let _ = seen.insert(cid_str.clone())
+                        out.push(agent.probe_harness_on_path(cid_str, drv, cmd))
+                    }
+                }
+            }
         }
     }
     std.sync.Shared.with_mutex<HotMemos, ()>(fx.memos) { mut m => m.harnesses = HarnessLook { configured: configured, looked_ns: looked_ns, found: out.clone() } }

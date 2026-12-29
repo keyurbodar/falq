@@ -293,7 +293,7 @@ test "guests see only what was said, and a share limits its own comments, lifeti
 }
 
 /// When pruning last ran, after a look at `now`.
-priv fn pruned_at(fx: FalqRuntime, last: std.sync.Atomic<u64>, now: u64) -> u64 needs { std.sys.Fs } {
+priv fn pruned_at(fx: FalqRuntime, last: std.sync.Atomic<u64>, now: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     maybe_prune_storage(fx, last, now)
     last.load(std.sync.Ordering.Relaxed)
 }

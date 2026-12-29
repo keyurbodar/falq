@@ -56,8 +56,13 @@ priv fn apply_telemetry_pragmas(mut db: bsqlite.Database, is_file: bool) needs {
     db.set_busy_timeout(std.time.millis(5000i64))
     let _ = db.exec("PRAGMA busy_timeout=5000")?
     let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = exec_optional_pragma(mut db, "PRAGMA cache_size=-8000")?
+    let _ = exec_optional_pragma(mut db, "PRAGMA wal_autocheckpoint=500")?
+    let _ = exec_optional_pragma(mut db, "PRAGMA temp_store=MEMORY")?
     if is_file {
+        let _ = exec_optional_pragma(mut db, "PRAGMA mmap_size=67108864")?
         let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let _ = exec_optional_pragma(mut db, "PRAGMA auto_vacuum=INCREMENTAL")?
     }
 }
 
@@ -94,6 +99,13 @@ pub fn TelemetryStore.open_memory() -> TelemetryStore needs { std.sys.Clock, std
 /// Closes the underlying SQLite connection.
 pub fn TelemetryStore.close(move s: TelemetryStore) needs { std.sys.Fs } {
     bsqlite.Database.close(move s.db)
+}
+
+/// Reclaims freelist pages, truncates the WAL, and updates SQLite query statistics on `telemetry.db`.
+pub fn TelemetryStore.compact(mut s: TelemetryStore) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = exec_optional_pragma(mut s.db, "PRAGMA incremental_vacuum(200)")?
+    let _ = exec_optional_pragma(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+    let _ = exec_optional_pragma(mut s.db, "PRAGMA optimize")?
 }
 
 /// Records a hang incident and prunes `hang_events` to the latest `TELEMETRY_MAX_HANG_EVENTS` rows.

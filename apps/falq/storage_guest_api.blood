@@ -593,7 +593,7 @@ priv fn reclaim_storage(fx: FalqRuntime, body: StorageReclaimRequest) -> Storage
 
 /// Runs retention pruning from the routine loop every `[storage] auto_prune_interval_hours`; never when that is 0. The
 /// first look only starts the clock, so a server that boots deletes nothing before its owner can change the policy.
-priv fn maybe_prune_storage(fx: FalqRuntime, last_prune: std.sync.Atomic<u64>, now_ms: u64) needs { std.sys.Fs } {
+priv fn maybe_prune_storage(fx: FalqRuntime, last_prune: std.sync.Atomic<u64>, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
     let cfg = fx.current_config()
     if cfg.storage.auto_prune_interval_hours == 0u64 {
         return
@@ -610,5 +610,18 @@ priv fn maybe_prune_storage(fx: FalqRuntime, last_prune: std.sync.Atomic<u64>, n
     last_prune.store(now_ms, std.sync.Ordering.Relaxed)
     let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         (try s.prune_with_config(cfg.storage, now_ms.to_i64())).is_ok()
+    }
+    let tel_dir = default_ext_data_dir(fx.home_dir)
+    if !tel_dir.is_empty() {
+        let tel_path = std.path.join(tel_dir, "telemetry.db")
+        if std.sys.Fs.exists(tel_path) ?? false {
+            match try store.TelemetryStore.open(tel_path) {
+                .Ok(ts) => {
+                    let _ = (try ts.compact()).is_ok()
+                    store.TelemetryStore.close(move ts)
+                }
+                .Err(_) => ()
+            }
+        }
     }
 }

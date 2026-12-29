@@ -703,6 +703,7 @@ priv fn handle_search_sessions(fx: FalqRuntime, req: http.Request) -> http.Respo
         }
     }
 
+    let fuzzy_matcher = fuzzy.Matcher.new(.Smart)
     let matches: Vec<SessionSearchMatch> = std.sync.Shared.with_mutex<store.Store, Vec<SessionSearchMatch>>(fx.db) { mut s =>
         let rows = s.list_threads_with_lineage(false, 500i64) ?? []
         let child_rows = s.list_threads_with_lineage(true, 200i64) ?? []
@@ -755,6 +756,16 @@ priv fn handle_search_sessions(fx: FalqRuntime, req: http.Request) -> http.Respo
                     score += 50i64
                     if snippet.is_empty() {
                         snippet = make_match_snippet(t.brief, q_lower)
+                    }
+                }
+                if score == 0i64 {
+                    let probe_lines: Vec<str> = [t.title.clone(), first_prompt.clone(), t.brief.clone(), branch.clone()]
+                    let ranked = fuzzy_matcher.rank_lines(q, probe_lines.view_of(), 1u64, .Fuzzy)
+                    if !ranked.is_empty() {
+                        let fscore = ranked[0u64].score
+                        score = if fscore > 0i64 { std.num.min(fscore, 75i64) } else { 25i64 }
+                        let hit_text = probe_lines[ranked[0u64].index].clone()
+                        snippet = make_match_snippet(hit_text, q_lower)
                     }
                 }
                 for ev in events {

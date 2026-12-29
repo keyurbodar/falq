@@ -1427,6 +1427,57 @@ priv layer TurnToolSpecs(active: ActivePlugins): agent.ExtraToolSpecs needs { To
     }
 }
 
+/// Loads optional per-thread MCP App context set via `POST /api/v1/threads/{id}/mcp-app-context`.
+priv fn render_thread_mcp_app_context(fx: FalqRuntime, thread_id: str) -> str needs { std.sys.Fs } {
+    let raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+        (s.get_meta("thread_mcp_app_ctx:${thread_id}") ?? .None) ?? ""
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return ""
+    }
+    "\n<mcp_app_context>\n${trimmed}\n</mcp_app_context>"
+}
+
+/// Merges per-thread tool overrides set via `POST /api/v1/threads/{id}/tool-overrides` into `base`.
+priv fn apply_thread_tool_overrides(fx: FalqRuntime, thread_id: str, move base: agent.ToolSpecFilter) -> agent.ToolSpecFilter needs { std.sys.Fs } {
+    let raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+        (s.get_meta("thread_tool_overrides:${thread_id}") ?? .None) ?? ""
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return base
+    }
+    let parsed = match try std.json.Value.parse(trimmed) {
+        .Ok(v) => v
+        .Err(_) => return base
+    }
+    let disabled = base.disabled_tools.clone()
+    for list_key in ["disabled", "disabled_tools"] {
+        if parsed.get_view(list_key) is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if items.get(i).as_str() is .Some(tname) && !tname.trim().is_empty() && !disabled.contains(tname.trim()) {
+                    disabled.push(tname.trim())
+                }
+            }
+        }
+    }
+    if parsed.get_view("overrides") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            let is_false = match v {
+                .Bool(b) => !b
+                _ => false
+            }
+            if is_false && !k.trim().is_empty() && !disabled.contains(k.trim()) {
+                disabled.push(k.trim())
+            }
+        }
+    }
+    agent.ToolSpecFilter { disabled_tools: disabled, ..base }
+}
+
 /// The tools that `turn_id` unlocked with `tool_load` before the server stopped in the middle of it. Its journal answers
 /// those calls when the turn goes on, without running them again.
 priv fn journaled_tool_loads(fx: FalqRuntime, turn_id: str, base: agent.ToolSpecFilter) -> Vec<str> needs { std.sys.Fs } {
@@ -1660,14 +1711,14 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active:
     // A path on another machine names no skills here.
     let skills_cwd = if is_remote { "" } else { cwd }
     let fixed = native_prompt(fx, PromptScope { cwd: cwd.clone(), work_root: work_root.clone(), brief: brief.clone(), is_subagent: is_subagent, allowed_tools: o.allowed_tools.clone() }, active, past.core_blocks)
-    let base_tools = fixed.tools.clone()
+    let base_tools = apply_thread_tool_overrides(fx, id, move fixed.tools.clone())
     // Providers cache by prefix, so only what stays the same from turn to turn may come before the history.
     // The recalled memory and what plugins add follow this turn's prompt, and so go last.
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
         system_prompt: fixed.system_prompt.clone(),
-        prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}${run_before_model(fx, job, work_root, active)}",
+        prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}${run_before_model(fx, job, work_root, active)}${render_thread_mcp_app_context(fx, id)}",
         interaction_mode: o.interaction_mode.clone(),
         max_steps: if o.max_steps > 0u64 { o.max_steps } else { live_cfg.agent.max_tool_steps },
         attachments: attachments,

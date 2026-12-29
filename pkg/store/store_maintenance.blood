@@ -134,20 +134,35 @@ pub fn Store.prune_with_config(mut s: Store, config: StorageConfig, now_ms: i64)
 
     let blob_cutoff_ms = now_ms - clamp_days(config.retain_blobs_days) * MS_PER_DAY
     let blob_params: Vec<bsqlite.OwnedVal> = [.Int(blob_cutoff_ms)]
-    let blobs_deleted = s.db.transaction_immediate { mut db =>
+    let (blobs_deleted, deleted_blob_ids) = s.db.transaction_immediate { mut db =>
         let deleted: u64 = 0u64
+        let removed_ids: Vec<str> = []
         let expired = db.query_params("SELECT id FROM blobs WHERE created_at <= ?", blob_params.view_of())?
         if expired.rows.is_empty() {
-            return deleted
+            return (deleted, removed_ids)
         }
         let referenced = db_referenced_blob_ids(mut db)?
         for r in expired.rows {
-            if !referenced.contains(val_text(r.vals[0])) {
-                deleted += to_deleted_u64(db.exec_params("DELETE FROM blobs WHERE id = ?", r.vals.view_of())?)
+            let bid = val_text(r.vals[0])
+            if !referenced.contains(bid) {
+                let n = to_deleted_u64(db.exec_params("DELETE FROM blobs WHERE id = ?", r.vals.view_of())?)
+                if n > 0u64 {
+                    deleted += n
+                    removed_ids.push(bid)
+                }
             }
         }
-        deleted
+        (deleted, removed_ids)
     }?
+    // Reclaim disk files for every pruned content-addressed blob so the blobs/ directory never leaks.
+    for bid in deleted_blob_ids {
+        if s.blob_disk_path(bid) is .Some(disk_path) {
+            let _ = (try std.sys.Fs.remove(disk_path)).is_ok()
+        }
+    }
+    // Prune expired webhook dedupe entries if the workflow/routine schema has been initialized.
+    let dedupe_params: Vec<bsqlite.OwnedVal> = [.Int(now_ms)]
+    let _ = (try s.db.exec_params("DELETE FROM webhook_dedupe WHERE expires_at_ms <= ?", dedupe_params.view_of())).is_ok()
 
     if !exec_optional_pragma(mut s.db, "PRAGMA incremental_vacuum(200)")? {
         let freelist = query_single_int(mut s.db, "PRAGMA freelist_count")?
@@ -156,6 +171,7 @@ pub fn Store.prune_with_config(mut s: Store, config: StorageConfig, now_ms: i64)
         }
     }
     let _ = exec_optional_pragma(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+    let _ = exec_optional_pragma(mut s.db, "PRAGMA optimize")?
 
     let after_pages = query_single_int(mut s.db, "PRAGMA page_count")?
     let after_bytes = after_pages * page_size

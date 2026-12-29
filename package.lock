@@ -401,6 +401,17 @@ Lock {
       caps: [.Clock]
     }
     LockedDep {
+      name: "sql.sqlite"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:423a3a53a4f46965be293229ffa91b42abfb549340293dc58504466d55676a69"
+      path: "pkg/sql/sqlite"
+      deps: ["bsqlite", "sql"]
+      caps: [.Clock, .Fs, .Stdio]
+    }
+    LockedDep {
       name: "svg"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

@@ -136,7 +136,53 @@ impl verify.Model<Dv2SpecState, Dv2Act> for Dv2Spec {
     }
 }
 
-test "pkg/verify: Durable v2 zero-RAM sleep, early signal & crash safety invariants" {
+@derive(Copy, Eq, Hash, Show)
+priv enum Dv2Pred {
+    IsSleeping
+    IsReadyOrTerminal
+    IsTerminal
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Dv2Law {
+    TickClock100
+    MakeProgress
+}
+
+impl verify.Temporal<Dv2SpecState, Dv2Act, Dv2Pred, Dv2Law> for Dv2Spec {
+    fn holds(_m: Dv2Spec, p: Dv2Pred, s: Dv2SpecState) -> bool {
+        match p {
+            .IsSleeping => s.task.phase == .Sleeping
+            .IsReadyOrTerminal => s.task.phase == .Ready || s.task.phase.is_terminal()
+            .IsTerminal => s.task.phase.is_terminal()
+        }
+    }
+
+    fn law(_m: Dv2Spec, a: Dv2Act) -> Option<Dv2Law> {
+        let .Do { op } = a
+        match op {
+            .Tick100 => .Some(.TickClock100)
+            .Claim | .Complete | .Cancel => .Some(.MakeProgress)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Dv2Spec, law: Dv2Law) -> u8 {
+        match law {
+            .TickClock100 => 0u8
+            .MakeProgress => 1u8
+        }
+    }
+
+    fn properties(_m: Dv2Spec, mut props: Vec<verify.Property<Dv2Pred>>, mut fair: Vec<verify.Fairness<Dv2Law>>) {
+        // Under weak fairness of clock ticks & progress transitions, every sleeping task eventually wakes!
+        fair.push(.Weak { law: .TickClock100 })
+        fair.push(.Weak { law: .MakeProgress })
+        props.push(.LeadsTo { trigger: .IsSleeping, response: .IsReadyOrTerminal })
+    }
+}
+
+test "pkg/verify: Durable v2 zero-RAM sleep, early signal & crash safety invariants + temporal liveness proof" {
     let sp = verify.spec<Dv2Spec, Dv2SpecState, Dv2Act>(Dv2Spec {})
     let space = sp.explore(verify.ExploreOptions {
         name: "durable_v2_phased_task",
@@ -144,6 +190,7 @@ test "pkg/verify: Durable v2 zero-RAM sleep, early signal & crash safety invaria
         max_states: .Some(DV2_MAX_STATES),
     })
     assert space.is_exhausted() && space.states_len() >= 50u64
+    sp.liveness(space, verify.LivenessOptions { name: "durable_v2_liveness" })
 }
 
 test "Durable v2: early signal before wait_signal delivers with zero race" {

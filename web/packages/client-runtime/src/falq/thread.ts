@@ -1108,8 +1108,14 @@ function modelSwitchOf(
   turn: FalqTurnState,
   previous: FalqTurnState | undefined,
 ): OrchestrationV2ModelSwitch | undefined {
-  // A handoff has a row of its own, which says the same.
-  if (previous === undefined || handoffPartOf(turn) !== undefined) return undefined;
+  // A handoff has a row of its own, which says the same; a turn with no reported model/harness/effort is unknown.
+  if (
+    previous === undefined ||
+    handoffPartOf(turn) !== undefined ||
+    (turn.harness === null && turn.model === null && turn.reasoningEffort === null)
+  ) {
+    return undefined;
+  }
   const differs = (left: string | null, right: string | null) =>
     left !== null && right !== null && left !== right;
   const hasEffortOrModel =

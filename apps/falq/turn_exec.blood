@@ -946,6 +946,13 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, compl
     if !is_told {
         let err_code = if end.phase == "failed" { classify_turn_error_code(end.error) } else { "" }
         let reset_at = if !err_code.is_empty() { extract_reset_at_iso(end.error) } else { "" }
+        if end.phase == "failed" {
+            let parsed_limit = parse_usage_limit_error(end.error, now_ms)
+            if parsed_limit.is_usage_limit {
+                if err_code.is_empty() { err_code = parsed_limit.error_code.clone() }
+                if reset_at.is_empty() && !parsed_limit.reset_at_iso.is_empty() { reset_at = parsed_limit.reset_at_iso.clone() }
+            }
+        }
         publish_thread_event(fx, job.thread_id, "turn_settled", std.json.encode(TurnSettledWire {
             thread_id: job.thread_id.clone(),
             turn_id: job.turn_id.clone(),

@@ -2511,6 +2511,226 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         "/api/v1/providers/usage-limits/refresh",
         { method: "POST", json: provider ? { provider } : {} },
       ),
+
+    // ---- Wave A/B/C/D Orca Parity Endpoints ----
+
+    // Review Annotations
+    reviewAnnotationsList: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/review/annotations",
+        query === undefined ? undefined : { query },
+      ),
+    reviewAnnotationCreate: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/review/annotations",
+        { method: "POST", json: input },
+      ),
+    reviewAnnotationUpdate: (id: string, patch: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/review/annotations/${segment(id)}`,
+        { method: "PATCH", json: patch },
+      ),
+    reviewAnnotationDelete: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/review/annotations/${segment(id)}`,
+        { method: "DELETE" },
+      ),
+    reviewAnnotationsReanchor: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/review/annotations/reanchor",
+        { method: "POST", json: input },
+      ),
+    reviewAnnotationsSendBatch: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/review/annotations/send-batch",
+        { method: "POST", json: input },
+      ),
+
+    // AI vs Human Attribution
+    reviewAttributionGet: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/review/attribution",
+        query === undefined ? undefined : { query },
+      ),
+    reviewAttributionRecord: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/review/attribution",
+        { method: "POST", json: input },
+      ),
+
+    // Worktree Checkpoints, Cleanup, Preserved Branches, Multi-Repo, Ports, falq.yaml
+    worktreeCheckpointsList: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/worktrees/checkpoints",
+        query === undefined ? undefined : { query },
+      ),
+    worktreeCheckpointUpsert: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/worktrees/checkpoints",
+        { method: "POST", json: input },
+      ),
+    worktreeCleanupPreview: (input?: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/worktrees/cleanup/preview",
+        { method: "POST", json: input ?? {} },
+      ),
+    worktreeCleanupRun: (input?: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/worktrees/cleanup/run",
+        { method: "POST", json: input ?? {} },
+      ),
+    worktreePreservedBranchesList: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/worktrees/preserved-branches",
+        query === undefined ? undefined : { query },
+      ),
+    worktreePreservedBranchResolve: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/worktrees/preserved-branches/resolve",
+        { method: "POST", json: input },
+      ),
+    multiRepoScan: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/projects/multi-repo/scan",
+        { method: "POST", json: input },
+      ),
+    multiRepoCreateTaskFolder: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/projects/multi-repo/task-folder",
+        { method: "POST", json: input },
+      ),
+    worktreePortsList: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/worktrees/ports",
+        query === undefined ? undefined : { query },
+      ),
+    worktreeConfigGet: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/worktrees/config",
+        query === undefined ? undefined : { query },
+      ),
+
+    // Plugin & Theme System 2.0
+    pluginCatalogsList: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/plugins/catalogs",
+      ),
+    pluginCatalogAdd: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/plugins/catalogs",
+        { method: "POST", json: input },
+      ),
+    pluginCatalogRemove: (id: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/plugins/catalogs/${segment(id)}`,
+        { method: "DELETE" },
+      ),
+    pluginCatalogsRefresh: (input?: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/plugins/catalogs/refresh",
+        { method: "POST", json: input ?? {} },
+      ),
+    pluginCatalogInstall: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/plugins/catalogs/install",
+        { method: "POST", json: input },
+      ),
+    extensionPanelGet: (id: string, query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/extensions/${segment(id)}/panel`,
+        query === undefined ? undefined : { query },
+      ),
+    extensionPanelAction: (id: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/extensions/${segment(id)}/panel/action`,
+        { method: "POST", json: input },
+      ),
+    extensionPanelCheck: (id: string, input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        `/api/v1/extensions/${segment(id)}/panel/check`,
+        { method: "POST", json: input },
+      ),
+    themeDerive: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/theme/derive",
+        { method: "POST", json: input },
+      ),
+
+    // Reliability & Search
+    hibernationPolicyGet: () =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/hibernation/policy",
+      ),
+    hibernationPolicySet: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/hibernation/policy",
+        { method: "POST", json: input },
+      ),
+    hibernationSweep: (input?: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/hibernation/sweep",
+        { method: "POST", json: input ?? {} },
+      ),
+    diagnosticsHangsList: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/diagnostics/hangs",
+        query === undefined ? undefined : { query },
+      ),
+    diagnosticsHangReport: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/diagnostics/hangs",
+        { method: "POST", json: input },
+      ),
+    searchSessions: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/search/sessions",
+        query === undefined ? undefined : { query },
+      ),
+    hostBoundaryGet: (query?: FalqQuery) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/hosts/boundary",
+        query === undefined ? undefined : { query },
+      ),
+    hostBoundaryCheck: (input: Record<string, unknown>) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/hosts/boundary/check",
+        { method: "POST", json: input },
+      ),
   };
 }
 

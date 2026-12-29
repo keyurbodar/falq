@@ -77,3 +77,25 @@ export {
 } from "./machines.ts";
 export { falqStoreOf } from "./registry.ts";
 export type { FalqStore } from "./store.ts";
+export {
+  ORCA_PARITY_RPC_METHODS,
+  orcaParityHandlers,
+  type AttributionLineRange,
+  type AttributionOrigin,
+  type HibernationPolicy,
+  type HostBoundarySnapshot,
+  type HostBoundaryState,
+  type OrcaParityHandlers,
+  type PluginCatalogEntry,
+  type PluginCatalogSource,
+  type PreservedBranchEntry,
+  type ReviewAnnotation,
+  type ReviewAnnotationCreateInput,
+  type ReviewAnnotationStatus,
+  type ReviewAnnotationUpdateInput,
+  type SessionSearchHit,
+  type ThemeDeriveInput,
+  type WorktreeCheckpoint,
+  type WorktreeCheckpointStatus,
+  type WorktreePortEntry,
+} from "./orcaParity.ts";

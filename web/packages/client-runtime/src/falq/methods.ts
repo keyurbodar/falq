@@ -60,6 +60,7 @@ import { agentHandlers } from "./agents.ts";
 import { cloneHandlers } from "./clones.ts";
 import { diagnosticsHandlers } from "./diagnostics.ts";
 import { githubIssueHandlers } from "./githubIssues.ts";
+import { orcaParityHandlers } from "./orcaParity.ts";
 import { workflowHandlers } from "./workflows.ts";
 import {
   createFalqWorktree,
@@ -2638,7 +2639,9 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     }),
   };
 
-  return new Proxy(handlers as Record<string, unknown>, {
+  return new Proxy(
+    { ...(handlers as Record<string, unknown>), ...orcaParityHandlers(context) },
+    {
     get: (target, method) => {
       if (typeof method !== "string" || method in target) return target[method as string];
       const kind = wsRpcMethodKind(method);

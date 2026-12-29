@@ -96,6 +96,8 @@ import { DiffPanelLoadingState, DiffPanelShell, type DiffPanelMode } from "./Dif
 import { useDiffWorkerPool, useDiffWorkerPoolReady } from "./DiffWorkerPoolProvider";
 import { DiffStatLabel } from "./chat/DiffStatLabel";
 import { AnnotatableCodeView, type AnnotatableCodeViewHandle } from "./diffs/AnnotatableCodeView";
+import { DiffAnnotationBar } from "./diffs/DiffAnnotationBar";
+import { DiffAttributionGutter } from "./diffs/DiffAttributionGutter";
 import { DiffFileTree } from "./diffs/DiffFileTree";
 import { FileExplorerPane } from "./files/FileExplorerPane";
 import { diffFileTreeEntries } from "./diffs/diffFileTree.logic";
@@ -1967,6 +1969,21 @@ export default function DiffPanel({
       ) : (
         <>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+            {activeThreadId ? (
+              <>
+                <DiffAnnotationBar
+                  threadId={activeThreadId}
+                  filePath={selectedFilePath ?? undefined}
+                  environmentId={activeThread?.environmentId ?? null}
+                />
+                <DiffAttributionGutter
+                  threadId={activeThreadId}
+                  filePath={selectedFilePath ?? undefined}
+                  cwd={activeCwd}
+                  environmentId={activeThread?.environmentId ?? null}
+                />
+              </>
+            ) : null}
             {preview?.incomplete && (selectedPatchError || !isLoadingSelectedPatch) && (
               <p className="shrink-0 border-b border-border/70 bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground">
                 {selectedPatchError

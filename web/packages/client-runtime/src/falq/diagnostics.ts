@@ -272,9 +272,13 @@ function mapStorageCleanupReport(
   });
   const countsRec = asRecord(raw.counts);
   const removed = asNonNegInt(
-    countsRec.removed ?? entries.filter((e) => e.outcome === "removed").length,
+    countsRec.removed ??
+      raw.pruned_items ??
+      entries.filter((e) => e.outcome === "removed").length,
   );
-  const kept = asNonNegInt(countsRec.kept ?? entries.filter((e) => e.outcome === "kept").length);
+  const kept = asNonNegInt(
+    countsRec.kept ?? raw.stale_items ?? entries.filter((e) => e.outcome === "kept").length,
+  );
   const failed = asNonNegInt(
     countsRec.failed ?? entries.filter((e) => e.outcome === "failed").length,
   );
@@ -285,7 +289,10 @@ function mapStorageCleanupReport(
     entries,
     counts: { removed, kept, failed },
     omittedCount: asNonNegInt(raw.omittedCount ?? raw.omitted_count, 0),
-    bytesFreed: asNumber(raw.bytesFreed ?? raw.bytes_freed, 0),
+    bytesFreed: asNumber(
+      raw.bytesFreed ?? raw.bytes_freed ?? raw.reclaimed_bytes ?? raw.wal_reclaimed_bytes,
+      0,
+    ),
   };
 }
 

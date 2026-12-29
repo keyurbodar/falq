@@ -36,6 +36,10 @@ import type {
   OrchestrationV2ThreadShell,
 } from "@falq/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type {
+  ServerProviderUsageLimits,
+  UsageLimitSourceSnapshot,
+} from "@falq/contracts/providerUsageLimits";
 import {
   ServerConfig,
   type ServerProvider,
@@ -468,6 +472,7 @@ export function falqProviders(input: {
   readonly workspaceSnapshots?: Readonly<
     Record<string, ReadonlyArray<ServerProviderWorkspaceSnapshot>>
   >;
+  readonly usageLimitsByProvider?: Readonly<Record<string, ServerProviderUsageLimits>>;
   readonly checkedAtMs: number;
 }): ReadonlyArray<ServerProvider> {
   // Agents publish their models as `<harness>/<id>`; the rest are API models Falq calls itself.
@@ -503,10 +508,14 @@ export function falqProviders(input: {
     const defaultModelCapabilities =
       realModels.find((model) => model.capabilities !== null)?.capabilities ?? null;
     const snapshots = input.workspaceSnapshots?.[harness.id];
+    const driver = driverOf(harness.id);
+    const usageLimits =
+      input.usageLimitsByProvider?.[harness.id] ??
+      input.usageLimitsByProvider?.[String(driver)];
     return [
       {
         instanceId: harness.id,
-        driver: driverOf(harness.id),
+        driver,
         displayName: DISPLAY_NAMES[harness.id] ?? harness.id,
         enabled: harness.installed,
         installed: harness.installed,
@@ -542,6 +551,7 @@ export function falqProviders(input: {
         ...(snapshots !== undefined && snapshots.length > 0
           ? { workspaceSnapshots: snapshots }
           : {}),
+        ...(usageLimits !== undefined ? { usageLimits } : {}),
       },
     ];
   });
@@ -624,6 +634,8 @@ export function falqServerConfig(input: {
   readonly workspaceSnapshots?: Readonly<
     Record<string, ReadonlyArray<ServerProviderWorkspaceSnapshot>>
   >;
+  readonly usageLimitsByProvider?: Readonly<Record<string, ServerProviderUsageLimits>>;
+  readonly usageLimitSources?: ReadonlyArray<UsageLimitSourceSnapshot>;
   readonly cwd: string;
   readonly settings?: FalqSettings;
   /** The editors that may be on this browser's own machine. */
@@ -633,6 +645,9 @@ export function falqServerConfig(input: {
     ...input.bootstrap,
     ...(input.workspaceSnapshots !== undefined
       ? { workspaceSnapshots: input.workspaceSnapshots }
+      : {}),
+    ...(input.usageLimitsByProvider !== undefined
+      ? { usageLimitsByProvider: input.usageLimitsByProvider }
       : {}),
     checkedAtMs: input.bootstrap.server_time_ms,
   });
@@ -679,6 +694,9 @@ export function falqServerConfig(input: {
     ...base,
     keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
     providers,
+    ...(input.usageLimitSources !== undefined && input.usageLimitSources.length > 0
+      ? { usageLimitSources: input.usageLimitSources }
+      : {}),
   };
 }
 

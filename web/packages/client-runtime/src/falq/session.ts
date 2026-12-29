@@ -909,6 +909,10 @@ const connectFalq = Effect.fnUntraced(function* (
         }),
         Effect.ignore,
       ),
+      client.providerUsageLimits().pipe(
+        Effect.tap((reply) => Effect.sync(() => store.setProviderUsageLimits(reply))),
+        Effect.ignore,
+      ),
     ],
     { concurrency: "unbounded" },
   );
@@ -918,6 +922,18 @@ const connectFalq = Effect.fnUntraced(function* (
       store.applyEvent(event, cursor);
       // The event says only that there is news of the agent.
       if (event.event === "harness_updated") run(readHarnesses);
+      if (event.event === "provider_usage_limits_updated") {
+        if (event.data && typeof event.data === "object") {
+          store.setProviderUsageLimits(event.data as Record<string, unknown>);
+        } else {
+          run(
+            client.providerUsageLimits().pipe(
+              Effect.tap((reply) => Effect.sync(() => store.setProviderUsageLimits(reply))),
+              Effect.ignore,
+            ),
+          );
+        }
+      }
       if (HOT_SNAPSHOT_MUTATING_EVENTS.has(event.event)) {
         scheduleHotSnapshotSave();
       }

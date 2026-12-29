@@ -316,8 +316,8 @@ priv layer FalqServeWorker(
     jwt_secret: str,
 ): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        provide { FalqCombinedApp, FalqExtApi(cell, ext_host, access_key, jwt_secret) } {
-            .Reply(http.App.handle(mut req))
+        provide { FalqCombinedApp } {
+            .Reply(handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req))
         }
     }
 }

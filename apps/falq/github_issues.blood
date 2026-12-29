@@ -5,23 +5,23 @@
 /// (zero shell interpolation) with strict owner/repo/host/number validation.
 namespace falq
 
-// ---- route IDs (9920..9939; disjoint from ext_api 9950..10004 and WT-1 9940..9959) ----
+// ---- route IDs (9820..9839; disjoint from parity 9800..9819, usage_limits 9840..9849, gateway 9910..9911, ext_api 9950..10004) ----
 
-priv const ROUTE_GH_ISSUES_LIST: u32 = 9920u32
-priv const ROUTE_GH_ISSUES_TEMPLATES: u32 = 9921u32
-priv const ROUTE_GH_ISSUES_GET: u32 = 9922u32
-priv const ROUTE_GH_ISSUES_CREATE: u32 = 9923u32
-priv const ROUTE_GH_ISSUES_UPDATE: u32 = 9924u32
-priv const ROUTE_GH_ISSUES_COMMENT: u32 = 9925u32
-priv const ROUTE_GH_ISSUES_REACTION: u32 = 9926u32
-priv const ROUTE_GH_ISSUES_THREADS: u32 = 9927u32
-priv const ROUTE_GH_PR_GUIDE: u32 = 9928u32
-priv const ROUTE_GH_PR_ARTIFACTS: u32 = 9929u32
-priv const ROUTE_GH_PR_STACK: u32 = 9930u32
-priv const ROUTE_GH_REPOS_LOOKUP: u32 = 9931u32
-priv const ROUTE_GH_REPOS_PUBLISH: u32 = 9932u32
-priv const ROUTE_GH_REPOS_STAR_GET: u32 = 9933u32
-priv const ROUTE_GH_REPOS_STAR_POST: u32 = 9934u32
+priv const ROUTE_GH_ISSUES_LIST: u32 = 9820u32
+priv const ROUTE_GH_ISSUES_TEMPLATES: u32 = 9821u32
+priv const ROUTE_GH_ISSUES_GET: u32 = 9822u32
+priv const ROUTE_GH_ISSUES_CREATE: u32 = 9823u32
+priv const ROUTE_GH_ISSUES_UPDATE: u32 = 9824u32
+priv const ROUTE_GH_ISSUES_COMMENT: u32 = 9825u32
+priv const ROUTE_GH_ISSUES_REACTION: u32 = 9826u32
+priv const ROUTE_GH_ISSUES_THREADS: u32 = 9827u32
+priv const ROUTE_GH_PR_GUIDE: u32 = 9828u32
+priv const ROUTE_GH_PR_ARTIFACTS: u32 = 9829u32
+priv const ROUTE_GH_PR_STACK: u32 = 9830u32
+priv const ROUTE_GH_REPOS_LOOKUP: u32 = 9831u32
+priv const ROUTE_GH_REPOS_PUBLISH: u32 = 9832u32
+priv const ROUTE_GH_REPOS_STAR_GET: u32 = 9833u32
+priv const ROUTE_GH_REPOS_STAR_POST: u32 = 9834u32
 
 priv const GH_TEMPLATE_MAX_BYTES: u64 = 262_144u64
 priv const GH_TEMPLATE_MAX_COUNT: u64 = 50u64

@@ -2257,6 +2257,9 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     b.add(.Get, "/api/v1/extensions/{id}/local-sync", ROUTE_EXT_LOCAL_SYNC_GET, policy)?
     b.add(.Post, "/api/v1/extensions/{id}/local-sync", ROUTE_EXT_LOCAL_SYNC_POST, http.RoutePolicy { body_plan: plan, max_body: .Some(LOCAL_SYNC_MAX_BODY_BYTES) })?
     b.add(.Get, "/api/v1/mobile/latest", ROUTE_MOBILE_LATEST, policy)?
+    add_parity_routes(mut b, policy)?
+    add_github_ext_routes(mut b, policy)?
+    add_usage_limits_routes(mut b, policy)?
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
@@ -2283,6 +2286,18 @@ pub layer FalqExtApi(
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req)
+    }
+}
+
+/// Handles extension, sync, GitHub, workflow, projection, and usage-limits endpoints over the inner `http.App`.
+pub fn handle_falq_ext_request(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    access_key: str,
+    jwt_secret: str,
+    mut req: http.Request,
+) -> http.Response needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
         match req.route_id {
             ROUTE_EXT_AUTH_CREATE => {
                 let fx = FalqRuntime.from_cell(cell)
@@ -2532,6 +2547,19 @@ pub layer FalqExtApi(
                 handle_mobile_latest(fx)
             }
             _ => {
+                if req.route_id >= 9800u32 && req.route_id <= 9849u32 {
+                    let fx = FalqRuntime.from_cell(cell)
+                    defer FalqRuntime.close(move fx)
+                    if dispatch_parity_route(req.route_id, fx, ext_host, req) is .Some(resp) {
+                        return resp
+                    }
+                    if dispatch_github_ext_route(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
+                    if dispatch_usage_limits_route_live(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
+                }
                 let is_bootstrap = req.method() == .Get && std.bytes.eq(req.path(), "/api/v1/bootstrap")
                 let res = http.App.handle(mut req)
                 if !is_bootstrap { return res }
@@ -2540,5 +2568,4 @@ pub layer FalqExtApi(
                 with_session_cookie(fx.sessions, req, move res, access_key, jwt_secret, serves_tls(ext_host))
             }
         }
-    }
 }

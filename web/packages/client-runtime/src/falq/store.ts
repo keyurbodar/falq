@@ -15,6 +15,10 @@ import type {
 } from "@falq/contracts/orchestrationV2";
 import type { ProviderRequestKind } from "@falq/contracts/providerPolicy";
 import type {
+  ServerProviderUsageLimits,
+  UsageLimitSourceSnapshot,
+} from "@falq/contracts/providerUsageLimits";
+import type {
   ServerConfig,
   ServerConfigStreamEvent,
   ServerProviderWorkspaceSnapshot,
@@ -2108,6 +2112,29 @@ export class FalqStore {
 
   /** Where the server is reached; null until a connection says. */
   httpBaseUrl: string | null = null;
+  #usageLimitsByProvider: Record<string, ServerProviderUsageLimits> = {};
+  #usageLimitSources: ReadonlyArray<UsageLimitSourceSnapshot> = [];
+
+  setProviderUsageLimits(raw: Record<string, unknown> | null | undefined): void {
+    if (!raw || typeof raw !== "object") return;
+    const providers = raw.providers;
+    let changed = false;
+    if (providers && typeof providers === "object" && !Array.isArray(providers)) {
+      const next: Record<string, ServerProviderUsageLimits> = { ...this.#usageLimitsByProvider };
+      for (const [id, limits] of Object.entries(providers as Record<string, unknown>)) {
+        if (limits && typeof limits === "object" && !Array.isArray(limits)) {
+          next[id] = limits as ServerProviderUsageLimits;
+          changed = true;
+        }
+      }
+      this.#usageLimitsByProvider = next;
+    }
+    if (Array.isArray(raw.sources)) {
+      this.#usageLimitSources = raw.sources as ReadonlyArray<UsageLimitSourceSnapshot>;
+      changed = true;
+    }
+    if (changed) this.#emitConfig();
+  }
 
   /** A server that tells of its projects folder is one that can start an editor. */
   #editors(): ReadonlyArray<EditorId> {
@@ -2128,6 +2155,8 @@ export class FalqStore {
       descriptor: named ? { ...this.descriptor, label: environmentName.trim() } : this.descriptor,
       bootstrap: this.#catalog,
       workspaceSnapshots,
+      usageLimitsByProvider: this.#usageLimitsByProvider,
+      usageLimitSources: this.#usageLimitSources,
       settings: this.#settings,
       editors: this.#editors(),
       cwd: this.projects()[0]?.cwd ?? "",

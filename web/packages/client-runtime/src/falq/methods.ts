@@ -1086,6 +1086,14 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       if (input.refreshModels === true || input.fresh === true) {
         yield* Effect.asVoid(refreshModels);
       }
+      const usageLimitsReply = yield* (
+        input.usageLimitsCommand === true || input.fresh === true
+          ? client.refreshProviderUsageLimits()
+          : client.providerUsageLimits()
+      ).pipe(Effect.catch(() => Effect.succeed(null)));
+      if (usageLimitsReply !== null) {
+        store.setProviderUsageLimits(usageLimitsReply);
+      }
       const cwd = input.cwd?.trim() ?? "";
       const catalog = yield* client
         .harnessCatalog({

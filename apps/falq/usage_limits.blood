@@ -12,10 +12,11 @@
 /// `agent.APP_EVENTS_TOPIC`.
 namespace falq
 
-// ---- route IDs (reserved range 9910..9914) ----
+// ---- route IDs (reserved range 9840..9849; disjoint from parity 9800..9819, github 9820..9839, gateway 9910..9911, ext_api 9950..10004) ----
 
-pub const ROUTE_USAGE_LIMITS_GET: u32 = 9910u32
-pub const ROUTE_USAGE_LIMITS_REFRESH: u32 = 9911u32
+pub const ROUTE_USAGE_LIMITS_GET: u32 = 9840u32
+pub const ROUTE_USAGE_LIMITS_REFRESH: u32 = 9841u32
+pub const ROUTE_USAGE_LIMITS_INGEST: u32 = 9842u32
 
 /// SQLite `falq_meta` key storing the last persisted usage-limits snapshot JSON.
 pub const USAGE_LIMITS_META_KEY: str = "provider_usage_limits_cache_json"
@@ -1029,7 +1030,7 @@ priv fn ul_find_binary(env: [str], name: str, home_dir: str, extra_rel_dirs: [st
     .None
 }
 
-priv fn ul_http_get(url: str, headers: [(str, str)]) -> Result<(u16, str), str> needs { http.Client } {
+priv fn ul_http_get_client(url: str, headers: [(str, str)]) -> Result<(u16, str), str> needs { http.Client } {
     let req = http.ClientRequest.new(.Get, url)
         .with_timeout(http.ClientTimeout {
             connect_ms: UL_HTTP_TIMEOUT_MS,
@@ -1050,6 +1051,46 @@ priv fn ul_http_get(url: str, headers: [(str, str)]) -> Result<(u16, str), str> 
         .Ok(resp) => .Ok((resp.status, std.text.from_utf8_slice(resp.body.view_of()) ?? ""))
         .Err(err) => .Err(err.describe())
     }
+}
+
+priv fn ul_http_get_curl(url: str, headers: [(str, str)]) -> Result<(u16, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let raw = std.sys.Random.bytes(12u64) ?? return .Err("random failed")
+    let hdr_path = "/tmp/falq-ul-${std.enc.hex_str(raw.view_of())}.cfg"
+    let cfg_lines: Vec<str> = []
+    for (k, v) in headers {
+        let clean_k = k.replace("\r", "").replace("\n", "").replace("\"", "")
+        let clean_v = v.replace("\r", "").replace("\n", "").replace("\"", "")
+        cfg_lines.push("header = \"${clean_k}: ${clean_v}\"")
+    }
+    let cfg_body = std.text.join(cfg_lines, "\n")
+    if !write_private(hdr_path, cfg_body) {
+        return .Err("failed to write curl header config")
+    }
+    defer { let _ = (try std.sys.Fs.remove(hdr_path)).is_ok() }
+    let ran = std.sys.Process.run_status(std.sys.Command {
+        program: "curl",
+        args: ["-sS", "--max-time", "5", "-K", hdr_path.clone(), "-w", "\n%{http_code}", url.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 6_000_000_000u64,
+    }) catch {
+        std.sys.IoError { .. } => return .Err("curl request failed")
+    }
+    if ran.timed_out {
+        return .Err("http request timed out")
+    }
+    let out = ran.stdout
+    let nl = (try out.rfind("\n")).ok()
+    let (body, code_str) = match nl {
+        .Some(idx) => (out[0u64..idx].clone(), out[(idx + 1u64)..out.len()].trim())
+        .None => ("", out.trim())
+    }
+    let status_u64 = (try std.num.parse_u64(code_str)).ok() ?? 0u64
+    if status_u64 == 0u64 || status_u64 > 599u64 {
+        return .Err("curl failed: ${ran.stderr.trim()}")
+    }
+    .Ok((status_u64.to_u16(), body))
 }
 
 priv fn ul_unavailable(checked_at: str, reason: str, message: str = "") -> ProviderUsageLimitsWire {
@@ -1114,17 +1155,8 @@ priv fn ul_read_claude_token(home_dir: str, env: [str]) -> str needs { std.sys.F
     ul_env_var(env, "CLAUDE_CODE_OAUTH_TOKEN")
 }
 
-priv fn ul_probe_claude(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
-    let token = ul_read_claude_token(home_dir, env)
-    if token.is_empty() {
-        return ul_unavailable(checked_at, "unsupported")
-    }
-    let headers: Vec<(str, str)> = [
-        ("Authorization", "Bearer ${token}"),
-        ("anthropic-beta", "oauth-2025-04-20"),
-        ("User-Agent", "falq"),
-    ]
-    match ul_http_get(UL_CLAUDE_USAGE_URL, headers.view_of()) {
+priv fn ul_decode_claude_http(res: Result<(u16, str), str>, checked_at: str) -> ProviderUsageLimitsWire {
+    match res {
         .Ok((status, body)) => {
             if status == 401u16 || status == 403u16 {
                 return ul_unavailable(checked_at, "unsupported", "Claude OAuth token unauthorized")
@@ -1137,6 +1169,20 @@ priv fn ul_probe_claude(home_dir: str, env: [str], checked_at: str) -> ProviderU
         }
         .Err(msg) => ul_unavailable(checked_at, "probeFailed", msg)
     }
+}
+
+priv fn ul_probe_claude(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
+    let token = ul_read_claude_token(home_dir, env)
+    if token.is_empty() { return ul_unavailable(checked_at, "unsupported") }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("anthropic-beta", "oauth-2025-04-20"), ("User-Agent", "falq")]
+    ul_decode_claude_http(ul_http_get_client(UL_CLAUDE_USAGE_URL, headers.view_of()), checked_at)
+}
+
+priv fn ul_probe_claude_live(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let token = ul_read_claude_token(home_dir, env)
+    if token.is_empty() { return ul_unavailable(checked_at, "unsupported") }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("anthropic-beta", "oauth-2025-04-20"), ("User-Agent", "falq")]
+    ul_decode_claude_http(ul_http_get_curl(UL_CLAUDE_USAGE_URL, headers.view_of()), checked_at)
 }
 
 priv fn ul_extract_opencode_key_value(raw: str) -> str {
@@ -1191,16 +1237,8 @@ priv fn ul_resolve_opencode_key(home_dir: str, env: [str]) -> str needs { std.sy
     ul_env_var(env, "OPENCODE_API_KEY")
 }
 
-priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
-    let key = ul_resolve_opencode_key(home_dir, env)
-    if key.is_empty() {
-        return ul_unavailable(checked_at, "unsupported")
-    }
-    let headers: Vec<(str, str)> = [
-        ("Authorization", "Bearer ${key}"),
-        ("User-Agent", "falq"),
-    ]
-    match ul_http_get(UL_OPENCODE_USAGE_URL, headers.view_of()) {
+priv fn ul_decode_opencode_http(res: Result<(u16, str), str>, checked_at: str) -> ProviderUsageLimitsWire {
+    match res {
         .Ok((status, body)) => {
             if status == 401u16 || status == 403u16 {
                 return ul_unavailable(checked_at, "unsupported", "OpenCode API key unauthorized")
@@ -1213,6 +1251,20 @@ priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str) -> Provide
         }
         .Err(msg) => ul_unavailable(checked_at, "probeFailed", msg)
     }
+}
+
+priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
+    let key = ul_resolve_opencode_key(home_dir, env)
+    if key.is_empty() { return ul_unavailable(checked_at, "unsupported") }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${key}"), ("User-Agent", "falq")]
+    ul_decode_opencode_http(ul_http_get_client(UL_OPENCODE_USAGE_URL, headers.view_of()), checked_at)
+}
+
+priv fn ul_probe_opencode_live(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let key = ul_resolve_opencode_key(home_dir, env)
+    if key.is_empty() { return ul_unavailable(checked_at, "unsupported") }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${key}"), ("User-Agent", "falq")]
+    ul_decode_opencode_http(ul_http_get_curl(UL_OPENCODE_USAGE_URL, headers.view_of()), checked_at)
 }
 
 priv fn ul_resolve_github_token(home_dir: str, env: [str]) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -1236,17 +1288,8 @@ priv fn ul_resolve_github_token(home_dir: str, env: [str]) -> str needs { std.sy
     ul_env_var(env, "GITHUB_TOKEN")
 }
 
-priv fn ul_probe_copilot(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, http.Client } {
-    let token = ul_resolve_github_token(home_dir, env)
-    if token.is_empty() {
-        return ul_unavailable(checked_at, "unsupported")
-    }
-    let headers: Vec<(str, str)> = [
-        ("Authorization", "Bearer ${token}"),
-        ("User-Agent", "falq"),
-        ("Accept", "application/json"),
-    ]
-    match ul_http_get(UL_COPILOT_USAGE_URL, headers.view_of()) {
+priv fn ul_decode_copilot_http(res: Result<(u16, str), str>, checked_at: str) -> ProviderUsageLimitsWire {
+    match res {
         .Ok((status, body)) => {
             if status == 401u16 || status == 403u16 || status == 404u16 {
                 return ul_unavailable(checked_at, "unsupported", "GitHub Copilot quota unavailable")
@@ -1259,6 +1302,20 @@ priv fn ul_probe_copilot(home_dir: str, env: [str], checked_at: str) -> Provider
         }
         .Err(msg) => ul_unavailable(checked_at, "probeFailed", msg)
     }
+}
+
+priv fn ul_probe_copilot(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, http.Client } {
+    let token = ul_resolve_github_token(home_dir, env)
+    if token.is_empty() { return ul_unavailable(checked_at, "unsupported") }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("User-Agent", "falq"), ("Accept", "application/json")]
+    ul_decode_copilot_http(ul_http_get_client(UL_COPILOT_USAGE_URL, headers.view_of()), checked_at)
+}
+
+priv fn ul_probe_copilot_live(home_dir: str, env: [str], checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let token = ul_resolve_github_token(home_dir, env)
+    if token.is_empty() { return ul_unavailable(checked_at, "unsupported") }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("User-Agent", "falq"), ("Accept", "application/json")]
+    ul_decode_copilot_http(ul_http_get_curl(UL_COPILOT_USAGE_URL, headers.view_of()), checked_at)
 }
 
 priv fn ul_probe_codex(
@@ -1337,12 +1394,8 @@ priv fn ul_parse_configured_sources(env: [str]) -> Vec<UlHttpSourceSpec> {
     out
 }
 
-priv fn ul_probe_http_source(spec: UlHttpSourceSpec, checked_at: str) -> UsageLimitSourceSnapshotWire needs { http.Client } {
-    let headers: Vec<(str, str)> = [("User-Agent", "falq"), ("Accept", "application/json")]
-    if !spec.token.is_empty() {
-        headers.push(("Authorization", "Bearer ${spec.token}"))
-    }
-    match ul_http_get(spec.url, headers.view_of()) {
+priv fn ul_decode_http_source(spec: UlHttpSourceSpec, res: Result<(u16, str), str>, checked_at: str) -> UsageLimitSourceSnapshotWire {
+    match res {
         .Ok((status, body)) => {
             if status < 200u16 || status >= 300u16 {
                 return UsageLimitSourceSnapshotWire {
@@ -1371,9 +1424,25 @@ priv fn ul_probe_http_source(spec: UlHttpSourceSpec, checked_at: str) -> UsageLi
             label: spec.label.clone(),
             endpoint: spec.url.clone(),
             checked_at: checked_at.clone(),
-            error: msg,
+            error: msg.clone(),
         }
     }
+}
+
+priv fn ul_probe_http_source(spec: UlHttpSourceSpec, checked_at: str) -> UsageLimitSourceSnapshotWire needs { http.Client } {
+    let headers: Vec<(str, str)> = [("User-Agent", "falq"), ("Accept", "application/json")]
+    if !spec.token.is_empty() {
+        headers.push(("Authorization", "Bearer ${spec.token}"))
+    }
+    ul_decode_http_source(spec, ul_http_get_client(spec.url, headers.view_of()), checked_at)
+}
+
+priv fn ul_probe_http_source_live(spec: UlHttpSourceSpec, checked_at: str) -> UsageLimitSourceSnapshotWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let headers: Vec<(str, str)> = [("User-Agent", "falq"), ("Accept", "application/json")]
+    if !spec.token.is_empty() {
+        headers.push(("Authorization", "Bearer ${spec.token}"))
+    }
+    ul_decode_http_source(spec, ul_http_get_curl(spec.url, headers.view_of()), checked_at)
 }
 
 // ---- SQLite cache & broadcast ----
@@ -1411,7 +1480,7 @@ priv fn ul_is_known_provider(id: str) -> bool {
 priv fn ul_refresh_all(
     fx: FalqRuntime,
     provider_filter: str = "",
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     let checked_at = ul_now_rfc3339()
     let prev_snap = ul_load_cached_snapshot(fx)
     let prev_providers: Map<str, ProviderUsageLimitsWire> = if prev_snap is .Some(ps) { ps.providers } else { Map.new() }
@@ -1445,29 +1514,15 @@ priv fn ul_refresh_all(
     let prev_cursor = prev_providers.lookup_str("cursor")
     let source_specs = ul_parse_configured_sources(env.view_of())
 
-    let (agy_res, claude_res, opencode_res, copilot_res, codex_res, cursor_res, sources_res) = scope {
-        let t_agy = fork { ul_probe_antigravity(home.clone(), env.view_of(), checked_at.clone()) }
-        let t_claude = fork { ul_probe_claude(home.clone(), env.view_of(), checked_at.clone()) }
-        let t_opencode = fork { ul_probe_opencode(home.clone(), env.view_of(), checked_at.clone()) }
-        let t_copilot = fork { ul_probe_copilot(home.clone(), env.view_of(), checked_at.clone()) }
-        let t_codex = fork { ul_probe_codex(home.clone(), env.view_of(), prev_codex.clone(), checked_at.clone()) }
-        let t_cursor = fork { ul_probe_cursor(env.view_of(), prev_cursor.clone(), checked_at.clone()) }
-        let t_sources = fork {
-            let out: Vec<UsageLimitSourceSnapshotWire> = []
-            for spec in source_specs {
-                out.push(ul_probe_http_source(spec, checked_at.clone()))
-            }
-            out
-        }
-        (
-            std.tasks.Task.join_ok(move t_agy),
-            std.tasks.Task.join_ok(move t_claude),
-            std.tasks.Task.join_ok(move t_opencode),
-            std.tasks.Task.join_ok(move t_copilot),
-            std.tasks.Task.join_ok(move t_codex),
-            std.tasks.Task.join_ok(move t_cursor),
-            std.tasks.Task.join_ok(move t_sources),
-        )
+    let agy_res = ul_probe_antigravity(home, env.view_of(), checked_at)
+    let claude_res = ul_probe_claude(home, env.view_of(), checked_at)
+    let opencode_res = ul_probe_opencode(home, env.view_of(), checked_at)
+    let copilot_res = ul_probe_copilot(home, env.view_of(), checked_at)
+    let codex_res = ul_probe_codex(home, env.view_of(), prev_codex, checked_at)
+    let cursor_res = ul_probe_cursor(env.view_of(), prev_cursor, checked_at)
+    let sources_res: Vec<UsageLimitSourceSnapshotWire> = []
+    for spec in source_specs {
+        sources_res.push(ul_probe_http_source(spec, checked_at))
     }
 
     let next_providers: Map<str, ProviderUsageLimitsWire> = Map.new()
@@ -1551,16 +1606,78 @@ pub fn merge_live_usage_window(
 
 // ---- HTTP router registration & dispatch ----
 
-/// Registers `GET /api/v1/providers/usage-limits` and `POST /api/v1/providers/usage-limits/refresh`.
+/// Registers `GET /api/v1/providers/usage-limits`, `POST /api/v1/providers/usage-limits/refresh`,
+/// and `POST /api/v1/providers/usage-limits/ingest`.
 pub fn add_usage_limits_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
     b.add(.Get, "/api/v1/providers/usage-limits", ROUTE_USAGE_LIMITS_GET, policy)?
     b.add(.Post, "/api/v1/providers/usage-limits/refresh", ROUTE_USAGE_LIMITS_REFRESH, policy)?
+    b.add(.Post, "/api/v1/providers/usage-limits/ingest", ROUTE_USAGE_LIMITS_INGEST, policy)?
+}
+
+priv fn ul_refresh_all_live(
+    fx: FalqRuntime,
+    provider_filter: str = "",
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let checked_at = ul_now_rfc3339()
+    let prev_snap = ul_load_cached_snapshot(fx)
+    let prev_providers: Map<str, ProviderUsageLimitsWire> = if prev_snap is .Some(ps) { ps.providers } else { Map.new() }
+    let prev_sources: Vec<UsageLimitSourceSnapshotWire> = if prev_snap is .Some(ps) { ps.sources } else { [] }
+    let home = fx.home_dir.clone()
+    let env = fx.base_child_env.clone()
+
+    if !provider_filter.is_empty() {
+        let prev_one = prev_providers.lookup_str(provider_filter)
+        let fresh_one = match provider_filter {
+            "antigravity" => ul_probe_antigravity(home, env.view_of(), checked_at)
+            "claude" => ul_probe_claude_live(home, env.view_of(), checked_at)
+            "opencode" => ul_probe_opencode_live(home, env.view_of(), checked_at)
+            "copilot" => ul_probe_copilot_live(home, env.view_of(), checked_at)
+            "codex" => ul_probe_codex(home, env.view_of(), prev_one, checked_at)
+            "cursor" => ul_probe_cursor(env.view_of(), prev_one, checked_at)
+            _ => ul_unavailable(checked_at, "unsupported")
+        }
+        let merged = merge_provider_probe_result(prev_one, fresh_one)
+        let _ = prev_providers.insert(provider_filter.clone(), merged)
+        return ul_save_and_broadcast(fx, UsageLimitsSnapshotWire {
+            ok: true,
+            checked_at: checked_at,
+            providers: prev_providers,
+            sources: prev_sources,
+        })
+    }
+
+    let prev_codex = prev_providers.lookup_str("codex")
+    let prev_cursor = prev_providers.lookup_str("cursor")
+    let source_specs = ul_parse_configured_sources(env.view_of())
+    let agy_res = ul_probe_antigravity(home, env.view_of(), checked_at)
+    let claude_res = ul_probe_claude_live(home, env.view_of(), checked_at)
+    let opencode_res = ul_probe_opencode_live(home, env.view_of(), checked_at)
+    let copilot_res = ul_probe_copilot_live(home, env.view_of(), checked_at)
+    let codex_res = ul_probe_codex(home, env.view_of(), prev_codex, checked_at)
+    let cursor_res = ul_probe_cursor(env.view_of(), prev_cursor, checked_at)
+    let sources_res: Vec<UsageLimitSourceSnapshotWire> = []
+    for spec in source_specs {
+        sources_res.push(ul_probe_http_source_live(spec, checked_at))
+    }
+    let next_providers: Map<str, ProviderUsageLimitsWire> = Map.new()
+    let _ = next_providers.insert("antigravity", merge_provider_probe_result(prev_providers.lookup_str("antigravity"), agy_res))
+    let _ = next_providers.insert("claude", merge_provider_probe_result(prev_providers.lookup_str("claude"), claude_res))
+    let _ = next_providers.insert("codex", merge_provider_probe_result(prev_providers.lookup_str("codex"), codex_res))
+    let _ = next_providers.insert("opencode", merge_provider_probe_result(prev_providers.lookup_str("opencode"), opencode_res))
+    let _ = next_providers.insert("copilot", merge_provider_probe_result(prev_providers.lookup_str("copilot"), copilot_res))
+    let _ = next_providers.insert("cursor", merge_provider_probe_result(prev_providers.lookup_str("cursor"), cursor_res))
+    ul_save_and_broadcast(fx, UsageLimitsSnapshotWire {
+        ok: true,
+        checked_at: checked_at,
+        providers: next_providers,
+        sources: sources_res,
+    })
 }
 
 priv fn ul_handle_get(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     let refresh_param = std.text.ascii_lower_str(query_value(req, "refresh"))
     let force_refresh = refresh_param == "1" || refresh_param == "true"
     if !force_refresh {
@@ -1571,37 +1688,97 @@ priv fn ul_handle_get(
     json_raw_response(200u16, ul_refresh_all(fx, ""))
 }
 
+priv fn ul_handle_get_live(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let refresh_param = std.text.ascii_lower_str(query_value(req, "refresh"))
+    let force_refresh = refresh_param == "1" || refresh_param == "true"
+    if !force_refresh {
+        if ul_load_cached_snapshot(fx) is .Some(cached) && is_usage_cache_fresh(cached.checked_at, std.sys.Clock.wall().ns) {
+            return json_raw_response(200u16, encode_usage_limits_snapshot_json(cached))
+        }
+    }
+    json_raw_response(200u16, ul_refresh_all_live(fx, ""))
+}
+
+priv fn ul_parse_refresh_provider(req: http.Request) -> Result<str, http.Response> {
+    let body = req.body_bytes()
+    if body.is_empty() { return .Ok("") }
+    let parsed = std.json.Value.parse_bytes(body) catch {
+        std.json.Bad { .. } => return .Err(http.Response.error_json(400u16, "invalid_json", "request body must be valid JSON"))
+    }
+    if !parsed.is_object() {
+        return .Err(http.Response.error_json(400u16, "invalid_json", "request body must be a JSON object"))
+    }
+    let provider_filter = ul_get_str(parsed, "provider")
+    if !provider_filter.is_empty() && !ul_is_known_provider(provider_filter) {
+        return .Err(http.Response.error_json(400u16, "invalid_provider", "unknown provider '${provider_filter}'"))
+    }
+    .Ok(provider_filter)
+}
+
 priv fn ul_handle_refresh(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout } {
-    let provider_filter = ""
-    let body = req.body_bytes()
-    if !body.is_empty() {
-        let parsed = std.json.Value.parse_bytes(body) catch {
-            std.json.Bad { .. } => return http.Response.error_json(400u16, "invalid_json", "request body must be valid JSON")
-        }
-        if !parsed.is_object() {
-            return http.Response.error_json(400u16, "invalid_json", "request body must be a JSON object")
-        }
-        provider_filter = ul_get_str(parsed, "provider")
-        if !provider_filter.is_empty() && !ul_is_known_provider(provider_filter) {
-            return http.Response.error_json(400u16, "invalid_provider", "unknown provider '${provider_filter}'")
-        }
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
+    match ul_parse_refresh_provider(req) {
+        .Ok(pf) => json_raw_response(200u16, ul_refresh_all(fx, pf))
+        .Err(resp) => resp
     }
-    json_raw_response(200u16, ul_refresh_all(fx, provider_filter))
 }
 
-/// Dispatches usage-limits routes (`ROUTE_USAGE_LIMITS_GET` and `ROUTE_USAGE_LIMITS_REFRESH`).
-/// Returns `.None` for any other `route_id`.
-pub fn dispatch_usage_limits_route(
+priv fn ul_handle_refresh_live(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    match ul_parse_refresh_provider(req) {
+        .Ok(pf) => json_raw_response(200u16, ul_refresh_all_live(fx, pf))
+        .Err(resp) => resp
+    }
+}
+
+priv fn ul_handle_ingest(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let parsed = std.json.Value.parse_bytes(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "invalid_json", "request body must be valid JSON")
+    }
+    let provider = ul_get_str(parsed, "provider")
+    let raw_window = if parsed.get_view("payload") is .Some(v) {
+        std.json.encode(v)
+    } else {
+        std.json.encode(parsed)
+    }
+    let merged = merge_live_usage_window(fx, provider, raw_window)
+    http.Response.json(200u16, OkReply { ok: merged })
+}
+
+/// Dispatches usage-limits routes using `http.Client` (deterministic test seam with `http.Client.Stub`).
+priv fn dispatch_usage_limits_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_USAGE_LIMITS_GET => .Some(ul_handle_get(fx, req))
         ROUTE_USAGE_LIMITS_REFRESH => .Some(ul_handle_refresh(fx, req))
+        ROUTE_USAGE_LIMITS_INGEST => .Some(ul_handle_ingest(fx, req))
+        _ => .None
+    }
+}
+
+/// Dispatches usage-limits routes in `FalqExtApi` using OpenSSL-audited `curl` + private `0600` header file.
+pub fn dispatch_usage_limits_route_live(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    match route_id {
+        ROUTE_USAGE_LIMITS_GET => .Some(ul_handle_get_live(fx, req))
+        ROUTE_USAGE_LIMITS_REFRESH => .Some(ul_handle_refresh_live(fx, req))
+        ROUTE_USAGE_LIMITS_INGEST => .Some(ul_handle_ingest(fx, req))
         _ => .None
     }
 }

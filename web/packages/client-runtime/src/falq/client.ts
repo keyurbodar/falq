@@ -2499,6 +2499,18 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         "/api/v1/storage/cleanup",
         { method: "POST", json: {} },
       ),
+    providerUsageLimits: (refresh?: boolean) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/providers/usage-limits",
+        { query: refresh === true ? { refresh: "1" } : undefined },
+      ),
+    refreshProviderUsageLimits: (provider?: string) =>
+      request(
+        (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
+        "/api/v1/providers/usage-limits/refresh",
+        { method: "POST", json: provider ? { provider } : {} },
+      ),
   };
 }
 

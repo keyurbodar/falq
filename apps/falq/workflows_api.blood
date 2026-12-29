@@ -644,7 +644,7 @@ pub struct StatefulRoutineEvalInput {
 /// Evaluates `input.condition_cmd` against `(input.condition_op, input.condition_value)`, records the run in `routine_runs`
 /// (bounded to `store.ROUTINE_RUN_HISTORY_LIMIT` = 20 runs), updates `routine_state.last_state_json`,
 /// and dispatches a push notification on failure or condition/change match.
-pub fn evaluate_stateful_routine_and_record(
+priv fn evaluate_stateful_routine_and_record(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     input: StatefulRoutineEvalInput,

@@ -1,0 +1,408 @@
+/// Tests for durable workflow journal, clocks, deferreds, FIFO concurrency pools,
+/// LIFO saga compensations, routine schedule extensions, and webhook dedupe.
+namespace store
+
+priv fn wf_test_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let st = Store.open_memory()?
+    errdefer Store.close(move st)
+    st.ensure_workflow_engine_schema()?
+    st
+}
+
+test "workflow_store schema is idempotent and preserves rows" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+        st.wf_upsert_run(WfRunRow {
+            run_id: "run-1",
+            workflow: "deploy",
+            title: "Deploy v1",
+            started_at_ms: 100i64,
+            updated_at_ms: 100i64,
+        })?
+        st.ensure_workflow_engine_schema()?
+        let loaded = st.wf_get_run("run-1")?
+        assert loaded is .Some(r) && r.workflow == "deploy" && r.title == "Deploy v1"
+    }
+}
+
+test "workflow_store run idempotency dedup, child runs, list filtering, and cascade delete" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        st.wf_upsert_run(WfRunRow {
+            run_id: "run-a",
+            workflow: "release",
+            version: 2i64,
+            idempotency_key: "rel-2026-01",
+            title: "Release Jan",
+            status: "running",
+            payload_json: "{\"tag\":\"v2.0\"}",
+            tags_json: "[\"prod\"]",
+            started_at_ms: 1000i64,
+            updated_at_ms: 2000i64,
+        })?
+
+        // Lookup by idempotency key succeeds; empty key returns None.
+        let found = st.wf_find_run_by_idempotency("release", 2i64, "rel-2026-01")?
+        assert found is .Some(r) && r.run_id == "run-a" && r.payload_json == "{\"tag\":\"v2.0\"}"
+        assert st.wf_find_run_by_idempotency("release", 1i64, "rel-2026-01")?.is_none()
+        assert st.wf_find_run_by_idempotency("release", 2i64, "")?.is_none()
+
+        // Different run_id with same (workflow, version, idempotency_key) is rejected by unique index.
+        let dup_res = try st.wf_upsert_run(WfRunRow {
+            run_id: "run-a-dup",
+            workflow: "release",
+            version: 2i64,
+            idempotency_key: "rel-2026-01",
+            title: "Duplicate",
+        })
+        assert dup_res.is_err()
+
+        // Multiple runs with empty idempotency_key are allowed.
+        st.wf_upsert_run(WfRunRow {
+            run_id: "child-1",
+            workflow: "sub",
+            title: "Child 1",
+            status: "completed",
+            parent_run_id: "run-a",
+            parent_step: "fanout",
+            started_at_ms: 1100i64,
+            updated_at_ms: 1500i64,
+            ended_at_ms: 1500i64,
+        })?
+        st.wf_upsert_run(WfRunRow {
+            run_id: "child-2",
+            workflow: "sub",
+            title: "Child 2",
+            status: "skipped",
+            parent_run_id: "run-a",
+            parent_step: "fanout",
+            started_at_ms: 1200i64,
+            updated_at_ms: 1200i64,
+        })?
+
+        let children = st.wf_list_child_runs("run-a")?
+        assert children.len() == 2u64 && children[0].run_id == "child-1" && children[1].run_id == "child-2"
+
+        let visible = st.wf_list_runs(50i64, false)?
+        assert visible.len() == 2u64 && visible[0].run_id == "run-a" && visible[1].run_id == "child-1"
+        let all_runs = st.wf_list_runs(50i64, true)?
+        assert all_runs.len() == 3u64
+
+        // Cascade delete removes associated rows too.
+        st.wf_upsert_step(WfStepRow { run_id: "run-a", step_name: "s1", status: "completed" })?
+        assert st.wf_delete_run("run-a")?
+        assert !st.wf_delete_run("run-a")?
+        assert st.wf_get_run("run-a")?.is_none()
+        assert st.wf_list_steps("run-a")?.is_empty()
+    }
+}
+
+test "workflow_store step memoization round-trip and ordering" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        st.wf_upsert_step(WfStepRow {
+            run_id: "run-s",
+            step_name: "second",
+            step_order: 2i64,
+            kind: "agent",
+            status: "running",
+            attempts: 1i64,
+            max_attempts: 3i64,
+            thread_id: "th-2",
+            started_at_ms: 200i64,
+        })?
+        st.wf_upsert_step(WfStepRow {
+            run_id: "run-s",
+            step_name: "first",
+            step_order: 1i64,
+            kind: "step",
+            status: "completed",
+            attempts: 1i64,
+            result_json: "{\"ok\":true}",
+            said: "done",
+            started_at_ms: 100i64,
+            ended_at_ms: 150i64,
+        })?
+        // Update second step in-place.
+        st.wf_upsert_step(WfStepRow {
+            run_id: "run-s",
+            step_name: "second",
+            step_order: 2i64,
+            kind: "agent",
+            status: "completed",
+            attempts: 2i64,
+            max_attempts: 3i64,
+            thread_id: "th-2",
+            result_json: "\"merged\"",
+            started_at_ms: 200i64,
+            ended_at_ms: 350i64,
+        })?
+
+        let got = st.wf_get_step("run-s", "second")?
+        assert got is .Some(s) && s.attempts == 2i64 && s.result_json == "\"merged\"" && s.ended_at_ms == 350i64
+
+        let steps = st.wf_list_steps("run-s")?
+        assert steps.len() == 2u64 && steps[0].step_name == "first" && steps[1].step_name == "second"
+    }
+}
+
+test "workflow_store deferreds resolve exactly once and support token lookup" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        let created = st.wf_create_deferred(WfDeferredRow {
+            run_id: "run-d",
+            deferred_name: "approve-prod",
+            token: "tok-abc-123",
+            kind: "approval",
+            request_json: "{\"prompt\":\"Deploy to prod?\"}",
+            thread_id: "th-1",
+            asked_at_ms: 500i64,
+        })?
+        assert created
+        // Duplicate create is a no-op and preserves original row.
+        assert !st.wf_create_deferred(WfDeferredRow {
+            run_id: "run-d",
+            deferred_name: "approve-prod",
+            token: "tok-other",
+            asked_at_ms: 600i64,
+        })?
+
+        let by_tok = st.wf_get_deferred_by_token("tok-abc-123")?
+        assert by_tok is .Some(d) && d.run_id == "run-d" && d.exit_status == "pending"
+
+        let open_before = st.wf_list_open_questions(10i64)?
+        assert open_before.len() == 1u64 && open_before[0].token == "tok-abc-123"
+
+        // Invalid status rejected.
+        assert !st.wf_resolve_deferred("run-d", "approve-prod", WfDeferredResolution { exit_status: "pending", exit_json: "null", resolved_at_ms: 700i64 })?
+        // First resolution succeeds.
+        assert st.wf_resolve_deferred("run-d", "approve-prod", WfDeferredResolution { exit_status: "resolved", exit_json: "{\"approved\":true}", resolved_at_ms: 700i64 })?
+        // Second resolution is rejected (exactly-once).
+        assert !st.wf_resolve_deferred("run-d", "approve-prod", WfDeferredResolution { exit_status: "failed", exit_json: "{\"approved\":false}", resolved_at_ms: 800i64 })?
+
+        let after = st.wf_get_deferred("run-d", "approve-prod")?
+        assert after is .Some(d2) && d2.exit_status == "resolved" && d2.exit_json == "{\"approved\":true}" && d2.resolved_at_ms == 700i64
+        assert st.wf_list_open_questions(10i64)?.is_empty()
+    }
+}
+
+test "workflow_store claim_due_clocks fires each clock atomically once" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        st.wf_schedule_clock(WfClockRow {
+            run_id: "r1",
+            clock_name: "sleep-1",
+            deferred_name: "d1",
+            wake_at_ms: 1000i64,
+            created_at_ms: 100i64,
+        })?
+        st.wf_schedule_clock(WfClockRow {
+            run_id: "r2",
+            clock_name: "sleep-2",
+            deferred_name: "d2",
+            wake_at_ms: 2000i64,
+            created_at_ms: 100i64,
+        })?
+        st.wf_schedule_clock(WfClockRow {
+            run_id: "r3",
+            clock_name: "sleep-3",
+            wake_at_ms: 5000i64,
+            created_at_ms: 100i64,
+        })?
+
+        let batch1 = st.wf_claim_due_clocks(2000i64, 10i64)?
+        assert batch1.len() == 2u64
+        assert batch1[0].run_id == "r1" && batch1[0].fired
+        assert batch1[1].run_id == "r2" && batch1[1].fired
+
+        // Re-claiming at the same timestamp yields nothing.
+        assert st.wf_claim_due_clocks(2000i64, 10i64)?.is_empty()
+
+        // Advancing to 5000 claims only r3.
+        let batch2 = st.wf_claim_due_clocks(5000i64, 10i64)?
+        assert batch2.len() == 1u64 && batch2[0].run_id == "r3" && batch2[0].fired
+        assert st.wf_claim_due_clocks(9999i64, 10i64)?.is_empty()
+    }
+}
+
+test "workflow_store FIFO concurrency pool acquire, ahead counts, and release wakeups" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        // Pool with max_concurrency = 2: first two acquire immediately.
+        let (acq1, ahead1) = st.wf_pool_acquire("gpu", 2i64, "r1", "train", 10i64)?
+        assert acq1 && ahead1 == 0i64
+        let (acq2, ahead2) = st.wf_pool_acquire("gpu", 2i64, "r2", "train", 20i64)?
+        assert acq2 && ahead2 == 0i64
+
+        // Next two wait in FIFO order with exact ahead counts (0, then 1).
+        let (acq3, ahead3) = st.wf_pool_acquire("gpu", 2i64, "r3", "train", 30i64)?
+        assert !acq3 && ahead3 == 0i64
+        let (acq4, ahead4) = st.wf_pool_acquire("gpu", 2i64, "r4", "train", 40i64)?
+        assert !acq4 && ahead4 == 1i64
+
+        assert st.wf_pool_ahead_count("gpu", "r1", "train")? == 0i64
+        assert st.wf_pool_ahead_count("gpu", "r3", "train")? == 0i64
+        assert st.wf_pool_ahead_count("gpu", "r4", "train")? == 1i64
+
+        // Releasing r1 wakes r3 (FIFO).
+        let wake1 = st.wf_pool_release("gpu", "r1", "train", 50i64)?
+        assert wake1 == .Some(("r3", "train"))
+        // Now r4 has 0 waiters ahead of it.
+        assert st.wf_pool_ahead_count("gpu", "r4", "train")? == 0i64
+
+        // Idempotent re-acquire by promoted r3 succeeds immediately.
+        let (re3, re3_ahead) = st.wf_pool_acquire("gpu", 2i64, "r3", "train", 55i64)?
+        assert re3 && re3_ahead == 0i64
+
+        // Releasing r2 wakes r4.
+        let wake2 = st.wf_pool_release("gpu", "r2", "train", 60i64)?
+        assert wake2 == .Some(("r4", "train"))
+
+        // Releasing remaining holders yields None.
+        assert st.wf_pool_release("gpu", "r3", "train", 70i64)?.is_none()
+        assert st.wf_pool_release("gpu", "r4", "train", 80i64)?.is_none()
+    }
+}
+
+test "workflow_store LIFO saga compensations push, list, and mark" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        let id1 = st.wf_push_compensation(WfCompensationRow {
+            run_id: "run-saga",
+            step_name: "reserve-db",
+            action_kind: "http",
+            action_json: "{\"op\":\"drop-db\"}",
+            created_at_ms: 100i64,
+        })?
+        let id2 = st.wf_push_compensation(WfCompensationRow {
+            run_id: "run-saga",
+            step_name: "alloc-ip",
+            action_kind: "http",
+            action_json: "{\"op\":\"release-ip\"}",
+            created_at_ms: 200i64,
+        })?
+        let id3 = st.wf_push_compensation(WfCompensationRow {
+            run_id: "run-saga",
+            step_name: "dns-record",
+            action_kind: "http",
+            action_json: "{\"op\":\"delete-dns\"}",
+            created_at_ms: 300i64,
+        })?
+        assert id1 > 0i64 && id2 > id1 && id3 > id2
+
+        let lifo = st.wf_list_pending_compensations_lifo("run-saga")?
+        assert lifo.len() == 3u64
+        assert lifo[0].step_name == "dns-record" && lifo[0].seq == 3i64
+        assert lifo[1].step_name == "alloc-ip" && lifo[1].seq == 2i64
+        assert lifo[2].step_name == "reserve-db" && lifo[2].seq == 1i64
+
+        assert st.wf_mark_compensation(id3, "completed", "", 400i64)?
+        assert st.wf_mark_compensation(id2, "failed", "timeout", 450i64)?
+        let remaining = st.wf_list_pending_compensations_lifo("run-saga")?
+        assert remaining.len() == 1u64 && remaining[0].id == id1
+    }
+}
+
+test "workflow_store counts needs_you, active, and total accurately" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        st.wf_upsert_run(WfRunRow { run_id: "r-run", workflow: "w", title: "Running", status: "running" })?
+        st.wf_upsert_run(WfRunRow { run_id: "r-need", workflow: "w", title: "Needs you", status: "needs_you" })?
+        st.wf_upsert_run(WfRunRow { run_id: "r-wait-ask", workflow: "w", title: "Waiting on ask", status: "waiting" })?
+        let _ = st.wf_create_deferred(WfDeferredRow {
+            run_id: "r-wait-ask",
+            deferred_name: "q1",
+            token: "tok-q1",
+            kind: "ask",
+        })?
+        st.wf_upsert_run(WfRunRow { run_id: "r-done", workflow: "w", title: "Done", status: "completed" })?
+        st.wf_upsert_run(WfRunRow { run_id: "r-skip", workflow: "w", title: "Skipped", status: "skipped" })?
+
+        let c = st.wf_counts()?
+        assert c.needs_you == 2i64
+        assert c.active == 3i64
+        assert c.total == 4i64
+
+        // Resolving the ask deferred drops needs_you from 2 to 1.
+        assert st.wf_resolve_deferred("r-wait-ask", "q1", WfDeferredResolution { exit_status: "resolved", exit_json: "\"yes\"", resolved_at_ms: 900i64 })?
+        let c2 = st.wf_counts()?
+        assert c2.needs_you == 1i64 && c2.active == 3i64 && c2.total == 4i64
+    }
+}
+
+test "workflow_store routine_schedule_ext round-trip and list" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        let row = RoutineScheduleExtRow {
+            routine_id: "rt-1",
+            schedule_kind: "interval",
+            interval_ms: 60_000i64,
+            time_of_day: "09:30",
+            weekdays_json: "[1,2,3,4,5]",
+            run_at_ms: 0i64,
+            missed_policy: "catchup_one",
+            session_mode: "fresh",
+            guard_command: "git diff --quiet",
+            max_failures: 3i64,
+            consecutive_failures: 1i64,
+            breaker_open: true,
+            next_run_at_ms: 100_000i64,
+            last_run_at_ms: 40_000i64,
+            webhook_filters_json: "[{\"path\":\"action\",\"eq\":\"opened\"}]",
+            replay_key_tpl: "{{headers.x-github-delivery}}",
+            coalesce_key_tpl: "{{body.repository.full_name}}",
+            coalesce_window_sec: 180i64,
+            max_delivery_age_min: 15i64,
+            sig_header: "x-hub-signature-256",
+            sig_encoding: "hex",
+            sig_prefix: "sha256=",
+        }
+        st.set_routine_schedule_ext(row)?
+        let got = st.get_routine_schedule_ext("rt-1")?
+        assert got == .Some(row)
+
+        st.set_routine_schedule_ext(RoutineScheduleExtRow { routine_id: "rt-0", schedule_kind: "cron" })?
+        let all = st.list_routine_schedule_exts()?
+        assert all.len() == 2u64 && all[0].routine_id == "rt-0" && all[1].routine_id == "rt-1"
+    }
+}
+
+test "workflow_store webhook_dedupe replay, coalesce window, and expiration pruning" {
+    provide { std.sys.Host } {
+        let st = wf_test_store()?
+        defer Store.close(move st)
+
+        // Fresh replay key is allowed; duplicate within TTL is rejected.
+        assert st.check_and_record_webhook_dedupe("wh-1", "replay", "deliv-1", 1000i64, 5000i64)?
+        assert !st.check_and_record_webhook_dedupe("wh-1", "replay", "deliv-1", 3000i64, 5000i64)?
+        // Different kind or webhook is independent.
+        assert st.check_and_record_webhook_dedupe("wh-1", "coalesce", "deliv-1", 3000i64, 2000i64)?
+        assert !st.check_and_record_webhook_dedupe("wh-1", "coalesce", "deliv-1", 4999i64, 2000i64)?
+
+        // Once coalesce window expires at t = 5000, the same key is allowed again.
+        assert st.check_and_record_webhook_dedupe("wh-1", "coalesce", "deliv-1", 5000i64, 2000i64)?
+
+        // Prune expired entries at t = 6500 removes replay (exp 6000) but keeps coalesce (exp 7000).
+        let pruned = st.prune_expired_webhook_dedupe(6500i64)?
+        assert pruned == 1i64
+        assert !st.check_and_record_webhook_dedupe("wh-1", "coalesce", "deliv-1", 6500i64, 2000i64)?
+        assert st.prune_expired_webhook_dedupe(7000i64)? == 1i64
+    }
+}

@@ -1,0 +1,969 @@
+/// Durable SQLite WAL persistence for workflows, steps, deferreds, clocks,
+/// concurrency pools, LIFO saga compensations, enhanced routine scheduling,
+/// and webhook deduplication/coalescing.
+namespace store
+
+/// Maximum rows returned by unbounded workflow list queries.
+pub const WF_LIST_MAX_LIMIT: i64 = 500i64
+
+/// Persistent row in `wf_runs`.
+@derive(std.Json, Eq, Show)
+pub struct WfRunRow {
+    pub run_id: str
+    pub workflow: str
+    pub version: i64 = 1i64
+    pub idempotency_key: str = ""
+    pub title: str = ""
+    pub status: str = "running"
+    pub detail: str = ""
+    pub payload_json: str = "{}"
+    pub result_json: str = "null"
+    pub pauses: i64 = 0i64
+    pub retired: bool = false
+    pub resumes_at_ms: i64 = 0i64
+    pub parent_run_id: str = ""
+    pub parent_step: str = ""
+    pub detached: bool = false
+    pub tags_json: str = "[]"
+    pub subject_json: str = ""
+    pub definition_json: str = ""
+    pub started_at_ms: i64 = 0i64
+    pub updated_at_ms: i64 = 0i64
+    pub ended_at_ms: i64 = 0i64
+}
+
+/// Persistent row in `wf_steps`.
+@derive(std.Json, Eq, Show)
+pub struct WfStepRow {
+    pub run_id: str
+    pub step_name: str
+    pub step_order: i64 = 0i64
+    pub kind: str = "step"
+    pub status: str = "running"
+    pub attempts: i64 = 1i64
+    pub max_attempts: i64 = 3i64
+    pub detail: str = ""
+    pub thread_id: str = ""
+    pub environment_id: str = ""
+    pub result_json: str = "null"
+    pub said: str = ""
+    pub error_msg: str = ""
+    pub started_at_ms: i64 = 0i64
+    pub ended_at_ms: i64 = 0i64
+}
+
+/// Persistent row in `wf_deferreds`.
+@derive(std.Json, Eq, Show)
+pub struct WfDeferredRow {
+    pub run_id: str
+    pub deferred_name: str
+    pub token: str
+    pub kind: str = "ask"
+    pub request_json: str = "{}"
+    pub exit_status: str = "pending"
+    pub exit_json: str = "null"
+    pub thread_id: str = ""
+    pub environment_id: str = ""
+    pub asked_at_ms: i64 = 0i64
+    pub resolved_at_ms: i64 = 0i64
+}
+
+/// Persistent row in `wf_clocks`.
+@derive(std.Json, Eq, Show)
+pub struct WfClockRow {
+    pub run_id: str
+    pub clock_name: str
+    pub deferred_name: str = ""
+    pub wake_at_ms: i64 = 0i64
+    pub fired: bool = false
+    pub created_at_ms: i64 = 0i64
+}
+
+/// Persistent row in `wf_compensations`.
+@derive(std.Json, Eq, Show)
+pub struct WfCompensationRow {
+    pub id: i64 = 0i64
+    pub run_id: str
+    pub seq: i64 = 0i64
+    pub step_name: str
+    pub action_kind: str
+    pub action_json: str = "{}"
+    pub status: str = "pending"
+    pub error_msg: str = ""
+    pub created_at_ms: i64 = 0i64
+    pub executed_at_ms: i64 = 0i64
+}
+
+/// Aggregate workflow run counts for inbox badges and summaries.
+@derive(Copy, std.Json, Eq, Show)
+pub struct WfRunCounts {
+    pub needs_you: i64 = 0i64
+    pub active: i64 = 0i64
+    pub total: i64 = 0i64
+}
+
+/// Persistent row in `routine_schedule_ext`.
+@derive(std.Json, Eq, Show)
+pub struct RoutineScheduleExtRow {
+    pub routine_id: str
+    pub schedule_kind: str = "cron"
+    pub interval_ms: i64 = 0i64
+    pub time_of_day: str = ""
+    pub weekdays_json: str = "[]"
+    pub run_at_ms: i64 = 0i64
+    pub missed_policy: str = "skip"
+    pub session_mode: str = "reuse"
+    pub guard_command: str = ""
+    pub max_failures: i64 = 5i64
+    pub consecutive_failures: i64 = 0i64
+    pub breaker_open: bool = false
+    pub next_run_at_ms: i64 = 0i64
+    pub last_run_at_ms: i64 = 0i64
+    pub webhook_filters_json: str = "[]"
+    pub replay_key_tpl: str = ""
+    pub coalesce_key_tpl: str = ""
+    pub coalesce_window_sec: i64 = 120i64
+    pub max_delivery_age_min: i64 = 0i64
+    pub sig_header: str = ""
+    pub sig_encoding: str = "hex"
+    pub sig_prefix: str = "sha256="
+}
+
+priv const WF_RUN_COLUMNS: str = "run_id, workflow, version, idempotency_key, title, status, detail, payload_json, result_json, pauses, retired, resumes_at_ms, parent_run_id, parent_step, detached, tags_json, subject_json, definition_json, started_at_ms, updated_at_ms, ended_at_ms"
+
+priv const WF_STEP_COLUMNS: str = "run_id, step_name, step_order, kind, status, attempts, max_attempts, detail, thread_id, environment_id, result_json, said, error_msg, started_at_ms, ended_at_ms"
+
+priv const WF_DEFERRED_COLUMNS: str = "run_id, deferred_name, token, kind, request_json, exit_status, exit_json, thread_id, environment_id, asked_at_ms, resolved_at_ms"
+
+priv const WF_CLOCK_COLUMNS: str = "run_id, clock_name, deferred_name, wake_at_ms, fired, created_at_ms"
+
+priv const WF_COMPENSATION_COLUMNS: str = "id, run_id, seq, step_name, action_kind, action_json, status, error_msg, created_at_ms, executed_at_ms"
+
+priv const ROUTINE_SCHEDULE_EXT_COLUMNS: str = "routine_id, schedule_kind, interval_ms, time_of_day, weekdays_json, run_at_ms, missed_policy, session_mode, guard_command, max_failures, consecutive_failures, breaker_open, next_run_at_ms, last_run_at_ms, webhook_filters_json, replay_key_tpl, coalesce_key_tpl, coalesce_window_sec, max_delivery_age_min, sig_header, sig_encoding, sig_prefix"
+
+priv fn decode_wf_run(vals: [bsqlite.OwnedVal]) -> WfRunRow {
+    WfRunRow {
+        run_id: val_text(vals[0]),
+        workflow: val_text(vals[1]),
+        version: val_int(vals[2]),
+        idempotency_key: val_text(vals[3]),
+        title: val_text(vals[4]),
+        status: val_text(vals[5]),
+        detail: val_text(vals[6]),
+        payload_json: val_text(vals[7]),
+        result_json: val_text(vals[8]),
+        pauses: val_int(vals[9]),
+        retired: val_int(vals[10]) != 0i64,
+        resumes_at_ms: val_int(vals[11]),
+        parent_run_id: val_text(vals[12]),
+        parent_step: val_text(vals[13]),
+        detached: val_int(vals[14]) != 0i64,
+        tags_json: val_text(vals[15]),
+        subject_json: val_text(vals[16]),
+        definition_json: val_text(vals[17]),
+        started_at_ms: val_int(vals[18]),
+        updated_at_ms: val_int(vals[19]),
+        ended_at_ms: val_int(vals[20]),
+    }
+}
+
+priv fn decode_wf_step(vals: [bsqlite.OwnedVal]) -> WfStepRow {
+    WfStepRow {
+        run_id: val_text(vals[0]),
+        step_name: val_text(vals[1]),
+        step_order: val_int(vals[2]),
+        kind: val_text(vals[3]),
+        status: val_text(vals[4]),
+        attempts: val_int(vals[5]),
+        max_attempts: val_int(vals[6]),
+        detail: val_text(vals[7]),
+        thread_id: val_text(vals[8]),
+        environment_id: val_text(vals[9]),
+        result_json: val_text(vals[10]),
+        said: val_text(vals[11]),
+        error_msg: val_text(vals[12]),
+        started_at_ms: val_int(vals[13]),
+        ended_at_ms: val_int(vals[14]),
+    }
+}
+
+priv fn decode_wf_deferred(vals: [bsqlite.OwnedVal]) -> WfDeferredRow {
+    WfDeferredRow {
+        run_id: val_text(vals[0]),
+        deferred_name: val_text(vals[1]),
+        token: val_text(vals[2]),
+        kind: val_text(vals[3]),
+        request_json: val_text(vals[4]),
+        exit_status: val_text(vals[5]),
+        exit_json: val_text(vals[6]),
+        thread_id: val_text(vals[7]),
+        environment_id: val_text(vals[8]),
+        asked_at_ms: val_int(vals[9]),
+        resolved_at_ms: val_int(vals[10]),
+    }
+}
+
+priv fn decode_wf_clock(vals: [bsqlite.OwnedVal]) -> WfClockRow {
+    WfClockRow {
+        run_id: val_text(vals[0]),
+        clock_name: val_text(vals[1]),
+        deferred_name: val_text(vals[2]),
+        wake_at_ms: val_int(vals[3]),
+        fired: val_int(vals[4]) != 0i64,
+        created_at_ms: val_int(vals[5]),
+    }
+}
+
+priv fn decode_wf_compensation(vals: [bsqlite.OwnedVal]) -> WfCompensationRow {
+    WfCompensationRow {
+        id: val_int(vals[0]),
+        run_id: val_text(vals[1]),
+        seq: val_int(vals[2]),
+        step_name: val_text(vals[3]),
+        action_kind: val_text(vals[4]),
+        action_json: val_text(vals[5]),
+        status: val_text(vals[6]),
+        error_msg: val_text(vals[7]),
+        created_at_ms: val_int(vals[8]),
+        executed_at_ms: val_int(vals[9]),
+    }
+}
+
+priv fn decode_routine_schedule_ext(vals: [bsqlite.OwnedVal]) -> RoutineScheduleExtRow {
+    RoutineScheduleExtRow {
+        routine_id: val_text(vals[0]),
+        schedule_kind: val_text(vals[1]),
+        interval_ms: val_int(vals[2]),
+        time_of_day: val_text(vals[3]),
+        weekdays_json: val_text(vals[4]),
+        run_at_ms: val_int(vals[5]),
+        missed_policy: val_text(vals[6]),
+        session_mode: val_text(vals[7]),
+        guard_command: val_text(vals[8]),
+        max_failures: val_int(vals[9]),
+        consecutive_failures: val_int(vals[10]),
+        breaker_open: val_int(vals[11]) != 0i64,
+        next_run_at_ms: val_int(vals[12]),
+        last_run_at_ms: val_int(vals[13]),
+        webhook_filters_json: val_text(vals[14]),
+        replay_key_tpl: val_text(vals[15]),
+        coalesce_key_tpl: val_text(vals[16]),
+        coalesce_window_sec: val_int(vals[17]),
+        max_delivery_age_min: val_int(vals[18]),
+        sig_header: val_text(vals[19]),
+        sig_encoding: val_text(vals[20]),
+        sig_prefix: val_text(vals[21]),
+    }
+}
+
+priv fn clamp_wf_limit(limit: i64, default_limit: i64) -> i64 {
+    if limit <= 0i64 {
+        default_limit
+    } else if limit > WF_LIST_MAX_LIMIT {
+        WF_LIST_MAX_LIMIT
+    } else {
+        limit
+    }
+}
+
+/// Lazily and idempotently creates all durable workflow engine, routine schedule
+/// extension, and webhook deduplication tables and indexes.
+pub fn Store.ensure_workflow_engine_schema(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS wf_runs (run_id TEXT PRIMARY KEY, workflow TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, idempotency_key TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', detail TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}', result_json TEXT NOT NULL DEFAULT 'null', pauses INTEGER NOT NULL DEFAULT 0, retired INTEGER NOT NULL DEFAULT 0, resumes_at_ms INTEGER NOT NULL DEFAULT 0, parent_run_id TEXT NOT NULL DEFAULT '', parent_step TEXT NOT NULL DEFAULT '', detached INTEGER NOT NULL DEFAULT 0, tags_json TEXT NOT NULL DEFAULT '[]', subject_json TEXT NOT NULL DEFAULT '', definition_json TEXT NOT NULL DEFAULT '', started_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0, ended_at_ms INTEGER NOT NULL DEFAULT 0)")?
+    let _ = s.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_runs_idempotency ON wf_runs (workflow, version, idempotency_key) WHERE idempotency_key != ''")?
+    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_wf_runs_status_updated ON wf_runs (status, updated_at_ms DESC)")?
+    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_wf_runs_parent ON wf_runs (parent_run_id)")?
+
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS wf_steps (run_id TEXT NOT NULL, step_name TEXT NOT NULL, step_order INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'step', status TEXT NOT NULL DEFAULT 'running', attempts INTEGER NOT NULL DEFAULT 1, max_attempts INTEGER NOT NULL DEFAULT 3, detail TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', environment_id TEXT NOT NULL DEFAULT '', result_json TEXT NOT NULL DEFAULT 'null', said TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', started_at_ms INTEGER NOT NULL DEFAULT 0, ended_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, step_name))")?
+
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS wf_deferreds (run_id TEXT NOT NULL, deferred_name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, kind TEXT NOT NULL DEFAULT 'ask', request_json TEXT NOT NULL DEFAULT '{}', exit_status TEXT NOT NULL DEFAULT 'pending', exit_json TEXT NOT NULL DEFAULT 'null', thread_id TEXT NOT NULL DEFAULT '', environment_id TEXT NOT NULL DEFAULT '', asked_at_ms INTEGER NOT NULL DEFAULT 0, resolved_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, deferred_name))")?
+    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_wf_deferreds_open ON wf_deferreds (exit_status, asked_at_ms ASC)")?
+
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS wf_clocks (run_id TEXT NOT NULL, clock_name TEXT NOT NULL, deferred_name TEXT NOT NULL DEFAULT '', wake_at_ms INTEGER NOT NULL, fired INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, clock_name))")?
+    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_wf_clocks_due ON wf_clocks (fired, wake_at_ms ASC)")?
+
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS wf_pools (pool_name TEXT PRIMARY KEY, max_concurrency INTEGER NOT NULL DEFAULT 1)")?
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS wf_pool_waiters (id INTEGER PRIMARY KEY AUTOINCREMENT, pool_name TEXT NOT NULL, run_id TEXT NOT NULL, step_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'waiting', enqueued_at_ms INTEGER NOT NULL, acquired_at_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(pool_name, run_id, step_name))")?
+    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_wf_pool_waiters_fifo ON wf_pool_waiters (pool_name, state, id ASC)")?
+
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS wf_compensations (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, seq INTEGER NOT NULL, step_name TEXT NOT NULL, action_kind TEXT NOT NULL, action_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending', error_msg TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0, executed_at_ms INTEGER NOT NULL DEFAULT 0)")?
+    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_wf_compensations_lifo ON wf_compensations (run_id, seq DESC)")?
+
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS routine_schedule_ext (routine_id TEXT PRIMARY KEY, schedule_kind TEXT NOT NULL DEFAULT 'cron', interval_ms INTEGER NOT NULL DEFAULT 0, time_of_day TEXT NOT NULL DEFAULT '', weekdays_json TEXT NOT NULL DEFAULT '[]', run_at_ms INTEGER NOT NULL DEFAULT 0, missed_policy TEXT NOT NULL DEFAULT 'skip', session_mode TEXT NOT NULL DEFAULT 'reuse', guard_command TEXT NOT NULL DEFAULT '', max_failures INTEGER NOT NULL DEFAULT 5, consecutive_failures INTEGER NOT NULL DEFAULT 0, breaker_open INTEGER NOT NULL DEFAULT 0, next_run_at_ms INTEGER NOT NULL DEFAULT 0, last_run_at_ms INTEGER NOT NULL DEFAULT 0, webhook_filters_json TEXT NOT NULL DEFAULT '[]', replay_key_tpl TEXT NOT NULL DEFAULT '', coalesce_key_tpl TEXT NOT NULL DEFAULT '', coalesce_window_sec INTEGER NOT NULL DEFAULT 120, max_delivery_age_min INTEGER NOT NULL DEFAULT 0, sig_header TEXT NOT NULL DEFAULT '', sig_encoding TEXT NOT NULL DEFAULT 'hex', sig_prefix TEXT NOT NULL DEFAULT 'sha256=')")?
+
+    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS webhook_dedupe (webhook_id TEXT NOT NULL, dedupe_kind TEXT NOT NULL, dedupe_key TEXT NOT NULL, expires_at_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (webhook_id, dedupe_kind, dedupe_key))")?
+    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_webhook_dedupe_exp ON webhook_dedupe (expires_at_ms ASC)")?
+}
+
+// ---- Workflow runs ----
+
+/// Inserts or updates a workflow run row keyed by `run_id`.
+pub fn Store.wf_upsert_run(mut s: Store, row: WfRunRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.run_id),
+        sql_text(row.workflow),
+        .Int(row.version),
+        sql_text(row.idempotency_key),
+        sql_text(row.title),
+        sql_text(row.status),
+        sql_text(row.detail),
+        sql_text(row.payload_json),
+        sql_text(row.result_json),
+        .Int(row.pauses),
+        sql_bool(row.retired),
+        .Int(row.resumes_at_ms),
+        sql_text(row.parent_run_id),
+        sql_text(row.parent_step),
+        sql_bool(row.detached),
+        sql_text(row.tags_json),
+        sql_text(row.subject_json),
+        sql_text(row.definition_json),
+        .Int(row.started_at_ms),
+        .Int(row.updated_at_ms),
+        .Int(row.ended_at_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO wf_runs (${WF_RUN_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET workflow = excluded.workflow, version = excluded.version, idempotency_key = excluded.idempotency_key, title = excluded.title, status = excluded.status, detail = excluded.detail, payload_json = excluded.payload_json, result_json = excluded.result_json, pauses = excluded.pauses, retired = excluded.retired, resumes_at_ms = excluded.resumes_at_ms, parent_run_id = excluded.parent_run_id, parent_step = excluded.parent_step, detached = excluded.detached, tags_json = excluded.tags_json, subject_json = excluded.subject_json, definition_json = excluded.definition_json, started_at_ms = excluded.started_at_ms, updated_at_ms = excluded.updated_at_ms, ended_at_ms = excluded.ended_at_ms",
+        params.view_of(),
+    )?
+}
+
+/// Loads a workflow run by `run_id`.
+pub fn Store.wf_get_run(mut s: Store, run_id: str) -> Option<WfRunRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_RUN_COLUMNS} FROM wf_runs WHERE run_id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_wf_run(rs.rows[0].vals.view_of())) }
+}
+
+/// Finds an existing workflow run matching `(workflow, version, idempotency_key)`.
+/// Returns `.None` when `idempotency_key` is empty.
+pub fn Store.wf_find_run_by_idempotency(
+    mut s: Store,
+    workflow: str,
+    version: i64,
+    idempotency_key: str,
+) -> Option<WfRunRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    if idempotency_key.is_empty() {
+        return .None
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(workflow), .Int(version), sql_text(idempotency_key)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_RUN_COLUMNS} FROM wf_runs WHERE workflow = ? AND version = ? AND idempotency_key = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_wf_run(rs.rows[0].vals.view_of())) }
+}
+
+/// Lists workflow runs newest first, optionally including runs with `status = 'skipped'`.
+pub fn Store.wf_list_runs(
+    mut s: Store,
+    limit: i64 = 100i64,
+    include_skipped: bool = false,
+) -> Vec<WfRunRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let lim = clamp_wf_limit(limit, 100i64)
+    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+    let sql = if include_skipped {
+        "SELECT ${WF_RUN_COLUMNS} FROM wf_runs ORDER BY updated_at_ms DESC, started_at_ms DESC LIMIT ?"
+    } else {
+        "SELECT ${WF_RUN_COLUMNS} FROM wf_runs WHERE status != 'skipped' ORDER BY updated_at_ms DESC, started_at_ms DESC LIMIT ?"
+    }
+    let rs = s.db.query_params(sql, params.view_of())?
+    [decode_wf_run(r.vals.view_of()) for r in rs.rows]
+}
+
+/// Lists child workflow runs spawned by `parent_run_id` in start order.
+pub fn Store.wf_list_child_runs(mut s: Store, parent_run_id: str) -> Vec<WfRunRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(parent_run_id)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_RUN_COLUMNS} FROM wf_runs WHERE parent_run_id = ? ORDER BY started_at_ms ASC, run_id ASC",
+        params.view_of(),
+    )?
+    [decode_wf_run(r.vals.view_of()) for r in rs.rows]
+}
+
+/// Computes `needs_you`, `active`, and `total` workflow run counts.
+pub fn Store.wf_counts(mut s: Store) -> WfRunCounts needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let rs_needs = s.db.query(
+        "SELECT COUNT(*) FROM wf_runs WHERE retired = 0 AND status NOT IN ('completed', 'succeeded', 'failed', 'cancelled', 'canceled', 'skipped') AND (status IN ('needs_you', 'asking', 'waiting_user', 'waiting_for_user') OR EXISTS (SELECT 1 FROM wf_deferreds d WHERE d.run_id = wf_runs.run_id AND d.exit_status = 'pending' AND d.kind IN ('ask', 'approval')))",
+    )?
+    let rs_active = s.db.query(
+        "SELECT COUNT(*) FROM wf_runs WHERE retired = 0 AND status IN ('running', 'waiting', 'sleeping', 'queued', 'paused', 'needs_you', 'asking', 'waiting_user', 'waiting_for_user', 'compensating')",
+    )?
+    let rs_total = s.db.query("SELECT COUNT(*) FROM wf_runs WHERE status != 'skipped'")?
+    WfRunCounts {
+        needs_you: if rs_needs.rows.is_empty() { 0i64 } else { val_int(rs_needs.rows[0].vals[0]) },
+        active: if rs_active.rows.is_empty() { 0i64 } else { val_int(rs_active.rows[0].vals[0]) },
+        total: if rs_total.rows.is_empty() { 0i64 } else { val_int(rs_total.rows[0].vals[0]) },
+    }
+}
+
+/// Atomically deletes a workflow run and all of its steps, deferreds, clocks,
+/// pool waiter rows, and compensations. Returns `true` when a run existed.
+pub fn Store.wf_delete_run(mut s: Store, run_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params("DELETE FROM wf_steps WHERE run_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM wf_deferreds WHERE run_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM wf_clocks WHERE run_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM wf_pool_waiters WHERE run_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM wf_compensations WHERE run_id = ?", params.view_of())?
+        db.exec_params("DELETE FROM wf_runs WHERE run_id = ?", params.view_of())? > 0i64
+    }?
+}
+
+// ---- Workflow steps ----
+
+/// Inserts or updates a memoized workflow step keyed by `(run_id, step_name)`.
+pub fn Store.wf_upsert_step(mut s: Store, row: WfStepRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.run_id),
+        sql_text(row.step_name),
+        .Int(row.step_order),
+        sql_text(row.kind),
+        sql_text(row.status),
+        .Int(row.attempts),
+        .Int(row.max_attempts),
+        sql_text(row.detail),
+        sql_text(row.thread_id),
+        sql_text(row.environment_id),
+        sql_text(row.result_json),
+        sql_text(row.said),
+        sql_text(row.error_msg),
+        .Int(row.started_at_ms),
+        .Int(row.ended_at_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO wf_steps (${WF_STEP_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, step_name) DO UPDATE SET step_order = excluded.step_order, kind = excluded.kind, status = excluded.status, attempts = excluded.attempts, max_attempts = excluded.max_attempts, detail = excluded.detail, thread_id = excluded.thread_id, environment_id = excluded.environment_id, result_json = excluded.result_json, said = excluded.said, error_msg = excluded.error_msg, started_at_ms = excluded.started_at_ms, ended_at_ms = excluded.ended_at_ms",
+        params.view_of(),
+    )?
+}
+
+/// Loads one workflow step by `(run_id, step_name)`.
+pub fn Store.wf_get_step(mut s: Store, run_id: str, step_name: str) -> Option<WfStepRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id), sql_text(step_name)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_STEP_COLUMNS} FROM wf_steps WHERE run_id = ? AND step_name = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_wf_step(rs.rows[0].vals.view_of())) }
+}
+
+/// Lists all steps for `run_id` ordered by `step_order`, then `started_at_ms`.
+pub fn Store.wf_list_steps(mut s: Store, run_id: str) -> Vec<WfStepRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_STEP_COLUMNS} FROM wf_steps WHERE run_id = ? ORDER BY step_order ASC, started_at_ms ASC, step_name ASC",
+        params.view_of(),
+    )?
+    [decode_wf_step(r.vals.view_of()) for r in rs.rows]
+}
+
+// ---- Durable deferreds ----
+
+/// Creates a durable deferred if `(run_id, deferred_name)` does not already exist.
+/// Returns `true` when inserted, `false` when already present.
+pub fn Store.wf_create_deferred(mut s: Store, row: WfDeferredRow) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.run_id),
+        sql_text(row.deferred_name),
+        sql_text(row.token),
+        sql_text(row.kind),
+        sql_text(row.request_json),
+        sql_text(row.exit_status),
+        sql_text(row.exit_json),
+        sql_text(row.thread_id),
+        sql_text(row.environment_id),
+        .Int(row.asked_at_ms),
+        .Int(row.resolved_at_ms),
+    ]
+    s.db.exec_params(
+        "INSERT OR IGNORE INTO wf_deferreds (${WF_DEFERRED_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )? > 0i64
+}
+
+/// Loads a durable deferred by `(run_id, deferred_name)`.
+pub fn Store.wf_get_deferred(
+    mut s: Store,
+    run_id: str,
+    deferred_name: str,
+) -> Option<WfDeferredRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id), sql_text(deferred_name)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_DEFERRED_COLUMNS} FROM wf_deferreds WHERE run_id = ? AND deferred_name = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_wf_deferred(rs.rows[0].vals.view_of())) }
+}
+
+/// Loads a durable deferred by its unique resolution `token`.
+pub fn Store.wf_get_deferred_by_token(mut s: Store, token: str) -> Option<WfDeferredRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(token)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_DEFERRED_COLUMNS} FROM wf_deferreds WHERE token = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_wf_deferred(rs.rows[0].vals.view_of())) }
+}
+
+/// Resolution payload for [[Store.wf_resolve_deferred]].
+@derive(std.Json, Eq, Show)
+pub struct WfDeferredResolution {
+    pub exit_status: str
+    pub exit_json: str = "null"
+    pub resolved_at_ms: i64 = 0i64
+}
+
+/// Atomically resolves a pending deferred exactly once.
+/// Returns `false` if the deferred does not exist, was already resolved, or `exit_status` is invalid.
+pub fn Store.wf_resolve_deferred(
+    mut s: Store,
+    run_id: str,
+    deferred_name: str,
+    resolution: WfDeferredResolution,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    if resolution.exit_status.is_empty() || resolution.exit_status == "pending" {
+        return false
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(resolution.exit_status),
+        sql_text(resolution.exit_json),
+        .Int(resolution.resolved_at_ms),
+        sql_text(run_id),
+        sql_text(deferred_name),
+    ]
+    s.db.exec_params(
+        "UPDATE wf_deferreds SET exit_status = ?, exit_json = ?, resolved_at_ms = ? WHERE run_id = ? AND deferred_name = ? AND exit_status = 'pending'",
+        params.view_of(),
+    )? > 0i64
+}
+
+/// Lists unresolved (`exit_status = 'pending'`) deferreds oldest first.
+pub fn Store.wf_list_open_questions(mut s: Store, limit: i64 = 100i64) -> Vec<WfDeferredRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let lim = clamp_wf_limit(limit, 100i64)
+    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_DEFERRED_COLUMNS} FROM wf_deferreds WHERE exit_status = 'pending' ORDER BY asked_at_ms ASC, run_id ASC, deferred_name ASC LIMIT ?",
+        params.view_of(),
+    )?
+    [decode_wf_deferred(r.vals.view_of()) for r in rs.rows]
+}
+
+// ---- Durable clocks ----
+
+/// Schedules or updates a durable workflow clock keyed by `(run_id, clock_name)`.
+pub fn Store.wf_schedule_clock(mut s: Store, row: WfClockRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.run_id),
+        sql_text(row.clock_name),
+        sql_text(row.deferred_name),
+        .Int(row.wake_at_ms),
+        sql_bool(row.fired),
+        .Int(row.created_at_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO wf_clocks (${WF_CLOCK_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, clock_name) DO UPDATE SET deferred_name = excluded.deferred_name, wake_at_ms = excluded.wake_at_ms, fired = excluded.fired, created_at_ms = excluded.created_at_ms",
+        params.view_of(),
+    )?
+}
+
+/// Atomically claims up to `limit` unfired clocks with `wake_at_ms <= now_ms`,
+/// marking each `fired = 1` inside an immediate transaction.
+pub fn Store.wf_claim_due_clocks(
+    mut s: Store,
+    now_ms: i64,
+    limit: i64 = 100i64,
+) -> Vec<WfClockRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let lim = clamp_wf_limit(limit, 100i64)
+    let select_params: Vec<bsqlite.OwnedVal> = [.Int(now_ms), .Int(lim)]
+    s.db.transaction_immediate { mut db =>
+        let rs = db.query_params(
+            "SELECT ${WF_CLOCK_COLUMNS} FROM wf_clocks WHERE fired = 0 AND wake_at_ms <= ? ORDER BY wake_at_ms ASC, run_id ASC, clock_name ASC LIMIT ?",
+            select_params.view_of(),
+        )?
+        let claimed: Vec<WfClockRow> = Vec.with_capacity(rs.rows.len())
+        for r in rs.rows {
+            let row = decode_wf_clock(r.vals.view_of())
+            let upd: Vec<bsqlite.OwnedVal> = [sql_text(row.run_id), sql_text(row.clock_name)]
+            if db.exec_params(
+                "UPDATE wf_clocks SET fired = 1 WHERE run_id = ? AND clock_name = ? AND fired = 0",
+                upd.view_of(),
+            )? > 0i64 {
+                claimed.push(WfClockRow { fired: true, ..row })
+            }
+        }
+        claimed
+    }?
+}
+
+// ---- Concurrency pools ----
+
+/// Atomically acquires a concurrency pool slot for `(run_id, step_name)` or enqueues it
+/// in FIFO order. Returns `(acquired, ahead_count)` where `ahead_count` is the number of
+/// waiting entries strictly ahead of this waiter in the FIFO queue.
+pub fn Store.wf_pool_acquire(
+    mut s: Store,
+    pool_name: str,
+    max_concurrency: i64,
+    run_id: str,
+    step_name: str,
+    now_ms: i64,
+) -> (bool, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let cap = if max_concurrency < 1i64 { 1i64 } else { max_concurrency }
+    s.db.transaction_immediate { mut db =>
+        let pool_params: Vec<bsqlite.OwnedVal> = [sql_text(pool_name), .Int(cap)]
+        let _ = db.exec_params(
+            "INSERT INTO wf_pools (pool_name, max_concurrency) VALUES (?, ?) ON CONFLICT(pool_name) DO UPDATE SET max_concurrency = excluded.max_concurrency",
+            pool_params.view_of(),
+        )?
+
+        let key_params: Vec<bsqlite.OwnedVal> = [sql_text(pool_name), sql_text(run_id), sql_text(step_name)]
+        let existing = db.query_params(
+            "SELECT id, state FROM wf_pool_waiters WHERE pool_name = ? AND run_id = ? AND step_name = ? LIMIT 1",
+            key_params.view_of(),
+        )?
+
+        let pool_only: Vec<bsqlite.OwnedVal> = [sql_text(pool_name)]
+        let acq_rs = db.query_params(
+            "SELECT COUNT(*) FROM wf_pool_waiters WHERE pool_name = ? AND state = 'acquired'",
+            pool_only.view_of(),
+        )?
+        let acquired_count = if acq_rs.rows.is_empty() { 0i64 } else { val_int(acq_rs.rows[0].vals[0]) }
+
+        if !existing.rows.is_empty() {
+            let waiter_id = val_int(existing.rows[0].vals[0])
+            let state = val_text(existing.rows[0].vals[1])
+            if state == "acquired" {
+                (true, 0i64)
+            } else {
+                let ahead_params: Vec<bsqlite.OwnedVal> = [sql_text(pool_name), .Int(waiter_id)]
+                let ahead_rs = db.query_params(
+                    "SELECT COUNT(*) FROM wf_pool_waiters WHERE pool_name = ? AND state = 'waiting' AND id < ?",
+                    ahead_params.view_of(),
+                )?
+                let ahead = if ahead_rs.rows.is_empty() { 0i64 } else { val_int(ahead_rs.rows[0].vals[0]) }
+                if acquired_count < cap && ahead == 0i64 {
+                    let promote: Vec<bsqlite.OwnedVal> = [.Int(now_ms), .Int(waiter_id)]
+                    let _ = db.exec_params(
+                        "UPDATE wf_pool_waiters SET state = 'acquired', acquired_at_ms = ? WHERE id = ?",
+                        promote.view_of(),
+                    )?
+                    (true, 0i64)
+                } else {
+                    (false, ahead)
+                }
+            }
+        } else {
+            let wait_rs = db.query_params(
+                "SELECT COUNT(*) FROM wf_pool_waiters WHERE pool_name = ? AND state = 'waiting'",
+                pool_only.view_of(),
+            )?
+            let waiting_count = if wait_rs.rows.is_empty() { 0i64 } else { val_int(wait_rs.rows[0].vals[0]) }
+            if acquired_count < cap && waiting_count == 0i64 {
+                let ins: Vec<bsqlite.OwnedVal> = [
+                    sql_text(pool_name),
+                    sql_text(run_id),
+                    sql_text(step_name),
+                    .Int(now_ms),
+                    .Int(now_ms),
+                ]
+                let _ = db.exec_params(
+                    "INSERT INTO wf_pool_waiters (pool_name, run_id, step_name, state, enqueued_at_ms, acquired_at_ms) VALUES (?, ?, ?, 'acquired', ?, ?)",
+                    ins.view_of(),
+                )?
+                (true, 0i64)
+            } else {
+                let ins: Vec<bsqlite.OwnedVal> = [
+                    sql_text(pool_name),
+                    sql_text(run_id),
+                    sql_text(step_name),
+                    .Int(now_ms),
+                ]
+                let _ = db.exec_params(
+                    "INSERT INTO wf_pool_waiters (pool_name, run_id, step_name, state, enqueued_at_ms, acquired_at_ms) VALUES (?, ?, ?, 'waiting', ?, 0)",
+                    ins.view_of(),
+                )?
+                (false, waiting_count)
+            }
+        }
+    }?
+}
+
+/// Releases `(run_id, step_name)` from `pool_name` and promotes the next FIFO waiter
+/// if capacity is available. Returns `.Some((next_run_id, next_step_name))` when a waiter wakes.
+pub fn Store.wf_pool_release(
+    mut s: Store,
+    pool_name: str,
+    run_id: str,
+    step_name: str,
+    now_ms: i64,
+) -> Option<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    s.db.transaction_immediate { mut db =>
+        let del_params: Vec<bsqlite.OwnedVal> = [sql_text(pool_name), sql_text(run_id), sql_text(step_name)]
+        let _ = db.exec_params(
+            "DELETE FROM wf_pool_waiters WHERE pool_name = ? AND run_id = ? AND step_name = ?",
+            del_params.view_of(),
+        )?
+
+        let pool_only: Vec<bsqlite.OwnedVal> = [sql_text(pool_name)]
+        let cap_rs = db.query_params(
+            "SELECT max_concurrency FROM wf_pools WHERE pool_name = ? LIMIT 1",
+            pool_only.view_of(),
+        )?
+        let cap = if cap_rs.rows.is_empty() {
+            1i64
+        } else {
+            let v = val_int(cap_rs.rows[0].vals[0])
+            if v < 1i64 { 1i64 } else { v }
+        }
+
+        let acq_rs = db.query_params(
+            "SELECT COUNT(*) FROM wf_pool_waiters WHERE pool_name = ? AND state = 'acquired'",
+            pool_only.view_of(),
+        )?
+        let acquired_count = if acq_rs.rows.is_empty() { 0i64 } else { val_int(acq_rs.rows[0].vals[0]) }
+        if acquired_count >= cap {
+            .None
+        } else {
+            let next_rs = db.query_params(
+                "SELECT id, run_id, step_name FROM wf_pool_waiters WHERE pool_name = ? AND state = 'waiting' ORDER BY id ASC LIMIT 1",
+                pool_only.view_of(),
+            )?
+            if next_rs.rows.is_empty() {
+                .None
+            } else {
+                let next_id = val_int(next_rs.rows[0].vals[0])
+                let next_run = val_text(next_rs.rows[0].vals[1])
+                let next_step = val_text(next_rs.rows[0].vals[2])
+                let promote: Vec<bsqlite.OwnedVal> = [.Int(now_ms), .Int(next_id)]
+                let _ = db.exec_params(
+                    "UPDATE wf_pool_waiters SET state = 'acquired', acquired_at_ms = ? WHERE id = ?",
+                    promote.view_of(),
+                )?
+                .Some((next_run, next_step))
+            }
+        }
+    }?
+}
+
+/// Returns how many waiting entries are strictly ahead of `(run_id, step_name)` in `pool_name`.
+/// Returns `0` if already acquired or not queued.
+pub fn Store.wf_pool_ahead_count(
+    mut s: Store,
+    pool_name: str,
+    run_id: str,
+    step_name: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let key_params: Vec<bsqlite.OwnedVal> = [sql_text(pool_name), sql_text(run_id), sql_text(step_name)]
+    let rs = s.db.query_params(
+        "SELECT id, state FROM wf_pool_waiters WHERE pool_name = ? AND run_id = ? AND step_name = ? LIMIT 1",
+        key_params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return 0i64
+    }
+    let waiter_id = val_int(rs.rows[0].vals[0])
+    if val_text(rs.rows[0].vals[1]) != "waiting" {
+        return 0i64
+    }
+    let ahead_params: Vec<bsqlite.OwnedVal> = [sql_text(pool_name), .Int(waiter_id)]
+    let ahead_rs = s.db.query_params(
+        "SELECT COUNT(*) FROM wf_pool_waiters WHERE pool_name = ? AND state = 'waiting' AND id < ?",
+        ahead_params.view_of(),
+    )?
+    if ahead_rs.rows.is_empty() { 0i64 } else { val_int(ahead_rs.rows[0].vals[0]) }
+}
+
+// ---- LIFO saga compensations ----
+
+/// Pushes a saga compensation action for `row.run_id`.
+/// When `row.seq <= 0`, assigns the next monotonic sequence number for that run.
+/// Returns the inserted row ID.
+pub fn Store.wf_push_compensation(mut s: Store, row: WfCompensationRow) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    s.db.transaction_immediate { mut db =>
+        let seq = if row.seq > 0i64 {
+            row.seq
+        } else {
+            let run_only: Vec<bsqlite.OwnedVal> = [sql_text(row.run_id)]
+            let max_rs = db.query_params(
+                "SELECT COALESCE(MAX(seq), 0) FROM wf_compensations WHERE run_id = ?",
+                run_only.view_of(),
+            )?
+            (if max_rs.rows.is_empty() { 0i64 } else { val_int(max_rs.rows[0].vals[0]) }) + 1i64
+        }
+        let params: Vec<bsqlite.OwnedVal> = [
+            sql_text(row.run_id),
+            .Int(seq),
+            sql_text(row.step_name),
+            sql_text(row.action_kind),
+            sql_text(row.action_json),
+            sql_text(row.status),
+            sql_text(row.error_msg),
+            .Int(row.created_at_ms),
+            .Int(row.executed_at_ms),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO wf_compensations (run_id, seq, step_name, action_kind, action_json, status, error_msg, created_at_ms, executed_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+        db.last_insert_rowid()
+    }?
+}
+
+/// Lists pending saga compensations for `run_id` in strict LIFO (`seq DESC, id DESC`) order.
+pub fn Store.wf_list_pending_compensations_lifo(
+    mut s: Store,
+    run_id: str,
+) -> Vec<WfCompensationRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+    let rs = s.db.query_params(
+        "SELECT ${WF_COMPENSATION_COLUMNS} FROM wf_compensations WHERE run_id = ? AND status = 'pending' ORDER BY seq DESC, id DESC",
+        params.view_of(),
+    )?
+    [decode_wf_compensation(r.vals.view_of()) for r in rs.rows]
+}
+
+/// Updates the execution status, error message, and timestamp of a compensation row.
+pub fn Store.wf_mark_compensation(
+    mut s: Store,
+    id: i64,
+    status: str,
+    error_msg: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(status), sql_text(error_msg), .Int(now_ms), .Int(id)]
+    s.db.exec_params(
+        "UPDATE wf_compensations SET status = ?, error_msg = ?, executed_at_ms = ? WHERE id = ?",
+        params.view_of(),
+    )? > 0i64
+}
+
+// ---- Enhanced routine scheduling & webhook dedupe ----
+
+/// Upserts extended routine scheduling, breaker, and webhook security metadata.
+pub fn Store.set_routine_schedule_ext(mut s: Store, row: RoutineScheduleExtRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.routine_id),
+        sql_text(row.schedule_kind),
+        .Int(row.interval_ms),
+        sql_text(row.time_of_day),
+        sql_text(row.weekdays_json),
+        .Int(row.run_at_ms),
+        sql_text(row.missed_policy),
+        sql_text(row.session_mode),
+        sql_text(row.guard_command),
+        .Int(row.max_failures),
+        .Int(row.consecutive_failures),
+        sql_bool(row.breaker_open),
+        .Int(row.next_run_at_ms),
+        .Int(row.last_run_at_ms),
+        sql_text(row.webhook_filters_json),
+        sql_text(row.replay_key_tpl),
+        sql_text(row.coalesce_key_tpl),
+        .Int(row.coalesce_window_sec),
+        .Int(row.max_delivery_age_min),
+        sql_text(row.sig_header),
+        sql_text(row.sig_encoding),
+        sql_text(row.sig_prefix),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO routine_schedule_ext (${ROUTINE_SCHEDULE_EXT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(routine_id) DO UPDATE SET schedule_kind = excluded.schedule_kind, interval_ms = excluded.interval_ms, time_of_day = excluded.time_of_day, weekdays_json = excluded.weekdays_json, run_at_ms = excluded.run_at_ms, missed_policy = excluded.missed_policy, session_mode = excluded.session_mode, guard_command = excluded.guard_command, max_failures = excluded.max_failures, consecutive_failures = excluded.consecutive_failures, breaker_open = excluded.breaker_open, next_run_at_ms = excluded.next_run_at_ms, last_run_at_ms = excluded.last_run_at_ms, webhook_filters_json = excluded.webhook_filters_json, replay_key_tpl = excluded.replay_key_tpl, coalesce_key_tpl = excluded.coalesce_key_tpl, coalesce_window_sec = excluded.coalesce_window_sec, max_delivery_age_min = excluded.max_delivery_age_min, sig_header = excluded.sig_header, sig_encoding = excluded.sig_encoding, sig_prefix = excluded.sig_prefix",
+        params.view_of(),
+    )?
+}
+
+/// Loads extended routine scheduling metadata for `routine_id`.
+pub fn Store.get_routine_schedule_ext(
+    mut s: Store,
+    routine_id: str,
+) -> Option<RoutineScheduleExtRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(routine_id)]
+    let rs = s.db.query_params(
+        "SELECT ${ROUTINE_SCHEDULE_EXT_COLUMNS} FROM routine_schedule_ext WHERE routine_id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_routine_schedule_ext(rs.rows[0].vals.view_of())) }
+}
+
+/// Lists all extended routine schedule rows ordered by `routine_id`.
+pub fn Store.list_routine_schedule_exts(mut s: Store) -> Vec<RoutineScheduleExtRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let rs = s.db.query("SELECT ${ROUTINE_SCHEDULE_EXT_COLUMNS} FROM routine_schedule_ext ORDER BY routine_id ASC")?
+    [decode_routine_schedule_ext(r.vals.view_of()) for r in rs.rows]
+}
+
+/// Atomically checks and records a webhook replay or coalescing dedupe key.
+/// Returns `true` when the delivery is fresh and allowed; `false` when it is a
+/// duplicate replay or falls within an active coalescing window.
+pub fn Store.check_and_record_webhook_dedupe(
+    mut s: Store,
+    webhook_id: str,
+    kind: str,
+    key: str,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    if key.is_empty() || ttl_ms <= 0i64 {
+        return true
+    }
+    let expires_at_ms = now_ms + ttl_ms
+    s.db.transaction_immediate { mut db =>
+        let del_params: Vec<bsqlite.OwnedVal> = [
+            sql_text(webhook_id),
+            sql_text(kind),
+            sql_text(key),
+            .Int(now_ms),
+        ]
+        let _ = db.exec_params(
+            "DELETE FROM webhook_dedupe WHERE webhook_id = ? AND dedupe_kind = ? AND dedupe_key = ? AND expires_at_ms <= ?",
+            del_params.view_of(),
+        )?
+        let ins_params: Vec<bsqlite.OwnedVal> = [
+            sql_text(webhook_id),
+            sql_text(kind),
+            sql_text(key),
+            .Int(expires_at_ms),
+            .Int(now_ms),
+        ]
+        db.exec_params(
+            "INSERT OR IGNORE INTO webhook_dedupe (webhook_id, dedupe_kind, dedupe_key, expires_at_ms, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+            ins_params.view_of(),
+        )? > 0i64
+    }?
+}
+
+/// Deletes all expired webhook dedupe entries (`expires_at_ms <= now_ms`) and returns how many were removed.
+pub fn Store.prune_expired_webhook_dedupe(mut s: Store, now_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.ensure_workflow_engine_schema()?
+    let params: Vec<bsqlite.OwnedVal> = [.Int(now_ms)]
+    s.db.exec_params("DELETE FROM webhook_dedupe WHERE expires_at_ms <= ?", params.view_of())?
+}

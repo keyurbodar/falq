@@ -1125,15 +1125,27 @@ priv fn active_plugins(fx: FalqRuntime, cwd: str) -> ActivePlugins needs { std.s
     }
 }
 
+/// Resolves a vault secret value, expanding `op://<vault>/<item>/[<section>/]<field>` references via 1Password CLI
+/// when available and falling back to the raw value if `op` is unavailable or returns an error.
+pub fn resolve_vault_secret_value(raw: str, op_bin: str = "op") -> str needs { std.sys.Process } {
+    if !store.is_onepassword_ref(raw) {
+        return raw.clone()
+    }
+    store.resolve_secret_value(raw, op_bin) catch {
+        store.OnePasswordError { .. } => raw.clone()
+    }
+}
+
 /// The vault secrets of plugin `plugin_id`, stored as `plugin:<id>:<name>`, as `<name>=<value>` entries for its
-/// processes. One that does not open is left out.
-priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { std.sys.Fs } {
+/// processes. Any value formatted as `op://<vault>/<item>/<field>` is resolved via 1Password CLI when available.
+/// One that does not open is left out.
+priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
     if fx.vault_key.is_empty() || plugin_id.is_empty() {
         return []
     }
     let pref = agent.plugin_vault_key(plugin_id, "")
-    std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
-        let out: Vec<str> = []
+    let raw_pairs: Vec<(str, str)> = std.sync.Shared.with_mutex<store.Store, Vec<(str, str)>>(fx.db) { mut s =>
+        let pairs: Vec<(str, str)> = []
         for k in s.vault_list_prefix(pref) ?? [] {
             let short = k[pref.len()..k.len()].clone()
             // With a colon it is the secret of another plugin, whose id starts with this one's.
@@ -1141,19 +1153,103 @@ priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { st
                 continue
             }
             if (s.vault_get(fx.vault_key.view_of(), k) ?? .None) is .Some(val) {
-                out.push("${short}=${val}")
+                pairs.push((short, val))
             }
         }
-        out
+        pairs
     }
+    let out: Vec<str> = Vec.with_capacity(raw_pairs.len())
+    for (short, val) in raw_pairs {
+        let resolved = resolve_vault_secret_value(val)
+        out.push("${short}=${resolved}")
+    }
+    out
 }
 
 /// The [[plugin_vault_env]] of `p`. Workspace-discovered plugins (`source == "workspace"`) never receive user vault secrets.
-priv fn plugin_manifest_vault_env(fx: FalqRuntime, p: agent.PluginManifest) -> Vec<str> needs { std.sys.Fs } {
+priv fn plugin_manifest_vault_env(fx: FalqRuntime, p: agent.PluginManifest) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
     if p.source == "workspace" {
         return []
     }
     plugin_vault_env(fx, p.id)
+}
+
+/// Returns `true` when `command` is a single deterministic read-only check/test command eligible for
+/// explicit content-addressed action caching. Rejects compound commands, redirections, and mutating invocations.
+pub fn is_cacheable_readonly_command(command: str) -> bool {
+    let cmd = command.trim()
+    if cmd.is_empty() || cmd.len() > 512u64 {
+        return false
+    }
+    let forbidden = [";", "&&", "||", "|", ">", "<", "`", "$(", "\n", "\r"]
+    for tok in forbidden {
+        if cmd.contains(tok) {
+            return false
+        }
+    }
+    let allowed_prefixes = [
+        "blood check",
+        "blood lint",
+        "blood test",
+        "cargo check",
+        "cargo test",
+        "cargo clippy",
+        "npm test",
+        "pnpm test",
+        "pytest",
+        "go test",
+        "go vet",
+        "git status",
+        "git diff",
+        "git log",
+        "git rev-parse",
+    ]
+    for pref in allowed_prefixes {
+        if cmd == pref || cmd.starts_with("${pref} ") {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes a deterministic Merkle content-addressed cache key for a shell command and its input file leaves.
+pub fn compute_shell_action_cache_key(
+    command: str,
+    cwd: str,
+    env_list: [str],
+    file_leaves: [store.CheckpointLeaf],
+) -> Option<(str, str)> {
+    let env_pairs: Vec<(str, str)> = [("FALQ_CWD", cwd.trim())]
+    for entry in env_list {
+        if (try entry.split_once("=")) is .Ok(kv) {
+            let k = kv.before.trim()
+            if !k.is_empty() {
+                env_pairs.push((k, kv.after.clone()))
+            }
+        }
+    }
+    (try store.compute_action_key(command, env_pairs.view_of(), file_leaves)).ok()
+}
+
+/// Looks up a cached shell action output by content-addressed `key`.
+pub fn lookup_shell_action_cache(fx: FalqRuntime, key: str, now_ms: i64) -> Option<store.ActionCacheEntry> needs { std.sys.Fs } {
+    let clean = key.trim()
+    if clean.is_empty() {
+        return .None
+    }
+    std.sync.Shared.with_mutex<store.Store, Option<store.ActionCacheEntry>>(fx.db) { mut s =>
+        s.action_cache_get(clean, now_ms) ?? .None
+    }
+}
+
+/// Persists a deterministic shell action output into the SQLite Merkle action cache.
+pub fn store_shell_action_cache(fx: FalqRuntime, entry: store.ActionCacheEntry) -> bool needs { std.sys.Fs } {
+    if entry.key.trim().is_empty() {
+        return false
+    }
+    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        (try s.action_cache_put(entry)).is_ok()
+    }
 }
 
 /// Keeps what `lua` plugins store in the `plugin_kv` table, within the bounds of [[store.Store.plugin_kv_set]].
@@ -1699,12 +1795,47 @@ priv fn run_server_tool(
     let sink_thread = event_thread(job)
     if call.name == "bash" && !is_remote {
         let a = tool_args(call)?
-        let out = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber) } {
-            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()), RuntimeProcessTracker(fx.processes, fx.children, job.turn_id) } {
-                agent.run_bash_streaming_tracked(call.id, agent.arg_req_str(a, "command")?, agent.arg_str(a, "cwd")?, agent.arg_u64(a, "timeout_ms", 0u64)?, fx.base_child_env)?
+        let cmd_str = agent.arg_req_str(a, "command")?
+        let cwd_str = agent.arg_str(a, "cwd")?
+        let explicit_cache_key = agent.arg_str(a, "cache_key")?
+        let effective_key = if explicit_cache_key.trim() == "auto" {
+            match compute_shell_action_cache_key(cmd_str, cwd_str, fx.base_child_env.view_of(), []) {
+                .Some((k, _)) => k
+                .None => ""
+            }
+        } else {
+            explicit_cache_key.trim()
+        }
+        let cacheable = !effective_key.is_empty() && is_cacheable_readonly_command(cmd_str)
+        if cacheable {
+            if lookup_shell_action_cache(fx, effective_key, wall_ms()) is .Some(hit) {
+                return redact(fx, hit.stdout)
             }
         }
-        return redact(fx, out)
+        let started_ms = wall_ms()
+        let out = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber) } {
+            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()), RuntimeProcessTracker(fx.processes, fx.children, job.turn_id) } {
+                agent.run_bash_streaming_tracked(call.id, cmd_str, cwd_str, agent.arg_u64(a, "timeout_ms", 0u64)?, fx.base_child_env)?
+            }
+        }
+        let redacted = redact(fx, out)
+        if cacheable {
+            let finished_ms = wall_ms()
+            let dur_ms = if finished_ms > started_ms { finished_ms - started_ms } else { 0i64 }
+            let _ = store_shell_action_cache(fx, store.ActionCacheEntry {
+                key: effective_key,
+                command: cmd_str.trim(),
+                tree_root: agent.arg_str(a, "tree_root")?,
+                exit_code: 0i64,
+                stdout: redacted.clone(),
+                stderr: "",
+                duration_ms: dur_ms,
+                created_at_ms: finished_ms,
+                last_hit_at_ms: finished_ms,
+                hits: 0i64,
+            })
+        }
+        return redacted
     }
     if is_web_tool(call.name) {
         return redact_reply(fx, call.name, WebTools.call(call.name, call.args_json)?)

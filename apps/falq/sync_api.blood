@@ -659,8 +659,163 @@ priv fn voice_query_param(raw_query: [u8], key: str) -> str {
     ""
 }
 
+/// Probes PATH for the first available binary in `candidates` (using `which`, no shell).
+pub fn probe_local_cli_binary(candidates: [str]) -> Option<str> needs { std.sys.Process } {
+    for bin in candidates {
+        let clean = bin.trim()
+        if clean.is_empty() {
+            continue
+        }
+        let res = try std.sys.Process.run_status(std.sys.Command {
+            program: "which",
+            args: [clean.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 2_000_000_000u64,
+        })
+        if res is .Ok(out) && (out.status is .Code { code: 0u8 }) && !out.stdout.trim().is_empty() {
+            return .Some(clean)
+        }
+    }
+    .None
+}
+
+/// Probes PATH for a local speech-to-text CLI binary (`whisper-cli` or `whisper`).
+pub fn probe_local_stt_binary() -> Option<str> needs { std.sys.Process } {
+    probe_local_cli_binary(["whisper-cli", "whisper"])
+}
+
+/// Probes PATH for a local text-to-speech CLI binary (`piper` or `espeak-ng`).
+pub fn probe_local_tts_binary() -> Option<str> needs { std.sys.Process } {
+    probe_local_cli_binary(["piper", "espeak-ng"])
+}
+
+priv fn run_local_stt_fallback(
+    bin: str,
+    audio_bytes: Vec<u8>,
+    parsed_req: VoiceTranscribeReq,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let stage_dir = match voice_temp_dir("stt-local") {
+        .Ok(d) => d
+        .Err(msg) => return http.Response.error_json(500u16, "internal_error", msg)
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let fname = sanitize_voice_filename(parsed_req.filename)
+    let audio_path = std.path.join(stage_dir, fname)
+    if (try std.sys.Fs.write(audio_path, audio_bytes)) is .Err(_) {
+        return http.Response.error_json(500u16, "internal_error", "failed to stage audio payload for local STT")
+    }
+    let args: Vec<str> = if bin == "whisper-cli" {
+        let a: Vec<str> = ["-f", audio_path.clone(), "--no-timestamps"]
+        if !parsed_req.model.trim().is_empty() {
+            a.push("-m")
+            a.push(parsed_req.model.trim())
+        }
+        if !parsed_req.language.trim().is_empty() {
+            a.push("-l")
+            a.push(parsed_req.language.trim())
+        }
+        a
+    } else {
+        let a: Vec<str> = [audio_path.clone(), "--output_format", "txt", "--output_dir", stage_dir.clone()]
+        if !parsed_req.model.trim().is_empty() {
+            a.push("--model")
+            a.push(parsed_req.model.trim())
+        }
+        if !parsed_req.language.trim().is_empty() {
+            a.push("--language")
+            a.push(parsed_req.language.trim())
+        }
+        a
+    }
+    let started_ns = std.sys.Clock.wall().ns
+    let run_res = try std.sys.Process.run_status(std.sys.Command {
+        program: bin.clone(),
+        args: args,
+        cwd: stage_dir.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: VOICE_HTTP_TIMEOUT_NS,
+    })
+    let elapsed_ms = (std.sys.Clock.wall().ns - started_ns) / 1_000_000i64
+    let .Ok(proc_out) = run_res else {
+        return http.Response.error_json(502u16, "voice_local_error", "failed to execute local STT binary '${bin}'")
+    }
+    if !(proc_out.status is .Code { code: 0u8 }) {
+        let detail = if proc_out.stderr.trim().is_empty() { "local STT binary '${bin}' exited with error" } else { proc_out.stderr.trim() }
+        return http.Response.error_json(502u16, "voice_local_error", detail)
+    }
+    let text = proc_out.stdout.trim()
+    http.Response.json(200u16, VoiceTranscribeReply {
+        text: text,
+        language: parsed_req.language.trim(),
+        duration_ms: elapsed_ms,
+    })
+}
+
+priv fn run_local_tts_fallback(
+    fx: FalqRuntime,
+    bin: str,
+    text: str,
+    body: VoiceSpeakReq,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let stage_dir = match voice_temp_dir("tts-local") {
+        .Ok(d) => d
+        .Err(msg) => return http.Response.error_json(500u16, "internal_error", msg)
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let out_path = std.path.join(stage_dir, "speech.wav")
+    let args: Vec<str> = if bin == "piper" {
+        let a: Vec<str> = ["--output_file", out_path.clone()]
+        let model = if !body.model.trim().is_empty() {
+            body.model.trim()
+        } else {
+            runtime_env_var(fx, "FALQ_PIPER_MODEL")
+        }
+        if !model.is_empty() {
+            a.push("--model")
+            a.push(model)
+        }
+        a.push(text.clone())
+        a
+    } else {
+        let a: Vec<str> = ["-w", out_path.clone()]
+        if !body.voice.trim().is_empty() {
+            a.push("-v")
+            a.push(body.voice.trim())
+        }
+        a.push("--")
+        a.push(text.clone())
+        a
+    }
+    let run_res = try std.sys.Process.run_status(std.sys.Command {
+        program: bin.clone(),
+        args: args,
+        cwd: stage_dir.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: VOICE_HTTP_TIMEOUT_NS,
+    })
+    let .Ok(proc_out) = run_res else {
+        return http.Response.error_json(502u16, "voice_local_error", "failed to execute local TTS binary '${bin}'")
+    }
+    if !(proc_out.status is .Code { code: 0u8 }) {
+        let detail = if proc_out.stderr.trim().is_empty() { "local TTS binary '${bin}' exited with error" } else { proc_out.stderr.trim() }
+        return http.Response.error_json(502u16, "voice_local_error", detail)
+    }
+    let audio = match (try std.sys.Fs.read(out_path)) {
+        .Ok(b) => b
+        .Err(_) => return http.Response.error_json(502u16, "voice_local_error", "local TTS binary '${bin}' did not produce audio output")
+    }
+    http.Response.bytes(200u16, audio).with_content_type("audio/wav")
+}
+
 /// `POST /api/v1/voice/transcribe`: accepts JSON `{ audio_base64, model?, language?, filename?, provider? }` or raw audio bytes,
-/// calls an OpenAI/Groq Whisper-compatible endpoint using vault/config/env API key, and returns `{ text, language, duration_ms }`.
+/// calls an OpenAI/Groq Whisper-compatible endpoint using vault/config/env API key (or falls back to local `whisper-cli`/`whisper`),
+/// and returns `{ text, language, duration_ms }`.
 priv fn handle_voice_transcribe(
     fx: FalqRuntime,
     req: http.Request,
@@ -701,9 +856,22 @@ priv fn handle_voice_transcribe(
         }
     }
 
+    let wanted = std.text.ascii_lower_str(parsed_req.provider.trim())
     let upstream = match resolve_voice_transcribe_config(fx, parsed_req) {
         .Ok(u) => u
-        .Err((status, code, msg)) => return http.Response.error_json(status, code, msg)
+        .Err((status, code, msg)) => {
+            if (status == 503u16 && wanted.is_empty()) || wanted == "local" {
+                if probe_local_stt_binary() is .Some(bin) {
+                    return run_local_stt_fallback(bin, audio_bytes, parsed_req)
+                }
+                return http.Response.error_json(
+                    503u16,
+                    "voice_not_configured",
+                    "no speech-to-text API key configured (OPENAI_API_KEY/GROQ_API_KEY) and no local STT binary found on PATH (whisper-cli, whisper)",
+                )
+            }
+            return http.Response.error_json(status, code, msg)
+        }
     }
 
     let stage_dir = match voice_temp_dir("stt") {
@@ -791,9 +959,22 @@ priv fn handle_voice_speak(
     if text.len() > VOICE_MAX_SPEAK_CHARS {
         return http.Response.error_json(400u16, "bad_request", "text exceeds 4096 characters")
     }
+    let wanted = std.text.ascii_lower_str(body.provider.trim())
     let upstream = match resolve_voice_speak_config(fx, body) {
         .Ok(u) => u
-        .Err((status, code, msg)) => return http.Response.error_json(status, code, msg)
+        .Err((status, code, msg)) => {
+            if (status == 503u16 && wanted.is_empty()) || wanted == "local" {
+                if probe_local_tts_binary() is .Some(bin) {
+                    return run_local_tts_fallback(fx, bin, text, body)
+                }
+                return http.Response.error_json(
+                    503u16,
+                    "voice_not_configured",
+                    "no text-to-speech API key configured (OPENAI_API_KEY/ELEVENLABS_API_KEY) and no local TTS binary found on PATH (piper, espeak-ng)",
+                )
+            }
+            return http.Response.error_json(status, code, msg)
+        }
     }
     let content_type = voice_audio_content_type(upstream.format) ?? "audio/mpeg"
 

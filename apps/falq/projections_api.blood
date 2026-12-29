@@ -1,0 +1,603 @@
+/// Parity projection REST routes:
+/// - `POST /api/v1/theme` (live theme activation via `activate_theme_live`)
+/// - `GET /api/v1/secrets/check` (Falq Vault + 1Password CLI probe)
+/// - `GET/POST/DELETE /api/v1/home-widgets` (persisted dashboard widgets in SQLite `meta`)
+/// - `GET /api/v1/triage` (aggregated inbox of pending requests, waiting turns, failed & unread threads)
+/// - `GET/POST /api/v1/storage/cleanup` (dry-run scan + WAL checkpoint/vacuum/prune)
+/// - Workflows CRUD & lifecycle routes (`workflows_api.blood`)
+namespace falq
+
+// Collision-free route IDs in 9920..9939 (between gateway 9910..9911 and ext_api 9950..10004).
+priv const ROUTE_PARITY_THEME: u32 = 9920u32
+priv const ROUTE_PARITY_SECRETS_CHECK: u32 = 9921u32
+priv const ROUTE_PARITY_WORKFLOWS_LIST: u32 = 9922u32
+priv const ROUTE_PARITY_WORKFLOWS_COUNTS: u32 = 9923u32
+priv const ROUTE_PARITY_WORKFLOWS_CREATE: u32 = 9924u32
+priv const ROUTE_PARITY_WORKFLOWS_GET: u32 = 9925u32
+priv const ROUTE_PARITY_WORKFLOWS_START: u32 = 9926u32
+priv const ROUTE_PARITY_WORKFLOWS_RESUME: u32 = 9927u32
+priv const ROUTE_PARITY_WORKFLOWS_ANSWER: u32 = 9928u32
+priv const ROUTE_PARITY_WORKFLOWS_CANCEL: u32 = 9929u32
+priv const ROUTE_PARITY_WORKFLOWS_DELETE: u32 = 9930u32
+priv const ROUTE_PARITY_HOME_WIDGETS_GET: u32 = 9931u32
+priv const ROUTE_PARITY_HOME_WIDGETS_POST: u32 = 9932u32
+priv const ROUTE_PARITY_HOME_WIDGETS_DELETE: u32 = 9933u32
+priv const ROUTE_PARITY_TRIAGE: u32 = 9934u32
+priv const ROUTE_PARITY_STORAGE_CLEANUP_GET: u32 = 9935u32
+priv const ROUTE_PARITY_STORAGE_CLEANUP_POST: u32 = 9936u32
+
+priv const HOME_WIDGETS_META_KEY: str = "home_widgets_json"
+
+// ---- Theme (`POST /api/v1/theme`) ----
+
+@derive(std.Json, Eq, Show)
+pub struct ThemeActivateReq {
+    pub theme: str = ""
+    pub appearance: str = ""
+}
+
+/// `POST /api/v1/theme`: activates a theme + optional appearance live across Web and mobile.
+pub fn handle_theme_activate(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = std.json.decode_bytes<ThemeActivateReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    match activate_theme_live(fx, body.theme, body.appearance) {
+        .Ok(reply) => http.Response.json(200u16, reply)
+        .Err(msg) => http.Response.error_json(400u16, "invalid_theme", msg)
+    }
+}
+
+// ---- Secrets Check (`GET /api/v1/secrets/check`) ----
+
+@derive(std.Json, Eq, Show)
+pub struct OnePasswordProbeStatus {
+    pub installed: bool = false
+    pub authenticated: bool = false
+    pub version: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SecretsCheckReply {
+    pub ok: bool = true
+    pub vault_unlocked: bool = false
+    pub onepassword: OnePasswordProbeStatus
+}
+
+/// Probes the 1Password CLI (`op --version` and `op whoami`) without invoking a shell.
+pub fn probe_onepassword_cli(op_bin: str = "op") -> OnePasswordProbeStatus needs { std.sys.Process } {
+    let bin = if op_bin.trim().is_empty() { "op" } else { op_bin.trim() }
+    let ver_res = try std.sys.Process.run_status(std.sys.Command {
+        program: bin.clone(),
+        args: ["--version"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    })
+    let .Ok(ver_out) = ver_res else {
+        return OnePasswordProbeStatus {}
+    }
+    if !(ver_out.status is .Code { code: 0u8 }) {
+        return OnePasswordProbeStatus {}
+    }
+    let version = ver_out.stdout.trim()
+    let who_res = try std.sys.Process.run_status(std.sys.Command {
+        program: bin,
+        args: ["whoami"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    })
+    let authenticated = match who_res {
+        .Ok(out) => out.status is .Code { code: 0u8 }
+        .Err(_) => false
+    }
+    OnePasswordProbeStatus {
+        installed: true,
+        authenticated: authenticated,
+        version: version,
+    }
+}
+
+/// `GET /api/v1/secrets/check`: reports Falq Vault unlock state and 1Password CLI availability/auth.
+pub fn handle_secrets_check(fx: FalqRuntime, op_bin: str = "op") -> http.Response needs { std.sys.Process } {
+    let op_status = probe_onepassword_cli(op_bin)
+    http.Response.json(200u16, SecretsCheckReply {
+        ok: true,
+        vault_unlocked: !fx.vault_key.is_empty(),
+        onepassword: op_status,
+    })
+}
+
+// ---- Home Widgets (`GET/POST /api/v1/home-widgets`, `DELETE /api/v1/home-widgets/{id}`) ----
+
+@derive(std.Json, Eq, Show)
+pub struct HomeWidget {
+    pub id: str
+    pub title: str
+    pub kind: str = "custom"
+    pub order: i64 = 0i64
+    pub enabled: bool = true
+    pub config_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HomeWidgetsReply {
+    pub ok: bool = true
+    pub widgets: Vec<HomeWidget> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HomeWidgetDeleteReply {
+    pub ok: bool = true
+    pub deleted: bool = false
+    pub widgets: Vec<HomeWidget> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HomeWidgetsBatchReq {
+    pub widgets: Vec<HomeWidget> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HomeWidgetUpsertReq {
+    pub id: str = ""
+    pub title: str = ""
+    pub kind: str = "custom"
+    pub order: i64 = -1i64
+    pub enabled: bool = true
+    pub config_json: str = "{}"
+}
+
+pub fn default_home_widgets() -> Vec<HomeWidget> {
+    [
+        HomeWidget {
+            id: "active-threads",
+            title: "Active Threads",
+            kind: "threads",
+            order: 0i64,
+            enabled: true,
+            config_json: "{}",
+        },
+        HomeWidget {
+            id: "scheduled-routines",
+            title: "Scheduled Routines",
+            kind: "routines",
+            order: 1i64,
+            enabled: true,
+            config_json: "{}",
+        },
+        HomeWidget {
+            id: "system-pressure",
+            title: "System Pressure",
+            kind: "pressure",
+            order: 2i64,
+            enabled: true,
+            config_json: "{}",
+        },
+    ]
+}
+
+priv fn sort_widgets_by_order(mut widgets: Vec<HomeWidget>) -> () {
+    widgets.sort_by { a, b =>
+        if a.order == b.order {
+            a.id.cmp(b.id)
+        } else if a.order < b.order {
+            .Less
+        } else {
+            .Greater
+        }
+    }
+}
+
+priv fn load_home_widgets(mut s: store.Store) -> Vec<HomeWidget> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = s.get_meta(HOME_WIDGETS_META_KEY)?
+    match raw {
+        .Some(txt) if !txt.trim().is_empty() => {
+            match try std.json.decode<Vec<HomeWidget>>(txt) {
+                .Ok(list) => {
+                    sort_widgets_by_order(mut list)
+                    list
+                }
+                .Err(_) => default_home_widgets()
+            }
+        }
+        _ => default_home_widgets()
+    }
+}
+
+/// `GET /api/v1/home-widgets`: returns persisted home widgets (or sensible defaults when unset).
+pub fn handle_home_widgets_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let res: Result<Vec<HomeWidget>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<HomeWidget>, bsqlite.Error>>(fx.db) { mut s =>
+        try load_home_widgets(mut s)
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(widgets) => http.Response.json(200u16, HomeWidgetsReply { ok: true, widgets })
+    }
+}
+
+/// `POST /api/v1/home-widgets`: replaces/reorders all widgets (`{ widgets: [...] }`) or upserts one widget.
+pub fn handle_home_widgets_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let raw_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "request body must be valid UTF-8")
+    }
+    let parsed_val = std.json.Value.parse(raw_str) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    if !parsed_val.is_object() {
+        return http.Response.error_json(400u16, "bad_request", "JSON object body is required")
+    }
+    let has_widgets_field = parsed_val.get_view("widgets").is_some()
+    if has_widgets_field {
+        let batch = std.json.decode<HomeWidgetsBatchReq>(raw_str) catch {
+            std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid widgets array")
+        }
+        let cleaned: Vec<HomeWidget> = Vec.with_capacity(batch.widgets.len())
+        let idx = 0i64
+        for w in batch.widgets {
+            let wid = w.id.trim()
+            if wid.is_empty() {
+                continue
+            }
+            let wtitle = if w.title.trim().is_empty() { wid.clone() } else { w.title.trim() }
+            cleaned.push(HomeWidget {
+                id: wid,
+                title: wtitle,
+                kind: if w.kind.trim().is_empty() { "custom" } else { w.kind.trim() },
+                order: if w.order >= 0i64 { w.order } else { idx },
+                enabled: w.enabled,
+                config_json: if w.config_json.trim().is_empty() { "{}" } else { w.config_json.trim() },
+            })
+            idx += 1i64
+        }
+        sort_widgets_by_order(mut cleaned)
+        let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+            try s.set_meta(HOME_WIDGETS_META_KEY, std.json.encode(cleaned))
+        }
+        return match saved {
+            .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+            .Ok(()) => http.Response.json(200u16, HomeWidgetsReply { ok: true, widgets: cleaned })
+        }
+    }
+
+    let single = std.json.decode<HomeWidgetUpsertReq>(raw_str) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid widget payload")
+    }
+    let title = single.title.trim()
+    let wid = if single.id.trim().is_empty() {
+        "widget-${wall_ms()}-${std.sync.next_unique_id()}"
+    } else {
+        single.id.trim()
+    }
+    if title.is_empty() && single.id.trim().is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "title or id is required")
+    }
+    let saved: Result<Vec<HomeWidget>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<HomeWidget>, bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let cur = load_home_widgets(mut s)?
+            let replaced = for i in 0u64..cur.len() {
+                if cur[i].id == wid {
+                    cur[i] = HomeWidget {
+                        id: wid.clone(),
+                        title: if title.is_empty() { cur[i].title.clone() } else { title.clone() },
+                        kind: if single.kind.trim().is_empty() { cur[i].kind.clone() } else { single.kind.trim() },
+                        order: if single.order >= 0i64 { single.order } else { cur[i].order },
+                        enabled: single.enabled,
+                        config_json: if single.config_json.trim().is_empty() { cur[i].config_json.clone() } else { single.config_json.trim() },
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                let ord = if single.order >= 0i64 { single.order } else { cur.len().to_i64() }
+                cur.push(HomeWidget {
+                    id: wid.clone(),
+                    title: if title.is_empty() { wid.clone() } else { title.clone() },
+                    kind: if single.kind.trim().is_empty() { "custom" } else { single.kind.trim() },
+                    order: ord,
+                    enabled: single.enabled,
+                    config_json: if single.config_json.trim().is_empty() { "{}" } else { single.config_json.trim() },
+                })
+            }
+            sort_widgets_by_order(mut cur)
+            s.set_meta(HOME_WIDGETS_META_KEY, std.json.encode(cur))?
+            cur
+        }
+    }
+    match saved {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(widgets) => http.Response.json(200u16, HomeWidgetsReply { ok: true, widgets })
+    }
+}
+
+/// `DELETE /api/v1/home-widgets/{id}`: removes a home widget by id.
+pub fn handle_home_widgets_delete(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
+    let clean_id = id.trim()
+    if clean_id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "widget id is required")
+    }
+    let res: Result<(bool, Vec<HomeWidget>), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(bool, Vec<HomeWidget>), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let cur = load_home_widgets(mut s)?
+            let next: Vec<HomeWidget> = []
+            let removed = false
+            for w in cur {
+                if w.id == clean_id {
+                    removed = true
+                } else {
+                    next.push(w.clone())
+                }
+            }
+            if removed {
+                s.set_meta(HOME_WIDGETS_META_KEY, std.json.encode(next))?
+            }
+            (removed, next)
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok((deleted, widgets)) => http.Response.json(200u16, HomeWidgetDeleteReply { ok: true, deleted, widgets })
+    }
+}
+
+// ---- Triage Inbox (`GET /api/v1/triage`) ----
+
+@derive(std.Json, Eq, Show)
+pub struct TriageItem {
+    pub id: str
+    pub kind: str
+    pub thread_id: str
+    pub title: str
+    pub summary: str
+    pub created_at_ms: i64
+    pub priority: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TriageReply {
+    pub ok: bool = true
+    pub items: Vec<TriageItem> = []
+}
+
+/// `GET /api/v1/triage`: aggregates pending approval/question/secret cards, waiting turns, failed threads, and unread threads.
+pub fn handle_triage_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let res: Result<Vec<TriageItem>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<TriageItem>, bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let items: Vec<TriageItem> = []
+            let threads = s.list_threads(200i64)?
+            let titles: Map<str, str> = Map.new()
+            for t in threads {
+                titles.insert(t.id.clone(), if t.title.trim().is_empty() { t.id.clone() } else { t.title.clone() })
+            }
+
+            // 1. Pending approval / question / secret cards.
+            let pending = s.list_pending_requests("")?
+            let pending_turns: Map<str, bool> = Map.new()
+            for p in pending {
+                pending_turns.insert(p.turn_id.clone(), true)
+                let ttitle = titles.lookup_str(p.thread_id) ?? p.thread_id.clone()
+                let summary = match p.kind {
+                    "approval" => "Pending tool approval request"
+                    "question" => "Waiting for user answer"
+                    "secret" => "Secret input requested"
+                    _ => "Pending action required"
+                }
+                items.push(TriageItem {
+                    id: "card:${p.call_id}",
+                    kind: p.kind.clone(),
+                    thread_id: p.thread_id.clone(),
+                    title: ttitle,
+                    summary: summary,
+                    created_at_ms: p.created_at,
+                    priority: "high",
+                })
+            }
+
+            // 2. Waiting incomplete turns (not already represented by a pending card).
+            let turns = s.list_incomplete_turns()?
+            for turn in turns {
+                if pending_turns.contains_str(turn.id) {
+                    continue
+                }
+                if turn.phase == "waiting_confirm" || turn.phase == "waiting" || turn.phase == "paused" {
+                    let ttitle = titles.lookup_str(turn.thread_id) ?? turn.thread_id.clone()
+                    items.push(TriageItem {
+                        id: "turn:${turn.id}",
+                        kind: "waiting_turn",
+                        thread_id: turn.thread_id.clone(),
+                        title: ttitle,
+                        summary: "Turn waiting (${turn.phase})",
+                        created_at_ms: if turn.updated_at > 0i64 { turn.updated_at } else { turn.created_at },
+                        priority: "high",
+                    })
+                }
+            }
+
+            // 3. Failed / error threads and unread threads.
+            for t in threads {
+                if t.archived {
+                    continue
+                }
+                let ttitle = if t.title.trim().is_empty() { t.id.clone() } else { t.title.clone() }
+                let is_failed = t.last_run_status == "failed" || !t.last_run_error.trim().is_empty() || t.status == "failed" || t.status == "error"
+                if is_failed {
+                    let msg = if !t.last_run_error.trim().is_empty() { t.last_run_error.trim() } else { "Last run failed" }
+                    items.push(TriageItem {
+                        id: "failed:${t.id}",
+                        kind: "failed_thread",
+                        thread_id: t.id.clone(),
+                        title: ttitle.clone(),
+                        summary: msg,
+                        created_at_ms: if t.last_run_completed_at_ms > 0i64 { t.last_run_completed_at_ms } else { t.updated_at },
+                        priority: "high",
+                    })
+                }
+                if t.unread && !t.settled {
+                    items.push(TriageItem {
+                        id: "unread:${t.id}",
+                        kind: "unread_thread",
+                        thread_id: t.id.clone(),
+                        title: ttitle,
+                        summary: "Unread thread activity",
+                        created_at_ms: t.updated_at,
+                        priority: "normal",
+                    })
+                }
+            }
+            items
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(items) => http.Response.json(200u16, TriageReply { ok: true, items })
+    }
+}
+
+// ---- Storage Cleanup (`GET/POST /api/v1/storage/cleanup`) ----
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct StorageCleanupScanReply {
+    pub ok: bool = true
+    pub dry_run: bool = true
+    pub reclaimed_bytes: i64 = 0i64
+    pub reclaimable_bytes: i64 = 0i64
+    pub wal_bytes: i64 = 0i64
+    pub pruned_items: u64 = 0u64
+    pub stale_items: i64 = 0i64
+    pub total_bytes: i64 = 0i64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct StorageCleanupReply {
+    pub ok: bool = true
+    pub reclaimed_bytes: i64 = 0i64
+    pub wal_bytes: i64 = 0i64
+    pub pruned_items: u64 = 0u64
+}
+
+priv fn db_wal_size_bytes(mut s: store.Store) -> i64 needs { std.sys.Fs } {
+    let rs = s.db.query("PRAGMA database_list") ?? return 0i64
+    for row in rs.rows {
+        if row.vals.len() >= 3u64 {
+            let name = wf_val_text(row.vals[1])
+            let file_path = wf_val_text(row.vals[2])
+            if name == "main" && !file_path.is_empty() {
+                let wal_path = "${file_path}-wal"
+                if (try std.sys.Fs.stat(wal_path)) is .Ok(st) {
+                    return st.len.to_i64()
+                }
+            }
+        }
+    }
+    0i64
+}
+
+/// `GET /api/v1/storage/cleanup`: dry-run scan of reclaimable SQLite pages, WAL size, and stale/prunable item counts.
+pub fn handle_storage_cleanup_scan(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+    let res: Result<StorageCleanupScanReply, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<StorageCleanupScanReply, bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let stats = s.database_storage_stats()?
+            let wal_bytes = db_wal_size_bytes(mut s)
+            let stale_items = stats.durable_steps_count + stats.blobs_count + stats.file_checkpoints_count + stats.trace_spans_count
+            StorageCleanupScanReply {
+                ok: true,
+                dry_run: true,
+                reclaimed_bytes: 0i64,
+                reclaimable_bytes: stats.reclaimable_bytes,
+                wal_bytes: wal_bytes,
+                pruned_items: 0u64,
+                stale_items: stale_items,
+                total_bytes: stats.total_bytes,
+            }
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(reply) => http.Response.json(200u16, reply)
+    }
+}
+
+/// `POST /api/v1/storage/cleanup`: runs retention prune + incremental vacuum + WAL truncate checkpoint.
+pub fn handle_storage_cleanup_run(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = fx.current_config()
+    let now_ms = wall_ms()
+    let res: Result<StorageCleanupReply, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<StorageCleanupReply, bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let wal_before = db_wal_size_bytes(mut s)
+            let report = s.prune_with_config(cfg.storage, now_ms)?
+            let _ = s.reclaim_space()?
+            let wal_after = db_wal_size_bytes(mut s)
+            let wal_reclaimed = if wal_before > wal_after { wal_before - wal_after } else { 0i64 }
+            let pruned = report.durable_steps_deleted + report.traces_deleted + report.file_checkpoints_deleted + report.mail_deleted + report.blobs_deleted
+            StorageCleanupReply {
+                ok: true,
+                reclaimed_bytes: report.reclaimed_bytes + wal_reclaimed,
+                wal_bytes: wal_after,
+                pruned_items: pruned,
+            }
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(reply) => http.Response.json(200u16, reply)
+    }
+}
+
+// ---- Exported Router Registration & Dispatch ----
+
+/// Registers all parity projection and workflow routes on `b` using collision-free route IDs (`9920..9936`).
+pub fn add_parity_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Post, "/api/v1/theme", ROUTE_PARITY_THEME, policy)?
+    b.add(.Get, "/api/v1/secrets/check", ROUTE_PARITY_SECRETS_CHECK, policy)?
+    b.add(.Get, "/api/v1/workflows", ROUTE_PARITY_WORKFLOWS_LIST, policy)?
+    b.add(.Get, "/api/v1/workflows/counts", ROUTE_PARITY_WORKFLOWS_COUNTS, policy)?
+    b.add(.Post, "/api/v1/workflows", ROUTE_PARITY_WORKFLOWS_CREATE, policy)?
+    b.add(.Get, "/api/v1/workflows/{id}", ROUTE_PARITY_WORKFLOWS_GET, policy)?
+    b.add(.Post, "/api/v1/workflows/{id}/start", ROUTE_PARITY_WORKFLOWS_START, policy)?
+    b.add(.Post, "/api/v1/workflows/{id}/resume", ROUTE_PARITY_WORKFLOWS_RESUME, policy)?
+    b.add(.Post, "/api/v1/workflows/{id}/answer", ROUTE_PARITY_WORKFLOWS_ANSWER, policy)?
+    b.add(.Post, "/api/v1/workflows/{id}/cancel", ROUTE_PARITY_WORKFLOWS_CANCEL, policy)?
+    b.add(.Delete, "/api/v1/workflows/{id}", ROUTE_PARITY_WORKFLOWS_DELETE, policy)?
+    b.add(.Get, "/api/v1/home-widgets", ROUTE_PARITY_HOME_WIDGETS_GET, policy)?
+    b.add(.Post, "/api/v1/home-widgets", ROUTE_PARITY_HOME_WIDGETS_POST, policy)?
+    b.add(.Delete, "/api/v1/home-widgets/{id}", ROUTE_PARITY_HOME_WIDGETS_DELETE, policy)?
+    b.add(.Get, "/api/v1/triage", ROUTE_PARITY_TRIAGE, policy)?
+    b.add(.Get, "/api/v1/storage/cleanup", ROUTE_PARITY_STORAGE_CLEANUP_GET, policy)?
+    b.add(.Post, "/api/v1/storage/cleanup", ROUTE_PARITY_STORAGE_CLEANUP_POST, policy)?
+}
+
+/// Dispatches a matched parity route, returning `.Some(response)` when `route_id` belongs to this module, or `.None` otherwise.
+pub fn dispatch_parity_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    _ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    req: http.Request,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    match route_id {
+        ROUTE_PARITY_THEME => .Some(handle_theme_activate(fx, req))
+        ROUTE_PARITY_SECRETS_CHECK => .Some(handle_secrets_check(fx))
+        ROUTE_PARITY_WORKFLOWS_LIST => .Some(handle_workflows_list(fx))
+        ROUTE_PARITY_WORKFLOWS_COUNTS => .Some(handle_workflows_counts(fx))
+        ROUTE_PARITY_WORKFLOWS_CREATE => .Some(handle_workflows_create(fx, req))
+        ROUTE_PARITY_WORKFLOWS_GET => .Some(handle_workflows_get(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_WORKFLOWS_START => .Some(handle_workflows_start(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_WORKFLOWS_RESUME => .Some(handle_workflows_resume(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_WORKFLOWS_ANSWER => .Some(handle_workflows_answer(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_PARITY_WORKFLOWS_CANCEL => .Some(handle_workflows_cancel(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_WORKFLOWS_DELETE => .Some(handle_workflows_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_HOME_WIDGETS_GET => .Some(handle_home_widgets_get(fx))
+        ROUTE_PARITY_HOME_WIDGETS_POST => .Some(handle_home_widgets_post(fx, req))
+        ROUTE_PARITY_HOME_WIDGETS_DELETE => .Some(handle_home_widgets_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_PARITY_TRIAGE => .Some(handle_triage_list(fx))
+        ROUTE_PARITY_STORAGE_CLEANUP_GET => .Some(handle_storage_cleanup_scan(fx))
+        ROUTE_PARITY_STORAGE_CLEANUP_POST => .Some(handle_storage_cleanup_run(fx))
+        _ => .None
+    }
+}

@@ -1,1 +1,1 @@
-export { PageSlotStore } from "@falq/client-runtime/plugins";
+export * from "@falq/client-runtime/plugins";

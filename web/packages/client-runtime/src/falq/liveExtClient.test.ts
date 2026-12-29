@@ -63,6 +63,10 @@ describe("liveExtClient & LiveGrid WS splice wiring", () => {
       ["POST", "/api/v1/ext/plugins/{id}/hot-reload"],
       ["POST", "/api/v1/ext/plugins/{id}/action/{action}"],
       ["POST", "/api/v1/ext/codemode/lua"],
+      ["GET", "/api/v1/ext/sources"],
+      ["POST", "/api/v1/ext/sources/install"],
+      ["POST", "/api/v1/ext/sources/{id}/update"],
+      ["GET", "/api/v1/ext/sources/{id}/docs"],
     ];
     for (const [method, routePath] of expectedRoutes) {
       expect(isKnownFalqRoute(method, routePath)).toBe(true);

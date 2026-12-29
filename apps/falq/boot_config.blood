@@ -3,7 +3,7 @@
 namespace falq
 
 @derive(config.Config, Show)
-pub struct FalqBootConfig {
+pub struct BootConfig {
     @config.Config(key: "port", env: "FALQ_PORT")
     pub port: u16 = 4243u16
     @config.Config(key: "db_path", env: "FALQ_DB")
@@ -91,13 +91,13 @@ priv fn boot_config_snapshot(dotenv_path: str = ".env") -> Result<config.Snapsho
         .finish()
 }
 
-/// Loads `FalqBootConfig` using Blood's `pkg/config` layered loader (`defaults < .env < env`).
-pub fn load_falq_boot_config(dotenv_path: str = ".env") -> Result<(FalqBootConfig, config.Snapshot), config.Error> needs { std.sys.Fs, std.sys.Env } {
+/// Loads `BootConfig` using Blood's `pkg/config` layered loader (`defaults < .env < env`).
+pub fn load_falq_boot_config(dotenv_path: str = ".env") -> Result<(BootConfig, config.Snapshot), config.Error> needs { std.sys.Fs, std.sys.Env } {
     let snap = match boot_config_snapshot(dotenv_path) {
         .Ok(s) => s
         .Err(e) => return .Err(e)
     }
-    match try snap.decode<FalqBootConfig>() {
+    match try snap.decode<BootConfig>() {
         .Ok(cfg) => .Ok((cfg, snap))
         .Err(e) => .Err(e)
     }

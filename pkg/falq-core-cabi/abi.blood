@@ -424,3 +424,21 @@ pub fn c_live_replica_apply(req_bytes: [u8], mut out: [u8]) -> i64 {
     }
     write_str_out(std.json.encode(LiveReplicaApplyResp { outcome: label, next_cursor: rep.cursor }), mut out)
 }
+
+/// Binary `@derive(bind.Pack)` encoder for `live.RowSplice` (JSON in -> compact binary out).
+@export("falq_live_pack_splice")
+pub fn c_live_pack_splice(json_bytes: [u8], mut out: [u8]) -> i64 {
+    let .Ok(raw) = try std.text.from_utf8_slice(json_bytes) else { return ERR_INVALID_UTF8 }
+    let .Ok(sp) = (try std.json.decode<live.RowSplice>(raw)) else { return ERR_INVALID_INPUT }
+    let packed = live.pack_splice(sp)
+    write_bytes_out(packed.view_of(), mut out)
+}
+
+/// Binary `@derive(bind.Pack)` decoder for `live.RowSplice` (compact binary in -> JSON out).
+@export("falq_live_unpack_splice")
+pub fn c_live_unpack_splice(packed_bytes: [u8], mut out: [u8]) -> i64 {
+    match live.unpack_splice(packed_bytes) {
+        .Ok(sp) => write_str_out(std.json.encode(sp), mut out)
+        .Err(_) => ERR_INVALID_INPUT
+    }
+}

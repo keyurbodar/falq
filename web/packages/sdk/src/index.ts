@@ -11,6 +11,7 @@ export * from "./models.ts";
 export * from "./sdk.ts";
 export * from "./sealed.ts";
 export * from "./definePlugin.ts";
+export * from "./liveHooks.ts";
 export * from "./roamTokens.ts";
 export * from "./slots.ts";
 export * from "./tokens.ts";

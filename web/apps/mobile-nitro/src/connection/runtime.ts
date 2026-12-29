@@ -348,6 +348,17 @@ export function dispatchLiveFalqWsEvent(
       // (`connectLiveGridToStore`), shared identically across Web & Android Nitro.
       break;
     }
+    case "pull_request_refreshed":
+    case "todo_updated":
+    case "context_handoff":
+    case "subagent_progress":
+    case "preview_event":
+    case "workspace_changed":
+    case "worktree_setup": {
+      // Handled reactively by `FalqStore` in `@falq/client-runtime` (`session.ts`); acknowledged
+      // here so mobile-nitro maintains 100% app-event parity with zero dropped events.
+      break;
+    }
   }
 }
 

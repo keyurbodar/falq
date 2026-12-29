@@ -34,6 +34,9 @@ pub struct PluginActionDef {
 pub struct PluginSchemaDecl {
     pub plugin_id: str
     pub title: str = ""
+    pub version: str = "1.0.0"
+    /// SemVer API range required by the plugin (e.g. `"^1"`, `"^1.0"`, `"1.x"`, `">=1.0.0"`).
+    pub api_range: str = "^1"
     pub entry: str = ""
     pub tables: Vec<PluginTableDef> = []
     pub preferences: Vec<PluginPrefDef> = []
@@ -41,12 +44,75 @@ pub struct PluginSchemaDecl {
     pub docs_paths: Vec<str> = []
 }
 
+/// Host plugin API version (`1.0.0`) negotiated against plugin `api_range` (`^1`, `1.x`, `>=1.0.0`, `1.0`).
+pub const HOST_PLUGIN_API_MAJOR: u64 = 1u64
+pub const HOST_PLUGIN_API_MINOR: u64 = 0u64
+pub const HOST_PLUGIN_API_PATCH: u64 = 0u64
+
+priv fn parse_semver_tuple(raw: str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let parts = s.split(".")
+    if parts.is_empty() || parts.len() > 3u64 { return .None }
+    let .Some(maj) = (try std.num.parse_u64(parts[0u64])).ok() else { return .None }
+    let min = if parts.len() >= 2u64 && parts[1u64] != "x" && parts[1u64] != "*" {
+        let .Some(v) = (try std.num.parse_u64(parts[1u64])).ok() else { return .None }
+        v
+    } else { 0u64 }
+    let pat = if parts.len() == 3u64 && parts[2u64] != "x" && parts[2u64] != "*" {
+        let .Some(v) = (try std.num.parse_u64(parts[2u64])).ok() else { return .None }
+        v
+    } else { 0u64 }
+    .Some((maj, min, pat))
+}
+
+/// Evaluates whether host `(major, minor, patch)` satisfies a SemVer range (`^1`, `~1.0`, `>=1.0.0`, `1.x`, `*`).
+pub fn satisfies_api_range(
+    range_raw: str,
+    host_major: u64 = HOST_PLUGIN_API_MAJOR,
+    host_minor: u64 = HOST_PLUGIN_API_MINOR,
+    host_patch: u64 = HOST_PLUGIN_API_PATCH,
+) -> bool {
+    let r = range_raw.trim()
+    if r.is_empty() || r == "*" { return true }
+    if r.starts_with("^") {
+        let .Some((maj, min, pat)) = parse_semver_tuple(r[1u64..r.len()]) else { return false }
+        if host_major != maj { return false }
+        if host_minor != min { return host_minor > min }
+        return host_patch >= pat
+    }
+    if r.starts_with("~") {
+        let .Some((maj, min, pat)) = parse_semver_tuple(r[1u64..r.len()]) else { return false }
+        return host_major == maj && host_minor == min && host_patch >= pat
+    }
+    if r.starts_with(">=") {
+        let .Some((maj, min, pat)) = parse_semver_tuple(r[2u64..r.len()]) else { return false }
+        if host_major != maj { return host_major > maj }
+        if host_minor != min { return host_minor > min }
+        return host_patch >= pat
+    }
+    let .Some((maj, min, pat)) = parse_semver_tuple(r) else { return false }
+    host_major == maj && host_minor >= min && (host_minor > min || host_patch >= pat)
+}
+
 pub struct PluginSchemaRegistry {
-    priv schemas: Map<str, PluginSchemaDecl>
+    priv slots: std.SlotMap<PluginSchemaDecl>
+    priv by_id: std.SecureMap<str, std.SlotMap.Key<PluginSchemaDecl>>
+}
+
+priv fn new_schema_id_map() -> std.SecureMap<str, std.SlotMap.Key<PluginSchemaDecl>> {
+    let key: [u8; 16u64] = [
+        0x66u8, 0x61u8, 0x6cu8, 0x71u8, 0x73u8, 0x63u8, 0x68u8, 0x65u8,
+        0x6du8, 0x61u8, 0x72u8, 0x65u8, 0x67u8, 0x30u8, 0x30u8, 0x31u8,
+    ]
+    std.SecureMap.with_key<str, std.SlotMap.Key<PluginSchemaDecl>>(std.crypto.SipKey.from_bytes(key))
 }
 
 pub fn PluginSchemaRegistry.new() -> PluginSchemaRegistry {
-    PluginSchemaRegistry { schemas: Map.new() }
+    PluginSchemaRegistry {
+        slots: std.SlotMap.new<PluginSchemaDecl>(),
+        by_id: new_schema_id_map(),
+    }
 }
 
 pub fn is_valid_ident(raw: str) -> bool {
@@ -63,6 +129,9 @@ pub fn PluginSchemaRegistry.register(mut r: PluginSchemaRegistry, decl: PluginSc
     if !is_valid_ident(decl.plugin_id) {
         return .Err("invalid plugin_id '${decl.plugin_id}'")
     }
+    if !satisfies_api_range(decl.api_range) {
+        return .Err("incompatible plugin api_range '${decl.api_range}' for host API ${HOST_PLUGIN_API_MAJOR}.${HOST_PLUGIN_API_MINOR}.${HOST_PLUGIN_API_PATCH}")
+    }
     let table_ids: Vec<u32> = []
     for t in decl.tables {
         if !is_valid_ident(t.name) {
@@ -75,16 +144,30 @@ pub fn PluginSchemaRegistry.register(mut r: PluginSchemaRegistry, decl: PluginSc
             return .Err("invalid preference key '${p.key}'")
         }
     }
-    r.schemas.insert(decl.plugin_id.clone(), decl.clone())
+    if r.by_id.get_cloned_str(decl.plugin_id) is .Some(old_key) {
+        let _ = r.slots.remove(old_key)
+    }
+    let key = r.slots.insert(decl.clone())
+    r.by_id.insert(decl.plugin_id.clone(), key)
     .Ok(table_ids)
 }
 
 pub fn PluginSchemaRegistry.get(r: PluginSchemaRegistry, plugin_id: str) -> Option<PluginSchemaDecl> {
-    r.schemas.get_cloned(plugin_id)
+    let .Some(key) = r.by_id.get_cloned_str(plugin_id) else { return .None }
+    match r.slots.get_view(key) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
 }
 
 pub fn PluginSchemaRegistry.list(r: PluginSchemaRegistry) -> Vec<PluginSchemaDecl> {
-    r.schemas.values()
+    let out: Vec<PluginSchemaDecl> = []
+    for k in r.slots.keys_view() {
+        if r.slots.get_view(k) is .Some(v) {
+            out.push(v.to_owned())
+        }
+    }
+    out
 }
 
 pub fn PluginSchemaRegistry.table_id(plugin_id: str, table_name: str) -> u32 {

@@ -32,6 +32,9 @@ export interface FalqSdkGlobal {
   /** First-class cross-plugin named React Context factory & unified plugin descriptor helper. */
   readonly namedContext: typeof FalqSdk.namedContext;
   readonly defineFalqPlugin: typeof FalqSdk.defineFalqPlugin;
+  readonly useLiveQuery: typeof FalqSdk.useLiveQuery;
+  readonly usePreference: typeof FalqSdk.usePreference;
+  readonly usePreHold: typeof FalqSdk.usePreHold;
   /** The `sdk` that `setup` gets, for the extension whose `setup` is running and no other. */
   readonly createSdk: (extId: string) => FalqPluginSdk;
 }
@@ -69,6 +72,9 @@ export function installSdkGlobal(): FalqSdkGlobal {
     "@falq/sdk": FalqSdk,
     namedContext: FalqSdk.namedContext,
     defineFalqPlugin: FalqSdk.defineFalqPlugin,
+    useLiveQuery: FalqSdk.useLiveQuery,
+    usePreference: FalqSdk.usePreference,
+    usePreHold: FalqSdk.usePreHold,
     createSdk: (extId) => {
       if (settingUp?.extension.id !== extId) {
         throw new Error(`createSdk("${extId}") only works while that extension's setup runs.`);

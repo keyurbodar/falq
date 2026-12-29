@@ -766,9 +766,43 @@ async function main() {
     });
 
     // ------------------------------------------------------------------------
-    // FLOW 18: Supervised Bun Plugin Host Zero-Orphan Cleanup on Daemon Shutdown
+    // FLOW 18: Plugin Source Tracker + SemVer ^1 Negotiation + Live README/docs/*.md Agent Indexing
     // ------------------------------------------------------------------------
-    await flow("Flow 18: Supervised StdioRpc Bun Host Auto-Exits with Zero Orphan Processes", async () => {
+    await flow("Flow 18: Plugin Source Tracker (SemVer ^1 negotiation + live README/docs/*.md indexing)", async () => {
+      // Incompatible SemVer range (`^2`) MUST be rejected with 400!
+      const badVer = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/sources/install", {
+        plugin_id: "future-plugin",
+        api_range: "^2",
+      });
+      assert(badVer.status === 400, `expected 400 on incompatible ^2 api_range, got ${badVer.status} ${badVer.text}`);
+
+      const botsDir = path.join(nodeA.dataDir, "plugins", "bots-os");
+      fs.writeFileSync(path.join(botsDir, "README.md"), "# Bots OS\nManaged by Falq Plugin Source Tracker.\n");
+      fs.mkdirSync(path.join(botsDir, "docs"), { recursive: true });
+      fs.writeFileSync(path.join(botsDir, "docs", "usage.md"), "# Usage\nCall spawn_bot.\n");
+
+      const inst = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/sources/install", {
+        plugin_id: "bots-os",
+        source_spec: botsDir,
+        api_range: "^1",
+      });
+      assert(inst.status === 200 && inst.json?.docs_count === 2, `source install failed: ${inst.status} ${inst.text}`);
+
+      const list = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/sources");
+      assert(list.status === 200 && (list.json?.sources || []).some((s) => s.plugin_id === "bots-os"), `source list failed: ${list.text}`);
+
+      const docs = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/sources/bots-os/docs");
+      assert(docs.status === 200 && (docs.json?.docs?.length ?? 0) === 2, `live plugin docs failed: ${docs.text}`);
+
+      const upd = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/sources/bots-os/update", {});
+      assert(upd.status === 200 && upd.json?.docs_count === 2, `source update failed: ${upd.text}`);
+      return `semver(^2->400,^1->200) docs=${docs.json.docs.length} sources=${list.json.sources.length}`;
+    });
+
+    // ------------------------------------------------------------------------
+    // FLOW 19: Supervised Bun Plugin Host Zero-Orphan Cleanup on Daemon Shutdown
+    // ------------------------------------------------------------------------
+    await flow("Flow 19: Supervised StdioRpc Bun Host Auto-Exits with Zero Orphan Processes", async () => {
       assert(bunHostPid && bunHostPid > 0, "missing bunHostPid from Flow 15");
       nodeA.proc.kill("SIGTERM");
       const deadline = Date.now() + 4000;

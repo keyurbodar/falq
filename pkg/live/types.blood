@@ -43,13 +43,13 @@ pub fn plugin_table_id(plugin_id: str, table_name: str) -> u32 {
     TABLE_PLUGIN_BASE + (h % 0x3FFF_0000u64).to_u32()
 }
 
-@derive(Copy, std.Json, Eq, Ord, Hash, Show)
+@derive(Copy, bind.Pack, std.Json, Eq, Ord, Hash, Show)
 pub struct Cursor {
     pub epoch: u64 = 0u64
     pub seq: u64 = 0u64
 }
 
-@derive(Copy, std.Json, Eq, Hash, Show)
+@derive(Copy, bind.Pack, std.Json, Eq, Hash, Show)
 pub enum ChangeOp {
     Upsert
     Delete
@@ -63,7 +63,7 @@ pub fn ChangeOp.as_str(op: ChangeOp) -> str {
 }
 
 /// One durable row mutation emitted by `pkg/store` after transaction commit.
-@derive(std.Json, Eq, Hash, Show)
+@derive(bind.Pack, std.Json, Eq, Hash, Show)
 pub struct CommitRecord {
     pub epoch: u64 = 1u64
     pub seq: u64 = 0u64
@@ -77,7 +77,7 @@ pub struct CommitRecord {
 }
 
 /// One materialized row inside an ordered `LiveViewWindow`.
-@derive(std.Json, Eq, Hash, Show)
+@derive(bind.Pack, std.Json, Eq, Hash, Show)
 pub struct WindowRow {
     pub row_id: str
     pub sort_key: i64 = 0i64
@@ -86,7 +86,7 @@ pub struct WindowRow {
 }
 
 /// Keyed incremental splice sent over `/ws` (`live_splice`) or applied to Android `LocalMirror`.
-@derive(std.Json, Eq, Hash, Show)
+@derive(bind.Pack, std.Json, Eq, Hash, Show)
 pub struct RowSplice {
     pub view_id: u64
     pub epoch: u64
@@ -100,7 +100,7 @@ pub struct RowSplice {
     pub total_rows: u64 = 0u64
 }
 
-@derive(std.Json, Eq, Hash, Show)
+@derive(bind.Pack, std.Json, Eq, Hash, Show)
 pub struct OutboxOp {
     pub op_id: str
     pub table: u32
@@ -117,6 +117,44 @@ pub enum CatchUpPlan {
     UpToDate
     Replay { from_seq: u64, to_seq: u64 }
     NeedsResync { reason: str }
+}
+
+/// Encodes a `RowSplice` into compact canonical binary via `@derive(bind.Pack)` (zero JSON overhead).
+pub fn pack_splice(s: RowSplice) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(s, mut out)
+    out.view_of().to_vec()
+}
+
+/// Decodes a binary `@derive(bind.Pack)` `RowSplice` frame.
+pub fn unpack_splice(bytes: [u8]) -> Result<RowSplice, str> {
+    let r = match (try bind.reader(bytes)) {
+        .Ok(rd) => rd
+        .Err(_) => return .Err("splice frame exceeds MAX_PACK_BYTES")
+    }
+    match (try bind.Pack.unpack<RowSplice>(bytes, mut r)) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("malformed packed RowSplice")
+    }
+}
+
+/// Encodes a `CommitRecord` into compact canonical binary via `@derive(bind.Pack)`.
+pub fn pack_commit(c: CommitRecord) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(c, mut out)
+    out.view_of().to_vec()
+}
+
+/// Decodes a binary `@derive(bind.Pack)` `CommitRecord` frame.
+pub fn unpack_commit(bytes: [u8]) -> Result<CommitRecord, str> {
+    let r = match (try bind.reader(bytes)) {
+        .Ok(rd) => rd
+        .Err(_) => return .Err("commit frame exceeds MAX_PACK_BYTES")
+    }
+    match (try bind.Pack.unpack<CommitRecord>(bytes, mut r)) {
+        .Ok(c) => .Ok(c)
+        .Err(_) => .Err("malformed packed CommitRecord")
+    }
 }
 
 @derive(Copy, Eq, Hash, Show)

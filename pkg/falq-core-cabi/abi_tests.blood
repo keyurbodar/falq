@@ -170,4 +170,24 @@ test "c_live_hash_scope, c_live_plugin_table_id, and c_live_replica_apply work a
     assert n > 0i64
     let out = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
     assert out.contains("\"applied\"") && out.contains("\"seq\":1")
+
+    // Verify @derive(bind.Pack) binary C-ABI round-trip (`falq_live_pack_splice` <-> `falq_live_unpack_splice`)
+    let sp_json = std.json.encode(live.RowSplice {
+        view_id: 3u64,
+        epoch: 2u64,
+        seq: 11u64,
+        op: "update",
+        row_id: "t-bin",
+        index: 0u64,
+        old_index: 0i64,
+        payload_json: "{\"title\":\"BinaryABI\"}",
+        total_rows: 1u64,
+    })
+    let bin_buf = [0u8; 4096u64].to_vec()
+    let packed_n = c_live_pack_splice(bytes_of(sp_json).view_of(), mut bin_buf.view_of_mut())
+    assert packed_n > 0i64 && packed_n.to_u64() < sp_json.len()
+    let unpacked_n = c_live_unpack_splice(bin_buf.view_of()[0u64..(packed_n.to_u64())], mut buf.view_of_mut())
+    assert unpacked_n > 0i64
+    let unpacked_json = std.text.from_utf8_slice(buf.view_of()[0u64..(unpacked_n.to_u64())]) ?? ""
+    assert unpacked_json.contains("BinaryABI") && unpacked_json.contains("\"seq\":11")
 }

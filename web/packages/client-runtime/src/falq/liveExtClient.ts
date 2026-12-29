@@ -150,6 +150,19 @@ export interface LiveExtHttpClient {
     readonly input_json?: string;
     readonly uncapped?: boolean;
   }) => Promise<Record<string, unknown>>;
+  readonly listPluginSources: () => Promise<{ readonly ok: boolean; readonly sources: ReadonlyArray<Record<string, unknown>> }>;
+  readonly installPluginSource: (input: {
+    readonly plugin_id: string;
+    readonly source_spec?: string;
+    readonly api_range?: string;
+    readonly entry?: string;
+  }) => Promise<Record<string, unknown>>;
+  readonly updatePluginSource: (pluginId: string) => Promise<Record<string, unknown>>;
+  readonly getPluginSourceDocs: (pluginId: string) => Promise<{
+    readonly ok: boolean;
+    readonly plugin_id: string;
+    readonly docs: ReadonlyArray<{ readonly path: string; readonly content: string }>;
+  }>;
 }
 
 export function createLiveExtClient(input: {
@@ -199,5 +212,11 @@ export function createLiveExtClient(input: {
     hotReloadPlugin: (pluginId, entry) =>
       call("POST", `/api/v1/ext/plugins/${encodeURIComponent(pluginId)}/hot-reload`, entry ? { entry } : {}),
     runLuaCodeMode: (body) => call("POST", "/api/v1/ext/codemode/lua", body),
+    listPluginSources: () => call("GET", "/api/v1/ext/sources"),
+    installPluginSource: (body) => call("POST", "/api/v1/ext/sources/install", body),
+    updatePluginSource: (pluginId) =>
+      call("POST", `/api/v1/ext/sources/${encodeURIComponent(pluginId)}/update`, {}),
+    getPluginSourceDocs: (pluginId) =>
+      call("GET", `/api/v1/ext/sources/${encodeURIComponent(pluginId)}/docs`),
   };
 }

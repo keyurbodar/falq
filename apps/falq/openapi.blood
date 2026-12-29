@@ -50,6 +50,10 @@ priv fn all_api_endpoints() -> Vec<http.Endpoint> {
         http.Endpoint { method: .Post, path: "/api/v1/ext/plugins/{id}/hot-reload", summary: "Hot-reload a TypeScript plugin inside the persistent Bun host (<50ms).", status: 200u16 },
         http.Endpoint { method: .Post, path: "/api/v1/ext/plugins/{id}/action/{action}", summary: "Invoke a TypeScript plugin action and atomically commit table mutations + live_splice.", status: 200u16 },
         http.Endpoint { method: .Post, path: "/api/v1/ext/codemode/lua", summary: "Run sub-millisecond native Blood pkg/lua Code Mode or uncapped owner micro-script.", status: 200u16 },
+        http.Endpoint { method: .Get, path: "/api/v1/ext/sources", summary: "List installed plugin sources with pinned SHAs and SemVer API status.", status: 200u16 },
+        http.Endpoint { method: .Post, path: "/api/v1/ext/sources/install", summary: "Install/register a plugin source with SemVer ^1 validation and docs indexing.", status: 200u16 },
+        http.Endpoint { method: .Post, path: "/api/v1/ext/sources/{id}/update", summary: "Refresh plugin source pinned SHA and live docs index.", status: 200u16 },
+        http.Endpoint { method: .Get, path: "/api/v1/ext/sources/{id}/docs", summary: "Read live indexed README.md and docs/*.md for an installed plugin.", status: 200u16 },
         http.Endpoint { method: .Post, path: "/api/v1/threads/{id}/handoff/start", summary: "Move an idle or active thread across linked peer machines with git context.", status: 200u16 },
     ])
     out

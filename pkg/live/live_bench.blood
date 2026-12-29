@@ -1,0 +1,127 @@
+/// Statistical hardware benchmarks (`blood bench`) & `@budget(max_heap_allocs: 0)` zero-alloc proofs
+/// for `pkg/live` (`@derive(std.SoA)` bitmask skip + `@derive(bind.Pack)` binary wire framing).
+namespace live
+
+/// Pure zero-allocation columnar `@derive(std.SoA)` scan helper: returns how many active views match
+/// `(table, scope_hash, changed_cols)` touching ONLY packed primitive SoA slices.
+pub fn count_matching_soa_views(
+    slots: ViewSlot.SoA,
+    table: u32,
+    scope_hash: u64,
+    changed_cols: u64,
+) -> u64 {
+    let v = slots.view_of()
+    let n = v.active.len()
+    let hits: u64 = 0u64
+    for i in 0u64..n {
+        if !v.active[i] { continue }
+        if v.table[i] != table { continue }
+        let sh = v.scope_hash[i]
+        if sh != 0u64 && sh != scope_hash { continue }
+        if (v.col_mask[i] & changed_cols) == 0u64 { continue }
+        hits += 1u64
+    }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_soa_probe(slots: ViewSlot.SoA, table: u32, scope_hash: u64, changed_cols: u64) -> u64 {
+    count_matching_soa_views(slots, table, scope_hash, changed_cols)
+}
+
+/// Hardware benchmark: 1,000 active `@derive(std.SoA)` views scanned per commit with 1-instruction bitmask skip.
+pub fn bench_live_soa_bitmask_skip(mut b: std.perf.Bencher) -> u64 {
+    let slots = ViewSlot.SoA.new()
+    for i in 0u64..1000u64 {
+        slots.push(ViewSlot {
+            view_id: i + 1u64,
+            table: TABLE_THREADS,
+            scope_hash: 0u64,
+            col_mask: THREAD_COL_TITLE,
+            limit: 50u64,
+            active: true,
+        })
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        // Commit touches ONLY `THREAD_COL_UNREAD` -> 1,000 views skipped via 1 bitwise AND!
+        acc = acc.wrapping_add(count_matching_soa_views(slots, TABLE_THREADS, 0u64, THREAD_COL_UNREAD))
+    }
+    acc
+}
+
+/// Hardware benchmark: `@derive(bind.Pack)` binary wire framing round-trip of `RowSplice`.
+pub fn bench_live_bind_pack_splice(mut b: std.perf.Bencher) -> u64 {
+    let sp = RowSplice {
+        view_id: 7u64,
+        epoch: 2u64,
+        seq: 42u64,
+        op: "update",
+        row_id: "thread-alpha-01",
+        index: 3u64,
+        old_index: 3i64,
+        payload_json: r#"{"id":"thread-alpha-01","title":"LiveGrid Binary","status":"idle"}"#,
+        total_rows: 50u64,
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let bytes = pack_splice(sp)
+        let decoded = unpack_splice(bytes.view_of())
+        match decoded {
+            .Ok(d) => { acc = acc.wrapping_add(d.seq) }
+            .Err(_) => {}
+        }
+    }
+    acc
+}
+
+test "pkg/live: SoA bitmask skip hot path performs ZERO heap allocations (@budget)" {
+    let slots = ViewSlot.SoA.new()
+    for i in 0u64..256u64 {
+        slots.push(ViewSlot {
+            view_id: i + 1u64,
+            table: TABLE_THREADS,
+            scope_hash: 0u64,
+            col_mask: if (i & 1u64) == 0u64 { THREAD_COL_TITLE } else { THREAD_COL_STATUS },
+            limit: 50u64,
+            active: true,
+        })
+    }
+    assert zero_alloc_soa_probe(slots, TABLE_THREADS, 0u64, THREAD_COL_UNREAD) == 0u64
+    assert zero_alloc_soa_probe(slots, TABLE_THREADS, 0u64, THREAD_COL_TITLE) == 128u64
+    assert zero_alloc_soa_probe(slots, TABLE_THREADS, 0u64, THREAD_COL_TITLE | THREAD_COL_STATUS) == 256u64
+}
+
+test "pkg/live: bind.Pack binary framing round-trips CommitRecord and RowSplice compactly" {
+    let rec = CommitRecord {
+        epoch: 3u64,
+        seq: 99u64,
+        table: TABLE_THREADS,
+        scope: "proj-1",
+        row_id: "t-99",
+        op: .Upsert,
+        changed_cols: THREAD_COL_TITLE | THREAD_COL_UPDATED_AT,
+        sort_key: 1798560000i64,
+        payload_json: r#"{"title":"Packed"}"#,
+    }
+    let packed_rec = pack_commit(rec)
+    let json_rec = std.json.encode(rec)
+    assert packed_rec.len() < json_rec.len()
+    assert unpack_commit(packed_rec.view_of()) == .Ok(rec)
+
+    let sp = RowSplice {
+        view_id: 5u64,
+        epoch: 3u64,
+        seq: 99u64,
+        op: "insert",
+        row_id: "t-99",
+        index: 0u64,
+        old_index: -1i64,
+        payload_json: r#"{"title":"Packed"}"#,
+        total_rows: 1u64,
+    }
+    let packed_sp = pack_splice(sp)
+    let json_sp = std.json.encode(sp)
+    assert packed_sp.len() < json_sp.len()
+    assert unpack_splice(packed_sp.view_of()) == .Ok(sp)
+}

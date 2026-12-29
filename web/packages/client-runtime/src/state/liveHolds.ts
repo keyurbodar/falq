@@ -78,6 +78,7 @@ export interface LiveGridBridge {
   readonly preHold: (viewId: number, lingerMs?: number) => void;
   readonly sweepLinger: (nowMs?: number) => ReadonlyArray<number>;
   readonly flushExtApply: () => void;
+  readonly subscribe: (listener: () => void) => () => void;
   readonly unusedViews: () => ReadonlyArray<number>;
   readonly stats: () => LiveGridStats;
 }
@@ -93,6 +94,10 @@ export function createLiveGridBridge(
   const maxLinger = options?.maxLingerViews ?? MAX_LINGER_VIEWS;
   const now = options?.now ?? (() => Date.now());
   const views = new Map<number, ViewEntry>();
+  const subscribers = new Set<() => void>();
+  const notify = () => {
+    for (const fn of subscribers) fn();
+  };
 
   let splicesApplied = 0;
   let rowAtomWrites = 0;
@@ -180,6 +185,7 @@ export function createLiveGridBridge(
       }
       registry.set(entry.orderAtom, nextOrder);
       orderAtomWrites += 1;
+      notify();
     },
     applySplice(splice) {
       const entry = ensureView(splice.view_id);
@@ -219,6 +225,7 @@ export function createLiveGridBridge(
           seq: splice.seq,
         });
         rowAtomWrites += 1;
+        notify();
         return;
       }
 
@@ -234,6 +241,7 @@ export function createLiveGridBridge(
           registry.set(entry.orderAtom, nextOrder);
           orderAtomWrites += 1;
         }
+        notify();
         return;
       }
 
@@ -251,6 +259,7 @@ export function createLiveGridBridge(
         filtered.splice(clamped, 0, splice.row_id);
         registry.set(entry.orderAtom, filtered);
         orderAtomWrites += 1;
+        notify();
         return;
       }
 
@@ -261,6 +270,7 @@ export function createLiveGridBridge(
         entry.rows.clear();
         registry.set(entry.orderAtom, []);
         orderAtomWrites += 1;
+        notify();
       }
     },
     acquireHold(viewId, lingerMs = DEFAULT_LINGER_MS) {
@@ -305,6 +315,13 @@ export function createLiveGridBridge(
           options?.onEvictView?.(id);
         }
       }
+      notify();
+    },
+    subscribe(listener) {
+      subscribers.add(listener);
+      return () => {
+        subscribers.delete(listener);
+      };
     },
     unusedViews() {
       const out: number[] = [];

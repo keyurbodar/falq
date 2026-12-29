@@ -376,3 +376,51 @@ pub fn c_mermaid_render_svg(src_bytes: [u8], mut out: [u8]) -> i64 {
     }
     write_str_out(svg, mut out)
 }
+
+/// Computes deterministic 64-bit LiveGrid scope hash (shared with `bin/falq` `pkg/live`).
+@export("falq_live_hash_scope")
+pub fn c_live_hash_scope(scope_bytes: [u8]) -> u64 {
+    let .Ok(scope) = try std.text.from_utf8_slice(scope_bytes) else {
+        return 0u64
+    }
+    live.hash_scope(scope)
+}
+
+/// Computes deterministic LiveGrid plugin table ID (`>= 1000`) for Android/native shells.
+@export("falq_live_plugin_table_id")
+pub fn c_live_plugin_table_id(plugin_bytes: [u8], table_bytes: [u8]) -> u32 {
+    let .Ok(pid) = try std.text.from_utf8_slice(plugin_bytes) else { return 0u32 }
+    let .Ok(tbl) = try std.text.from_utf8_slice(table_bytes) else { return 0u32 }
+    live.plugin_table_id(pid, tbl)
+}
+
+@derive(std.Json)
+priv struct LiveReplicaApplyReq {
+    pub cursor: live.Cursor
+    pub commit: live.CommitRecord
+}
+
+@derive(std.Json)
+priv struct LiveReplicaApplyResp {
+    pub outcome: str
+    pub next_cursor: live.Cursor
+}
+
+/// Evaluates strict `(epoch, seq)` LiveGrid commit acceptance for Android `libfalq_core.so`.
+@export("falq_live_replica_apply")
+pub fn c_live_replica_apply(req_bytes: [u8], mut out: [u8]) -> i64 {
+    let .Ok(raw) = try std.text.from_utf8_slice(req_bytes) else {
+        return ERR_INVALID_UTF8
+    }
+    let .Ok(req) = (try std.json.decode<LiveReplicaApplyReq>(raw)) else {
+        return ERR_INVALID_INPUT
+    }
+    let rep = live.ReplicaState { cursor: req.cursor, rows: [], outbox: [] }
+    let outcome = rep.apply_server_commit(req.commit)
+    let label = match outcome {
+        .Applied => "applied"
+        .Ignored => "ignored"
+        .NeedsResync => "needs_resync"
+    }
+    write_str_out(std.json.encode(LiveReplicaApplyResp { outcome: label, next_cursor: rep.cursor }), mut out)
+}

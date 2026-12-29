@@ -46,17 +46,22 @@ priv fn run_status(ran: Result<bool, str>) -> u8 needs { std.sys.Stdio } {
 priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     let boot = match load_falq_boot_config("${cli_cwd()}/.env") {
         .Ok((b, _)) => b
-        .Err(_) => FalqBootConfig {}
-    }
-    let port: u16 = if args.is_empty() { boot.port } else { (std.num.parse_u64(args[0]) ?? boot.port.to_u64()).to_u16() }
-    let transport = match resolve_tunnel_transport() {
-        .Ok(t) => t
-        .Err(why) => {
-            std.sys.Stdio.eprintln("falq: ${why}")
+        .Err(err) => {
+            for iss in err.issues {
+                std.sys.Stdio.eprintln("falq: invalid config '${iss.key}': ${iss.message}")
+            }
             return 2u8
         }
     }
-    let db_path = falq_db_path()
+    let transport = match parse_tunnel_transport(boot.tunnel_transport) {
+        .Ok(t) => t
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("falq: ${msg}")
+            return 2u8
+        }
+    }
+    let port: u16 = if args.is_empty() { boot.port } else { (std.num.parse_u64(args[0]) ?? boot.port.to_u64()).to_u16() }
+    let db_path = if !boot.db_path.trim().is_empty() { boot.db_path.trim() } else { falq_db_path() }
     let transport_name = if transport == .Quic { "quic" } else { "ws" }
     if !cli_print("falq serving on 127.0.0.1:${port} (db=${db_path}, tunnel=${transport_name})\n") {
         return 1u8
@@ -66,6 +71,8 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
         let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open(db_path)?)
         defer { std.sync.Shared.release_mutex_with<store.Store>(move shared) { move s => s.close() } }
         let settings = falq_settings(port, cfg, db_path)
+        let boot_key = boot.access_key.expose().trim()
+        if !boot_key.is_empty() { settings.access_key = boot_key.clone() }
         settings.web_dir = web_dir_setting(args)
         settings.cors_origin = cors_origin_setting(args)
         let _ = write_hook_endpoint_env(cli_home(), "http://127.0.0.1:${port}", settings.access_key)
@@ -73,7 +80,7 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
         defer std.sync.Shared.release_atomic<bool>(move quic_stop)
         let served = false
         if transport == .Quic {
-            let quic_port: u16 = (std.num.parse_u64((std.sys.Env.var("FALQ_QUIC_PORT") ?? "").trim()) ?? port.to_u64()).to_u16()
+            let quic_port: u16 = if boot.quic_port > 0u16 { boot.quic_port } else { port }
             let qcfg = QuicTunnelServerConfig {
                 bind_addr: std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8]), port: quic_port },
                 jwt_secret: settings.jwt_secret.clone(),

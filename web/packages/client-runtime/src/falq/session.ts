@@ -6,6 +6,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Option from "effect/Option";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Stream from "effect/Stream";
 import { msg } from "gt-i18n";
 
@@ -52,7 +53,11 @@ import {
   falqEnvironments,
   type FalqEnvironment,
   getFalqClientForEnvironment,
+  getFalqLiveBridgeForEnvironment,
+  getFalqLiveClientForEnvironment,
 } from "./registry.ts";
+import { createLiveGridBridge } from "../state/liveHolds.ts";
+import { connectLiveGridToStore, createLiveExtClient } from "./liveExtClient.ts";
 import { BoundedSet, FalqStore, MAX_CACHE_ENTRIES, NO_HOOKS } from "./store.ts";
 import { FalqTerminals } from "./terminals.ts";
 import type { FalqThreadModel } from "./thread.ts";
@@ -116,7 +121,7 @@ export interface FalqTransportOptions {
   };
 }
 
-export { getFalqClientForEnvironment };
+export { getFalqClientForEnvironment, getFalqLiveBridgeForEnvironment, getFalqLiveClientForEnvironment };
 
 const HOT_SNAPSHOT_MUTATION_DEBOUNCE_MS = 500;
 const HOT_SNAPSHOT_MUTATING_EVENTS = new Set<string>([
@@ -865,6 +870,20 @@ const connectFalq = Effect.fnUntraced(function* (
   }
 
   const eventStops: Array<() => void> = [];
+  const liveBridge =
+    environment.liveBridge ??
+    createLiveGridBridge(
+      AtomRegistry.make(),
+      options.now !== undefined ? { now: options.now } : undefined,
+    );
+  environment.liveBridge = liveBridge;
+  const liveClient = createLiveExtClient({
+    baseUrl: prepared.httpBaseUrl,
+    authHeader: () => (token === null ? null : `Bearer ${token}`),
+    ...(options.fetch !== undefined ? { fetchImpl: options.fetch } : {}),
+  });
+  environment.liveClient = liveClient;
+  eventStops.push(connectLiveGridToStore(store, liveBridge));
   const closed = Deferred.await(failed);
   const ready = Effect.raceFirst(Deferred.await(synchronized), closed);
   const openThread = (threadId: string) =>
@@ -889,6 +908,7 @@ const connectFalq = Effect.fnUntraced(function* (
       if (environment.openThread === openThread) environment.openThread = null;
       if (environment.loadEarlier === threads.loadEarlier) environment.loadEarlier = null;
       if (environment.client === client) environment.client = null;
+      if (environment.liveClient === liveClient) environment.liveClient = null;
       if (hotSnapshotTimer !== null) {
         clearTimeout(hotSnapshotTimer);
         hotSnapshotTimer = null;
@@ -1108,6 +1128,11 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
     }
     const environment: Environment = {
       store: new FalqStore(descriptor, options.now),
+      liveBridge: createLiveGridBridge(
+        AtomRegistry.make(),
+        options.now !== undefined ? { now: options.now } : undefined,
+      ),
+      liveClient: null,
       delivered: new BoundedSet<string>(MAX_CACHE_ENTRIES),
       assetUrls: new Map(),
       openThread: null,

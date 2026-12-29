@@ -128,6 +128,11 @@ impl verify.Model<Dv2SpecState, Dv2Act> for Dv2Spec {
         if s.resurrected_bug {
             bad.push(verify.FailureId.invariant("terminal", .Custom("terminal_task_resurrected")))
         }
+        // Early-signal buffering completeness: if approval was delivered and not yet consumed,
+        // task MUST NEVER get stuck in WaitingSignal("approval")!
+        if s.approval_sent && !s.approval_consumed && s.task.phase == .WaitingSignal && s.task.waiting_signal == "approval" {
+            bad.push(verify.FailureId.invariant("early_signal", .Custom("early_signal_lost_on_wait")))
+        }
     }
 }
 

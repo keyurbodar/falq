@@ -26,6 +26,7 @@ export interface LiveRowSplice {
 export interface LiveRowRecord {
   readonly rowId: string;
   readonly payload: unknown;
+  readonly epoch: number;
   readonly seq: number;
 }
 
@@ -45,6 +46,7 @@ interface ViewEntry {
   readonly viewId: number;
   readonly orderAtom: Atom.Writable<ReadonlyArray<string>>;
   readonly rows: Map<string, Atom.Writable<LiveRowRecord | null>>;
+  epoch: number;
   refCount: number;
   readCount: number;
   splicesReceived: number;
@@ -69,6 +71,7 @@ export interface LiveGridBridge {
   readonly seedView: (
     viewId: number,
     rows: ReadonlyArray<{ readonly row_id: string; readonly payload_json: string; readonly version?: number }>,
+    epoch?: number,
   ) => void;
   readonly applySplice: (splice: LiveRowSplice) => void;
   readonly acquireHold: (viewId: number, lingerMs?: number) => () => void;
@@ -106,6 +109,7 @@ export function createLiveGridBridge(
           Atom.withLabel(`falq.live.order.${viewId}`),
         ),
         rows: new Map(),
+        epoch: 0,
         refCount: 0,
         readCount: 0,
         splicesReceived: 0,
@@ -159,8 +163,9 @@ export function createLiveGridBridge(
       entry.readCount += 1;
       return registry.get(ensureRowAtom(entry, rowId));
     },
-    seedView(viewId, rows) {
+    seedView(viewId, rows, epoch = 0) {
       const entry = ensureView(viewId);
+      if (epoch > entry.epoch) entry.epoch = epoch;
       const nextOrder: string[] = [];
       for (const r of rows) {
         nextOrder.push(r.row_id);
@@ -168,6 +173,7 @@ export function createLiveGridBridge(
         registry.set(rowAtom, {
           rowId: r.row_id,
           payload: parsePayload(r.payload_json),
+          epoch: entry.epoch,
           seq: r.version ?? 0,
         });
         rowAtomWrites += 1;
@@ -177,6 +183,23 @@ export function createLiveGridBridge(
     },
     applySplice(splice) {
       const entry = ensureView(splice.view_id);
+      if (splice.epoch > 0 && entry.epoch > 0 && splice.epoch < entry.epoch) {
+        // Stale frame from a previous server epoch — ignore safely.
+        noopSkips += 1;
+        return;
+      }
+      if (splice.epoch > entry.epoch) {
+        // Server restarted (new epoch): clear stale pre-restart row state before applying.
+        if (entry.epoch > 0) {
+          for (const atom of entry.rows.values()) {
+            registry.set(atom, null);
+          }
+          entry.rows.clear();
+          registry.set(entry.orderAtom, []);
+          orderAtomWrites += 1;
+        }
+        entry.epoch = splice.epoch;
+      }
       entry.splicesReceived += 1;
       splicesApplied += 1;
 
@@ -185,13 +208,14 @@ export function createLiveGridBridge(
         // O(1) row-only update: NEVER writes orderAtom when position didn't change!
         const rowAtom = ensureRowAtom(entry, splice.row_id);
         const prev = registry.get(rowAtom);
-        if (prev !== null && prev.seq >= splice.seq) {
+        if (prev !== null && prev.epoch === splice.epoch && prev.seq >= splice.seq) {
           noopSkips += 1;
           return;
         }
         registry.set(rowAtom, {
           rowId: splice.row_id,
           payload: parsePayload(splice.payload_json),
+          epoch: splice.epoch,
           seq: splice.seq,
         });
         rowAtomWrites += 1;
@@ -218,6 +242,7 @@ export function createLiveGridBridge(
         registry.set(rowAtom, {
           rowId: splice.row_id,
           payload: parsePayload(splice.payload_json),
+          epoch: splice.epoch,
           seq: splice.seq,
         });
         rowAtomWrites += 1;
@@ -230,6 +255,9 @@ export function createLiveGridBridge(
       }
 
       if (splice.op === "reset") {
+        for (const atom of entry.rows.values()) {
+          registry.set(atom, null);
+        }
         entry.rows.clear();
         registry.set(entry.orderAtom, []);
         orderAtomWrites += 1;

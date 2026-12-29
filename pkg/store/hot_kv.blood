@@ -1,6 +1,9 @@
 /// Native Blood `pkg/kv` LSM hot cache (`HotKvCache`) for ephemeral caches (ETags, discovery,
-/// plugin KV hot paths) — offloads high-frequency cache churn from SQLite's write lock.
+/// plugin prefs & hot paths) — offloads high-frequency cache churn from SQLite's write lock.
+/// Uses `std.SecureMap` (SipHash) with a strict `MAX_MEM_ENTRIES` cap so RAM stays bounded.
 namespace store
+
+pub const HOT_KV_MAX_MEM_ENTRIES: u64 = 2048u64
 
 @derive(Copy, std.Json, Eq, Show)
 pub struct HotKvStats {
@@ -11,20 +14,26 @@ pub struct HotKvStats {
     pub writes: u64 = 0u64
 }
 
-/// Fast key-value hot store backed by Blood's native LSM `kv.KvDb` on disk (with `Durability.Async`
-/// and Xxh64 checksums), or an in-memory map for `:memory:` test runs.
 pub struct HotKvCache {
     priv disk: Option<kv.KvDb>
-    priv mem: Map<str, str>
+    priv mem: std.SecureMap<str, str>
     priv hits: u64
     priv misses: u64
     priv writes: u64
 }
 
+priv fn new_secure_kv_map() -> std.SecureMap<str, str> {
+    let key: [u8; 16u64] = [
+        0x6bu8, 0x69u8, 0x6bu8, 0x6fu8, 0x66u8, 0x61u8, 0x6cu8, 0x71u8,
+        0x51u8, 0x7cu8, 0xc1u8, 0xb7u8, 0x27u8, 0x22u8, 0x0au8, 0x95u8,
+    ]
+    std.SecureMap.with_key<str, str>(std.crypto.SipKey.from_bytes(key))
+}
+
 pub fn HotKvCache.open_memory() -> HotKvCache {
     HotKvCache {
         disk: .None,
-        mem: Map.new(),
+        mem: new_secure_kv_map(),
         hits: 0u64,
         misses: 0u64,
         writes: 0u64,
@@ -44,7 +53,7 @@ pub fn HotKvCache.open_disk(dir: str) -> HotKvCache needs { std.sys.Fs } {
     match try kv.KvDb.open_with(dir, cfg) {
         .Ok(db) => HotKvCache {
             disk: .Some(move db),
-            mem: Map.new(),
+            mem: new_secure_kv_map(),
             hits: 0u64,
             misses: 0u64,
             writes: 0u64,
@@ -61,8 +70,15 @@ pub fn HotKvCache.close(move c: HotKvCache) needs { std.sys.Fs } {
     }
 }
 
+priv fn HotKvCache.insert_mem_bounded(mut c: HotKvCache, key: str, value: str) {
+    if c.mem.len() >= HOT_KV_MAX_MEM_ENTRIES && !c.mem.contains_str(key) {
+        c.mem.clear()
+    }
+    c.mem.insert(key.clone(), value.clone())
+}
+
 pub fn HotKvCache.get(mut c: HotKvCache, key: str) -> Option<str> needs { std.sys.Fs } {
-    if c.mem.get_cloned(key) is .Some(v) {
+    if c.mem.get_cloned_str(key) is .Some(v) {
         c.hits += 1u64
         return .Some(v)
     }
@@ -80,7 +96,7 @@ pub fn HotKvCache.get(mut c: HotKvCache, key: str) -> Option<str> needs { std.sy
         .None => .None
     }
     if found_text is .Some(text) {
-        c.mem.insert(key.clone(), text.clone())
+        c.insert_mem_bounded(key, text)
         c.hits += 1u64
         return .Some(text)
     }
@@ -89,7 +105,7 @@ pub fn HotKvCache.get(mut c: HotKvCache, key: str) -> Option<str> needs { std.sy
 }
 
 pub fn HotKvCache.put(mut c: HotKvCache, key: str, value: str) needs { std.sys.Fs } {
-    c.mem.insert(key.clone(), value.clone())
+    c.insert_mem_bounded(key, value)
     let old = move c.disk
     c.disk = match move old {
         .Some(db) => {

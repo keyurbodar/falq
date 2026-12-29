@@ -2328,6 +2328,30 @@ pub layer FalqWebApiLive(
         if goal_changed && done is .Ok(.Some(row)) {
             publish_goal_updated(hub, id, decode_thread_goal(row.goal_json))
         }
+        if done is .Ok(.Some(row)) {
+            // Compute exact `live.THREAD_COL_*` bitmask via `std.FieldPatch` so unrelated LiveGrid views skip in 1 CPU AND!
+            let fp = store.ThreadFieldPatch {
+                title: if patch.title is .Some(v) { .Set { value: v.clone() } } else { .Unchanged },
+                model: if patch.model is .Some(v) { .Set { value: v.clone() } } else { .Unchanged },
+                harness: if patch.harness is .Some(v) { .Set { value: v.clone() } } else { .Unchanged },
+                brief: if patch.brief is .Some(v) { .Set { value: v.clone() } } else { .Unchanged },
+                pinned: if patch.pinned is .Some(v) { .Set { value: v } } else { .Unchanged },
+                archived: if patch.archived is .Some(v) { .Set { value: v } } else { .Unchanged },
+                ..store.ThreadFieldPatch {}
+            }
+            let tmp_row = row.clone()
+            let mask = store.apply_thread_field_patch(mut tmp_row, fp)
+            let effective_mask = if mask != 0u64 { mask } else if goal_changed { live.THREAD_COL_GOAL } else { live.THREAD_COL_UPDATED_AT }
+            let _ = emit_live_commit(fx, live.CommitRecord {
+                table: live.TABLE_THREADS,
+                scope: "",
+                row_id: row.id.clone(),
+                op: .Upsert,
+                changed_cols: effective_mask,
+                sort_key: row.updated_at,
+                payload_json: std.json.encode(row),
+            })
+        }
         if done is .Ok(.Some(_)) && body.regenerate_title {
             if !regenerate_title(fx, id) { fail answered(409u16, "no_title", "nothing was asked in thread '${id}' that names it") }
             return ThreadPatchReply { ok: true, thread: existing_thread(fx, id)? }

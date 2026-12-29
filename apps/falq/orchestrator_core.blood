@@ -1630,9 +1630,12 @@ priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCu
         camel_id.trim()
     }
     let after_pos = agent.arg_u64(a, "afterPosition", 0u64)?
+    let before_pos = agent.arg_u64(a, "beforePosition", 0u64)?
+    let view_mode = agent.arg_str(a, "view", "full")?.trim().lower()
     let raw_offset = agent.arg_u64(a, "offset", 0u64)?
     let offset = if raw_offset > 0u64 { raw_offset } else { after_pos }
     let limit = std.num.min(std.num.max(agent.arg_u64(a, "limit", 20u64)?, 1u64), 100u64)
+    let max_msg_bytes = if view_mode == "summary" { 240u64 } else { READ_MESSAGE_BYTES }
     check_visible(fx, job, a.tool, id)?
     let .Some(t) = load_thread(fx, id) else {
         fail tool_error(a.tool, "thread '${id}' does not exist")
@@ -1642,14 +1645,20 @@ priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCu
             let find: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(id))]
             let count = s.db.query_params("SELECT COUNT(*) FROM session_events WHERE thread_id = ?", find.view_of())?
             let total = if count.rows[0].vals[0] is .Int(n) { n.to_u64() } else { 0u64 }
-            find.push(.Int(limit.to_i64()))
-            find.push(.Int(std.num.min(offset, total).to_i64()))
+            let eff_offset = if before_pos > 0u64 {
+                if before_pos > limit { before_pos - limit } else { 0u64 }
+            } else {
+                std.num.min(offset, total)
+            }
+            let eff_limit = if before_pos > 0u64 && before_pos < limit { before_pos } else { limit }
+            find.push(.Int(eff_limit.to_i64()))
+            find.push(.Int(eff_offset.to_i64()))
             let page = s.db.query_params("SELECT author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?", find.view_of())?
             let out: Vec<ThreadMessage> = Vec.with_capacity(page.rows.len())
             for r in page.rows {
                 if r.vals[0] is .Text(author) && r.vals[1] is .Text(text) && r.vals[2] is .Int(at) {
                     let whole = std.text.from_utf8_lossy(text.view_of())
-                    let shown = if whole.len() <= READ_MESSAGE_BYTES { whole } else { "${whole[0u64..whole.floor_char_boundary(READ_MESSAGE_BYTES)]}\n[Truncated: ${whole.len()} bytes in full.]" }
+                    let shown = if whole.len() <= max_msg_bytes { whole } else { "${whole[0u64..whole.floor_char_boundary(max_msg_bytes)]}\n[Truncated: ${whole.len()} bytes in full.]" }
                     out.push(ThreadMessage { author: std.text.from_utf8_lossy(author.view_of()), text: shown, created_at: at })
                 }
             }

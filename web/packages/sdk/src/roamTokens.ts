@@ -1,20 +1,8 @@
 /**
- * Headless UI Extension Tokens (Roam-grade parity++) & `namedContext` for cross-plugin sharing.
+ * Cross-plugin singleton React Context factory (`namedContext`).
+ * Canonical UI extension tokens live in `./tokens.ts` (`Tokens`).
  */
 import { createContext, type Context } from "react";
-
-export const ROAM_UI_EXTENSION_TOKENS = {
-  Sidebar: "falq.ui.sidebar",
-  Header: "falq.ui.header",
-  RunHead: "falq.ui.runHead",
-  RunLine: "falq.ui.runLine",
-  MessageFoot: "falq.ui.messageFoot",
-  AnswerFoot: "falq.ui.answerFoot",
-  ComposerFooter: "falq.ui.composerFooter",
-} as const;
-
-export type RoamUiTokenName = keyof typeof ROAM_UI_EXTENSION_TOKENS;
-export type RoamUiTokenId = (typeof ROAM_UI_EXTENSION_TOKENS)[RoamUiTokenName];
 
 const NAMED_CONTEXTS_KEY = Symbol.for("falq.sdk.namedContexts");
 

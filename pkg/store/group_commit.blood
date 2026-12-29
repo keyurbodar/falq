@@ -170,7 +170,6 @@ pub fn ensure_reform_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails
 }
 
 pub fn Store.upsert_phased_task(mut s: Store, task: durable.PhasedTask, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
     let payload = std.json.encode(task)
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(task.task_id),
@@ -189,7 +188,6 @@ pub fn Store.upsert_phased_task(mut s: Store, task: durable.PhasedTask, now_ms: 
 }
 
 pub fn Store.get_phased_task(mut s: Store, task_id: str) -> Option<durable.PhasedTask> needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
     let params: Vec<bsqlite.OwnedVal> = [sql_text(task_id)]
     let rs = s.db.query_params("SELECT payload_json FROM durable_v2_tasks WHERE task_id = ? LIMIT 1", params.view_of())?
     if rs.rows.is_empty() { return .None }
@@ -198,7 +196,6 @@ pub fn Store.get_phased_task(mut s: Store, task_id: str) -> Option<durable.Phase
 }
 
 pub fn Store.list_phased_tasks(mut s: Store, limit: i64 = 100i64) -> Vec<durable.PhasedTask> needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
     let params: Vec<bsqlite.OwnedVal> = [.Int(if limit <= 0i64 { 100i64 } else { limit })]
     let rs = s.db.query_params("SELECT payload_json FROM durable_v2_tasks ORDER BY updated_at_ms DESC LIMIT ?", params.view_of())?
     let out: Vec<durable.PhasedTask> = []
@@ -212,26 +209,86 @@ pub fn Store.list_phased_tasks(mut s: Store, limit: i64 = 100i64) -> Vec<durable
 }
 
 /// Zero-RAM sleep sweep: queries ONLY sleeping tasks whose `wake_at_ms <= now_ms` via index
-/// (`idx_durable_v2_wake`), wakes them to `.Ready`, and persists them in one transaction.
+/// (`idx_durable_v2_wake`), wakes them to `.Ready`, and persists ALL woken rows in ONE atomic `BEGIN IMMEDIATE` transaction.
 pub fn Store.tick_sleeping_phased_tasks(mut s: Store, now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
-    let params: Vec<bsqlite.OwnedVal> = [.Int(now_ms)]
-    let rs = s.db.query_params(
-        "SELECT payload_json FROM durable_v2_tasks WHERE phase = 'sleeping' AND wake_at_ms <= ? ORDER BY wake_at_ms ASC LIMIT 200",
-        params.view_of(),
-    )?
     let woken: Vec<str> = []
-    for r in rs.rows {
-        let raw = val_text(r.vals[0u64])
-        if (try std.json.decode<durable.PhasedTask>(raw)) is .Ok(t) {
-            let next = t.clone()
-            if next.tick_clock(now_ms) {
-                s.upsert_phased_task(next, now_ms)?
-                woken.push(next.task_id)
+    s.db.transaction_immediate { mut tx =>
+        let params: Vec<bsqlite.OwnedVal> = [.Int(now_ms)]
+        let rs = tx.query_params(
+            "SELECT payload_json FROM durable_v2_tasks WHERE phase = 'sleeping' AND wake_at_ms <= ? ORDER BY wake_at_ms ASC LIMIT 200",
+            params.view_of(),
+        )?
+        for r in rs.rows {
+            let raw = val_text(r.vals[0u64])
+            if (try std.json.decode<durable.PhasedTask>(raw)) is .Ok(t) {
+                let next = t.clone()
+                if next.tick_clock(now_ms) {
+                    let up_params: Vec<bsqlite.OwnedVal> = [
+                        sql_text(next.task_id),
+                        sql_text(next.workflow_name),
+                        sql_text(next.phase.as_str()),
+                        .Int(next.phase_index.to_i64()),
+                        .Int(next.wake_at_ms),
+                        sql_text(next.waiting_signal),
+                        sql_text(std.json.encode(next)),
+                        .Int(now_ms),
+                    ]
+                    let _ = tx.exec_params(
+                        "INSERT INTO durable_v2_tasks (task_id, workflow_name, phase, phase_index, wake_at_ms, waiting_signal, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET workflow_name = excluded.workflow_name, phase = excluded.phase, phase_index = excluded.phase_index, wake_at_ms = excluded.wake_at_ms, waiting_signal = excluded.waiting_signal, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
+                        up_params.view_of(),
+                    )?
+                    woken.push(next.task_id)
+                }
             }
         }
-    }
+    }?
     woken
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtPluginMutation {
+    pub table_name: str
+    pub op: str = "upsert"
+    pub row_id: str
+    pub sort_key: i64 = 0i64
+    pub payload_json: str = "{}"
+}
+
+/// Atomically applies a batch of declarative plugin table mutations inside ONE `BEGIN IMMEDIATE` SQLite transaction.
+pub fn Store.apply_ext_plugin_mutations_tx(
+    mut s: Store,
+    plugin_id: str,
+    mutations: [ExtPluginMutation],
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let applied: u64 = 0u64
+    s.db.transaction_immediate { mut tx =>
+        for m in mutations {
+            if m.op == "delete" {
+                let p: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(m.table_name), sql_text(m.row_id)]
+                let _ = tx.exec_params(
+                    "DELETE FROM ext_plugin_rows WHERE plugin_id = ? AND table_name = ? AND row_id = ?",
+                    p.view_of(),
+                )?
+            } else {
+                let sk = if m.sort_key == 0i64 { now_ms } else { m.sort_key }
+                let p: Vec<bsqlite.OwnedVal> = [
+                    sql_text(plugin_id),
+                    sql_text(m.table_name),
+                    sql_text(m.row_id),
+                    .Int(sk),
+                    sql_text(m.payload_json),
+                    .Int(now_ms),
+                ]
+                let _ = tx.exec_params(
+                    "INSERT INTO ext_plugin_rows (plugin_id, table_name, row_id, sort_key, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(plugin_id, table_name, row_id) DO UPDATE SET sort_key = excluded.sort_key, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
+                    p.view_of(),
+                )?
+            }
+            applied += 1u64
+        }
+    }?
+    applied
 }
 
 @derive(std.Json, Eq, Show)
@@ -245,7 +302,6 @@ pub struct ExtPluginRow {
 }
 
 pub fn Store.upsert_ext_plugin_row(mut s: Store, row: ExtPluginRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(row.plugin_id),
         sql_text(row.table_name),
@@ -261,7 +317,6 @@ pub fn Store.upsert_ext_plugin_row(mut s: Store, row: ExtPluginRow) needs { std.
 }
 
 pub fn Store.delete_ext_plugin_row(mut s: Store, plugin_id: str, table_name: str, row_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
     let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(table_name), sql_text(row_id)]
     let changed = s.db.exec_params(
         "DELETE FROM ext_plugin_rows WHERE plugin_id = ? AND table_name = ? AND row_id = ?",
@@ -271,7 +326,6 @@ pub fn Store.delete_ext_plugin_row(mut s: Store, plugin_id: str, table_name: str
 }
 
 pub fn Store.list_ext_plugin_rows(mut s: Store, plugin_id: str, table_name: str, limit: i64 = 200i64) -> Vec<ExtPluginRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(plugin_id),
         sql_text(table_name),
@@ -303,7 +357,6 @@ pub struct ExtPluginPrefRow {
 }
 
 pub fn Store.set_ext_plugin_pref(mut s: Store, plugin_id: str, pref_key: str, value_json: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
     let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(pref_key), sql_text(value_json), .Int(now_ms)]
     let _ = s.db.exec_params(
         "INSERT INTO ext_plugin_prefs (plugin_id, pref_key, value_json, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(plugin_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
@@ -312,7 +365,6 @@ pub fn Store.set_ext_plugin_pref(mut s: Store, plugin_id: str, pref_key: str, va
 }
 
 pub fn Store.list_ext_plugin_prefs(mut s: Store, plugin_id: str) -> Vec<ExtPluginPrefRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_reform_tables(mut s.db)?
     let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id)]
     let rs = s.db.query_params(
         "SELECT pref_key, value_json, updated_at_ms FROM ext_plugin_prefs WHERE plugin_id = ? ORDER BY pref_key ASC",

@@ -140,3 +140,34 @@ test "falq_mermaid_render_svg renders valid diagrams and rejects invalid syntax"
     let tiny = [0u8; 16u64].to_vec()
     assert c_mermaid_render_svg(src.view_of(), mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL
 }
+
+test "c_live_hash_scope, c_live_plugin_table_id, and c_live_replica_apply work across C-ABI" {
+    let h1 = c_live_hash_scope(bytes_of("proj-alpha").view_of())
+    let h2 = c_live_hash_scope(bytes_of("proj-alpha").view_of())
+    let h3 = c_live_hash_scope(bytes_of("proj-beta").view_of())
+    assert h1 == h2 && h1 != h3
+
+    let tid1 = c_live_plugin_table_id(bytes_of("bots-os").view_of(), bytes_of("bots").view_of())
+    let tid2 = c_live_plugin_table_id(bytes_of("bots-os").view_of(), bytes_of("bots").view_of())
+    assert tid1 >= live.TABLE_PLUGIN_BASE && tid1 == tid2
+
+    let buf = [0u8; 4096u64].to_vec()
+    let req_json = std.json.encode(LiveReplicaApplyReq {
+        cursor: live.Cursor { epoch: 1u64, seq: 0u64 },
+        commit: live.CommitRecord {
+            epoch: 1u64,
+            seq: 1u64,
+            table: 1u32,
+            scope: "",
+            row_id: "t-1",
+            op: .Upsert,
+            changed_cols: live.COL_ALL,
+            sort_key: 10i64,
+            payload_json: "{\"title\":\"Hi\"}",
+        },
+    })
+    let n = c_live_replica_apply(bytes_of(req_json).view_of(), mut buf.view_of_mut())
+    assert n > 0i64
+    let out = std.text.from_utf8_slice(buf.view_of()[0u64..(n.to_u64())]) ?? ""
+    assert out.contains("\"applied\"") && out.contains("\"seq\":1")
+}

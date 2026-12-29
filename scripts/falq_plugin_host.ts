@@ -2,15 +2,16 @@
 /**
  * Falq Persistent Uncapped TypeScript Plugin Host (`scripts/falq_plugin_host.ts`).
  *
- * Architecture (Magpie host.js + Pi Roam declarative plugins + Falq LiveGrid):
- * - ONE shared Bun process per `bin/falq` daemon over a private `0700` Unix socket (~30 MiB total RAM).
- * - ZERO artificial step/memory cages for owner plugins (full Bun TypeScript + npm + Web APIs).
- * - `<50 ms` cache-busted hot reload (`import(path + "?v=" + gen)`) without restarting the host.
- * - Declarative `definePlugin({ id, tables, preferences, actions, tools })` returning atomic
- *   `mutations[]` that `bin/falq` commits to SQLite + `pkg/live` (`live_splice` over `/ws`).
+ * Architecture:
+ * - ONE supervised Bun child process per `bin/falq` daemon over direct kernel `stdin`/`stdout`
+ *   NDJSON JSON-RPC 2.0 pipes (owned by `agent.StdioRpc`, linear-type-guaranteed shutdown —
+ *   ZERO orphan processes, ZERO subprocess-per-IPC, ZERO secrets in `/proc/<pid>/cmdline`,
+ *   ZERO `E2BIG` limits, ~0.3–1 ms IPC latency).
+ * - Strict `fs.realpathSync` path confinement against `--allowed-roots`.
+ * - `<20 ms` cache-busted hot reload via `Bun.build` into a PID-scoped temp dir cleaned on exit.
+ * - Full support for `@falq/sdk` `defineFalqPlugin(...)` (`schemaPayload`) and raw plugin exports.
  */
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,22 +32,52 @@ interface LoadedPlugin {
   mod: Record<string, unknown>;
 }
 
-interface RpcRequest {
-  readonly id?: string | number;
+interface JsonRpcReq {
+  readonly jsonrpc?: string;
+  readonly id?: string | number | null;
   readonly method: string;
   readonly params?: Record<string, unknown>;
 }
 
+const MAX_LINE_BYTES = 16 * 1024 * 1024;
+const CACHE_DIR = path.join(os.tmpdir(), `falq-plugin-cache-${process.pid}`);
+
 const args = process.argv.slice(2);
-const sockIdx = args.indexOf("--socket");
-const SOCKET_PATH =
-  sockIdx >= 0 && args[sockIdx + 1]
-    ? path.resolve(args[sockIdx + 1]!)
-    : path.resolve("/tmp/falq-plugin-host.sock");
+const rootsIdx = args.indexOf("--allowed-roots");
+const ALLOWED_ROOTS: ReadonlyArray<string> = (
+  rootsIdx >= 0 && args[rootsIdx + 1] ? args[rootsIdx + 1]!.split(path.delimiter) : []
+)
+  .map((r) => r.trim())
+  .filter((r) => r !== "")
+  .map((r) => {
+    const resolved = path.resolve(r);
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  });
 
 const plugins = new Map<string, LoadedPlugin>();
 const startedAtMs = Date.now();
 let totalRequests = 0;
+
+function isConfinedPath(absPath: string): boolean {
+  if (ALLOWED_ROOTS.length === 0) return false;
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(absPath);
+  } catch {
+    return false;
+  }
+  for (const root of ALLOWED_ROOTS) {
+    const cleanRoot = root.endsWith(path.sep) ? root.slice(0, -1) : root;
+    if (realTarget === cleanRoot || realTarget.startsWith(`${cleanRoot}${path.sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function extractPluginDef(mod: Record<string, unknown>): Record<string, unknown> {
   const def = mod.default;
@@ -55,14 +86,49 @@ function extractPluginDef(mod: Record<string, unknown>): Record<string, unknown>
   return mod;
 }
 
-async function loadOrReloadPlugin(pluginId: string, entryPath: string): Promise<{
-  readonly ok: boolean;
-  readonly plugin_id: string;
-  readonly generation: number;
-  readonly reload_ms: number;
-  readonly schema?: Record<string, unknown>;
-  readonly error?: string;
-}> {
+function buildSchemaFromDef(pluginId: string, absPath: string, def: Record<string, unknown>): Record<string, unknown> {
+  // Support `@falq/sdk` `defineFalqPlugin(...)` (`schemaPayload`) directly!
+  if (def.__falqPlugin === true && typeof def.schemaPayload === "object" && def.schemaPayload !== null) {
+    const sp = def.schemaPayload as Record<string, unknown>;
+    return {
+      ...sp,
+      plugin_id: pluginId,
+      entry: absPath,
+    };
+  }
+  const rawPrefs = Array.isArray(def.preferences) ? def.preferences : [];
+  const preferences = rawPrefs.map((raw) => {
+    const p = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+    const defaultJson =
+      typeof p.default_json === "string"
+        ? p.default_json
+        : p.defaultValue !== undefined
+          ? JSON.stringify(p.defaultValue)
+          : "null";
+    return {
+      key: String(p.key ?? ""),
+      label: String(p.label ?? p.key ?? ""),
+      kind: String(p.kind ?? "string"),
+      description: String(p.description ?? ""),
+      default_json: defaultJson,
+      options: Array.isArray(p.options) ? p.options.map(String) : [],
+    };
+  });
+  return {
+    plugin_id: pluginId,
+    title: typeof def.title === "string" ? def.title : pluginId,
+    entry: absPath,
+    tables: Array.isArray(def.tables) ? def.tables : [],
+    preferences,
+    actions:
+      def.actions && typeof def.actions === "object"
+        ? Object.keys(def.actions as Record<string, unknown>).map((name) => ({ name }))
+        : [],
+    docs_paths: Array.isArray(def.docs) ? def.docs.map(String) : [],
+  };
+}
+
+async function loadOrReloadPlugin(pluginId: string, entryPath: string): Promise<Record<string, unknown>> {
   const t0 = performance.now();
   const absPath = path.resolve(entryPath);
   if (!fs.existsSync(absPath)) {
@@ -74,14 +140,20 @@ async function loadOrReloadPlugin(pluginId: string, entryPath: string): Promise<
       error: `plugin entry not found: ${absPath}`,
     };
   }
+  if (!isConfinedPath(absPath)) {
+    return {
+      ok: false,
+      plugin_id: pluginId,
+      generation: plugins.get(pluginId)?.generation ?? 0,
+      reload_ms: Math.round(performance.now() - t0),
+      error: "untrusted_plugin_path: plugin entry is outside allowed roots",
+    };
+  }
   const prev = plugins.get(pluginId);
   const nextGen = (prev?.generation ?? 0) + 1;
   try {
-    // Bun caches `file://` imports by pathname (ignoring query strings). Bundle to a unique
-    // generation-stamped ESM file so hot reload always executes fresh code in <20ms AND resolves relative imports.
-    const cacheDir = path.join(os.tmpdir(), `falq-plugin-cache-${process.pid}`);
-    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    const outFile = path.join(cacheDir, `${pluginId.replace(/[^a-zA-Z0-9_-]/g, "_")}-g${nextGen}-${Date.now()}.mjs`);
+    fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
+    const outFile = path.join(CACHE_DIR, `${pluginId.replace(/[^a-zA-Z0-9_-]/g, "_")}-g${nextGen}-${Date.now()}.mjs`);
     const built = await Bun.build({
       entrypoints: [absPath],
       target: "bun",
@@ -99,12 +171,12 @@ async function loadOrReloadPlugin(pluginId: string, entryPath: string): Promise<
       };
     }
     const bundledCode = await built.outputs[0]!.text();
-    fs.writeFileSync(outFile, bundledCode, "utf8");
+    fs.writeFileSync(outFile, bundledCode, { encoding: "utf8", mode: 0o600 });
     const imported = (await import(pathToFileURL(outFile).href)) as Record<string, unknown>;
     try {
       fs.unlinkSync(outFile);
     } catch {
-      // Best-effort cleanup of temp bundle
+      // Best-effort cleanup
     }
     const def = extractPluginDef(imported);
     const loaded: LoadedPlugin = {
@@ -120,17 +192,7 @@ async function loadOrReloadPlugin(pluginId: string, entryPath: string): Promise<
       plugin_id: pluginId,
       generation: nextGen,
       reload_ms: Math.max(0, Math.round(performance.now() - t0)),
-      schema: {
-        plugin_id: pluginId,
-        title: typeof def.title === "string" ? def.title : pluginId,
-        entry: absPath,
-        tables: Array.isArray(def.tables) ? def.tables : [],
-        preferences: Array.isArray(def.preferences) ? def.preferences : [],
-        actions:
-          def.actions && typeof def.actions === "object"
-            ? Object.keys(def.actions as Record<string, unknown>).map((name) => ({ name }))
-            : [],
-      },
+      schema: buildSchemaFromDef(pluginId, absPath, def),
     };
   } catch (err) {
     return {
@@ -154,8 +216,14 @@ async function invokePluginAction(params: Record<string, unknown>): Promise<Reco
   let loaded = plugins.get(pluginId);
   if (!loaded && entryPath !== "") {
     const res = await loadOrReloadPlugin(pluginId, entryPath);
-    if (!res.ok) {
-      return { ok: false, error: res.error ?? "failed to load plugin", mutations: [], result_json: "null", elapsed_ms: res.reload_ms };
+    if (res.ok !== true) {
+      return {
+        ok: false,
+        error: String(res.error ?? "failed to load plugin"),
+        mutations: [],
+        result_json: "null",
+        elapsed_ms: Number(res.reload_ms ?? 0),
+      };
     }
     loaded = plugins.get(pluginId);
   }
@@ -229,7 +297,7 @@ async function invokePluginAction(params: Record<string, unknown>): Promise<Reco
   }
 }
 
-async function handleRequest(req: RpcRequest): Promise<Record<string, unknown>> {
+async function dispatch(req: JsonRpcReq): Promise<Record<string, unknown>> {
   totalRequests += 1;
   const p = req.params ?? {};
   switch (req.method) {
@@ -238,6 +306,7 @@ async function handleRequest(req: RpcRequest): Promise<Record<string, unknown>> 
         ok: true,
         pid: process.pid,
         uptime_ms: Date.now() - startedAtMs,
+        allowed_roots: ALLOWED_ROOTS,
         loaded_plugins: [...plugins.values()].map((pl) => ({
           id: pl.id,
           generation: pl.generation,
@@ -261,76 +330,60 @@ async function handleRequest(req: RpcRequest): Promise<Record<string, unknown>> 
         })),
       };
     case "shutdown":
-      setTimeout(() => process.exit(0), 25);
+      setTimeout(cleanup, 10);
       return { ok: true, shutting_down: true };
     default:
       return { ok: false, error: `unknown method '${req.method}'` };
   }
 }
 
-const sockDir = path.dirname(SOCKET_PATH);
-fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
-try {
-  fs.chmodSync(sockDir, 0o700);
-} catch {
-  // Best effort on non-POSIX filesystems
-}
-if (fs.existsSync(SOCKET_PATH)) {
+function cleanup(): void {
   try {
-    fs.unlinkSync(SOCKET_PATH);
+    fs.rmSync(CACHE_DIR, { recursive: true, force: true });
   } catch {
-    // Ignore stale unlink failure
-  }
-}
-
-const server = net.createServer((socket) => {
-  let buf = "";
-  socket.setEncoding("utf8");
-  socket.on("data", (chunk: string) => {
-    buf += chunk;
-    let nl = buf.indexOf("\n");
-    while (nl >= 0) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (line !== "") {
-        void (async () => {
-          try {
-            const parsed = JSON.parse(line) as RpcRequest;
-            const res = await handleRequest(parsed);
-            socket.write(`${JSON.stringify({ id: parsed.id ?? null, ...res })}\n`);
-          } catch (err) {
-            socket.write(
-              `${JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) })}\n`,
-            );
-          }
-        })();
-      }
-      nl = buf.indexOf("\n");
-    }
-  });
-});
-
-server.listen(SOCKET_PATH, () => {
-  try {
-    fs.chmodSync(SOCKET_PATH, 0o600);
-  } catch {
-    // Best effort
-  }
-  process.stdout.write(`FALQ_PLUGIN_HOST_READY ${SOCKET_PATH}\n`);
-});
-
-const cleanup = () => {
-  try {
-    server.close();
-  } catch {
-    // ignore
-  }
-  try {
-    if (fs.existsSync(SOCKET_PATH)) fs.unlinkSync(SOCKET_PATH);
-  } catch {
-    // ignore
+    // Ignore cleanup failures
   }
   process.exit(0);
-};
+}
+
 process.on("SIGTERM", cleanup);
 process.on("SIGINT", cleanup);
+
+// NDJSON JSON-RPC 2.0 loop over direct kernel stdin/stdout pipes (`agent.StdioRpc`).
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  if (Buffer.byteLength(buf, "utf8") > MAX_LINE_BYTES) {
+    process.stderr.write("falq_plugin_host: frame exceeded 16 MiB limit\n");
+    cleanup();
+    return;
+  }
+  let nl = buf.indexOf("\n");
+  while (nl >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (line !== "") {
+      void (async () => {
+        let reqId: string | number | null = null;
+        try {
+          const parsed = JSON.parse(line) as JsonRpcReq;
+          reqId = parsed.id ?? null;
+          const result = await dispatch(parsed);
+          if (reqId !== null) {
+            process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: reqId, result })}\n`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stdout.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: msg } })}\n`,
+          );
+        }
+      })();
+    }
+    nl = buf.indexOf("\n");
+  }
+});
+process.stdin.on("end", cleanup);
+process.stdin.on("error", cleanup);
+process.stdout.on("error", cleanup);

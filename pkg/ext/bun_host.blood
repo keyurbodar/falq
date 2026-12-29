@@ -75,6 +75,45 @@ pub struct BunHotReloadReply {
     pub error: str = ""
 }
 
+/// Verifies `candidate` stays strictly within `allowed_root` after lexical normalization
+/// (rejecting `..` traversal and unrelated paths).
+pub fn is_path_within_root(candidate: str, allowed_root: str) -> bool {
+    let c = std.path.normalize(candidate.trim())
+    let r = std.path.normalize(allowed_root.trim())
+    if c.is_empty() || r.is_empty() || c.contains("..") {
+        return false
+    }
+    let clean_r = if r.ends_with("/") && r.len() > 1u64 { r[0u64..(r.len() - 1u64)].clone() } else { r }
+    if c == clean_r {
+        return true
+    }
+    c.starts_with("${clean_r}/")
+}
+
+/// Encodes `raw` as a Lua long-bracket literal `[===...===[raw]===...===]` immune to JSON `\uXXXX`
+/// escapes and string injection.
+pub fn lua_long_string_literal(raw: str) -> str {
+    let eqs = "=="
+    while raw.contains("]${eqs}]") {
+        eqs.push("=")
+    }
+    "[${eqs}[${raw}]${eqs}]"
+}
+
+/// Supervised handle to the ONE shared persistent Bun loopback HTTP host owned by `FalqRuntime`.
+@derive(std.Json, Eq, Show)
+pub struct BunHostHandle {
+    pub pid: i64 = 0i64
+    pub port: u16 = 0u16
+    pub token: str = ""
+}
+
+/// Private `0700` ready-file path under `data_dir/run/plugin-host.json`.
+pub fn bun_host_ready_path(data_dir: str) -> str {
+    let base = if data_dir.trim().is_empty() { "/tmp/falq-plugins" } else { data_dir.trim() }
+    "${base}/run/plugin-host.json"
+}
+
 /// Private `0700` Unix socket path under `data_dir/run/plugin-host.sock`.
 pub fn bun_host_socket_path(data_dir: str) -> str {
     let base = if data_dir.trim().is_empty() { "/tmp/falq-plugins" } else { data_dir.trim() }
@@ -121,7 +160,7 @@ pub fn eval_lua_script(code: str, input_json: str = "{}", uncapped: bool = false
         .Ok(v) => move v
         .Err(e) => return LuaCodeModeReply { ok: false, mode: mode_name, steps_budget: limits.max_steps, error: e.message }
     }
-    let wrapped = "local INPUT_JSON = ${std.json.encode(input_json)}\n${code}"
+    let wrapped = "local INPUT_JSON = ${lua_long_string_literal(input_json)}\n${code}"
     let eval_res = try vm.eval(wrapped)
     let elapsed_us = (std.sys.Clock.wall().ns - t0) / 1000i64
     match eval_res {

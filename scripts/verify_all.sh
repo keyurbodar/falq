@@ -24,7 +24,7 @@ trap cleanup EXIT
 
 echo "==> [Stage 1] Blood check, lint, and libfalq_core.so ELF symbol verification"
 blood check --all-errors
-blood lint pkg/durable pkg/realtime pkg/store pkg/agent apps/falq apps/falq-node
+blood lint pkg/live pkg/durable pkg/realtime pkg/store pkg/agent pkg/ext pkg/falq-core-cabi pkg/client-core apps/falq apps/falq-node
 
 NM_BIN=""
 if command -v llvm-nm >/dev/null 2>&1; then
@@ -73,7 +73,7 @@ echo "==> [Stage 2] Falq TypeScript package typechecks"
   bun run --cwd packages/terminal-ghostty typecheck)
 
 echo "==> [Stage 3] Unit tests (client-runtime, mobile-preview-shim, mobile-nitro, web plugins) + apps/web build"
-(cd "$ROOT_DIR/web" && bun run --cwd packages/client-runtime test src/falq/)
+(cd "$ROOT_DIR/web" && bun run --cwd packages/client-runtime test src/falq/ src/state/liveHolds.test.ts)
 (cd "$ROOT_DIR/web" && bun test packages/mobile-preview-shim/src/audit.test.ts)
 (cd "$ROOT_DIR/web/apps/mobile-nitro" && bunx vp test run src/falq/mobileExtensions.test.ts src/navigation/appLinks.test.ts)
 (cd "$ROOT_DIR/web" && bun run --cwd apps/web test src/plugins/registry.test.ts)
@@ -96,6 +96,7 @@ rm -rf "$VERIFY_MN_ASSETS" "$VERIFY_MN_BUNDLE"
 echo "==> [Stage 5] 8-Layer Cross-Layer Contract Audit (--strict), OpenAPI SDK Freshness & Live Two-Node E2E Suite"
 node "$ROOT_DIR/scripts/audit_contracts.mjs" --strict
 if [[ -x "$ROOT_DIR/bin/falq" ]]; then
+  "$ROOT_DIR/bin/falq" config check --json >/dev/null
   node "$ROOT_DIR/scripts/gen_ts_sdk.mjs" --check
   node "$ROOT_DIR/scripts/e2e_user_flows.mjs"
 else

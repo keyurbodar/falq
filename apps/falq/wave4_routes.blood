@@ -147,8 +147,23 @@ priv fn w4_sanitize_adb_text(raw: str) -> Option<str> {
     .Some(raw.replace(" ", "%s"))
 }
 
+priv fn w4_is_safe_token(raw: str) -> bool {
+    if raw.len() > 4096u64 { return false }
+    for b in std.bytes.of_str(raw) {
+        if b < 32u8 || b == 127u8 || b == '"' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
 priv fn w4_is_valid_http_url(raw: str) -> bool {
     let s = raw.trim()
+    let low = s.lower()
+    // Block cloud metadata endpoints (SSRF protection)
+    if low.contains("169.254.169.254") || low.contains("metadata.google.internal") || low.contains("fd00:ec2::254") {
+        return false
+    }
     if !(s.starts_with("http://") || s.starts_with("https://")) {
         return false
     }
@@ -492,11 +507,17 @@ priv fn handle_w4_peer_links_link(
     let id = if raw_id.is_empty() { w4_random_id("peer") } else { raw_id }
     let now_ms = wall_ms()
     let has_tok = !token.is_empty()
-    let stored_tok = if has_tok && !fx.vault_key.is_empty() {
+    if has_tok && !w4_is_safe_token(token) {
+        return http.Response.error_json(400u16, "bad_request", "peer token contains disallowed control or quote characters")
+    }
+    if has_tok && fx.vault_key.is_empty() {
+        return http.Response.error_json(503u16, "vault_unavailable", "cannot persist peer token without an active vault encryption key")
+    }
+    let stored_tok = if has_tok {
         let _ = seal_secret(fx.db, fx.vault_key.view_of(), "peer_link_token:${id}", token)
         ""
     } else {
-        token
+        ""
     }
     let entry = Wave4StoredPeerLink {
         id: id.clone(),
@@ -651,11 +672,17 @@ priv fn handle_w4_peer_links_pair_link(
 
     let id = w4_random_id("peer")
     let has_tok = !token.is_empty()
-    let stored_tok = if has_tok && !fx.vault_key.is_empty() {
+    if has_tok && !w4_is_safe_token(token) {
+        return http.Response.error_json(400u16, "bad_request", "peer token contains disallowed control or quote characters")
+    }
+    if has_tok && fx.vault_key.is_empty() {
+        return http.Response.error_json(503u16, "vault_unavailable", "cannot persist peer token without an active vault encryption key")
+    }
+    let stored_tok = if has_tok {
         let _ = seal_secret(fx.db, fx.vault_key.view_of(), "peer_link_token:${id}", token)
         ""
     } else {
-        token
+        ""
     }
     let entry = Wave4StoredPeerLink {
         id: id.clone(),
@@ -738,10 +765,13 @@ priv fn w4_fetch_remote_peer_json(
         return .None
     }
     let full_url = "${trimmed}${path}"
-    let args: Vec<str> = ["-fsSL", "--max-time", "5"]
+    let args: Vec<str> = ["-fsS", "--max-time", "5"]
     let tmp_cfg = ""
     if !token.is_empty() {
-        let hdr_dir = std.path.join(if fx.home_dir.is_empty() { "/tmp" } else { fx.home_dir }, ".falq")
+        if !w4_is_safe_token(token) {
+            return .None
+        }
+        let hdr_dir = std.path.join(le_data_dir(fx), "run")
         let _ = (try std.sys.Fs.make_dir_all(hdr_dir)).is_ok()
         tmp_cfg = std.path.join(hdr_dir, "peer-hdr-${std.sync.next_unique_id()}.cfg")
         if (try std.sys.write_text(tmp_cfg, "header = \"Authorization: Bearer ${token}\"\n")).is_ok() {
@@ -791,7 +821,7 @@ priv fn w4_post_remote_peer_json(
         return .Err("invalid peer URL")
     }
     let full_url = "${trimmed}${post.path}"
-    let hdr_dir = std.path.join(if fx.home_dir.is_empty() { "/tmp" } else { fx.home_dir }, ".falq")
+    let hdr_dir = std.path.join(le_data_dir(fx), "run")
     let _ = (try std.sys.Fs.make_dir_all(hdr_dir)).is_ok()
     let seq = std.sync.next_unique_id()
     let body_path = std.path.join(hdr_dir, "peer-body-${seq}.json")
@@ -800,9 +830,12 @@ priv fn w4_post_remote_peer_json(
     }
     defer { let _ = (try std.sys.Fs.remove(body_path)).is_ok() }
 
-    let args: Vec<str> = ["-fsSL", "--max-time", "10", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@${body_path}"]
+    let args: Vec<str> = ["-fsS", "--max-time", "10", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@${body_path}"]
     let tmp_cfg = ""
     if !post.token.is_empty() {
+        if !w4_is_safe_token(post.token) {
+            return .Err("invalid characters in peer bearer token")
+        }
         tmp_cfg = std.path.join(hdr_dir, "peer-post-hdr-${seq}.cfg")
         if (try std.sys.write_text(tmp_cfg, "header = \"Authorization: Bearer ${post.token}\"\n")).is_ok() {
             args.push("-K")
@@ -913,6 +946,9 @@ priv fn handle_w4_thread_handoff_start(
     if !w4_is_safe_id(source_id) {
         return http.Response.error_json(400u16, "bad_request", "valid thread id is required")
     }
+    if fx.turns.active_turn(source_id) is .Some(_) {
+        return http.Response.error_json(409u16, "thread_active", "cannot move thread '${source_id}' while a turn is actively running; stop or wait for it first")
+    }
     let body = match w4_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -925,6 +961,9 @@ priv fn handle_w4_thread_handoff_start(
     }
     let target_cwd_req = w4_json_str(body, "target_cwd").trim()
     if target_cwd_req.is_empty() { target_cwd_req = w4_json_str(body, "cwd").trim() }
+    if !target_cwd_req.is_empty() {
+        target_cwd_req = std.path.normalize(target_cwd_req)
+    }
     let include_uncommitted = match (try body.get("include_uncommitted")).ok() {
         .Some(.Bool { value }) => value
         _ => true
@@ -945,6 +984,8 @@ priv fn handle_w4_thread_handoff_start(
     let target_thread_id = w4_json_str(body, "target_thread_id").trim()
     if target_thread_id.is_empty() {
         target_thread_id = "moved-${now_ms}-${std.sync.next_unique_id()}"
+    } else if !w4_is_safe_id(target_thread_id) {
+        return http.Response.error_json(400u16, "bad_request", "invalid target_thread_id")
     }
     let target_cwd = if !target_cwd_req.is_empty() { target_cwd_req } else { src.cwd.clone() }
     let git_ctx = w4_capture_git_handoff_context(fx, src.cwd, include_uncommitted)
@@ -1055,19 +1096,33 @@ priv fn handle_w4_thread_handoff_start(
     meta_w.end_object()
     let meta_json = meta_w.finish()
 
-    let _ = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
-        try {
-            s.set_meta("thread_handoff:${source_id}", meta_json)?
+    let departed_row: Option<store.ThreadRow> = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s =>
+        let out: Option<store.ThreadRow> = .None
+        if (try s.set_meta("thread_handoff:${source_id}", meta_json)).is_ok() {
             if (s.get_thread(source_id) ?? .None) is .Some(cur) {
                 let departed = cur.clone()
                 if departed.status == "idle" || departed.status == "done" {
                     departed.status = "departed"
                 }
                 departed.updated_at = now_ms
-                s.upsert_thread(departed)?
-                publish_whole_thread(fx.hub, mut s, departed)
+                if (try s.upsert_thread(departed)).is_ok() {
+                    publish_whole_thread(fx.hub, mut s, departed)
+                    out = .Some(departed)
+                }
             }
         }
+        out
+    }
+    if departed_row is .Some(dep) {
+        let _ = emit_live_commit(fx, live.CommitRecord {
+            table: live.TABLE_THREADS,
+            scope: "",
+            row_id: dep.id.clone(),
+            op: .Upsert,
+            changed_cols: live.THREAD_COL_STATUS | live.THREAD_COL_UPDATED_AT,
+            sort_key: dep.updated_at,
+            payload_json: std.json.encode(dep),
+        })
     }
     w4_broadcast_peer_links_updated(fx, "thread_handoff", target_peer, w4_load_peer_links(fx).len())
     http.Response.json(200u16, Wave4ThreadHandoffStartReply {
@@ -1901,6 +1956,16 @@ pub fn dispatch_wave4_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    if route_id >= ROUTE_W4_PEER_LINKS_LIST && route_id <= ROUTE_W4_PEER_LINKS_THREAD_ITEM {
+        if !check_builtin_module_enabled(fx, "peer_links") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'peer_links' is disabled"))
+        }
+    }
+    if route_id >= ROUTE_W4_DEVICES_LIST && route_id <= ROUTE_W4_DEVICES_ACTION {
+        if !check_builtin_module_enabled(fx, "devices") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'devices' is disabled"))
+        }
+    }
     match route_id {
         ROUTE_W4_PEER_LINKS_LIST => .Some(handle_w4_peer_links_list(fx))
         ROUTE_W4_PEER_LINKS_LINK => .Some(handle_w4_peer_links_link(fx, req))

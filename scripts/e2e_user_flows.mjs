@@ -513,9 +513,9 @@ async function main() {
     });
 
     // ------------------------------------------------------------------------
-    // FLOW 13: Falq LiveGrid (@derive(std.SoA) + (epoch, seq) catch-up + live_splice)
+    // FLOW 13: Falq LiveGrid (REAL WebSocket live_splice push + ThreadFieldPatch + catch-up + HotKv)
     // ------------------------------------------------------------------------
-    await flow("Flow 13: Falq LiveGrid (@derive(std.SoA) views + (epoch, seq) catch-up + HotKvCache)", async () => {
+    await flow("Flow 13: Falq LiveGrid (REAL /ws live_splice push + ThreadFieldPatch + catch-up + HotKv)", async () => {
       const reg = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/live/views", {
         table: 1,
         scope: "",
@@ -524,19 +524,72 @@ async function main() {
       assert(reg.status === 200 && reg.json?.view_id >= 1, `live view register failed: ${reg.status} ${reg.text}`);
       const viewId = reg.json.view_id;
 
+      // Open a REAL WebSocket to `/ws`, subscribe to `app:events`, and assert pushed `live_splice` frames!
+      const wsUrl = nodeA.baseUrl.replace(/^http/, "ws") + "/ws";
+      const ws = new WebSocket(wsUrl, ["falq.v1", `falq.bearer.${nodeA.key}`]);
+      const pushedSplices = [];
+      let subAcked = false;
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("WebSocket /ws subscribe timed out")), 5000);
+        ws.addEventListener("open", () => {
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "subscribe", params: { channel: "app:events" } }));
+        });
+        ws.addEventListener("message", (ev) => {
+          let msg;
+          try { msg = JSON.parse(String(ev.data)); } catch { return; }
+          if (msg.id === 1 && !subAcked) {
+            subAcked = true;
+            clearTimeout(t);
+            resolve();
+          }
+          if (msg.method === "event" && msg.params?.event === "live_splice") {
+            let data = msg.params.data;
+            if (typeof data === "string") {
+              try { data = JSON.parse(data); } catch {}
+            }
+            if (data) pushedSplices.push(data);
+          }
+        });
+        ws.addEventListener("error", (err) => {
+          clearTimeout(t);
+          reject(new Error(`WS error: ${err?.message || "unknown"}`));
+        });
+      });
+
       const thr = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/threads", makeThreadRow("t-livegrid-1", repoDir, "LiveGrid Thread"));
       assert(thr.status === 200 || thr.status === 201, `livegrid thread create failed: ${thr.status} ${thr.text}`);
 
+      // PATCH thread via ThreadFieldPatch (`std.FieldPatch`) to verify live update splice!
+      const patched = await api(nodeA.baseUrl, nodeA.key, "PATCH", "/api/v1/threads/t-livegrid-1", {
+        title: "LiveGrid Patched",
+      });
+      assert(patched.status === 200, `livegrid thread PATCH failed: ${patched.status} ${patched.text}`);
+
+      const wsDeadline = Date.now() + 4000;
+      while (Date.now() < wsDeadline) {
+        const hasPatch = pushedSplices.some(
+          (s) => s.row_id === "t-livegrid-1" && String(s.payload_json || "").includes("LiveGrid Patched"),
+        );
+        if (hasPatch) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      ws.close();
+
+      assert(
+        pushedSplices.some((s) => s.row_id === "t-livegrid-1" && String(s.payload_json || "").includes("LiveGrid Patched")),
+        `expected REAL /ws live_splice frame with 'LiveGrid Patched', got ${JSON.stringify(pushedSplices)}`,
+      );
+
       const stats = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/live/stats");
-      assert(stats.status === 200 && stats.json?.live?.splices_emitted >= 1, `expected live splices_emitted>=1: ${stats.text}`);
+      assert(stats.status === 200 && stats.json?.live?.splices_emitted >= 2, `expected live splices_emitted>=2: ${stats.text}`);
       assert(stats.json?.hot_kv?.disk_backed === true, `expected HotKvCache disk_backed=true: ${stats.text}`);
 
       const catchup = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/live/catchup?epoch=1&seq=0");
-      assert(catchup.status === 200 && catchup.json?.status === "replay" && (catchup.json?.commits?.length ?? 0) >= 1, `live catchup failed: ${catchup.text}`);
+      assert(catchup.status === 200 && catchup.json?.status === "replay" && (catchup.json?.commits?.length ?? 0) >= 2, `live catchup failed: ${catchup.text}`);
 
       const del = await api(nodeA.baseUrl, nodeA.key, "DELETE", `/api/v1/live/views/${viewId}`);
       assert(del.status === 200 && del.json?.removed === true, `live view delete failed: ${del.text}`);
-      return `view=${viewId} splices=${stats.json.live.splices_emitted} replay=${catchup.json.commits.length} HotKv=LSM`;
+      return `view=${viewId} wsPushed=${pushedSplices.length} splices=${stats.json.live.splices_emitted} replay=${catchup.json.commits.length} HotKv=LSM`;
     });
 
     // ------------------------------------------------------------------------
@@ -568,19 +621,33 @@ async function main() {
     });
 
     // ------------------------------------------------------------------------
-    // FLOW 15: Uncapped Persistent Bun TS Plugin OS ("Bots OS" + <50ms Hot Reload + LiveGrid)
+    // FLOW 15: Supervised StdioRpc Bun Plugin OS (defineFalqPlugin + path confinement + HotKv + <50ms reload)
     // ------------------------------------------------------------------------
     let bunHostPid = null;
-    await flow("Flow 15: Uncapped Bun TS Plugin OS ('Bots OS' + <50ms hot reload + declarative LiveGrid)", async () => {
-      const pluginPath = path.join(tmpDir, "bots-os.ts");
+    await flow("Flow 15: Supervised Bun Plugin OS (defineFalqPlugin + 403 confinement + HotKv + <50ms hot reload)", async () => {
+      // Security confinement proof: loading a path outside `<data_dir>/plugins` MUST fail with 403!
+      const evil = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/evil/hot-reload", {
+        entry: "/etc/passwd",
+      });
+      assert(evil.status === 403, `expected 403 on path traversal /etc/passwd, got ${evil.status} ${evil.text}`);
+
+      const pluginDir = path.join(nodeA.dataDir, "plugins", "bots-os");
+      fs.mkdirSync(pluginDir, { recursive: true });
+      const pluginPath = path.join(pluginDir, "index.ts");
       const writePlugin = (ver) => {
         fs.writeFileSync(
           pluginPath,
           `export default {
+  __falqPlugin: true,
   id: "bots-os",
   title: "Bots OS",
-  tables: [{ name: "bots", sort_col: "updated_at_ms", columns: ["name", "status", "version"] }],
-  preferences: [{ key: "poll_ms", label: "Poll Interval", kind: "number", default_json: "5000" }],
+  schemaPayload: {
+    plugin_id: "bots-os",
+    title: "Bots OS",
+    tables: [{ name: "bots", sort_col: "updated_at_ms", columns: ["name", "status", "version"] }],
+    preferences: [{ key: "poll_ms", label: "Poll Interval", kind: "number", default_json: "5000" }],
+    actions: ["spawn_bot"],
+  },
   actions: {
     spawn_bot(args, ctx) {
       const id = String(args.id || "bot-1");
@@ -605,6 +672,10 @@ async function main() {
 
       const pref = await api(nodeA.baseUrl, nodeA.key, "PATCH", "/api/v1/ext/plugins/bots-os/preferences", { poll_ms: 2500 });
       assert(pref.status === 200, `plugin prefs patch failed: ${pref.status} ${pref.text}`);
+      // Read prefs twice to verify HotKvCache live read-through hits!
+      const p1 = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/plugins/bots-os/preferences");
+      const p2 = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/plugins/bots-os/preferences");
+      assert(p1.status === 200 && p2.status === 200, `prefs read failed`);
 
       const view = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/live/views", {
         plugin_id: "bots-os",
@@ -623,7 +694,7 @@ async function main() {
       const rows = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/plugins/bots-os/tables/bots");
       assert(rows.status === 200 && rows.json?.rows?.length === 1 && rows.json.rows[0].payload_json.includes('"poll_ms":2500'), `SQLite plugin table row mismatch: ${rows.text}`);
 
-      // Hot-reload v2 WITHOUT restarting Bun host!
+      // Hot-reload v2 WITHOUT restarting supervised Bun host!
       writePlugin(2);
       const load2 = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/bots-os/hot-reload", {
         entry: pluginPath,
@@ -635,13 +706,16 @@ async function main() {
         args: { id: "bot-alpha", name: "AlphaBot v2" },
       });
       assert(act2.status === 200 && act2.json?.result_json?.includes('"version":2'), `v2 action not reflected after hot reload: ${act2.text}`);
-      return `gen=1->2 hotReload=${load2.json.reload_ms}ms splices=${act1.json.splices.length} zero-WS`;
+
+      const statsAfter = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/live/stats");
+      assert((statsAfter.json?.hot_kv?.hits ?? 0) >= 1, `expected HotKvCache hits >= 1, got ${statsAfter.text}`);
+      return `gen=1->2 hotReload=${load2.json.reload_ms}ms 403-confined=ok hotKvHits=${statsAfter.json.hot_kv.hits} pid=${bunHostPid}`;
     });
 
     // ------------------------------------------------------------------------
-    // FLOW 16: Native Blood pkg/lua Code Mode (<1ms) + Magpie Built-In Module Registry
+    // FLOW 16: Native Blood pkg/lua Code Mode (<1ms) + Magpie Built-In Module Enforcement (503)
     // ------------------------------------------------------------------------
-    await flow("Flow 16: Native Blood pkg/lua Code Mode (<1ms) + Magpie Built-In Module Registry", async () => {
+    await flow("Flow 16: Native Blood pkg/lua Code Mode (<1ms) + Magpie Module Enforcement (503 gate)", async () => {
       const lua = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/codemode/lua", {
         code: "local s = 0 for i = 1, 200 do s = s + i end return { sum = s }",
         uncapped: false,
@@ -650,21 +724,74 @@ async function main() {
 
       const mods = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/ext/modules");
       assert(mods.status === 200 && (mods.json?.modules?.length ?? 0) >= 10, `modules list failed: ${mods.text}`);
-      const tog = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/modules/preview/toggle", { enabled: false });
-      assert(tog.status === 200 && tog.json?.module?.enabled === false, `module toggle failed: ${tog.text}`);
-      return `Lua=${lua.json.elapsed_us}us modules=${mods.json.modules.length}`;
+
+      // Disable lua_codemode -> MUST enforce 503 module_disabled!
+      const off = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/modules/lua_codemode/toggle", { enabled: false });
+      assert(off.status === 200 && off.json?.module?.enabled === false, `module disable failed: ${off.text}`);
+      const blocked = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/codemode/lua", { code: "return 1" });
+      assert(blocked.status === 503, `expected 503 when lua_codemode disabled, got ${blocked.status} ${blocked.text}`);
+
+      // Re-enable -> MUST succeed 200 again!
+      const on = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/modules/lua_codemode/toggle", { enabled: true });
+      assert(on.status === 200 && on.json?.module?.enabled === true, `module re-enable failed: ${on.text}`);
+      const lua2 = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/codemode/lua", { code: "return 42" });
+      assert(lua2.status === 200 && lua2.json?.result_json?.includes("42"), `Lua failed after re-enable: ${lua2.text}`);
+      return `Lua=${lua.json.elapsed_us}us modules=${mods.json.modules.length} toggle503->200=ok`;
     });
 
-    if (bunHostPid) {
+    // ------------------------------------------------------------------------
+    // FLOW 17: Typed Blood pkg/config CLI Validation (`falq config check --json` valid & fail-fast)
+    // ------------------------------------------------------------------------
+    await flow("Flow 17: Typed Blood pkg/config CLI Validation (`falq config check --json` valid + invalid)", async () => {
+      const validOut = execFileSync(BIN, ["config", "check", "--json"], {
+        env: { ...process.env, FALQ_PORT: "4299", FALQ_TUNNEL_TRANSPORT: "ws" },
+        encoding: "utf8",
+      });
+      const parsed = JSON.parse(validOut);
+      const portEntry = (parsed.entries || []).find((e) => e.key === "port");
+      assert(parsed.ok === true && portEntry?.value === "4299" && String(portEntry?.origin || "").includes("FALQ_PORT"), `config check valid failed: ${validOut}`);
+
+      let badExit = 0;
       try {
-        process.kill(bunHostPid, "SIGTERM");
-      } catch {
-        // Already exited
+        execFileSync(BIN, ["config", "check", "--json"], {
+          env: { ...process.env, FALQ_TUNNEL_TRANSPORT: "bogus_transport" },
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+      } catch (err) {
+        badExit = err.status || 1;
       }
-    }
+      assert(badExit !== 0, "expected non-zero exit for invalid FALQ_TUNNEL_TRANSPORT");
+      return `valid(port=4299 origin=${portEntry.origin})=ok invalid(exit=${badExit})=fail-fast`;
+    });
+
+    // ------------------------------------------------------------------------
+    // FLOW 18: Supervised Bun Plugin Host Zero-Orphan Cleanup on Daemon Shutdown
+    // ------------------------------------------------------------------------
+    await flow("Flow 18: Supervised StdioRpc Bun Host Auto-Exits with Zero Orphan Processes", async () => {
+      assert(bunHostPid && bunHostPid > 0, "missing bunHostPid from Flow 15");
+      nodeA.proc.kill("SIGTERM");
+      const deadline = Date.now() + 4000;
+      let alive = true;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(bunHostPid, 0);
+          await new Promise((r) => setTimeout(r, 80));
+        } catch {
+          alive = false;
+          break;
+        }
+      }
+      assert(!alive, `ORPHAN BUN PROCESS DETECTED: PID ${bunHostPid} survived after Falq daemon exited!`);
+      return `bunPid=${bunHostPid} exited cleanly on daemon SIGTERM (0 orphans)`;
+    });
   } finally {
-    if (nodeA?.proc) nodeA.proc.kill("SIGTERM");
-    if (nodeB?.proc) nodeB.proc.kill("SIGTERM");
+    if (nodeA?.proc) {
+      try { nodeA.proc.kill("SIGTERM"); } catch {}
+    }
+    if (nodeB?.proc) {
+      try { nodeB.proc.kill("SIGTERM"); } catch {}
+    }
     await new Promise((r) => setTimeout(r, 250));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

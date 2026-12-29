@@ -1,14 +1,21 @@
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import { createLiveGridBridge } from "../state/liveHolds.ts";
+import { FALQ_ROUTE_COUNT, isKnownFalqRoute } from "./generated/routes.generated.ts";
 import { connectLiveGridToStore, resolvePluginPreferences } from "./liveExtClient.ts";
+import { falqDescriptor } from "./mapping.ts";
 import { FalqStore } from "./store.ts";
 import { decodeFalqEvent } from "./wire.ts";
 
 describe("liveExtClient & LiveGrid WS splice wiring", () => {
   it("flows Blood live_splice WS frames through FalqStore directly into Effect AtomRegistry", () => {
-    const store = new FalqStore({ now: () => 1_000 });
+    const descriptor = falqDescriptor("http://127.0.0.1:4243", {
+      status: "ok",
+      engine: "blood",
+      version: "0.1.0",
+    });
+    const store = new FalqStore(descriptor, () => 1_000);
     const registry = AtomRegistry.make();
     const bridge = createLiveGridBridge(registry);
     const disconnect = connectLiveGridToStore(store, bridge);
@@ -25,12 +32,41 @@ describe("liveExtClient & LiveGrid WS splice wiring", () => {
       total_rows: 1,
     });
     expect(decoded).not.toBeNull();
-    store.applyEvent(decoded!);
+    store.applyEvent(decoded!, { epoch: "1", offset: 1 });
 
     expect(bridge.readOrder(7)).toEqual(["bot-alpha"]);
     expect(bridge.readRow(7, "bot-alpha")?.payload).toEqual({ name: "AlphaBot", status: "running" });
 
     disconnect();
+  });
+
+  it("verifies every LiveGrid, Durable v2, and Plugin OS route against generated OpenAPI contracts", () => {
+    expect(FALQ_ROUTE_COUNT).toBeGreaterThanOrEqual(250);
+    const expectedRoutes: ReadonlyArray<readonly [string, string]> = [
+      ["GET", "/api/v1/live/stats"],
+      ["POST", "/api/v1/live/views"],
+      ["DELETE", "/api/v1/live/views/{id}"],
+      ["GET", "/api/v1/live/catchup"],
+      ["POST", "/api/v1/durable/tasks"],
+      ["GET", "/api/v1/durable/tasks"],
+      ["POST", "/api/v1/durable/tasks/tick"],
+      ["POST", "/api/v1/durable/tasks/{id}/signal"],
+      ["GET", "/api/v1/ext/modules"],
+      ["POST", "/api/v1/ext/modules/{id}/toggle"],
+      ["GET", "/api/v1/ext/plugins/host/health"],
+      ["POST", "/api/v1/ext/plugins/{id}/schema"],
+      ["GET", "/api/v1/ext/plugins/{id}/tables/{table}"],
+      ["POST", "/api/v1/ext/plugins/{id}/tables/{table}/rows"],
+      ["DELETE", "/api/v1/ext/plugins/{id}/tables/{table}/rows/{row_id}"],
+      ["GET", "/api/v1/ext/plugins/{id}/preferences"],
+      ["PATCH", "/api/v1/ext/plugins/{id}/preferences"],
+      ["POST", "/api/v1/ext/plugins/{id}/hot-reload"],
+      ["POST", "/api/v1/ext/plugins/{id}/action/{action}"],
+      ["POST", "/api/v1/ext/codemode/lua"],
+    ];
+    for (const [method, routePath] of expectedRoutes) {
+      expect(isKnownFalqRoute(method, routePath)).toBe(true);
+    }
   });
 
   it("resolves declarative plugin preferences with schema defaults and persisted overrides", () => {

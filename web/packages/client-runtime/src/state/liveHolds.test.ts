@@ -1,5 +1,5 @@
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import { createLiveGridBridge } from "./liveHolds.ts";
 
@@ -88,6 +88,47 @@ describe("Falq LiveGrid AtomRegistry bridge (counted-work & render budgets)", ()
 
     // Advance clock past linger TTL -> sweep evicts remaining unheld views
     clock += 10_000;
-    expect(bridge.sweepLinger().sort()).toEqual([10, 30]);
+    expect([...bridge.sweepLinger()].sort((a, b) => a - b)).toEqual([10, 30]);
+  });
+
+  it("handles server-restart epoch bumps cleanly without dropping seq=1 updates and ignores stale epochs", () => {
+    const registry = AtomRegistry.make();
+    const bridge = createLiveGridBridge(registry);
+    bridge.seedView(
+      42,
+      [{ row_id: "r1", payload_json: '{"title":"Old"}', version: 20 }],
+      1,
+    );
+
+    // Server restarts with epoch=2 and seq=1 (< old seq=20): MUST reset and accept!
+    bridge.applySplice({
+      view_id: 42,
+      epoch: 2,
+      seq: 1,
+      op: "insert",
+      row_id: "r1",
+      index: 0,
+      old_index: -1,
+      payload_json: '{"title":"AfterRestart"}',
+      total_rows: 1,
+    });
+    expect(bridge.readRow(42, "r1")?.payload).toEqual({ title: "AfterRestart" });
+    expect(bridge.readRow(42, "r1")?.epoch).toBe(2);
+    expect(bridge.readRow(42, "r1")?.seq).toBe(1);
+
+    // Delayed frame from old epoch=1 with higher seq=99 MUST be ignored!
+    bridge.applySplice({
+      view_id: 42,
+      epoch: 1,
+      seq: 99,
+      op: "update",
+      row_id: "r1",
+      index: 0,
+      old_index: 0,
+      payload_json: '{"title":"StaleGhost"}',
+      total_rows: 1,
+    });
+    expect(bridge.readRow(42, "r1")?.payload).toEqual({ title: "AfterRestart" });
+    expect(bridge.stats().noopSkips).toBeGreaterThanOrEqual(1);
   });
 });

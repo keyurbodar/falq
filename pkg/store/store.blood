@@ -61,6 +61,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     converge_ext_schema(mut db)?
     converge_guest_share_schema(mut db)?
     converge_pr_schema(mut db)?
+    ensure_reform_tables(mut db)?
     let stored_path = if path == ":memory:" { "" } else { path.clone() }
     Store { db: move db, db_path: stored_path }
 }
@@ -79,6 +80,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     converge_ext_schema(mut db)?
     converge_guest_share_schema(mut db)?
     converge_pr_schema(mut db)?
+    ensure_reform_tables(mut db)?
     Store { db: move db, db_path: "" }
 }
 

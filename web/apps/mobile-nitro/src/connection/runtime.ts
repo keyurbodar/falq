@@ -343,6 +343,11 @@ export function dispatchLiveFalqWsEvent(
       applyWorktreeCheckpointEvent(envelope.payload);
       break;
     }
+    case "live_splice": {
+      // Primary LiveGrid AtomRegistry delivery runs inside `client-runtime`'s `session.ts`
+      // (`connectLiveGridToStore`), shared identically across Web & Android Nitro.
+      break;
+    }
   }
 }
 

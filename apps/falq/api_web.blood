@@ -973,15 +973,28 @@ priv fn checked_patch(body: ThreadPatchRequest) -> store.ThreadPatch fails { htt
     patch
 }
 
-/// The directory of a project as it is stored: absolute, and on this machine an existing one with every symlink followed.
-priv fn checked_root(path: str, is_here: bool) -> str needs { std.sys.Fs } fails { http.Answered } {
-    if !std.path.is_abs(path) || path.contains("\0") {
+/// Expands a leading `~` or `~/` against `home_dir` cleanly without environment syscalls.
+priv fn expand_home_path(path: str, home_dir: str = "") -> str {
+    let trimmed = path.trim()
+    if (trimmed == "~" || trimmed.starts_with("~/")) && !home_dir.trim().is_empty() {
+        let home = home_dir.trim()
+        let base = if home.ends_with("/") && home.len() > 1u64 { home[0u64..home.len() - 1u64].clone() } else { home.clone() }
+        return if trimmed == "~" { base } else { "${base}${trimmed[1u64..trimmed.len()]}" }
+    }
+    trimmed
+}
+
+/// The directory of a project as it is stored: absolute (with leading `~/` expanded), and on this machine an existing
+/// one with every symlink followed.
+priv fn checked_root(path: str, is_here: bool, home_dir: str = "") -> str needs { std.sys.Fs } fails { http.Answered } {
+    let expanded = expand_home_path(path, home_dir)
+    if !std.path.is_abs(expanded) || expanded.contains("\0") {
         fail answered(400u16, "invalid_root", "the directory of a project must be absolute")
     }
     if !is_here {
-        return path.clone()
+        return expanded
     }
-    let real = std.sys.Fs.resolve(path) ?? ""
+    let real = std.sys.Fs.resolve(expanded) ?? ""
     if !((try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir) {
         fail answered(400u16, "invalid_root", "'${path}' is not a directory")
     }
@@ -998,7 +1011,7 @@ priv fn workspace_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { 
         return load_project(fx, id)?
     }
     let folder = id[FOLDER_PROJECT.len()..id.len()].clone()
-    let real = checked_root(folder, true)?
+    let real = checked_root(folder, true, fx.home_dir)?
     let find: Vec<bsqlite.OwnedVal> = [db_text(folder), db_text(real)]
     let is_used = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         if (try s.db.query_params("SELECT 1 FROM threads WHERE cwd IN (?, ?) AND machine_id IN ('', 'local') LIMIT 1", find.view_of())) is .Ok(found) { !found.rows.is_empty() } else { false }
@@ -2307,7 +2320,7 @@ pub layer FalqWebApiLive(
             fail answered(400u16, "unknown_harness", "unknown harness '${h}'")
         }
         if body.ui_meta_json is .Some(raw) { check_json_object("ui_meta_json", raw, PROJECT_UI_META_MAX_BYTES)? }
-        let root: Option<str> = if body.root_path is .Some(path) { .Some(checked_root(path, is_local(old))?) } else { .None }
+        let root: Option<str> = if body.root_path is .Some(path) { .Some(checked_root(path, is_local(old), fx.home_dir)?) } else { .None }
         let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(db_ref) { mut s =>
             let res = try s.update_project(id, body.name, root, body.default_model, body.default_harness, body.ui_meta_json)
             if res is .Ok(.Some(row)) {

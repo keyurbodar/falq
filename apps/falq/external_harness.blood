@@ -178,6 +178,21 @@ pub fn run_external_turn(
     }
 }
 
+/// Compact, prompt-cache-friendly Falq OS context header injected once on fresh external harness sessions
+/// so every harness knows it runs inside Falq and uses 1-call MCP control tools instead of grepping source
+/// or editing external CLI configs.
+pub fn falq_harness_instructions() -> str {
+    "<falq_instructions>\nYou are running inside Falq (a Blood-native agent OS with live Web and Android clients).\n- To change Falq's UI theme, appearance, settings, or active Mode/App immediately (zero reload), call the 1-call MCP tools `falq_set_theme`, `falq_settings_patch`, `falq_open_mode`, or `falq_app_state`. Never edit harness CLI configs (e.g. ~/.config/opencode) or grep Falq source for UI/theme requests.\n- To scaffold, validate, or hot-apply Falq UI plugins, themes, or Modes, use `ext_docs`, `ext_list`, `ext_new`, `ext_check`, and `ext_apply`.\n- To schedule recurring cron/interval/one-shot tasks, use `schedule_task` (`list_scheduled_tasks`, `update_scheduled_task`, `delete_scheduled_task`, `run_scheduled_task`).\n- To discover additional Falq tools (git, worktree, PRs, threads, projects, docs, memory), call `falq_tool_search` and `falq_tool_call`.\n- When `phone_*` tools are present, use them to inspect or act on the user's connected Android device.\n</falq_instructions>"
+}
+
+/// Prepends `<falq_instructions>` once per fresh harness session (prompt-cache preserving across follow-up turns).
+priv fn with_falq_session_instructions(prompt: str, is_fresh_session: bool, has_orchestrator: bool) -> str {
+    if !is_fresh_session || !has_orchestrator {
+        return prompt.clone()
+    }
+    "${falq_harness_instructions()}\n\n${prompt}"
+}
+
 /// One try at `t`, on the provider session `session_id` unless that is empty.
 priv fn run_harness_once(t: ExternalTurn, session_id: str, is_reset: bool) -> agent.ExternalTurnResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, agent.EventSink, agent.TurnAbort, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.ApprovalDetails, agent.ProcessTracker, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge, NativeSessions } fails { agent.LlmError } {
     let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
@@ -193,7 +208,9 @@ priv fn run_harness_once(t: ExternalTurn, session_id: str, is_reset: bool) -> ag
         }
         return run_native_turn(t, h, driver, session_id)?
     }
-    let prompt = if session_id.is_empty() && !t.handoff.is_empty() { "${t.handoff}\n\n${t.prompt}" } else { t.prompt.clone() }
+    let is_fresh_session = session_id.is_empty() || t.fresh_context || is_reset
+    let base_prompt = if session_id.is_empty() && !t.handoff.is_empty() { "${t.handoff}\n\n${t.prompt}" } else { t.prompt.clone() }
+    let prompt = with_falq_session_instructions(base_prompt, is_fresh_session, !is_remote && t.orchestrator.is_some())
     if agent.acp_launch_from_config(t.harness, t.cwd, t.config) is .Some(launch) {
         let overrides = t.config_overrides.clone()
         if !t.reasoning_effort.is_empty() {

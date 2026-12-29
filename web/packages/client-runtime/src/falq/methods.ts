@@ -2565,6 +2565,32 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         acceptedAt: new Date(store.now()).toISOString(),
       };
     }),
+    [WS_METHODS.subscribeAuthAccess]: () =>
+      Stream.concat(
+        Stream.succeed({
+          version: 1 as const,
+          revision: 1,
+          type: "snapshot" as const,
+          payload: {
+            pairingLinks: [],
+            clientSessions: [],
+          },
+        }),
+        Stream.never,
+      ),
+    [WS_METHODS.subscribeServerLifecycle]: () =>
+      Stream.concat(
+        Stream.succeed({
+          version: 1 as const,
+          sequence: 1,
+          type: "ready" as const,
+          payload: {
+            at: new Date(store.now()).toISOString(),
+            environment: store.descriptor,
+          },
+        }),
+        Stream.never,
+      ),
     [WS_METHODS.threadHandoffCancel]: Effect.fnUntraced(function* (input) {
       const pending =
         input.turnItemId !== undefined

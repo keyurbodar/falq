@@ -224,3 +224,52 @@ test "orchestrator phone_* MCP tools enforce plan mode and complete reverse RPC 
         }
     }
 }
+
+test "neovim control plane MCP tools set theme, patch settings, open mode, and enforce plan mode" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        let plan_claims = card_claims(fx, agent.TurnOptions { interaction_mode: "plan" })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for wanted in ["falq_set_theme", "falq_settings_patch", "falq_open_mode", "falq_app_state"] {
+                assert names.contains(wanted)
+            }
+            // Plan mode blocks mutating control plane tools, allows read-only falq_app_state.
+            let blocked = OrchestratorDispatch.call_tool(plan_claims, "falq_set_theme", "{\"theme\":\"gruvbox\"}")
+            assert blocked.is_error && blocked.text.contains("plan mode")
+            let state_plan = OrchestratorDispatch.call_tool(plan_claims, "falq_app_state", "{}")
+            assert !state_plan.is_error && state_plan.text.contains("active_theme")
+
+            // 1-call theme switch persists and updates active_theme immediately.
+            let set_res = OrchestratorDispatch.call_tool(claims, "falq_set_theme", "{\"theme\":\"gruvbox\",\"appearance\":\"dark\"}")
+            assert !set_res.is_error && set_res.text.contains("\"active_theme\":\"gruvbox\"")
+            assert fx.current_config().ui.theme == "gruvbox"
+
+            // 1-call settings patch persists and merges cleanly.
+            let patch_res = OrchestratorDispatch.call_tool(claims, "falq_settings_patch", "{\"patch\":{\"theme\":\"gruvbox\",\"fontSize\":15}}")
+            assert !patch_res.is_error && patch_res.text.contains("\"fontSize\":15")
+
+            // 1-call mode open succeeds.
+            let mode_res = OrchestratorDispatch.call_tool(claims, "falq_open_mode", "{\"mode_id\":\"personal-agent\",\"path\":\"/today\"}")
+            assert !mode_res.is_error && mode_res.text.contains("\"mode_id\":\"personal-agent\"")
+
+            // State reflects gruvbox active_theme.
+            let state_res = OrchestratorDispatch.call_tool(claims, "falq_app_state", "{}")
+            assert !state_res.is_error && state_res.text.contains("\"active_theme\":\"gruvbox\"")
+        }
+
+        // Universal theme.json normalizer turns Web light/dark palettes into mobile tokens automatically.
+        let web_theme = std.json.Value.parse("{\"id\":\"gruvbox\",\"dark\":{\"background\":\"#282828\",\"card\":\"#3c3836\",\"foreground\":\"#ebdbb2\",\"primary\":\"#fe8019\",\"border\":\"#504945\"},\"light\":{\"background\":\"#fbf1c7\",\"foreground\":\"#3c3836\",\"primary\":\"#af3a03\"}}")?
+        let norm = normalize_theme_json_value(web_theme)
+        assert norm.get_view("mobile") is .Some(m) && m.get_view("dark") is .Some(d) && d.get_view("--color-screen") is .Some(sv) && sv.as_str() == .Some("#282828")
+        assert norm.get_view("tokens") is .Some(t) && t.get_view("--color-primary") is .Some(pv) && pv.as_str() == .Some("#fe8019")
+
+        // Leading ~/ expansion in expand_home_path.
+        assert expand_home_path("~/projects/falq", "/home/ubuntu") == "/home/ubuntu/projects/falq"
+        assert expand_home_path("~", "/home/ubuntu/") == "/home/ubuntu"
+    }
+}

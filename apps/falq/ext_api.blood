@@ -362,13 +362,276 @@ priv fn ext_has_style_on_disk(data_dir: str, ext_id: str, hash: str) -> bool nee
     std.sys.Fs.exists(std.path.join(dir, "style.css")) ?? false
 }
 
+priv fn json_obj_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) && v.as_str() is .Some(s) { s.trim() } else { "" }
+}
+
+priv fn pick_theme_color(palette: std.json.Value, keys: [str]) -> str {
+    for k in keys {
+        let v = json_obj_str(palette, k)
+        if !v.is_empty() { return v }
+    }
+    ""
+}
+
+/// Maps a Web `theme.json` palette object (`light` or `dark`) into NitroUI mobile CSS/theme token keys
+/// so any Web theme (e.g. `gruvbox`, `rose-pine`, `blood`) renders 1:1 on Android with zero manual authoring.
+priv fn web_palette_to_mobile_tokens_value(palette: std.json.Value) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let screen = pick_theme_color(palette, ["background", "screen", "--color-screen"])
+    let surface = pick_theme_color(palette, ["card", "surface-raised", "surface", "--color-grouped-card"])
+    let surface_raised = pick_theme_color(palette, ["surface-raised", "popover", "card", "--color-surface-raised"])
+    let drawer = pick_theme_color(palette, ["sidebar", "app-chrome-background", "toolbar-background", "background"])
+    let drawer_fg = pick_theme_color(palette, ["sidebar-foreground", "toolbar-foreground", "foreground"])
+    let header = pick_theme_color(palette, ["toolbar-background", "app-chrome-background", "sidebar", "background"])
+    let header_fg = pick_theme_color(palette, ["toolbar-foreground", "foreground"])
+    let row_hover = pick_theme_color(palette, ["sidebar-row-hover", "secondary", "muted", "accent"])
+    let fg = pick_theme_color(palette, ["foreground", "card-foreground", "ink"])
+    let fg_sec = pick_theme_color(palette, ["secondary-label", "muted-foreground", "foreground"])
+    let fg_muted = pick_theme_color(palette, ["muted-foreground", "icon-muted", "placeholder", "secondary-label"])
+    let placeholder = pick_theme_color(palette, ["placeholder", "muted-foreground"])
+    let primary = pick_theme_color(palette, ["primary", "message-action", "ring", "accent"])
+    let primary_fg = pick_theme_color(palette, ["primary-foreground", "message-action-foreground", "background"])
+    let border = pick_theme_color(palette, ["border", "toolbar-border", "input"])
+    let destructive = pick_theme_color(palette, ["destructive", "error"])
+    let success = pick_theme_color(palette, ["success"])
+    let warning = pick_theme_color(palette, ["warning"])
+    let info = pick_theme_color(palette, ["info"])
+    let message_surface = pick_theme_color(palette, ["message-surface", "secondary", "card"])
+    let pairs: Vec<(str, str)> = [
+        ("--color-screen", screen.clone()),
+        ("--color-grouped-card", surface.clone()),
+        ("--color-card", surface.clone()),
+        ("--color-surface-raised", surface_raised.clone()),
+        ("--color-drawer", drawer.clone()),
+        ("--color-drawer-foreground", drawer_fg.clone()),
+        ("--color-header", header.clone()),
+        ("--color-header-foreground", header_fg.clone()),
+        ("--color-row-hover", row_hover.clone()),
+        ("--color-foreground", fg.clone()),
+        ("--color-foreground-secondary", fg_sec.clone()),
+        ("--color-foreground-muted", fg_muted.clone()),
+        ("--color-placeholder", placeholder.clone()),
+        ("--color-primary", primary.clone()),
+        ("--color-primary-foreground", primary_fg.clone()),
+        ("--color-primary-text", primary.clone()),
+        ("--color-border", border.clone()),
+        ("--color-destructive", destructive.clone()),
+        ("--color-success", success.clone()),
+        ("--color-warning", warning.clone()),
+        ("--color-info", info.clone()),
+        ("--color-message-surface", message_surface.clone()),
+        ("screen", screen),
+        ("surface", surface),
+        ("surfaceRaised", surface_raised),
+        ("ink", fg),
+        ("inkSecondary", fg_sec),
+        ("inkMuted", fg_muted),
+        ("accent", primary),
+        ("accentForeground", primary_fg),
+        ("border", border),
+        ("error", destructive),
+    ]
+    for (k, v) in pairs {
+        if !v.is_empty() {
+            w.field_str(k, v)
+        }
+    }
+    w.end_object()
+    (try std.json.Value.parse(w.finish())).ok() ?? .Null
+}
+
+/// Normalizes a `theme.json` object so it always carries both Web (`light`/`dark`) and Mobile (`mobile`/`tokens`)
+/// maps when either is present. Preserves every existing author-specified field verbatim.
+pub fn normalize_theme_json_value(raw: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = raw else { return raw.clone() }
+    let has_mobile = raw.get_view("mobile").is_some()
+    let has_tokens = raw.get_view("tokens").is_some()
+    let dark_opt = raw.get_view("dark")
+    let light_opt = raw.get_view("light")
+    if (has_mobile && has_tokens) || (dark_opt.is_none() && light_opt.is_none()) {
+        return raw.clone()
+    }
+    let mobile_dark: Option<std.json.Value> = if dark_opt is .Some(d) && d.is_object() { .Some(web_palette_to_mobile_tokens_value(d.clone())) } else { .None }
+    let mobile_light: Option<std.json.Value> = if light_opt is .Some(l) && l.is_object() { .Some(web_palette_to_mobile_tokens_value(l.clone())) } else { .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0u64..keys.len() {
+        w.key(keys[i])
+        w.value(values[i])
+    }
+    if !has_mobile && (mobile_dark.is_some() || mobile_light.is_some()) {
+        w.key("mobile")
+        w.begin_object()
+        if mobile_dark is .Some(md) { w.key("dark"); w.value(md) }
+        if mobile_light is .Some(ml) { w.key("light"); w.value(ml) }
+        w.end_object()
+    }
+    if !has_tokens {
+        if mobile_dark is .Some(md) {
+            w.key("tokens")
+            w.value(md)
+        } else if mobile_light is .Some(ml) {
+            w.key("tokens")
+            w.value(ml)
+        }
+    }
+    w.end_object()
+    (try std.json.Value.parse(w.finish())).ok() ?? raw.clone()
+}
+
 priv fn read_theme_json_value(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     if path.is_empty() {
         return .None
     }
     let text = std.sys.Fs.read_text(path) ?? return .None
     let parsed = (try std.json.Value.parse(text)).ok() ?? return .None
-    if parsed.is_object() { .Some(parsed) } else { .None }
+    if parsed.is_object() { .Some(normalize_theme_json_value(parsed)) } else { .None }
+}
+
+@derive(std.Json)
+pub struct ThemeUpdatedEvent {
+    pub theme: str
+    pub appearance: str = ""
+    pub epoch: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct ModeOpenEvent {
+    pub mode_id: str
+    pub path: str = ""
+    pub device_id: str = ""
+}
+
+@derive(std.Json)
+pub struct ThemeApplyReply {
+    pub ok: bool
+    pub active_theme: str
+    pub appearance: str = ""
+    pub epoch: u64 = 0u64
+    pub available_themes: Vec<str> = []
+    pub activated_from_disabled: bool = false
+}
+
+priv fn copy_dir_recursive_simple(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dst)).is_err() {
+        return false
+    }
+    let entries = (try std.sys.Fs.list(src)).ok() ?? return false
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        let sp = std.path.join(src, entry.name)
+        let dp = std.path.join(dst, entry.name)
+        if entry.kind == .Dir {
+            if !copy_dir_recursive_simple(sp, dp) { return false }
+        } else if entry.kind == .File {
+            let bytes = (try std.sys.Fs.read(sp)).ok() ?? return false
+            if (try std.sys.Fs.write(dp, bytes)).is_err() { return false }
+        }
+    }
+    true
+}
+
+priv fn is_builtin_theme_id(id: str) -> bool {
+    let lower = std.text.ascii_lower_str(id.trim())
+    lower == "default" || lower == "system" || lower == "dark" || lower == "light" || lower == "material-you"
+}
+
+/// Activates `theme_id` across Web + Android in 1 atomic operation:
+/// 1. If `<home>/.falq/disabled-themes/<id>` exists and isn't in `~/.falq/extensions/<id>`, installs it.
+/// 2. Ensures the theme extension is enabled in `config.toml` and persists `[ui] theme = "<id>"`.
+/// 3. Merges `theme` (and optional `appearance`) into persisted `web_settings_json`.
+/// 4. Reloads live config, bumps extension epoch, and broadcasts `theme_updated`, `extensions_reloaded`,
+///    and `settings_updated` over `/ws` (`APP_EVENTS_TOPIC`).
+pub fn activate_theme_live(
+    fx: FalqRuntime,
+    theme_id: str,
+    appearance: str = "",
+) -> Result<ThemeApplyReply, str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let tid = theme_id.trim()
+    if tid.is_empty() {
+        return .Err("theme id must not be empty")
+    }
+    let app_mode = std.text.ascii_lower_str(appearance.trim())
+    if !app_mode.is_empty() && app_mode != "dark" && app_mode != "light" && app_mode != "system" {
+        return .Err("appearance must be 'dark', 'light', or 'system'")
+    }
+    let activated_from_disabled = false
+    if !is_builtin_theme_id(tid) && is_safe_ext_id(tid) && !fx.home_dir.is_empty() {
+        let ext_dir = std.path.join(agent.extensions_dir(fx.home_dir), tid)
+        let disabled_dir = std.path.join(std.path.join(fx.home_dir, ".falq/disabled-themes"), tid)
+        if !(std.sys.Fs.exists(ext_dir) ?? false) && (std.sys.Fs.exists(disabled_dir) ?? false) {
+            if copy_dir_recursive_simple(disabled_dir, ext_dir) {
+                activated_from_disabled = true
+            }
+        }
+    }
+    let cfg_path = ext_config_target(fx)
+    if !cfg_path.is_empty() {
+        let saved: Result<(), str> = std.sync.Shared.with_mutex<store.Config, Result<(), str>>(fx.config_shared) { mut _cfg =>
+            if !is_builtin_theme_id(tid) && is_safe_ext_id(tid) {
+                let _ = (try agent.set_extension_enabled_in_config(cfg_path, tid, true)).is_ok()
+            }
+            match try agent.set_ui_theme_in_config(cfg_path, tid) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e.message)
+            }
+        }
+        if saved is .Err(msg) {
+            return .Err(msg)
+        }
+    } else {
+        std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut cfg =>
+            cfg.ui.theme = tid.clone()
+        }
+    }
+    std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+    let _ = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
+    // Sync into web_settings_json so Web + Mobile settings stay aligned.
+    let pw = std.json.Writer.new()
+    pw.begin_object()
+    pw.field_str("theme", tid)
+    if !app_mode.is_empty() {
+        pw.field_str("appearance", app_mode)
+    }
+    pw.end_object()
+    let patch_str = pw.finish()
+    let merged_settings: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        let cur = (try s.get_meta(WEB_SETTINGS_KEY)).ok() ?? .None
+        let cur_json = cur ?? "{}"
+        match protocol.merge_settings_json(cur_json, patch_str) {
+            .Ok(merged) => {
+                if (try s.set_meta(WEB_SETTINGS_KEY, merged)).is_ok() { .Some(merged) } else { .None }
+            }
+            .Err(_) => .None
+        }
+    }
+    let epoch = bump_and_broadcast_reload(fx, fx.ext_host, "theme_updated", tid)
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "theme_updated", std.json.encode(ThemeUpdatedEvent {
+        theme: tid.clone(),
+        appearance: app_mode.clone(),
+        epoch: epoch,
+    }))
+    if merged_settings is .Some(ms) {
+        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "settings_updated", std.json.encode(SettingsUpdatedEvent {
+            settings_json: ms,
+        }))
+    }
+    let avail: Vec<str> = ["default", "material-you"]
+    for e in installed_extensions_v2(fx, "") {
+        if !e.theme.file.is_empty() && !avail.contains(e.id) {
+            avail.push(e.id.clone())
+        }
+    }
+    .Ok(ThemeApplyReply {
+        ok: true,
+        active_theme: tid,
+        appearance: app_mode,
+        epoch: epoch,
+        available_themes: avail,
+        activated_from_disabled: activated_from_disabled,
+    })
 }
 
 priv fn ext_builder_for(fx: FalqRuntime, ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) -> Option<agent.ExtBuilder> needs { std.sys.Fs } {
@@ -638,6 +901,7 @@ priv fn build_extensions_json(
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64("epoch", epoch)
+    w.field_str("active_theme", cfg.ui.theme)
     w.key("conflicts")
     w.value(tool_conflicts)
     w.key("token_conflicts")

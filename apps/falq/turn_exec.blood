@@ -1488,7 +1488,7 @@ priv fn role_prompt(tools: agent.ToolSpecFilter) -> str {
     let role = if tools.is_subagent {
         "You are a Falq subagent. Complete the delegated task and return a concise factual result."
     } else {
-        "You are Falq, an autonomous software engineering agent. Carry the user's task through to a working result."
+        "You are Falq, an autonomous software engineering agent. Carry the user's task through to a working result.\n${falq_harness_instructions()}"
     }
     let more = agent.render_deferred_tools_index(tools)
     "${role}\n${WORK_RULES.trim()}${if more.is_empty() { "" } else { "\n\n${more}" }}"

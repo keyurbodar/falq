@@ -1364,6 +1364,44 @@ pub fn set_extension_enabled_in_config(config_path: str, ext_id: str, enabled: b
     }
 }
 
+/// Persists `[ui] theme = "<theme>"` in `config_path` (creating it if missing) while preserving
+/// comments, formatting, and permissions. Returns `true` when the file changed.
+pub fn set_ui_theme_in_config(config_path: str, theme: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+    let trimmed = theme.trim()
+    if trimmed.is_empty() {
+        fail extension_error("theme id must not be empty")
+    }
+    for b in std.bytes.of_str(trimmed) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            fail extension_error("'${trimmed}' is not a valid theme id")
+        }
+    }
+    try {
+        let target = std.path.resolve(config_path) ?? config_path.clone()
+        let exists = kind_at(target)?.is_some()
+        let text = if exists { std.sys.Fs.read_regular_bounded(target, CONFIG_MAX_BYTES)?.to_str()? } else { "" }
+        let root = toml.parse(text)?
+        if root.get("ui") is .Some(ui_tbl) && ui_tbl.get_str("theme") == .Some(trimmed.clone()) {
+            return false
+        }
+        let edited = toml.edit(text, [toml.EditOp.Set { path: "ui.theme", raw_value: trimmed.clone(), as_string: true }])?
+        let _ = toml.parse(edited)?
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? ".")?
+        let mode = if exists { (std.sys.Fs.lstat(target)?.mode & 0o777u16).to_u32() } else { 0o600u32 }
+        replace_file(target, std.bytes.of_str(edited), mode)?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => fail extension_error("cannot read or write ${path}")
+        std.Malformed { .. } => fail extension_error("${config_path} is not UTF-8 text")
+        toml.Error { line, msg, .. } => fail extension_error("${config_path}, line ${line}: ${msg}")
+        toml.EditError.Parse { error } => fail extension_error("${config_path}, line ${error.line}: ${error.msg}")
+        toml.EditError.NotFound { path } => fail extension_error("${config_path} has no '${path}'")
+        toml.EditError.Conflict { path, msg } => fail extension_error("cannot set '${path}' in ${config_path}: ${msg}")
+        ToolError { tool, message } => fail ToolError { tool: tool, message: message }
+    }
+}
+
 // ---- remote install ----
 
 /// The most bytes that are downloaded for one extension.

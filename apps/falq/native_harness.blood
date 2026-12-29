@@ -530,9 +530,10 @@ priv fn ask_native_questions(payload_json: str, call_id: str) -> Option<Vec<(str
     if out.is_empty() { .None } else { .Some(out) }
 }
 
-/// The prompt with the thread's story before it, when the agent has not heard it.
+/// The prompt with the thread's story and first-turn Falq instructions before it, when the agent has not heard it.
 priv fn NativeSession.whole_prompt(s: NativeSession, t: ExternalTurn) -> str {
-    if s.is_new && !t.handoff.is_empty() { "${t.handoff}\n\n${t.prompt}" } else { t.prompt.clone() }
+    let base = if s.is_new && !t.handoff.is_empty() { "${t.handoff}\n\n${t.prompt}" } else { t.prompt.clone() }
+    with_falq_session_instructions(base, s.is_new, t.orchestrator.is_some())
 }
 
 /// [[NativeSession.whole_prompt]] for agents that take text only.

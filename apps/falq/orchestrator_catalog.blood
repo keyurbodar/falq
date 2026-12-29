@@ -27,6 +27,7 @@ priv fn orchestrator_catalog_eager_specs() -> Vec<agent.ToolSpec> {
         },
     ]
     out.append_move(agent.schedule_tool_specs())
+    out.append_move(agent.control_plane_tool_specs())
     out
 }
 
@@ -48,6 +49,32 @@ priv struct DeferredToolEntry {
 /// Complete catalog of deferred capabilities exposed to every harness through `falq_tool_search` / `falq_tool_call`.
 priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
     [
+        // ---- Pack 0: Neovim Control Plane (1-call live Web + Android control) ----
+        DeferredToolEntry {
+            category: "control",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.control_plane_tool_specs()[0].clone(),
+        },
+        DeferredToolEntry {
+            category: "control",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.control_plane_tool_specs()[1].clone(),
+        },
+        DeferredToolEntry {
+            category: "control",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.control_plane_tool_specs()[2].clone(),
+        },
+        DeferredToolEntry {
+            category: "control",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.control_plane_tool_specs()[3].clone(),
+        },
+
         // ---- Pack 1: Scheduling ----
         DeferredToolEntry { category: "schedule", mutating: true, top_level_only: true, spec: deferred_schedule_task_spec() },
         DeferredToolEntry {
@@ -531,6 +558,10 @@ priv fn execute_deferred_entry(
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let name = entry.spec.name
     match name {
+        "falq_set_theme" => run_control_set_theme(fx, call)?
+        "falq_settings_patch" => run_control_settings_patch(fx, call)?
+        "falq_open_mode" => run_control_open_mode(fx, call)?
+        "falq_app_state" => run_control_app_state(fx)
         "schedule_task" => run_deferred_schedule_task(fx, job, call)?
         "list_scheduled_tasks" => run_deferred_list_schedules(fx)
         "update_scheduled_task" => run_deferred_update_schedule(fx, call)?
@@ -568,6 +599,105 @@ priv fn execute_deferred_entry(
         "phone_bridge" => run_deferred_phone_bridge(fx, call)?
         _ => fail tool_error(name, "deferred tool '${name}' is not implemented")
     }
+}
+
+// ---- Pack 0: Neovim Control Plane ----
+
+priv fn run_control_set_theme(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let theme = agent.arg_req_str(a, "theme")?.trim()
+    let appearance = agent.arg_str(a, "appearance")?.trim()
+    match activate_theme_live(fx, theme, appearance) {
+        .Ok(reply) => std.json.encode(reply)
+        .Err(why) => fail tool_error(call.name, why)
+    }
+}
+
+priv fn run_control_settings_patch(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let patch_raw = agent.arg_raw_json(a, "patch", "{}")?
+    if patch_raw.trim().is_empty() || patch_raw.trim() == "null" {
+        fail tool_error(call.name, "provide a non-empty 'patch' JSON object")
+    }
+    let res: Result<str, str> = std.sync.Shared.with_mutex<store.Store, Result<str, str>>(fx.db) { mut s =>
+        let cur = (try s.get_meta(WEB_SETTINGS_KEY)).ok() ?? .None
+        let cur_json = cur ?? "{}"
+        match protocol.merge_settings_json(cur_json, patch_raw) {
+            .Ok(merged) => {
+                match try s.set_meta(WEB_SETTINGS_KEY, merged) {
+                    .Ok(_) => .Ok(merged)
+                    .Err(_) => .Err("failed to save settings")
+                }
+            }
+            .Err(why) => .Err(why)
+        }
+    }
+    match res {
+        .Ok(merged) => {
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "settings_updated", std.json.encode(SettingsUpdatedEvent { settings_json: merged.clone() }))
+            "{\"ok\":true,\"settings\":${merged}}"
+        }
+        .Err(why) => fail tool_error(call.name, why)
+    }
+}
+
+priv fn run_control_open_mode(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let raw_mode = agent.arg_req_str(a, "mode_id")?.trim()
+    let mode_id = if raw_mode == "default" || raw_mode == "falq" || raw_mode == "falq-code" { "" } else { raw_mode }
+    let path = agent.arg_str(a, "path")?.trim()
+    let device_id = agent.arg_str(a, "device_id")?.trim()
+    let ev = ModeOpenEvent { mode_id: mode_id.clone(), path: path.clone(), device_id: device_id.clone() }
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "mode_open", std.json.encode(ev))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("mode_id", mode_id)
+    w.field_str("path", path)
+    w.field_str("device_id", device_id)
+    w.end_object()
+    w.finish()
+}
+
+priv fn run_control_app_state(fx: FalqRuntime) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = fx.current_config()
+    let exts = installed_extensions_v2(fx, "")
+    let phones = connected_phone_capabilities(fx)
+    let settings_json = web_settings(fx) ?? "{}"
+    let (proj_count, thread_count) = std.sync.Shared.with_mutex<store.Store, (u64, u64)>(fx.db) { mut s =>
+        ((s.list_projects() ?? []).len(), (s.list_threads(5000i64) ?? []).len())
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("active_theme", cfg.ui.theme)
+    w.field_str("settings_json", settings_json)
+    w.field_u64("projects_count", proj_count)
+    w.field_u64("threads_count", thread_count)
+    w.field_array("themes") { mut arr =>
+        arr.str("default")
+        arr.str("material-you")
+        for e in exts {
+            if !e.theme.file.is_empty() { arr.str(e.id) }
+        }
+    }
+    w.field_array("modes") { mut arr =>
+        for e in exts {
+            if e.kind == "app" || e.chrome == "full" {
+                arr.begin_object()
+                arr.field_str("id", e.id)
+                arr.field_str("name", e.name)
+                arr.field_str("chrome", e.chrome)
+                arr.field_bool("enabled", e.enabled)
+                arr.key("ui_surfaces")
+                arr.value(e.ui_surfaces)
+                arr.end_object()
+            }
+        }
+    }
+    w.key("connected_phones")
+    w.value(phones)
+    w.end_object()
+    w.finish()
 }
 
 // ---- Pack 1: Scheduling ----

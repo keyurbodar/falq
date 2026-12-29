@@ -12,8 +12,35 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     let out = workspace_tool_specs()
     out.append_move(orchestrator_tool_specs())
     out.append_move(ext_tool_specs())
+    out.append_move(control_plane_tool_specs())
     out.append_move(service_tool_specs())
     out
+}
+
+/// 1-call Neovim-style Falq app control plane tools (instant Web + Android live broadcast, zero reload).
+pub fn control_plane_tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "falq_set_theme",
+            description: "Activate a Falq UI theme across Web and Android in 1 call (e.g. 'gruvbox', 'rose-pine', 'blood', 'default', 'material-you', or any ~/.falq/extensions/<id> theme). Persists to config.toml + settings and broadcasts live with zero reload.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"theme\":{\"type\":\"string\",\"description\":\"Theme id (e.g. gruvbox, rose-pine, blood, default, material-you, or installed extension id).\"},\"appearance\":{\"type\":\"string\",\"enum\":[\"dark\",\"light\",\"system\"],\"description\":\"Optional appearance mode override.\"}},\"required\":[\"theme\"]}",
+        },
+        ToolSpec {
+            name: "falq_settings_patch",
+            description: "Merge a partial JSON object into Falq's synced Web + Android settings and broadcast live immediately.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"patch\":{\"type\":\"object\",\"description\":\"Partial settings JSON object to merge into persisted Falq settings.\"}},\"required\":[\"patch\"]}",
+        },
+        ToolSpec {
+            name: "falq_open_mode",
+            description: "Switch connected Web and/or Android clients into a Falq Mode/App (or pass empty string / 'default' to return to Falq Code).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"mode_id\":{\"type\":\"string\",\"description\":\"Extension/Mode id (e.g. personal-agent, grok-workspace), or empty/'default' for Falq Code.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional sub-path inside the Mode.\"},\"device_id\":{\"type\":\"string\",\"description\":\"Optional target mobile device id.\"}},\"required\":[\"mode_id\"]}",
+        },
+        ToolSpec {
+            name: "falq_app_state",
+            description: "Return Falq's live app state in 1 call: active theme, synced settings, installed extensions/themes/Modes, connected phones, and project/thread counts.",
+            params_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+    ]
 }
 
 /// Cron, interval, one-shot, and watch-command routine scheduling tools, shared across built-in `adk` and `/mcp/orchestrator`.

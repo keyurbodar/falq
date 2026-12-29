@@ -7,11 +7,13 @@ web/bun.lock
 *.md
 !README.md
 !benchmark/README.md
+!docs/architecture.md
 benchmark/datasets/
 benchmark/results/
 __pycache__/
 *.pyc
-docs/
+docs/*
+!docs/architecture.md
 *.db
 *.db-wal
 *.db-shm

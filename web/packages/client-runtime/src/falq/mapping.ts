@@ -197,6 +197,16 @@ export function falqDescriptor(
       peerLinks: true,
       peerLinkPairingCodes: true,
       guestShareList: true,
+      requiredWorktreeBootstrap: true,
+      deleteOldToolCalls: true,
+      fastWorktreeCheckout: true,
+      createWorktreeAhead: true,
+      providerWorkspaceSnapshotsOnDemand: true,
+      agentActivityPublishing: true,
+      commandOutputStreaming: true,
+      threadHandoffBlocked: false,
+      voiceTranscription: true,
+      voicePcm16: true,
     },
   };
 }

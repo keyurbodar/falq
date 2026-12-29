@@ -516,13 +516,30 @@ pub layer FalqApiLive(
     fn get_thread(id: str) -> ThreadDetailReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        if fx.readers is .Some(rp) && (try rp.get_thread(id)) is .Ok(row) {
-            return thread_detail(row, if row is .Some(_) { rp.list_events(id, 500i64) ?? [] } else { [] })
+        let (row, events) = if fx.readers is .Some(rp) && (try rp.get_thread(id)) is .Ok(r) {
+            (r.clone(), if r is .Some(_) { rp.list_events(id, 500i64) ?? [] } else { [] })
+        } else {
+            std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadRow>, Vec<store.EventRow>)>(db_ref) { mut s =>
+                let r = s.get_thread(id) ?? .None
+                (r.clone(), if r is .Some(_) { s.list_events(id, 500i64) ?? [] } else { [] })
+            }
         }
-        std.sync.Shared.with_mutex<store.Store, ThreadDetailReply>(db_ref) { mut s =>
-            let row = s.get_thread(id) ?? .None
-            thread_detail(row, if row is .Some(_) { s.list_events(id, 500i64) ?? [] } else { [] })
+        let reply = thread_detail(row, events)
+        if reply.found {
+            let (ho, fb, settled, hib) = std.sync.Shared.with_mutex<store.Store, (str, str, str, str)>(db_ref) { mut s =>
+                (
+                    (s.get_meta("thread_handoff:${id}") ?? .None) ?? "",
+                    (s.get_meta("thread_feedback:${id}") ?? .None) ?? "",
+                    (s.get_meta("thread_auto_settle:${id}") ?? .None) ?? "",
+                    (s.get_meta("thread_hibernated:${id}") ?? .None) ?? "",
+                )
+            }
+            reply.handoff_json = ho
+            reply.feedback_json = fb
+            reply.auto_settled_at = settled
+            reply.hibernated_at = hib
         }
+        reply
     }
 
     fn get_thread_session(id: str) -> ThreadSessionReply {

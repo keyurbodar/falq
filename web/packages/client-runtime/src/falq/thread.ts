@@ -1720,6 +1720,61 @@ function partEntities(
         },
       };
     }
+    case "notification":
+      return {
+        item: {
+          ...base,
+          type: "notification",
+          status: part.outcome === "failed" ? "failed" : "completed",
+          completedAt: at(part.atMs),
+          source: { kind: part.sourceKind },
+          outcome: part.outcome,
+          summary: nonEmpty(part.summary, "Background update"),
+          ...(part.detail === undefined ? {} : { detail: part.detail }),
+        },
+      };
+    case "checkpoint":
+      return {
+        item: {
+          ...base,
+          type: "checkpoint",
+          status: "completed",
+          completedAt: at(part.atMs),
+          checkpointId: CheckpointId.make(part.checkpointId),
+          scopeId: scopeId(context.thread.id),
+          files: part.files.map((f) => ({
+            path: nonEmpty(f.path, "file"),
+            kind: "modified" as const,
+            additions: f.additions,
+            deletions: f.deletions,
+          })),
+        },
+      };
+    case "run_interrupt_request":
+      return {
+        item: {
+          ...base,
+          type: "run_interrupt_request",
+          status: "completed",
+          completedAt: at(part.atMs),
+          message: part.message,
+        },
+      };
+    case "thread_created": {
+      const targetSel = falqModelSelection(part.targetHarness, part.targetModel);
+      return {
+        item: {
+          ...base,
+          type: "thread_created",
+          status: "completed",
+          completedAt: at(part.atMs),
+          targetThreadId: ThreadId.make(part.targetThreadId),
+          targetRunId: part.targetRunId !== null ? falqRunId(part.targetRunId) : null,
+          targetProviderInstanceId: targetSel.instanceId,
+          targetModel: nonEmpty(targetSel.model, "default"),
+        },
+      };
+    }
   }
 }
 

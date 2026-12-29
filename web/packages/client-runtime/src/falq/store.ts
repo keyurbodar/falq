@@ -1029,6 +1029,19 @@ export class FalqStore {
         this.#coalescer?.invalidate("/api/v1/mcp/");
         this.#emitConfig();
         return;
+      case "mcp_progress":
+      case "mcp_notification":
+        this.#coalescer?.invalidate("/api/v1/mcp/");
+        return;
+      case "phone_rpc_request":
+        this.#coalescer?.invalidate("/api/v1/phone/");
+        return;
+      case "doc_updated":
+        this.#coalescer?.invalidate("/api/v1/docs");
+        return;
+      case "memory_updated":
+        this.#coalescer?.invalidate("/api/v1/memory/");
+        return;
       case "config_reloaded": {
         this.#coalescer?.invalidate("/api/v1/bootstrap");
         this.#coalescer?.invalidate("/api/v1/settings");

@@ -5116,6 +5116,54 @@ const eventParsers = {
       created_at_ms: num(o, "created_at_ms"),
     };
   },
+  mcp_progress: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      server: str(o, "server"),
+      token: str(o, "token") || str(o, "progressToken"),
+      progress: num(o, "progress", 0),
+      total: num(o, "total", 0),
+      message: str(o, "message"),
+    };
+  },
+  mcp_notification: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      server: str(o, "server"),
+      method: str(o, "method"),
+      level: str(o, "level", "info"),
+      message: str(o, "message"),
+      raw: o,
+    };
+  },
+  phone_rpc_request: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      id: str(o, "id") || str(o, "request_id"),
+      device_id: str(o, "device_id") || str(o, "deviceId"),
+      tool: str(o, "tool") || str(o, "method"),
+      args_json: str(o, "args_json") || (isObj(o.args) ? JSON.stringify(o.args) : "{}"),
+      created_at_ms: num(o, "created_at_ms"),
+    };
+  },
+  doc_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      id: str(o, "id") || str(o, "doc_id"),
+      title: str(o, "title"),
+      action: str(o, "action", "updated"),
+      updated_at_ms: num(o, "updated_at_ms"),
+    };
+  },
+  memory_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      id: str(o, "id") || str(o, "key"),
+      kind: str(o, "kind", "memory"),
+      action: str(o, "action", "updated"),
+      updated_at_ms: num(o, "updated_at_ms"),
+    };
+  },
 } as const;
 
 type EventParsers = typeof eventParsers;

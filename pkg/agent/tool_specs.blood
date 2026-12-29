@@ -234,6 +234,11 @@ pub fn orchestrator_tool_specs() -> Vec<ToolSpec> {
             params_json: r#"{"type":"object","properties":{"thread_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["thread_id"]}"#,
         },
         ToolSpec {
+            name: "t3_thread_read",
+            description: "Read the transcript of another thread or sidechat referenced by threadId/environmentId (T3-compatible alias for read_thread).",
+            params_json: r#"{"type":"object","properties":{"threadId":{"type":"string"},"thread_id":{"type":"string"},"environmentId":{"type":"string"},"afterPosition":{"type":"integer"},"beforePosition":{"type":"integer"},"offset":{"type":"integer"},"limit":{"type":"integer"},"view":{"type":"string"}}}"#,
+        },
+        ToolSpec {
             name: "send_to_thread",
             description: "Send a message to another Falq thread, as a new turn or into its running one; wait_for_reply blocks until it answers.",
             params_json: r#"{"type":"object","properties":{"target_thread_id":{"type":"string"},"message":{"type":"string"},"mode":{"type":"string","enum":["auto","queue","steer"]},"wait_for_reply":{"type":"boolean"},"timeout_ms":{"type":"integer"},"fresh_context":{"type":"boolean"},"response_schema_json":{"type":"string"}},"required":["target_thread_id","message"]}"#,

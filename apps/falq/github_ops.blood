@@ -146,7 +146,17 @@ priv fn pr_list_stats(fx: FalqRuntime, body: std.json.Value) -> str needs { std.
         o.int("review_requested", acc.review_requested)
         items.push(o.end())
     }
-    ok_with("stats", json_list(items.view_of()))
+    let view_state = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+        (s.get_meta("pr_view_state_json") ?? .None) ?? ""
+    }
+    let out = JsonObj {}
+    out.flag("ok", true)
+    out.str("error", "")
+    out.put("stats", json_list(items.view_of()))
+    if !view_state.trim().is_empty() {
+        out.put("view_state", view_state)
+    }
+    out.end()
 }
 
 priv const PR_FILTER_OPTION_LIMIT: u64 = 500u64

@@ -3287,12 +3287,40 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         .machineEnvironments()
         .find((candidate) => candidate.environmentId === input.environmentId);
       const label = machine?.label ?? pending?.label ?? String(input.environmentId);
+      const targetPeerId = falqMachineIdOf(input.environmentId) ?? input.environmentId;
       const handoffId = `falq-handoff:${crypto.randomUUID()}`;
+      if (pending === undefined) {
+        const moved = yield* client
+          .startThreadHandoff(input.threadId, {
+            target_peer_id: targetPeerId,
+            environment_id: input.environmentId,
+            ...(input.projectId !== undefined ? { project_id: input.projectId } : {}),
+            include_uncommitted: true,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ThreadHandoffError({
+                  reason: "failed",
+                  message: cause.message || "Could not move thread.",
+                  cause,
+                }),
+            ),
+          );
+        return {
+          state: "pending" as const,
+          handoffId: moved.handoff_id || handoffId,
+          environmentId: input.environmentId,
+          label: moved.target_peer_name || label,
+          ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
+          acceptedAt: new Date(store.now()).toISOString(),
+        };
+      }
       const reply = yield* client
         .handoffAnswer(input.threadId, {
-          call_id: pending?.callId ?? input.turnItemId ?? "",
+          call_id: pending.callId,
           status: "accepted",
-          environment_id: falqMachineIdOf(input.environmentId) ?? input.environmentId,
+          environment_id: targetPeerId,
           label,
           ...(input.projectId !== undefined ? { project_id: input.projectId } : {}),
           handoff_id: handoffId,
@@ -3309,23 +3337,21 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         );
       const acceptedHandoffId = reply.accepted_handoff_id ?? handoffId;
       const acceptedLabel = reply.accepted_label ?? label;
-      if (pending !== undefined) {
-        store.updateModel(input.threadId, (model) =>
-          model.answerHandoff(pending.callId, "resolved", {
-            acceptedEnvironmentId: reply.accepted_environment_id ?? input.environmentId,
-            acceptedLabel,
-            acceptedHandoffId,
-          }),
-        );
-        store.clearPendingRequest(input.threadId, pending.callId);
-      }
+      store.updateModel(input.threadId, (model) =>
+        model.answerHandoff(pending.callId, "resolved", {
+          acceptedEnvironmentId: reply.accepted_environment_id ?? input.environmentId,
+          acceptedLabel,
+          acceptedHandoffId,
+        }),
+      );
+      store.clearPendingRequest(input.threadId, pending.callId);
       return {
         state: "pending" as const,
         handoffId: acceptedHandoffId,
         environmentId: input.environmentId,
         label: acceptedLabel,
         ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
-        ...(pending?.continuationPrompt === undefined
+        ...(pending.continuationPrompt === undefined
           ? {}
           : { continuationPrompt: pending.continuationPrompt }),
         acceptedAt: new Date(store.now()).toISOString(),

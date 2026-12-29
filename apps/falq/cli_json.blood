@@ -705,7 +705,7 @@ pub fn run_cli_plugin(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
             if !parsed.git_ref.is_empty() { w.field_str("ref", parsed.git_ref) }
             if !parsed.catalog.is_empty() { w.field_str("catalog", parsed.catalog) }
             w.end_object()
-            cj_emit_http_result(cli_http_json("POST", "/api/v1/plugins/install", w.finish()), parsed.json)
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/plugins/catalogs/install", w.finish()), parsed.json)
         }
         _ => cj_emit_usage(parsed.json, PLUGIN_USAGE)
     }

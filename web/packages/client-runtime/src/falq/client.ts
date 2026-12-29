@@ -1484,6 +1484,38 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         method: "POST",
         json: input,
       }),
+    startThreadHandoff: (
+      id: string,
+      input: {
+        readonly target_peer_id: string;
+        readonly environment_id?: string;
+        readonly target_cwd?: string;
+        readonly project_id?: string;
+        readonly include_uncommitted?: boolean;
+        readonly continuation_prompt?: string;
+        readonly summary?: string;
+      },
+    ) =>
+      accepted(
+        (raw) => {
+          const o = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+          return {
+            ok: o.ok !== false,
+            error: typeof o.error === "string" ? o.error : "",
+            handoff_id: typeof o.handoff_id === "string" ? o.handoff_id : "",
+            source_thread_id: typeof o.source_thread_id === "string" ? o.source_thread_id : id,
+            target_thread_id: typeof o.target_thread_id === "string" ? o.target_thread_id : "",
+            target_peer_id: typeof o.target_peer_id === "string" ? o.target_peer_id : input.target_peer_id,
+            target_peer_name: typeof o.target_peer_name === "string" ? o.target_peer_name : "",
+            status: typeof o.status === "string" ? o.status : "moved",
+          };
+        },
+        thread(id, "/handoff/start"),
+        {
+          method: "POST",
+          json: input,
+        },
+      ),
 
     queue: (id: string) => request(Wire.parseFalqQueue, thread(id, "/queue")),
     enqueue: (id: string, input: FalqQueueInput) =>

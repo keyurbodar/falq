@@ -119,6 +119,7 @@ pub fn FalqRuntime.open(
     vault_key: Vec<u8> = [],
     move telemetry_opt: Option<FalqTelemetry> = .None,
     trust_workspace_plugins: bool = false,
+    ext_data_dir: str = "",
 ) -> FalqRuntime needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let mem_sink = match move sink_opt {
         .Some(s) => move s
@@ -206,9 +207,12 @@ pub fn FalqRuntime.open(
         web: WebCaches.new(),
         orchestrator_secret: orchestrator_secret(jwt_secret),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
-        ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir))),
+        ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(if !ext_data_dir.trim().is_empty() { ext_data_dir.trim() } else { default_ext_data_dir(home_dir) })),
         ext_snapshots: agent.ExtSnapshotStore.new(),
-        telemetry_tier: std.sync.Shared.new_atomic<u64>(2u64),
+        telemetry_tier: std.sync.Shared.new_atomic<u64>(std.sync.Shared.with_mutex<store.Store, u64>(db) { mut s =>
+            let saved = s.get_meta("telemetry_tier") ?? .None
+            if saved is .Some(t) && !t.trim().is_empty() { telemetry_tier_code(t.trim()) } else { 2u64 }
+        }),
         telemetry_db: std.sync.Shared.new_mutex<Option<store.TelemetryStore>>(.None),
         environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,

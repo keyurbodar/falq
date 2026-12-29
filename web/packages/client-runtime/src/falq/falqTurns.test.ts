@@ -55,6 +55,14 @@ const outline = (turn: FalqTurnState | undefined) =>
         return `proposed_plan ${part.planId} ${part.markdown}`;
       case "mcp_sign_in":
         return `mcp_sign_in ${part.server}`;
+      case "notification":
+        return `notification ${part.outcome} ${part.summary}`;
+      case "checkpoint":
+        return `checkpoint ${part.checkpointId}`;
+      case "run_interrupt_request":
+        return `run_interrupt_request ${part.message}`;
+      case "thread_created":
+        return `thread_created ${part.targetThreadId}`;
       default:
         return `${part.kind} ${part.state}`;
     }

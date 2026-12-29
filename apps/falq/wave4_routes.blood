@@ -21,6 +21,7 @@ priv const ROUTE_W4_DEVICES_CLOSE: u32 = 10081u32
 priv const ROUTE_W4_DEVICES_SHUTDOWN: u32 = 10082u32
 priv const ROUTE_W4_DEVICES_DETAIL: u32 = 10083u32
 priv const ROUTE_W4_DEVICES_ACTION: u32 = 10084u32
+priv const ROUTE_W4_THREAD_HANDOFF_START: u32 = 10098u32
 
 // ---- Meta Keys & Constants ----
 
@@ -769,6 +770,315 @@ priv fn w4_fetch_remote_peer_json(
         .Ok(out) if (out.status is .Code { code: 0u8 }) && !out.stdout.trim().is_empty() => .Some(out.stdout)
         _ => .None
     }
+}
+
+priv struct W4PeerPostReq {
+    pub base_url: str
+    pub path: str
+    pub token: str
+    pub body_json: str
+}
+
+priv fn w4_post_remote_peer_json(
+    fx: FalqRuntime,
+    post: W4PeerPostReq,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = post.base_url.trim().clone()
+    while trimmed.ends_with("/") && trimmed.len() > 1u64 {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    if !w4_is_valid_http_url(trimmed) {
+        return .Err("invalid peer URL")
+    }
+    let full_url = "${trimmed}${post.path}"
+    let hdr_dir = std.path.join(if fx.home_dir.is_empty() { "/tmp" } else { fx.home_dir }, ".falq")
+    let _ = (try std.sys.Fs.make_dir_all(hdr_dir)).is_ok()
+    let seq = std.sync.next_unique_id()
+    let body_path = std.path.join(hdr_dir, "peer-body-${seq}.json")
+    if (try std.sys.write_text(body_path, post.body_json)) is .Err(e) {
+        return .Err("failed to write request body: ${std.text.show(e)}")
+    }
+    defer { let _ = (try std.sys.Fs.remove(body_path)).is_ok() }
+
+    let args: Vec<str> = ["-fsSL", "--max-time", "10", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@${body_path}"]
+    let tmp_cfg = ""
+    if !post.token.is_empty() {
+        tmp_cfg = std.path.join(hdr_dir, "peer-post-hdr-${seq}.cfg")
+        if (try std.sys.write_text(tmp_cfg, "header = \"Authorization: Bearer ${post.token}\"\n")).is_ok() {
+            args.push("-K")
+            args.push(tmp_cfg.clone())
+        } else {
+            tmp_cfg = ""
+        }
+    }
+    defer {
+        if !tmp_cfg.is_empty() {
+            let _ = (try std.sys.Fs.remove(tmp_cfg)).is_ok()
+        }
+    }
+    args.push(full_url)
+    let ran = try std.sys.Process.run_status(std.sys.Command {
+        program: "curl",
+        args: args,
+        cwd: "",
+        env: .Some(fx.base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 12_000_000_000u64,
+    })
+    match ran {
+        .Ok(out) if out.status is .Code { code: 0u8 } => .Ok(out.stdout)
+        .Ok(out) => .Err(if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "remote peer HTTP request failed" })
+        .Err(e) => .Err(std.text.show(e))
+    }
+}
+
+priv fn w4_capture_git_handoff_context(fx: FalqRuntime, cwd: str, include_uncommitted: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    if cwd.trim().is_empty() || !(std.sys.Fs.exists(cwd) ?? false) {
+        return ""
+    }
+    let out = ""
+    let branch_res = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["rev-parse", "--abbrev-ref", "HEAD"],
+        cwd: cwd.clone(),
+        env: .Some(fx.base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 3_000_000_000u64,
+    })
+    if branch_res is .Ok(b) && (b.status is .Code { code: 0u8 }) && !b.stdout.trim().is_empty() {
+        out.push("Git branch: ${b.stdout.trim()}\n")
+    }
+    let head_res = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["rev-parse", "--short", "HEAD"],
+        cwd: cwd.clone(),
+        env: .Some(fx.base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 3_000_000_000u64,
+    })
+    if head_res is .Ok(h) && (h.status is .Code { code: 0u8 }) && !h.stdout.trim().is_empty() {
+        out.push("Git HEAD: ${h.stdout.trim()}\n")
+    }
+    if include_uncommitted {
+        let st_res = try std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["status", "--short"],
+            cwd: cwd.clone(),
+            env: .Some(fx.base_child_env.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 3_000_000_000u64,
+        })
+        if st_res is .Ok(st) && (st.status is .Code { code: 0u8 }) && !st.stdout.trim().is_empty() {
+            out.push("Uncommitted status:\n${st.stdout.trim()}\n")
+        }
+        let diff_res = try std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["diff"],
+            cwd: cwd.clone(),
+            env: .Some(fx.base_child_env.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 3_000_000_000u64,
+        })
+        if diff_res is .Ok(df) && (df.status is .Code { code: 0u8 }) && !df.stdout.trim().is_empty() {
+            let raw = df.stdout
+            let capped = if raw.len() > 24_576u64 { raw[0u64..raw.floor_char_boundary(24_576u64)].clone() } else { raw }
+            out.push("Uncommitted diff:\n```diff\n${capped}\n```\n")
+        }
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4ThreadHandoffStartReply {
+    pub ok: bool = true
+    pub handoff_id: str
+    pub source_thread_id: str
+    pub target_thread_id: str
+    pub target_peer_id: str
+    pub target_peer_name: str = ""
+    pub status: str = "moved"
+}
+
+priv fn handle_w4_thread_handoff_start(
+    fx: FalqRuntime,
+    raw_thread_id: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let source_id = raw_thread_id.trim()
+    if !w4_is_safe_id(source_id) {
+        return http.Response.error_json(400u16, "bad_request", "valid thread id is required")
+    }
+    let body = match w4_parse_json_obj(req) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let target_peer = w4_json_str(body, "target_peer_id").trim()
+    if target_peer.is_empty() { target_peer = w4_json_str(body, "environment_id").trim() }
+    if target_peer.is_empty() { target_peer = w4_json_str(body, "machine_id").trim() }
+    if target_peer.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "target_peer_id or environment_id is required")
+    }
+    let target_cwd_req = w4_json_str(body, "target_cwd").trim()
+    if target_cwd_req.is_empty() { target_cwd_req = w4_json_str(body, "cwd").trim() }
+    let include_uncommitted = match (try body.get("include_uncommitted")).ok() {
+        .Some(.Bool { value }) => value
+        _ => true
+    }
+    let continuation_prompt = w4_json_str(body, "continuation_prompt").trim()
+    let summary_override = w4_json_str(body, "summary").trim()
+
+    let (src_opt, recent_events) = std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadRow>, Vec<store.EventRow>)>(fx.db) { mut s =>
+        let r = s.get_thread(source_id) ?? .None
+        let evs = if r is .Some(_) { s.list_events(source_id, 40i64) ?? [] } else { [] }
+        (r, evs)
+    }
+    let .Some(src) = src_opt else {
+        return http.Response.error_json(404u16, "not_found", "thread '${source_id}' not found")
+    }
+    let now_ms = wall_ms()
+    let handoff_id = w4_random_id("handoff")
+    let target_thread_id = w4_json_str(body, "target_thread_id").trim()
+    if target_thread_id.is_empty() {
+        target_thread_id = "moved-${now_ms}-${std.sync.next_unique_id()}"
+    }
+    let target_cwd = if !target_cwd_req.is_empty() { target_cwd_req } else { src.cwd.clone() }
+    let git_ctx = w4_capture_git_handoff_context(fx, src.cwd, include_uncommitted)
+
+    let brief = ""
+    if !summary_override.is_empty() {
+        brief.push("${summary_override}\n\n")
+    } else if !src.brief.trim().is_empty() {
+        brief.push("${src.brief.trim()}\n\n")
+    }
+    if !git_ctx.is_empty() {
+        brief.push("${git_ctx}\n")
+    }
+    if !recent_events.is_empty() {
+        brief.push("Recent transcript from ${source_id}:\n")
+        for ev in recent_events {
+            let text_snip = if ev.text.len() > 800u64 { ev.text[0u64..ev.text.floor_char_boundary(800u64)].clone() } else { ev.text.clone() }
+            brief.push("- [${ev.author}]: ${text_snip}\n")
+        }
+    }
+    if !continuation_prompt.is_empty() {
+        brief.push("\nContinuation:\n${continuation_prompt}\n")
+    }
+    let moved_title = if src.title.trim().is_empty() { "Moved: ${source_id}" } else { "${src.title} (moved)" }
+
+    let target_peer_name = target_peer.clone()
+    let target_peer_url = ""
+    if target_peer == "local" {
+        let new_row = store.ThreadRow {
+            id: target_thread_id.clone(),
+            title: moved_title.clone(),
+            cwd: target_cwd.clone(),
+            model: src.model.clone(),
+            harness: src.harness.clone(),
+            machine_id: "local",
+            interaction_mode: src.interaction_mode.clone(),
+            runtime_mode: src.runtime_mode.clone(),
+            status: "idle",
+            brief: brief.clone(),
+            provider_session_ids_json: "{}",
+            created_at: now_ms,
+            updated_at: now_ms,
+        }
+        let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+            try {
+                s.upsert_thread(new_row.clone())?
+                publish_whole_thread(fx.hub, mut s, new_row)
+            }
+        }
+        if saved is .Err(e) {
+            return http.Response.error_json(500u16, "db_error", std.text.show(e))
+        }
+    } else {
+        let links = w4_load_peer_links(fx)
+        let matched: Option<Wave4StoredPeerLink> = .None
+        for l in links {
+            if l.id == target_peer || l.machine_id == target_peer || l.name == target_peer {
+                matched = .Some(l.clone())
+                break
+            }
+        }
+        let .Some(peer) = matched else {
+            return http.Response.error_json(404u16, "peer_not_found", "peer '${target_peer}' is not linked")
+        }
+        if peer.url.trim().is_empty() {
+            return http.Response.error_json(400u16, "peer_missing_url", "peer '${peer.name}' has no reachable URL")
+        }
+        target_peer_name = peer.name.clone()
+        target_peer_url = peer.url.clone()
+        let token = w4_resolve_peer_token(fx, peer)
+
+        let adopt_w = std.json.Writer.new()
+        adopt_w.begin_object()
+        adopt_w.field_str("target_thread_id", target_thread_id)
+        adopt_w.field_str("title", moved_title)
+        adopt_w.field_str("cwd", target_cwd)
+        adopt_w.field_str("model", src.model)
+        adopt_w.field_str("harness", if src.harness.is_empty() { "adk" } else { src.harness })
+        adopt_w.field_str("machine_id", "local")
+        adopt_w.field_str("brief", brief)
+        adopt_w.field_str("summary", if !summary_override.is_empty() { summary_override } else { "Moved from ${source_id}" })
+        adopt_w.end_object()
+
+        let adopt_res = w4_post_remote_peer_json(
+            fx,
+            W4PeerPostReq {
+                base_url: peer.url.clone(),
+                path: "/api/v1/threads/${source_id}/handoff/adopt",
+                token: token,
+                body_json: adopt_w.finish(),
+            },
+        )
+        if adopt_res is .Err(err_msg) {
+            return http.Response.error_json(502u16, "peer_handoff_failed", "failed to move thread to peer '${peer.name}': ${err_msg}")
+        }
+    }
+
+    let meta_w = std.json.Writer.new()
+    meta_w.begin_object()
+    meta_w.field_str("handoff_id", handoff_id)
+    meta_w.field_str("origin_thread_id", source_id)
+    meta_w.field_str("target_thread_id", target_thread_id)
+    meta_w.field_str("target_peer_id", target_peer)
+    meta_w.field_str("target_peer_name", target_peer_name)
+    meta_w.field_str("target_peer_url", target_peer_url)
+    meta_w.field_str("status", "departed")
+    meta_w.field_i64("moved_at_ms", now_ms)
+    meta_w.end_object()
+    let meta_json = meta_w.finish()
+
+    let _ = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            s.set_meta("thread_handoff:${source_id}", meta_json)?
+            if (s.get_thread(source_id) ?? .None) is .Some(cur) {
+                let departed = cur.clone()
+                if departed.status == "idle" || departed.status == "done" {
+                    departed.status = "departed"
+                }
+                departed.updated_at = now_ms
+                s.upsert_thread(departed)?
+                publish_whole_thread(fx.hub, mut s, departed)
+            }
+        }
+    }
+    w4_broadcast_peer_links_updated(fx, "thread_handoff", target_peer, w4_load_peer_links(fx).len())
+    http.Response.json(200u16, Wave4ThreadHandoffStartReply {
+        ok: true,
+        handoff_id: handoff_id,
+        source_thread_id: source_id,
+        target_thread_id: target_thread_id,
+        target_peer_id: target_peer,
+        target_peer_name: target_peer_name,
+        status: "moved",
+    })
 }
 
 priv fn handle_w4_peer_thread_history(
@@ -1582,6 +1892,7 @@ pub fn add_wave4_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fai
     b.add(.Post, "/api/v1/devices/{id}/shutdown", ROUTE_W4_DEVICES_SHUTDOWN, policy)?
     b.add(.Get, "/api/v1/devices/{id}/detail", ROUTE_W4_DEVICES_DETAIL, policy)?
     b.add(.Post, "/api/v1/devices/{id}/action", ROUTE_W4_DEVICES_ACTION, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/handoff/start", ROUTE_W4_THREAD_HANDOFF_START, policy)?
 }
 
 /// Dispatches a matched Wave 4A route, returning `.Some(response)` when `route_id` belongs to this module, or `.None` otherwise.
@@ -1615,6 +1926,7 @@ pub fn dispatch_wave4_route(
         ROUTE_W4_DEVICES_SHUTDOWN => .Some(handle_w4_devices_shutdown(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_W4_DEVICES_DETAIL => .Some(handle_w4_devices_detail(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_W4_DEVICES_ACTION => .Some(handle_w4_devices_action(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_W4_THREAD_HANDOFF_START => .Some(handle_w4_thread_handoff_start(fx, decode_path_segment(req.param(0u64) ?? ""), req))
         _ => .None
     }
 }

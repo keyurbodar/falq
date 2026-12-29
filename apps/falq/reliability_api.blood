@@ -26,11 +26,12 @@ pub struct HibernationPolicy {
     pub idle_minutes: u64 = 30u64
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct HibernationPolicyReply {
     pub ok: bool = true
     pub enabled: bool
     pub idle_minutes: u64
+    pub hibernated_threads: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -338,12 +339,30 @@ priv fn make_match_snippet(text: str, query_lower: str) -> str {
 
 // ---- Handlers: Hibernation Policy & 7-Gate Sweep ----
 
+priv fn rel_list_hibernated_threads(fx: FalqRuntime) -> Vec<str> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+        let out: Vec<str> = []
+        if (try s.db.query("SELECT key FROM falq_meta WHERE key LIKE 'thread_hibernated:%' ORDER BY key ASC LIMIT 200")) is .Ok(rs) {
+            for r in rs.rows {
+                if r.vals[0] is .Text(bs) {
+                    let k = std.text.from_utf8_slice(bs.view_of()) ?? ""
+                    if k.starts_with("thread_hibernated:") {
+                        out.push(k["thread_hibernated:".len()..k.len()].clone())
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 priv fn handle_hibernation_policy_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
     let pol = rel_load_hibernation_policy(fx)
     http.Response.json(200u16, HibernationPolicyReply {
         ok: true,
         enabled: pol.enabled,
         idle_minutes: pol.idle_minutes,
+        hibernated_threads: rel_list_hibernated_threads(fx),
     })
 }
 

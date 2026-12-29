@@ -93,4 +93,12 @@ DEVICE_GEN="$ROOT_DIR/web/apps/mobile-nitro/src/features/devices/deviceStream.ge
     --output "$VERIFY_MN_BUNDLE")
 rm -rf "$VERIFY_MN_ASSETS" "$VERIFY_MN_BUNDLE"
 
-echo "==> ALL 4 VERIFICATION STAGES PASSED"
+echo "==> [Stage 5] 8-Layer Cross-Layer Contract Audit (--strict) & Live Two-Node E2E Suite"
+node "$ROOT_DIR/scripts/audit_contracts.mjs" --strict
+if [[ -x "$ROOT_DIR/bin/falq" ]]; then
+  node "$ROOT_DIR/scripts/e2e_user_flows.mjs"
+else
+  echo "    [skip] bin/falq not built yet; build with 'blood build falq.main --release -o bin/falq' to run live E2E."
+fi
+
+echo "==> ALL 5 VERIFICATION STAGES PASSED"

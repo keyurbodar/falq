@@ -1204,7 +1204,7 @@ priv fn merge_back_turn(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.
 
 pub fn is_orchestrator_tool(name: str) -> bool {
     match name {
-        "delegate_task" | "delegate_batch" | "task_status" | "task_cancel" | "list_threads" | "read_thread" | "send_to_thread" | "thread_interrupt" | "orchestrator_capabilities" | "html_render" | "ext_docs" => true
+        "delegate_task" | "delegate_batch" | "task_status" | "task_cancel" | "list_threads" | "read_thread" | "t3_thread_read" | "send_to_thread" | "thread_interrupt" | "orchestrator_capabilities" | "html_render" | "ext_docs" => true
         _ => false
     }
 }
@@ -1619,8 +1619,19 @@ priv struct ThreadPage {
 priv const READ_MESSAGE_BYTES: u64 = 16_384u64
 
 priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs } fails { agent.ToolError } {
-    let id = agent.arg_req_str(a, "thread_id")?
-    let offset = agent.arg_u64(a, "offset", 0u64)?
+    let raw_id = agent.arg_str(a, "thread_id")?
+    let id = if !raw_id.trim().is_empty() {
+        raw_id.trim()
+    } else {
+        let camel_id = agent.arg_str(a, "threadId")?
+        if camel_id.trim().is_empty() {
+            fail tool_error(a.tool, "missing required argument 'thread_id' (or 'threadId')")
+        }
+        camel_id.trim()
+    }
+    let after_pos = agent.arg_u64(a, "afterPosition", 0u64)?
+    let raw_offset = agent.arg_u64(a, "offset", 0u64)?
+    let offset = if raw_offset > 0u64 { raw_offset } else { after_pos }
     let limit = std.num.min(std.num.max(agent.arg_u64(a, "limit", 20u64)?, 1u64), 100u64)
     check_visible(fx, job, a.tool, id)?
     let .Some(t) = load_thread(fx, id) else {
@@ -1772,7 +1783,7 @@ pub fn run_orchestrator_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.To
         "task_status" => run_task_status(fx, job, tool_args(call)?)?
         "task_cancel" => run_task_cancel(fx, job, tool_args(call)?)?
         "list_threads" => run_list_threads(fx, job, tool_args(call)?)?
-        "read_thread" => run_read_thread(fx, job, tool_args(call)?)?
+        "read_thread" | "t3_thread_read" => run_read_thread(fx, job, tool_args(call)?)?
         "send_to_thread" => run_send_to_thread(fx, job, call, over_mcp)?
         "thread_interrupt" => run_thread_interrupt(fx, job, tool_args(call)?)?
         "orchestrator_capabilities" => run_capabilities(fx, job)
@@ -1943,8 +1954,30 @@ pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRunt
     fn call_tool(claims: OrchestratorClaims, name: str, args_json: str) -> OrchestratorToolReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let .Some(job) = mcp_caller(fx, claims) else {
-            return OrchestratorToolReply { text: "the turn this token was made for is over", is_error: true }
+        let is_readonly_orch = match name {
+            "read_thread" | "t3_thread_read" | "list_threads" | "orchestrator_capabilities" | "ext_docs" => true
+            _ => false
+        }
+        let job = match mcp_caller(fx, claims) {
+            .Some(active_job) => active_job
+            .None => {
+                if !is_readonly_orch || load_thread(fx, claims.caller_thread_id) is .None {
+                    return OrchestratorToolReply { text: "the turn this token was made for is over", is_error: true }
+                }
+                let o = agent.TurnOptions {
+                    depth: claims.depth,
+                    chain: claims.chain.clone(),
+                    runtime_mode: claims.runtime_mode.clone(),
+                    interaction_mode: claims.interaction_mode.clone(),
+                }
+                agent.TurnJob {
+                    turn_id: claims.caller_run_id.clone(),
+                    thread_id: claims.caller_thread_id.clone(),
+                    op_id: "",
+                    prompt: "",
+                    options: o,
+                }
+            }
         }
         let call = agent.ToolCall { id: "mcp:${std.sys.Clock.wall().ns}:${std.sync.next_unique_id()}", name: name.clone(), args_json: args_json.clone() }
         let thread_cwd = if load_thread(fx, job.thread_id) is .Some(t) { t.cwd.clone() } else { "" }

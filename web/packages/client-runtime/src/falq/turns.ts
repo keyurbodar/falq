@@ -183,6 +183,37 @@ export type FalqTurnPart =
       readonly summary: string;
       readonly atMs: number;
       readonly seq?: number;
+    }
+  | {
+      readonly kind: "notification";
+      readonly summary: string;
+      readonly detail?: string;
+      readonly outcome: "completed" | "failed" | "cancelled";
+      readonly sourceKind: "system" | "background_task" | "monitor";
+      readonly atMs: number;
+      readonly seq?: number;
+    }
+  | {
+      readonly kind: "checkpoint";
+      readonly checkpointId: string;
+      readonly files: ReadonlyArray<{ readonly path: string; readonly additions: number; readonly deletions: number }>;
+      readonly atMs: number;
+      readonly seq?: number;
+    }
+  | {
+      readonly kind: "run_interrupt_request";
+      readonly message: string;
+      readonly atMs: number;
+      readonly seq?: number;
+    }
+  | {
+      readonly kind: "thread_created";
+      readonly targetThreadId: string;
+      readonly targetRunId: string | null;
+      readonly targetHarness: string;
+      readonly targetModel: string;
+      readonly atMs: number;
+      readonly seq?: number;
     };
 
 export type FalqRequestPart = Extract<
@@ -1421,6 +1452,71 @@ function applyItem(
         callId: item.call_id || item.id,
         server,
         requested: meta.requested !== false,
+        atMs,
+        ...seqField,
+      });
+    }
+    case "notification": {
+      const meta = readMeta(item);
+      const summary = textIn(meta, "summary") ?? (item.content.trim() || "Background update");
+      const detail = textIn(meta, "detail") ?? undefined;
+      const rawOutcome = textIn(meta, "outcome");
+      const outcome =
+        rawOutcome === "failed" || rawOutcome === "cancelled" ? rawOutcome : "completed";
+      const rawSrc = textIn(meta, "source_kind") ?? textIn(meta, "sourceKind");
+      const sourceKind =
+        rawSrc === "system" || rawSrc === "monitor" ? rawSrc : "background_task";
+      return add({
+        kind: "notification",
+        summary,
+        ...(detail === undefined ? {} : { detail }),
+        outcome,
+        sourceKind,
+        atMs,
+        ...seqField,
+      });
+    }
+    case "checkpoint": {
+      const meta = readMeta(item);
+      const checkpointId = textIn(meta, "checkpoint_id") ?? textIn(meta, "checkpointId") ?? item.id;
+      const rawFiles = Array.isArray(meta.files) ? meta.files : [];
+      const files = rawFiles
+        .filter((f): f is Record<string, unknown> => typeof f === "object" && f !== null)
+        .map((f) => ({
+          path: typeof f.path === "string" ? f.path : "",
+          additions: typeof f.additions === "number" ? f.additions : 0,
+          deletions: typeof f.deletions === "number" ? f.deletions : 0,
+        }))
+        .filter((f) => f.path !== "");
+      return add({
+        kind: "checkpoint",
+        checkpointId,
+        files,
+        atMs,
+        ...seqField,
+      });
+    }
+    case "run_interrupt_request": {
+      const meta = readMeta(item);
+      const message = textIn(meta, "message") ?? (item.content.trim() || "Interrupt requested");
+      return add({
+        kind: "run_interrupt_request",
+        message,
+        atMs,
+        ...seqField,
+      });
+    }
+    case "thread_created": {
+      const meta = readMeta(item);
+      const targetThreadId =
+        textIn(meta, "target_thread_id") ?? textIn(meta, "targetThreadId") ?? item.content.trim();
+      if (targetThreadId === "") return turn;
+      return add({
+        kind: "thread_created",
+        targetThreadId,
+        targetRunId: textIn(meta, "target_run_id") ?? textIn(meta, "targetRunId"),
+        targetHarness: textIn(meta, "target_harness") ?? textIn(meta, "harness") ?? "adk",
+        targetModel: textIn(meta, "target_model") ?? textIn(meta, "model") ?? "default",
         atMs,
         ...seqField,
       });

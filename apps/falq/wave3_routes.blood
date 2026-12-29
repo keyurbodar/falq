@@ -1134,6 +1134,8 @@ pub struct Wave3PreviewSession {
 pub struct Wave3PreviewSessionsReply {
     pub ok: bool = true
     pub sessions: Vec<Wave3PreviewSession> = []
+    @std.Json(omit_empty)
+    pub profile_status_json: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -1182,7 +1184,8 @@ priv fn w3_save_preview_sessions(fx: FalqRuntime, sessions: Vec<Wave3PreviewSess
 
 priv fn handle_w3_preview_sessions_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
     let sessions = w3_load_preview_sessions(fx)
-    http.Response.json(200u16, Wave3PreviewSessionsReply { ok: true, sessions: sessions })
+    let profile_status = w3_get_meta(fx, W3_META_PREVIEW_PROFILES) ?? ""
+    http.Response.json(200u16, Wave3PreviewSessionsReply { ok: true, sessions: sessions, profile_status_json: profile_status })
 }
 
 priv fn handle_w3_preview_sessions_create(

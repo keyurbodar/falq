@@ -234,15 +234,18 @@ function addFinding(layer, severity, title, location, detail) {
 // LAYER 1: Prompt / Shared MCP Tool Names vs Actual Blood MCP Registry
 // ============================================================================
 function auditLayer1Tools() {
-  const bloodFiles = walkFiles(path.join(ROOT, "apps/falq"), [".blood"]).filter((f) => !isTestFile(f));
+  const bloodFiles = [
+    ...walkFiles(path.join(ROOT, "apps/falq"), [".blood"]),
+    ...walkFiles(path.join(ROOT, "pkg/agent"), [".blood"]),
+  ].filter((f) => !isTestFile(f));
   const registeredTools = new Set();
 
   for (const f of bloodFiles) {
-    if (!(f.includes("orchestrator") || f.includes("mcp") || f.includes("sync_api") || f.includes("tools_layer") || f.includes("ext_api"))) {
+    if (!(f.includes("orchestrator") || f.includes("mcp") || f.includes("sync_api") || f.includes("tools_layer") || f.includes("ext_api") || f.includes("tool_specs"))) {
       continue;
     }
     const src = fs.readFileSync(f, "utf8");
-    for (const m of src.matchAll(/\b(?:name:\s*"([a-z][a-z0-9_-]{2,})"|tool_def\(\s*"([a-z][a-z0-9_-]{2,})"|"(falq_[a-z0-9_]+|t3_[a-z0-9_]+|phone_[a-z0-9_]+)")/g)) {
+    for (const m of src.matchAll(/(?:\bname:\s*"([a-z][a-z0-9_-]{2,})"|\btool_def\(\s*"([a-z][a-z0-9_-]{2,})"|"(falq_[a-z0-9_]+|t3_[a-z0-9_]+|phone_[a-z0-9_]+)")/g)) {
       const name = m[1] || m[2] || m[3];
       if (name) registeredTools.add(name);
     }

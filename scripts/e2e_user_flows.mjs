@@ -481,7 +481,7 @@ async function main() {
       assert(clr.status === 200, `preview clear failed: ${clr.status} ${clr.text}`);
       assert(!fs.existsSync(profDir), `LIVE GAP: preview-profiles dir at FALQ_DATA_DIR (${profDir}) still exists because FalqRuntime.open ignores FALQ_DATA_DIR and hardcodes $HOME/.falq!`);
 
-      const hib = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/reliability/hibernation");
+      const hib = await api(nodeA.baseUrl, nodeA.key, "GET", "/api/v1/hibernation/policy");
       assert(hib.status === 200, `hibernation GET failed: ${hib.status} ${hib.text}`);
       return "FALQ_DATA_DIR preview-profiles cleaned + hibernation healthy";
     });

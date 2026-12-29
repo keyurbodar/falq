@@ -47,6 +47,14 @@ pub struct ThreadDetailReply {
     pub found: bool
     pub thread: Option<store.ThreadRow> = .None
     pub events: Vec<store.EventRow> = []
+    @std.Json(omit_empty)
+    pub handoff_json: str = ""
+    @std.Json(omit_empty)
+    pub feedback_json: str = ""
+    @std.Json(omit_empty)
+    pub auto_settled_at: str = ""
+    @std.Json(omit_empty)
+    pub hibernated_at: str = ""
 }
 
 @derive(std.Json)

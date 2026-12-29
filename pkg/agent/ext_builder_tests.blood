@@ -275,3 +275,80 @@ test "a default ui/style.css symlink leaving the extension directory is rejected
         assert (try b.build(m)) is .Err(e) && e.stage == "input" && e.message.contains("leaves the extension's directory")
     }
 }
+
+test "build_v2 bundles multi-file mobile entry and overlay shimmed to __FALQ_MOBILE_SDK__ and rejects react-dom/document" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-mobile-build")?
+        defer { td.close() ?? () }
+        let b = real_builder(td.path())
+        let dir = "${td.path()}/exts/pulse"
+        let manifest_text = """
+id = "pulse"
+name = "Pulse"
+api = "2.0"
+kind = "app"
+ui_surfaces = ["web", "mobile"]
+[ui]
+entry = "ui/index.tsx"
+[mobile]
+entry = "mobile/index.tsx"
+overlay = "mobile/overlay.tsx"
+"""
+        put_file("${dir}/extension.toml", manifest_text)?
+        put_file("${dir}/shared/util.ts", "export const label = (s: string) => 'pulse:' + s;")?
+        put_file("${dir}/ui/index.tsx", "export default function WebApp() { return 'web'; }")?
+        put_file("${dir}/mobile/index.tsx", """
+import React from "react";
+import { Text } from "nitro-ui-core";
+import { sdk } from "@falq/sdk";
+import { haptics } from "@falq/mobile-os";
+import { label } from "../shared/util";
+export default function MobileScreen() {
+  return <Text>{label(String(sdk))}{String(haptics)}{React.version}</Text>;
+}
+""")?
+        put_file("${dir}/mobile/overlay.tsx", """
+import { View } from "nitro-ui-core";
+import { label } from "../shared/util";
+export default function Overlay() {
+  return <View>{label("overlay")}</View>;
+}
+""")?
+        let m = parse_extension_v2_toml(manifest_text, dir)?
+        let built = b.build_surfaces(m)?
+        assert built.script == "index.js"
+        assert built.mobile_script.starts_with("mobile.") && built.mobile_script.ends_with(".js")
+        assert built.overlay_script.starts_with("overlay.") && built.overlay_script.ends_with(".js")
+        assert std.sys.Fs.exists("${dir}/dist/${built.mobile_script}")?
+        assert std.sys.Fs.exists("${dir}/dist/${built.overlay_script}")?
+        let mob_js = std.sys.Fs.read_text("${built.dir}/${built.mobile_script}")?
+        assert mob_js.contains("globalThis.__FALQ_MOBILE_SDK__")
+        for host_name in ["react", "react/jsx-runtime", "nitro-ui-core", "@falq/sdk", "@falq/mobile-os"] {
+            assert mob_js.contains("mobile runtime offers extensions no ${host_name}\"")
+        }
+
+        // Execute the built mobile bundle against a mock globalThis.__FALQ_MOBILE_SDK__.
+        put_file("${td.path()}/run-mobile.mjs", """
+            const jsx = (type, props) => ({ type, props });
+            globalThis.__FALQ_MOBILE_SDK__ = {
+              "react": { version: "19-mob" },
+              "react/jsx-runtime": { jsx, jsxs: jsx },
+              "nitro-ui-core": { Text: "NitroText", View: "NitroView" },
+              "@falq/sdk": { sdk: "mob-sdk" },
+              "@falq/mobile-os": { haptics: "vibe" },
+            };
+            const { default: MobileScreen } = await import(process.argv[2]);
+            console.log(JSON.stringify(MobileScreen()));
+            """)?
+        let ran = run_bun(b, ["${td.path()}/run-mobile.mjs", "${built.dir}/${built.mobile_script}"], td.path(), 20_000u64)?
+        assert ran.stdout.trim().contains("NitroText") && ran.stdout.trim().contains("pulse:mob-sdk") && ran.stdout.trim().contains("19-mob")
+
+        // Mobile-safety check rejects react-dom and document. inside mobile/.
+        put_file("${dir}/mobile/bad.tsx", "import { createRoot } from \"react-dom/client\";\nconst el = document.getElementById('x');\n")?
+        let findings = check_mobile_safety(dir)
+        assert findings.len() == 2u64
+        assert findings.any({ d => d.file == "mobile/bad.tsx" && d.code == "mobile-safety" && d.message.contains("react-dom") })
+        assert findings.any({ d => d.file == "mobile/bad.tsx" && d.code == "mobile-safety" && d.message.contains("document.") })
+        assert (try b.build_surfaces(m)) is .Err(e) && e.stage == "check" && e.diagnostics.len() == 2u64
+    }
+}

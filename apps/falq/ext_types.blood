@@ -69,6 +69,7 @@ priv fn check_ext_parts(home: str, e: agent.ExtensionManifest, base_env: Vec<str
     }
     let out = ExtFindings {}
     if !e.theme.file.is_empty() { out.diagnostics = check_theme_file(e.theme.file) }
+    out.diagnostics.append_move(agent.check_mobile_safety(e.path))
     if e.ui.entry.is_empty() { return out }
     let .Some(bun) = agent.find_bun(base_env.view_of()) else { return out }
     let builder = agent.ExtBuilder { data_dir: default_ext_data_dir(home), bun: bun, base_env: base_env.clone() }

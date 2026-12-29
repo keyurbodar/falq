@@ -42,6 +42,12 @@ pub struct ExtBuild {
     pub style: str = ""
     /// Whether the npm packages were installed for this build.
     pub installed: bool = false
+    /// Content-hashed mobile entry bundle filename (e.g. `mobile.<hash>.js`), empty when none.
+    pub mobile_script: str = ""
+    pub mobile_hash: str = ""
+    /// Content-hashed mobile overlay bundle filename (e.g. `overlay.<hash>.js`), empty when none.
+    pub overlay_script: str = ""
+    pub overlay_hash: str = ""
 }
 
 /// What builds extensions.
@@ -345,6 +351,7 @@ priv struct BundleReport {
 }
 
 priv const BUILD_SCRIPT_FILE: str = "build.mjs"
+priv const MOBILE_BUILD_SCRIPT_FILE: str = "build-mobile.mjs"
 priv const BUNFIG_FILE: str = "bunfig.toml"
 priv const REPORT_FILE: str = "report.json"
 priv const STYLE_FILE: str = "style.css"
@@ -353,6 +360,63 @@ priv const DEPS_HASH_FILE: str = "node_modules/.falq-deps-hash"
 priv const LOCK_FILES: [str; 3] = ["bun.lock", "bun.lockb", "package-lock.json"]
 /// The largest lockfile, or file of a bundle, that is read.
 priv const BUILD_FILE_MAX_BYTES: u64 = 67_108_864u64
+
+/// Bundles a mobile TS/TSX entry or overlay (`argv[3]`) of the extension in `argv[2]` into `argv[4]`, writing a
+/// [[BundleReport]] to `argv[5]`. Shims mobile host externals to `globalThis.__FALQ_MOBILE_SDK__`.
+priv const BUN_MOBILE_BUILD_SCRIPT: str = r#"import { realpathSync, writeFileSync } from "node:fs";
+import { basename, relative, sep } from "node:path";
+const [root, entry, out, report] = process.argv.slice(2);
+const HOST = ["react", "react/jsx-runtime", "react/jsx-dev-runtime", "nitro-ui-core", "@falq/sdk", "@falq/mobile-os"];
+const hostExternals = {
+  name: "falq-mobile-host-externals",
+  setup(build) {
+    build.onResolve({ filter: new RegExp(`^(?:${HOST.join("|")})$`) }, ({ path }) => ({ path, namespace: "falq-mobile-host" }));
+    build.onLoad({ filter: /.*/, namespace: "falq-mobile-host" }, ({ path }) => {
+      const name = JSON.stringify(path);
+      return {
+        loader: "js",
+        contents: `const host = globalThis.__FALQ_MOBILE_SDK__;\nif (!host || !host[${name}]) throw new Error(${JSON.stringify(`this mobile runtime offers extensions no ${path}`)});\nmodule.exports = host[${name}];\n`,
+      };
+    });
+    build.onLoad({ filter: /.*/ }, ({ path }) => {
+      if (!realpathSync(path).startsWith(root + sep)) throw new Error(`'${path}' is outside the extension's directory`);
+    });
+  },
+};
+const inside = (path) => (path?.startsWith(root + sep) ? relative(root, path) : (path ?? ""));
+const finding = (e) => ({
+  file: inside(e.position?.file),
+  line: e.position?.line ?? 0,
+  column: e.position?.column ?? 0,
+  severity: e.level === "warning" ? "warning" : "error",
+  message: String(e.message ?? e),
+});
+let built;
+try {
+  built = await Bun.build({
+    entrypoints: [entry],
+    outdir: out,
+    target: "browser",
+    format: "esm",
+    minify: true,
+    sourcemap: "linked",
+    macros: false,
+    throw: false,
+    define: { "process.env.NODE_ENV": '"production"' },
+    naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
+    plugins: [hostExternals],
+  });
+} catch (e) {
+  built = { success: false, outputs: [], logs: e.errors ?? [e] };
+}
+const names = built.outputs.map((o) => basename(o.path));
+writeFileSync(report, JSON.stringify({
+  ok: built.success,
+  script: names.find((n) => n.endsWith(".js")) ?? "",
+  styles: [],
+  diagnostics: built.logs.slice(0, 100).map(finding),
+}));
+"#
 
 /// Builds the UI of `m`. A bundle with the same content as an earlier one is that one. When it fails, the last good build
 /// stays as it was. Builds of one extension wait for each other.
@@ -557,6 +621,273 @@ priv fn bundle_hash(out: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
         hash_file(mut h, name, std.path.join(out, name))?
     }
     std.enc.hex_32(h.finish())
+}
+
+// ---- mobile-safety check and v2 multi-surface build ----
+
+priv fn is_mobile_source_file(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".ts") || low.ends_with(".tsx") || low.ends_with(".js") || low.ends_with(".jsx") || low.ends_with(".mjs") || low.ends_with(".cjs")
+}
+
+priv fn is_js_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+/// Finds `document.` at a non-identifier boundary on `line` (1-indexed column, or 0 when absent).
+priv fn find_document_dot_col(line: str) -> u64 {
+    let bytes = std.bytes.of_str(line)
+    let needle = std.bytes.of_str("document.")
+    if bytes.len() < needle.len() {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i + needle.len() <= bytes.len() {
+        if bytes[i] == '/' && i + 1u64 < bytes.len() && bytes[i + 1u64] == '/' {
+            return 0u64
+        }
+        let matched = for j in 0u64..needle.len() {
+            if bytes[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched && (i == 0u64 || !is_js_ident_byte(bytes[i - 1u64])) {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn find_react_dom_col(line: str) -> u64 {
+    let trimmed = line.trim()
+    if trimmed.starts_with("//") {
+        return 0u64
+    }
+    if (try line.find("react-dom")) is .Ok(at) {
+        if (try line.find("//")) is .Ok(comment_at) && comment_at < at {
+            return 0u64
+        }
+        return at + 1u64
+    }
+    0u64
+}
+
+priv fn scan_mobile_dir(root: str, dir: str, mut out: Vec<ExtDiagnostic>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let real = std.path.resolve(full) catch { std.sys.IoError { .. } => continue }
+        if !std.path.is_under_in(std.path.host_flavor(), real, root) {
+            continue
+        }
+        match target_kind(real) {
+            .Some(std.sys.FileKind.Dir) => scan_mobile_dir(root, real, mut out)
+            .Some(std.sys.FileKind.File) => {
+                if !is_mobile_source_file(e.name) {
+                    continue
+                }
+                let text = std.sys.Fs.read_text(real) ?? continue
+                let rel = std.path.relative(root, real)
+                let line_no: u64 = 0u64
+                for line in text.lines() {
+                    line_no += 1u64
+                    let rd_col = find_react_dom_col(line)
+                    if rd_col > 0u64 {
+                        out.push(ExtDiagnostic {
+                            file: rel.clone(),
+                            line: line_no,
+                            column: rd_col,
+                            severity: "error",
+                            code: "mobile-safety",
+                            message: "'react-dom' is forbidden in mobile/ bundles; use 'nitro-ui-core' and '@falq/mobile-os'",
+                        })
+                    }
+                    let doc_col = find_document_dot_col(line)
+                    if doc_col > 0u64 {
+                        out.push(ExtDiagnostic {
+                            file: rel.clone(),
+                            line: line_no,
+                            column: doc_col,
+                            severity: "error",
+                            code: "mobile-safety",
+                            message: "DOM global 'document.' is forbidden in mobile/ bundles",
+                        })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks every JS/TS source file under `<ext_dir>/mobile/` for web-only imports/globals (`react-dom`, `document.`).
+pub fn check_mobile_safety(ext_dir: str) -> Vec<ExtDiagnostic> needs { std.sys.Fs } {
+    let out: Vec<ExtDiagnostic> = []
+    let mobile_dir = std.path.join(ext_dir, "mobile")
+    if target_kind(mobile_dir) != .Some(std.sys.FileKind.Dir) {
+        return out
+    }
+    let root = std.path.resolve(ext_dir) catch { std.sys.IoError { .. } => return out }
+    let real_mobile = std.path.resolve(mobile_dir) catch { std.sys.IoError { .. } => return out }
+    if !std.path.is_under_in(std.path.host_flavor(), real_mobile, root) {
+        return out
+    }
+    scan_mobile_dir(root, real_mobile, mut out)
+    out
+}
+
+priv struct MobileBundleSpec {
+    priv ext_id: str
+    priv root: str
+    priv stage: str
+    priv entry_path: str
+    priv prefix: str
+    priv out: str
+}
+
+priv fn ExtBuilder.bundle_mobile_surface(
+    b: ExtBuilder,
+    spec: MobileBundleSpec,
+) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { ExtBuildError, std.sys.IoError } {
+    let script = std.path.join(spec.stage, MOBILE_BUILD_SCRIPT_FILE)
+    let report_file = std.path.join(spec.stage, "report-${spec.prefix}.json")
+    let sub_out = std.path.join(spec.stage, "out-${spec.prefix}")
+    std.sys.Fs.make_dir_all(sub_out)?
+    std.sys.write_text(script, BUN_MOBILE_BUILD_SCRIPT)?
+    let config = "--config=${std.path.join(spec.stage, BUNFIG_FILE)}"
+    let args: Vec<str> = ["--no-env-file", config, script, spec.root.clone(), std.path.resolve(spec.entry_path)?, sub_out.clone(), report_file.clone()]
+    let ran = run_bun(b, args, spec.stage, b.build_timeout_ms) catch {
+        std.sys.IoError { kind, .. } => fail build_error(spec.ext_id, "bundle", "cannot run ${b.bun}: ${kind}")
+    }
+    let report = try {
+        std.json.decode<BundleReport>(std.sys.Fs.read_text(report_file)?)?
+    } catch {
+        _ => fail build_error(spec.ext_id, "bundle", "cannot build mobile ${spec.prefix} of '${spec.ext_id}': ${failure_text(ran, b.build_timeout_ms)}")
+    }
+    if !report.ok || report.script.is_empty() {
+        let why = if report.diagnostics.is_empty() { "Bun gave no reason" } else { report.diagnostics[0].message.clone() }
+        fail build_error(spec.ext_id, "bundle", "cannot build mobile ${spec.prefix} of '${spec.ext_id}': ${why}", report.diagnostics)
+    }
+    let built_path = std.path.join(sub_out, report.script)
+    let js_bytes = std.sys.Fs.read_regular_bounded(built_path, BUILD_FILE_MAX_BYTES)?
+    let h = std.crypto.Sha256.new()
+    h.update(js_bytes.view_of())
+    let full_hash = std.enc.hex_32(h.finish())
+    let short_hash = full_hash[0u64..12u64].clone()
+    let hashed_name = "${spec.prefix}.${short_hash}.js"
+    std.sys.Fs.write_atomic(std.path.join(spec.out, hashed_name), js_bytes.view_of())?
+    // Emit content-hashed `dist/mobile.<hash>.js` or `dist/overlay.<hash>.js` inside the extension's `dist/`.
+    let ext_dist = std.path.join(spec.root, "dist")
+    std.sys.Fs.make_dir_all(ext_dist)?
+    std.sys.Fs.write_atomic(std.path.join(ext_dist, hashed_name), js_bytes.view_of())?
+    (hashed_name, full_hash)
+}
+
+/// Builds all declared UI surfaces (Web `[ui]`, Mobile `[mobile].entry`, Mobile `[mobile].overlay`) of a v2 manifest.
+pub fn ExtBuilder.build_surfaces(b: ExtBuilder, m: ExtensionManifestV2) -> ExtBuild needs { std.sys.Fs, std.sys.Process } fails { ExtBuildError } {
+    try {
+        let has_web = !m.ui.entry.is_empty()
+        let has_mobile = !m.mobile.entry.is_empty()
+        let has_overlay = !m.mobile.overlay.is_empty()
+        if !is_extension_id(m.id) || (!has_web && !has_mobile && !has_overlay) {
+            fail build_error(m.id, "input", "'${m.id}' has no web or mobile UI to build")
+        }
+        check_surface_links(m)?
+        if has_web && target_kind(m.ui.entry) != .Some(std.sys.FileKind.File) {
+            fail build_error(m.id, "input", "'${m.id}' has no file '${std.path.relative(m.path, m.ui.entry)}'")
+        }
+        if has_mobile && target_kind(m.mobile.entry) != .Some(std.sys.FileKind.File) {
+            fail build_error(m.id, "input", "'${m.id}' has no file '${std.path.relative(m.path, m.mobile.entry)}'")
+        }
+        if has_overlay && target_kind(m.mobile.overlay) != .Some(std.sys.FileKind.File) {
+            fail build_error(m.id, "input", "'${m.id}' has no file '${std.path.relative(m.path, m.mobile.overlay)}'")
+        }
+        if has_mobile || has_overlay {
+            let safety = check_mobile_safety(m.path)
+            if !safety.is_empty() {
+                fail build_error(m.id, "check", "mobile safety check failed for '${m.id}': ${safety[0].message}", safety)
+            }
+        }
+        std.sys.Fs.make_dir_all(ext_dist_root(b.data_dir, m.id))?
+        let dist = std.path.resolve(ext_dist_root(b.data_dir, m.id))?
+        std.sys.Fs.with_lock(std.path.join(dist, ".lock"), .Exclusive, { => b.build_surfaces_in(m, dist)? })?
+    } catch {
+        CommandError { message, .. } => fail b.with_last_good(build_error(m.id, "input", message))
+        std.sys.IoError { path, kind } => fail b.with_last_good(build_error(m.id, "publish", "cannot use ${path}: ${kind}"))
+        ExtBuildError { ext_id, stage, message, diagnostics, .. } => fail b.with_last_good(ExtBuildError { ext_id: ext_id, stage: stage, message: message, diagnostics: diagnostics })
+    }
+}
+
+priv fn ExtBuilder.build_surfaces_in(b: ExtBuilder, m: ExtensionManifestV2, dist: str) -> ExtBuild needs { std.sys.Fs, std.sys.Process } fails { ExtBuildError, std.sys.IoError } {
+    for left in std.sys.Fs.list(dist)? {
+        if left.name.starts_with(STAGE_PREFIX) {
+            std.sys.Fs.remove_tree(std.path.join(dist, left.name))?
+        }
+    }
+    let stage = open_build_stage(dist)?
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    let root = std.path.resolve(m.path)?
+    let installed = b.install_deps(m.id, root, stage)?
+    let out = std.path.join(stage, "out")
+    std.sys.Fs.make_dir_all(out)?
+
+    let web_script = ""
+    let web_style = ""
+    if !m.ui.entry.is_empty() {
+        let report = b.bundle(m.to_v1(), root, stage, out)?
+        web_script = report.script
+        web_style = wrap_styles(m.id, out, report.styles)?
+    }
+    let mobile_script = ""
+    let mobile_hash = ""
+    if !m.mobile.entry.is_empty() {
+        let (ms, mh) = b.bundle_mobile_surface(MobileBundleSpec {
+            ext_id: m.id.clone(),
+            root: root.clone(),
+            stage: stage.clone(),
+            entry_path: m.mobile.entry.clone(),
+            prefix: "mobile",
+            out: out.clone(),
+        })?
+        mobile_script = ms
+        mobile_hash = mh
+    }
+    let overlay_script = ""
+    let overlay_hash = ""
+    if !m.mobile.overlay.is_empty() {
+        let (os, oh) = b.bundle_mobile_surface(MobileBundleSpec {
+            ext_id: m.id.clone(),
+            root: root.clone(),
+            stage: stage.clone(),
+            entry_path: m.mobile.overlay.clone(),
+            prefix: "overlay",
+            out: out.clone(),
+        })?
+        overlay_script = os
+        overlay_hash = oh
+    }
+
+    let hash = bundle_hash(out)?
+    let dir = std.path.join(dist, hash)
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.rename(out, dir)?
+    }
+    std.sys.Fs.write_atomic(std.path.join(dist, LAST_GOOD_FILE), std.bytes.of_str(hash))?
+    ExtBuild {
+        ext_id: m.id.clone(),
+        hash: hash,
+        dir: dir,
+        script: web_script,
+        style: web_style,
+        installed: installed,
+        mobile_script: mobile_script,
+        mobile_hash: mobile_hash,
+        overlay_script: overlay_script,
+        overlay_hash: overlay_hash,
+    }
 }
 
 // ---- type checking ----

@@ -484,3 +484,169 @@ priv fn ext_test_runtime(home: str, config: str) -> FalqRuntime needs { std.sys.
     defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subs) }
     FalqRuntime.open(db, hub, subs, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", config, home, agent.sanitized_child_env())?
 }
+
+test "v2 extensions API: ?surface=web|mobile|all filtering, /app/{id}/manifest.webmanifest, and /db shared & isolated SQLite" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-v2-api")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let data_dir = "${td.path()}/data"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        // 1. A v2 Mode app with web + mobile + overlay + isolated SQLite storage.
+        let app_dir = "${agent.extensions_dir(home)}/notes-app"
+        std.sys.Fs.make_dir_all("${app_dir}/ui")?
+        std.sys.Fs.make_dir_all("${app_dir}/mobile")?
+        std.sys.write_text("${app_dir}/extension.toml", """
+id = "notes-app"
+name = "Notes Mode"
+version = "1.0.0"
+api = "2.0"
+kind = "app"
+ui_surfaces = ["web", "mobile"]
+backend_scope = "server"
+chrome = "full"
+storage = "auto"
+icon = "notebook"
+
+[ui]
+entry = "ui/index.tsx"
+
+[mobile]
+entry = "mobile/index.tsx"
+overlay = "mobile/overlay.tsx"
+
+[caps]
+sqlite = true
+core_models = true
+os_notifications = true
+""")?
+        std.sys.write_text("${app_dir}/ui/index.tsx", "export default function WebNotes() { return 'notes'; }\n")?
+        std.sys.write_text("${app_dir}/mobile/index.tsx", "export default function MobNotes() { return 'mob'; }\n")?
+        std.sys.write_text("${app_dir}/mobile/overlay.tsx", "export default function MobOverlay() { return 'ov'; }\n")?
+
+        // 2. A web-only plugin with shared SQLite storage.
+        let plug_dir = "${agent.extensions_dir(home)}/web-plug"
+        std.sys.Fs.make_dir_all("${plug_dir}/ui")?
+        std.sys.write_text("${plug_dir}/extension.toml", """
+id = "web-plug"
+name = "Web Plugin"
+version = "1.0.0"
+api = "2.0"
+kind = "plugin"
+ui_surfaces = ["web"]
+storage = "auto"
+
+[ui]
+entry = "ui/index.tsx"
+
+[caps]
+sqlite = true
+""")?
+        std.sys.write_text("${plug_dir}/ui/index.tsx", "export default function Plug() { return 'plug'; }\n")?
+
+        // 3. A plugin without sqlite cap.
+        let no_sql_dir = "${agent.extensions_dir(home)}/kv-only"
+        std.sys.Fs.make_dir_all("${no_sql_dir}")?
+        std.sys.write_text("${no_sql_dir}/extension.toml", "id = \"kv-only\"\nname = \"KV Only\"\napi = \"2.0\"\nkind = \"plugin\"\n[caps]\nkv = true\n")?
+
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-v2")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(data_dir))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        let limiter = ClientLimiter.new(200u64, 400u64)?
+        defer { ClientLimiter.close(move limiter) }
+        let m = FalqMetrics.new()
+        defer { FalqMetrics.close(move m) }
+
+        provide {
+            EmptyBaseApp,
+            FalqExtApi(cell, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+            http.Exchange.FromApp,
+            FalqExchange(EXT_TEST_KEY, EXT_TEST_JWT, limiter, hub, m, fx.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let applied = srv.call(http.TestReq.post("/api/v1/extensions/apply").bearer(EXT_TEST_KEY))
+            assert applied.status == 200u16 && applied.json<ExtApplyReply>()?.ok
+
+            // Surface-filtered GET /api/v1/extensions?surface=mobile
+            let mob_res = srv.call(http.TestReq.get("/api/v1/extensions?surface=mobile").bearer(EXT_TEST_KEY))
+            assert mob_res.status == 200u16
+            let mob_json = std.json.Value.parse(mob_res.body_text()?)?
+            let .Some(.List { items }) = mob_json.get_view("extensions") else { assert false; return }
+            let saw_app = false
+            let saw_plug = false
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                let id = json_field_str(item, "id")
+                if id == "notes-app" {
+                    saw_app = true
+                    assert json_field_str(item, "storage_resolved") == "isolated"
+                    assert json_field_str(item, "chrome") == "full"
+                    assert json_field_str(item, "icon") == "notebook"
+                    assert json_field_str(item, "web_url") == "/app/notes-app"
+                    assert json_field_str(item, "bundle_url").contains("/mobile.")
+                    assert json_field_str(item, "overlay_bundle_url").contains("/overlay.")
+                } else if id == "web-plug" {
+                    saw_plug = true
+                    assert json_field_str(item, "storage_resolved") == "shared"
+                    assert json_field_str(item, "web_url").is_empty()
+                    // Not on mobile surface -> bundle_url & overlay_bundle_url must be "".
+                    assert json_field_str(item, "bundle_url").is_empty()
+                    assert json_field_str(item, "overlay_bundle_url").is_empty()
+                }
+            }
+            assert saw_app && saw_plug
+
+            // Surface-filtered GET /api/v1/extensions?surface=web
+            let web_res = srv.call(http.TestReq.get("/api/v1/extensions?surface=web").bearer(EXT_TEST_KEY))
+            assert web_res.status == 200u16 && web_res.body_text()?.contains("/index.js")
+            assert srv.call(http.TestReq.get("/api/v1/extensions?surface=invalid").bearer(EXT_TEST_KEY)).status == 400u16
+
+            // GET /app/{id}/manifest.webmanifest
+            let man_res = srv.call(http.TestReq.get("/app/notes-app/manifest.webmanifest").bearer(EXT_TEST_KEY))
+            assert man_res.status == 200u16
+            assert (man_res.header("Content-Type") ?? "").contains("application/manifest+json")
+            let man = std.json.Value.parse(man_res.body_text()?)?
+            assert json_field_str(man, "name") == "Notes Mode"
+            assert json_field_str(man, "short_name") == "Notes Mode"
+            assert json_field_str(man, "start_url") == "/app/notes-app"
+            assert json_field_str(man, "display") == "standalone"
+            assert srv.call(http.TestReq.get("/app/no-such-mode/manifest.webmanifest").bearer(EXT_TEST_KEY)).status == 404u16
+
+            // POST /api/v1/extensions/{id}/db — denied without caps.sqlite
+            assert srv.call(http.TestReq.post("/api/v1/extensions/kv-only/db").header("Content-Type", "application/json").body_text("{\"op\":\"query\",\"sql\":\"SELECT 1\"}").bearer(EXT_TEST_KEY)).status == 403u16
+
+            // Shared mode (`web-plug` -> falq.db with `ext_web_plug_` prefix enforcement)
+            let sh_create = srv.call(http.TestReq.post("/api/v1/extensions/web-plug/db").header("Content-Type", "application/json").body_text("{\"op\":\"exec\",\"sql\":\"CREATE TABLE IF NOT EXISTS ext_web_plug_kv (k TEXT PRIMARY KEY, v TEXT)\"}").bearer(EXT_TEST_KEY))
+            assert sh_create.status == 200u16 && sh_create.body_text()?.contains("\"mode\":\"shared\"")
+            let sh_ins = srv.call(http.TestReq.post("/api/v1/extensions/web-plug/db").header("Content-Type", "application/json").body_text("{\"op\":\"exec\",\"sql\":\"INSERT INTO ext_web_plug_kv (k, v) VALUES (?, ?)\",\"params\":[\"a\",\"hello\"]}").bearer(EXT_TEST_KEY))
+            assert sh_ins.status == 200u16
+            let sh_q = srv.call(http.TestReq.post("/api/v1/extensions/web-plug/db").header("Content-Type", "application/json").body_text("{\"op\":\"query\",\"sql\":\"SELECT k, v FROM ext_web_plug_kv WHERE k = ?\",\"params\":[\"a\"]}").bearer(EXT_TEST_KEY))
+            assert sh_q.status == 200u16 && sh_q.body_text()?.contains("\"hello\"")
+            // Unprefixed table in shared mode is rejected with 403.
+            assert srv.call(http.TestReq.post("/api/v1/extensions/web-plug/db").header("Content-Type", "application/json").body_text("{\"op\":\"query\",\"sql\":\"SELECT * FROM threads\"}").bearer(EXT_TEST_KEY)).status == 403u16
+
+            // Isolated mode (`notes-app` -> `<data_dir>/modes/notes_app.db` in WAL mode)
+            let iso_create = srv.call(http.TestReq.post("/api/v1/extensions/notes-app/db").header("Content-Type", "application/json").body_text("{\"op\":\"exec\",\"sql\":\"CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, title TEXT)\"}").bearer(EXT_TEST_KEY))
+            assert iso_create.status == 200u16 && iso_create.body_text()?.contains("\"mode\":\"isolated\"")
+            let iso_ins = srv.call(http.TestReq.post("/api/v1/extensions/notes-app/db").header("Content-Type", "application/json").body_text("{\"op\":\"exec\",\"sql\":\"INSERT INTO notes (title) VALUES (?)\",\"params\":[\"First Note\"]}").bearer(EXT_TEST_KEY))
+            assert iso_ins.status == 200u16
+            let iso_q = srv.call(http.TestReq.post("/api/v1/extensions/notes-app/db").header("Content-Type", "application/json").body_text("{\"op\":\"query\",\"sql\":\"SELECT title FROM notes WHERE id = ?\",\"params\":[1]}").bearer(EXT_TEST_KEY))
+            assert iso_q.status == 200u16 && iso_q.body_text()?.contains("\"First Note\"")
+            assert std.sys.Fs.exists("${data_dir}/modes/notes_app.db")?
+            // ATTACH is rejected even in isolated mode.
+            assert srv.call(http.TestReq.post("/api/v1/extensions/notes-app/db").header("Content-Type", "application/json").body_text("{\"op\":\"exec\",\"sql\":\"ATTACH DATABASE '/tmp/x.db' AS x\"}").bearer(EXT_TEST_KEY)).status == 403u16
+        }
+    }
+}

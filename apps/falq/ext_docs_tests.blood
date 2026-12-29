@@ -21,6 +21,10 @@ test "every topic of ext_docs has a page, which names all there is to name" {
     // The same names as in the types, so that neither falls behind.
     for name in tokens.split("| Tokens.")[1u64..20u64] { assert EXT_SDK_DTS.contains("readonly ${name.split(" ")[0]}: Token<") }
     for name in slots.split("| Slots.")[1u64..16u64] { assert EXT_SDK_DTS.contains("readonly ${name.split(" ")[0]}: Slot<") }
+    let mobile = ext_docs_page("mobile") ?? ""
+    assert mobile.contains("[mobile]") && mobile.contains("ui_surfaces") && mobile.contains("sdk.os.") && mobile.contains("dist/mobile.<hash>.js")
+    let modes = ext_docs_page("modes") ?? ""
+    assert modes.contains("kind = \"app\"") && modes.contains("storage = \"auto\"") && modes.contains("sdk.core.") && modes.contains("manifest.webmanifest")
 }
 
 test "ext_docs is there for Falq's own loop and for every harness, asks nobody, and is served over HTTP" {

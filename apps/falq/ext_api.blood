@@ -55,6 +55,8 @@ priv const ROUTE_SYNC_SETTINGS_SCHEMA: u32 = 9991u32
 priv const ROUTE_SYNC_SETTINGS_PATCH: u32 = 9992u32
 priv const ROUTE_VOICE_TRANSCRIBE: u32 = 9993u32
 priv const ROUTE_VOICE_SPEAK: u32 = 9994u32
+priv const ROUTE_EXT_APP_MANIFEST: u32 = 9995u32
+priv const ROUTE_EXT_DB: u32 = 9996u32
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
@@ -290,6 +292,60 @@ priv fn find_installed_extension(fx: FalqRuntime, id: str) -> Option<agent.Exten
     .None
 }
 
+priv fn installed_extensions_v2(fx: FalqRuntime, cwd: str) -> Vec<agent.ExtensionManifestV2> needs { std.sys.Fs, std.sys.Clock } {
+    let owner = extension_owner(fx, cwd)
+    let cfg = extensions_config(fx, owner)
+    let user_cfg = extensions_config(fx, "")
+    let raw = agent.scan_surface_extensions(owner, fx.home_dir, cfg).extensions
+    let grants: Vec<agent.ExtensionTrustGrant> = []
+    for e in raw {
+        if user_cfg.per_extension.lookup_str(e.id) is .Some(own) && !own.trust_grants.is_empty() {
+            grants.push(agent.ExtensionTrustGrant {
+                id: e.id.clone(),
+                path: e.path.clone(),
+                vault: own.trust_grants.contains("vault"),
+                ui_replace: own.trust_grants.contains("ui_replace"),
+            })
+        }
+    }
+    for e in mut raw {
+        e.caps = e.allowed_caps(grants.view_of())
+    }
+    raw
+}
+
+priv fn find_installed_extension_v2(fx: FalqRuntime, id: str) -> Option<agent.ExtensionManifestV2> needs { std.sys.Fs, std.sys.Clock } {
+    for e in installed_extensions_v2(fx, "") {
+        if e.id == id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn ext_dist_scripts_on_disk(data_dir: str, ext_id: str, hash: str) -> (str, str, str) needs { std.sys.Fs } {
+    if hash.is_empty() {
+        return ("", "", "")
+    }
+    let .Some(dir) = agent.ext_dist_dir(data_dir, ext_id, hash) else { return ("", "", "") }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return ("", "", "") }
+    let web = ""
+    let mobile = ""
+    let overlay = ""
+    for entry in entries {
+        if entry.name.ends_with(".js") {
+            if entry.name.starts_with("mobile.") {
+                mobile = entry.name.clone()
+            } else if entry.name.starts_with("overlay.") {
+                overlay = entry.name.clone()
+            } else if web.is_empty() {
+                web = entry.name.clone()
+            }
+        }
+    }
+    (web, mobile, overlay)
+}
+
 priv fn ext_has_style_on_disk(data_dir: str, ext_id: str, hash: str) -> bool needs { std.sys.Fs } {
     if hash.is_empty() {
         return false
@@ -386,7 +442,7 @@ pub fn apply_extensions_live(
     begin_apply(ext_host)
     defer end_apply(ext_host)
     // Read only now: the caller before this one may have taken long.
-    let installed = installed_extensions(fx, "")
+    let installed = installed_extensions_v2(fx, "")
     let data_dir = std.sync.Shared.with_mutex<ExtHostState, str>(ext_host) { mut st =>
         if st.data_dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { st.data_dir.clone() }
     }
@@ -405,7 +461,7 @@ pub fn apply_extensions_live(
             }
             continue
         }
-        if e.ui.entry.is_empty() {
+        if e.ui.entry.is_empty() && e.mobile.entry.is_empty() && e.mobile.overlay.is_empty() {
             // Theme-only or backend-only extension: no UI bundle to build, still valid.
             if !e.theme.file.is_empty() {
                 results.push(ExtApplyResultItem { id: e.id.clone(), ok: true })
@@ -413,7 +469,7 @@ pub fn apply_extensions_live(
             continue
         }
         // Builds before this one take time, in which a person may have switched it off.
-        let is_wanted = find_installed_extension(fx, e.id) is .Some(now) && now.enabled
+        let is_wanted = find_installed_extension_v2(fx, e.id) is .Some(now) && now.enabled
         let started = std.sync.Shared.with_mutex<ExtHostState, (bool, str)>(ext_host) { mut st =>
             let lc = st.lifecycles.get_cloned(e.id) ?? durable.PluginLifecycle.new(agent.last_good_build(data_dir, e.id))
             // Switched on again in `config.toml`, which nobody told the lifecycle.
@@ -452,7 +508,7 @@ pub fn apply_extensions_live(
             results.push(ExtApplyResultItem { id: e.id.clone(), ok: false, last_good_hash: last_good, error: msg })
             continue
         }
-        match try builder.build(e) {
+        match try builder.build_surfaces(e) {
             .Ok(built) => {
                 std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st =>
                     let lc = st.lifecycles.get_cloned(e.id) ?? durable.PluginLifecycle.new(started.1)
@@ -553,21 +609,24 @@ priv fn ext_error_counts(fx: FalqRuntime) -> Map<str, i64> needs { std.sys.Fs } 
     std.sync.Shared.with_mutex<store.Store, Map<str, i64>>(fx.db) { mut s => s.count_ext_ui_errors_by_ext() ?? Map.new() }
 }
 
-/// What `GET /api/v1/extensions` answers and the bootstrap carries: all discovered extensions with UI, theme, lifecycle,
-/// conflict and error metadata.
+/// What `GET /api/v1/extensions?surface=web|mobile|all` answers and the bootstrap carries: all discovered extensions
+/// with v2 surface, storage, UI, theme, lifecycle, conflict and error metadata.
 priv fn build_extensions_json(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    surface: str = "all",
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let installed = installed_extensions(fx, "")
-    let enabled = enabled_extensions(installed.view_of(), decode_plugins(stored_plugin_rows(fx)).view_of())
+    let installed_v2 = installed_extensions_v2(fx, "")
+    let installed_v1 = [e.to_v1() for e in installed_v2]
+    let enabled = enabled_extensions(installed_v1.view_of(), decode_plugins(stored_plugin_rows(fx)).view_of())
     let error_counts = ext_error_counts(fx)
     let tool_conflicts = agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), enabled.view_of()).conflicts
     let cfg = fx.current_config()
-    let token_report = agent.resolve_token_conflicts(installed.view_of(), cfg.ui.tokens)
+    let token_report = agent.resolve_token_conflicts(installed_v1.view_of(), cfg.ui.tokens)
     let (data_dir, epoch) = std.sync.Shared.with_mutex<ExtHostState, (str, u64)>(ext_host) { mut st =>
         (if st.data_dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { st.data_dir.clone() }, st.epoch)
     }
+    let eff_surface = if surface.is_empty() { "all" } else { surface }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64("epoch", epoch)
@@ -581,26 +640,62 @@ priv fn build_extensions_json(
     w.value(cfg.ui.keybindings)
     w.key("extensions")
     w.begin_array()
-    for e in installed {
+    for e in installed_v2 {
         let disk_last_good = agent.last_good_build(data_dir, e.id)
-        let (phase_str, active_hash, last_good_hash, has_css) = std.sync.Shared.with_mutex<ExtHostState, (str, str, str, bool)>(ext_host) { mut st =>
-            let lc = st.lifecycles.get_cloned(e.id) ?? durable.PluginLifecycle.new(disk_last_good)
-            let p_str = if !e.enabled { "disabled" } else { lifecycle_phase_name(lc.phase) }
-            let lg = if !lc.last_good_hash.is_empty() { lc.last_good_hash.clone() } else { disk_last_good.clone() }
-            let h = lc.mounted_hash() ?? lg.clone()
-            let css = if st.builds.get_view(e.id) is .Some(b) && b.hash == h {
-                !b.style.is_empty()
-            } else {
-                ext_has_style_on_disk(data_dir, e.id, h)
+        let (phase_str, active_hash, last_good_hash, has_css, web_script, mobile_script, overlay_script) =
+            std.sync.Shared.with_mutex<ExtHostState, (str, str, str, bool, str, str, str)>(ext_host) { mut st =>
+                let lc = st.lifecycles.get_cloned(e.id) ?? durable.PluginLifecycle.new(disk_last_good)
+                let p_str = if !e.enabled { "disabled" } else { lifecycle_phase_name(lc.phase) }
+                let lg = if !lc.last_good_hash.is_empty() { lc.last_good_hash.clone() } else { disk_last_good.clone() }
+                let h = lc.mounted_hash() ?? lg.clone()
+                if st.builds.get_view(e.id) is .Some(b) && b.hash == h {
+                    (p_str, h, lg, !b.style.is_empty(), b.script.clone(), b.mobile_script.clone(), b.overlay_script.clone())
+                } else {
+                    let (ws, ms, os) = ext_dist_scripts_on_disk(data_dir, e.id, h)
+                    (p_str, h, lg, ext_has_style_on_disk(data_dir, e.id, h), ws, ms, os)
+                }
             }
-            (p_str, h, lg, css)
+        let has_web_surface = e.ui_surfaces.contains("web")
+        let has_mobile_surface = e.ui_surfaces.contains("mobile")
+        let bundle_url = if active_hash.is_empty() {
+            ""
+        } else if eff_surface == "mobile" {
+            if has_mobile_surface && !mobile_script.is_empty() { "/extensions/ui/${e.id}/${active_hash}/${mobile_script}" } else { "" }
+        } else if eff_surface == "web" {
+            if has_web_surface && !web_script.is_empty() { "/extensions/ui/${e.id}/${active_hash}/${web_script}" } else { "" }
+        } else {
+            if has_web_surface && !web_script.is_empty() {
+                "/extensions/ui/${e.id}/${active_hash}/${web_script}"
+            } else if has_mobile_surface && !mobile_script.is_empty() {
+                "/extensions/ui/${e.id}/${active_hash}/${mobile_script}"
+            } else {
+                ""
+            }
         }
+        let overlay_bundle_url = if active_hash.is_empty() || eff_surface == "web" {
+            ""
+        } else if has_mobile_surface && !overlay_script.is_empty() {
+            "/extensions/ui/${e.id}/${active_hash}/${overlay_script}"
+        } else {
+            ""
+        }
+        let web_url = if e.kind == "app" { "/app/${e.id}" } else { "" }
         let ext_conflicts = [c.clone() for c in token_report.conflicts if c.winner == e.id || c.loser == e.id]
+        let display_kind = if e.raw_kind == "lua" || e.raw_kind == "command" { e.raw_kind.clone() } else { e.kind.clone() }
         w.begin_object()
         w.field_str("id", e.id)
         w.field_str("name", e.name)
         w.field_str("version", e.version)
-        w.field_str("kind", e.kind)
+        w.field_str("kind", display_kind)
+        w.key("ui_surfaces")
+        w.value(e.ui_surfaces)
+        w.field_str("backend_scope", e.backend_scope)
+        w.field_str("chrome", e.chrome)
+        w.field_str("storage_resolved", agent.resolve_storage_mode(e).as_str())
+        w.field_str("icon", e.icon)
+        w.field_str("web_url", web_url)
+        w.field_str("bundle_url", bundle_url)
+        w.field_str("overlay_bundle_url", overlay_bundle_url)
         w.field_str("source", e.source)
         w.field_str("trust_scope", e.trust_scope)
         w.field_bool("enabled", e.enabled)
@@ -1168,6 +1263,227 @@ priv fn handle_ext_errors_clear(fx: FalqRuntime, id: str) -> http.Response needs
     json_raw_response(200u16, "{\"ok\":true,\"cleared\":${cleared}}")
 }
 
+/// `GET /app/{id}/manifest.webmanifest`: dynamic per-Mode Web App Manifest.
+priv fn handle_ext_app_manifest(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !is_safe_ext_id(id) {
+        return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
+    }
+    let .Some(ext) = find_installed_extension_v2(fx, id) else {
+        return http.Response.error_json(404u16, "not_found", "extension '${id}' not found")
+    }
+    if !ext.enabled {
+        return http.Response.error_json(404u16, "not_found", "extension '${id}' is disabled")
+    }
+    let short_name = if ext.name.len() > 16u64 {
+        ext.name[0u64..ext.name.floor_char_boundary(16u64)].clone()
+    } else {
+        ext.name.clone()
+    }
+    let start_url = "/app/${ext.id}"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", start_url)
+    w.field_str("name", ext.name)
+    w.field_str("short_name", short_name)
+    w.field_str("start_url", start_url)
+    w.field_str("scope", start_url)
+    w.field_str("display", "standalone")
+    w.field_str("theme_color", "#141311")
+    w.field_str("background_color", "#141311")
+    if !ext.icon.is_empty() {
+        w.field_str("icon", ext.icon)
+    }
+    w.end_object()
+    http.Response.text(200u16, w.finish()).with_content_type("application/manifest+json; charset=utf-8")
+}
+
+priv fn json_to_sql_val(v: std.json.Value) -> bsqlite.OwnedVal {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Int(if value { 1i64 } else { 0i64 })
+        .Number { value } => {
+            let parsed_i: Option<i64> = try std.num.parse_i64(value.text)
+            if parsed_i is .Some(n) {
+                .Int(n)
+            } else {
+                let parsed_f: Option<f64> = try std.num.parse_f64(value.text)
+                if parsed_f is .Some(f) {
+                    .Real(f)
+                } else {
+                    .Text(std.bytes.of_str(value.text))
+                }
+            }
+        }
+        .Str { value } => .Text(std.bytes.of_str(value))
+        _ => .Text(std.bytes.of_str(v.encode()))
+    }
+}
+
+priv fn write_sql_val(mut w: std.json.Writer, v: bsqlite.OwnedVal) {
+    match v {
+        .Null => w.null()
+        .Int(n) => w.i64(n)
+        .Real(f) => w.f64(f)
+        .Text(bs) => w.str(std.text.from_utf8_slice(bs.view_of()) ?? "")
+        .Blob(bs) => w.str(std.enc.hex_str(bs.view_of()))
+    }
+}
+
+priv fn encode_sql_query_reply(mode_str: str, rs: bsqlite.RowSet) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("mode", mode_str)
+    w.key("columns")
+    w.begin_array()
+    for col in rs.columns {
+        w.str(col.name)
+    }
+    w.end_array()
+    w.key("rows")
+    w.begin_array()
+    for row in rs.rows {
+        w.begin_array()
+        for cell in row.vals {
+            write_sql_val(mut w, cell)
+        }
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_sql_exec_reply(mode_str: str, changes: i64, last_rowid: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("mode", mode_str)
+    w.field_i64("changes", changes)
+    w.field_i64("last_insert_rowid", last_rowid)
+    w.end_object()
+    w.finish()
+}
+
+priv fn run_optional_db_pragma(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    try {
+        let _ = db.exec(sql)?
+        true
+    } catch {
+        bsqlite.Error.Unsupported => false
+        _ => ?
+    }
+}
+
+/// `POST /api/v1/extensions/{id}/db`: capability-gated (`caps.sqlite`) parameterized SQL `query` / `exec`
+/// enforcing `ext_<sanitized_id>_` table prefixes in `shared` mode or targeting `modes/<sanitized_id>.db`
+/// (WAL + `incremental_vacuum(256)`) in `isolated` mode.
+priv fn handle_ext_db(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    req: http.Request,
+    id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !is_safe_ext_id(id) {
+        return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
+    }
+    let .Some(ext) = find_installed_extension_v2(fx, id) else {
+        return http.Response.error_json(404u16, "not_found", "extension '${id}' not found")
+    }
+    if !ext.enabled {
+        return http.Response.error_json(403u16, "disabled", "extension '${id}' is disabled")
+    }
+    if !ext.caps.sqlite {
+        return http.Response.error_json(403u16, "forbidden", "extension '${id}' lacks the 'sqlite' capability")
+    }
+    let mode = agent.resolve_storage_mode(ext)
+    if mode != .Shared && mode != .Isolated {
+        return http.Response.error_json(403u16, "storage_mode_denied", "extension '${id}' storage mode '${mode.as_str()}' does not allow SQLite access")
+    }
+    let parsed = std.json.Value.parse_bytes(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let op_raw = json_field_str(parsed, "op")
+    let op = if op_raw.is_empty() { "query" } else { op_raw }
+    if op != "query" && op != "exec" {
+        return http.Response.error_json(400u16, "bad_request", "'op' must be \"query\" or \"exec\"")
+    }
+    let sql = json_field_str(parsed, "sql")
+    if sql.trim().is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "'sql' is required")
+    }
+    let params: Vec<bsqlite.OwnedVal> = []
+    if parsed.get_view("params") is .Some(pv) {
+        let .List { items } = pv else {
+            return http.Response.error_json(400u16, "bad_request", "'params' must be a JSON array")
+        }
+        for i in 0u64..items.len() {
+            params.push(json_to_sql_val(items.get(i)))
+        }
+    }
+
+    let mode_str = mode.as_str()
+    if mode == .Shared {
+        if agent.validate_shared_ext_sql(sql, id) is .Err(reason) {
+            return http.Response.error_json(403u16, "forbidden_sql", reason)
+        }
+        if op == "query" {
+            let res: Result<bsqlite.RowSet, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bsqlite.RowSet, bsqlite.Error>>(fx.db) { mut s =>
+                try s.db.query_params(sql, params.view_of())
+            }
+            return match res {
+                .Ok(rs) => json_raw_response(200u16, encode_sql_query_reply(mode_str, rs))
+                .Err(e) => http.Response.error_json(400u16, "sql_error", std.text.show(e))
+            }
+        }
+        let res: Result<(i64, i64), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(i64, i64), bsqlite.Error>>(fx.db) { mut s =>
+            try {
+                let n = s.db.exec_params(sql, params.view_of())?
+                (n, s.db.last_insert_rowid())
+            }
+        }
+        return match res {
+            .Ok((changes, rowid)) => json_raw_response(200u16, encode_sql_exec_reply(mode_str, changes, rowid))
+            .Err(e) => http.Response.error_json(400u16, "sql_error", std.text.show(e))
+        }
+    }
+
+    // Isolated mode: `<data_dir>/modes/<sanitized_id>.db` via bsqlite WAL + incremental_vacuum(256).
+    if agent.validate_isolated_ext_sql(sql) is .Err(reason) {
+        return http.Response.error_json(403u16, "forbidden_sql", reason)
+    }
+    let data_dir = std.sync.Shared.with_mutex<ExtHostState, str>(ext_host) { mut st =>
+        if st.data_dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { st.data_dir.clone() }
+    }
+    let db_path = agent.isolated_db_path(data_dir, id)
+    let modes_dir = std.path.join(data_dir, "modes")
+    if (try std.sys.Fs.make_dir_all(modes_dir)) is .Err(e) {
+        return http.Response.error_json(500u16, "storage_error", "cannot create modes directory: ${e.kind}")
+    }
+    let db = bsqlite.Database.open_rw(db_path) catch {
+        e => return http.Response.error_json(500u16, "storage_error", "cannot open isolated db: ${std.text.show(e)}")
+    }
+    defer { db.close() }
+    let pragma_err: Result<(), bsqlite.Error> = try {
+        let _ = db.query("PRAGMA journal_mode = WAL")?
+        let _ = run_optional_db_pragma(mut db, "PRAGMA auto_vacuum = INCREMENTAL")?
+        let _ = run_optional_db_pragma(mut db, "PRAGMA incremental_vacuum(256)")?
+    }
+    if pragma_err is .Err(e) {
+        return http.Response.error_json(500u16, "storage_error", "cannot configure isolated db pragmas: ${std.text.show(e)}")
+    }
+    if op == "query" {
+        return match try db.query_params(sql, params.view_of()) {
+            .Ok(rs) => json_raw_response(200u16, encode_sql_query_reply(mode_str, rs))
+            .Err(e) => http.Response.error_json(400u16, "sql_error", std.text.show(e))
+        }
+    }
+    match try db.exec_params(sql, params.view_of()) {
+        .Ok(changes) => json_raw_response(200u16, encode_sql_exec_reply(mode_str, changes, db.last_insert_rowid()))
+        .Err(e) => http.Response.error_json(400u16, "sql_error", std.text.show(e))
+    }
+}
+
 // ---- mountable HTTP layer ----
 
 /// Adds every route of [[FalqExtApi]], whose bodies go where `plan` says.
@@ -1218,6 +1534,8 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     b.add(.Patch, "/api/v1/settings", ROUTE_SYNC_SETTINGS_PATCH, policy)?
     b.add(.Post, "/api/v1/voice/transcribe", ROUTE_VOICE_TRANSCRIBE, policy)?
     b.add(.Post, "/api/v1/voice/speak", ROUTE_VOICE_SPEAK, policy)?
+    b.add(.Get, "/app/{id}/manifest.webmanifest", ROUTE_EXT_APP_MANIFEST, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/db", ROUTE_EXT_DB, policy)?
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
@@ -1258,7 +1576,11 @@ pub layer FalqExtApi(
             ROUTE_EXT_LIST => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
-                json_raw_response(200u16, build_extensions_json(fx, ext_host))
+                let surface = query_value(req, "surface")
+                if !surface.is_empty() && surface != "web" && surface != "mobile" && surface != "all" {
+                    return http.Response.error_json(400u16, "invalid_surface", "'surface' must be \"web\", \"mobile\", or \"all\"")
+                }
+                json_raw_response(200u16, build_extensions_json(fx, ext_host, surface))
             }
             ROUTE_EXT_APPLY => {
                 let fx = FalqRuntime.from_cell(cell)
@@ -1431,6 +1753,16 @@ pub layer FalqExtApi(
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_errors_clear(fx, decode_path_segment(req.param(0u64) ?? ""))
+            }
+            ROUTE_EXT_APP_MANIFEST => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_ext_app_manifest(fx, decode_path_segment(req.param(0u64) ?? ""))
+            }
+            ROUTE_EXT_DB => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                handle_ext_db(fx, ext_host, req, decode_path_segment(req.param(0u64) ?? ""))
             }
             _ => {
                 let is_bootstrap = req.method() == .Get && std.bytes.eq(req.path(), "/api/v1/bootstrap")

@@ -4,13 +4,13 @@ namespace falq
 
 pub const EXT_DOCS_TOOL: str = "ext_docs"
 /// In reading order.
-pub const EXT_DOCS_TOPICS: [str; 8] = ["overview", "tokens", "slots", "sdk", "theme", "lua", "ui_lua", "recipes"]
+pub const EXT_DOCS_TOPICS: [str; 10] = ["overview", "tokens", "slots", "sdk", "theme", "lua", "ui_lua", "mobile", "modes", "recipes"]
 
 priv fn ext_docs_spec() -> agent.ToolSpec {
     agent.ToolSpec {
         name: EXT_DOCS_TOOL,
-        description: "Read how to write a Falq extension or theme: overview (files, manifest, capabilities), tokens (replaceable surfaces), slots (places to add to), sdk, theme (colors and CSS), lua (backend.lua and hooks), ui_lua (cross-platform declarative 15-primitive Lua UI for Web and Android), recipes (complete examples). Read overview first, and recipes before writing code.",
-        params_json: r#"{"type":"object","properties":{"topic":{"type":"string","enum":["overview","tokens","slots","sdk","theme","lua","ui_lua","recipes"]}}}"#,
+        description: "Read how to write a Falq extension or theme: overview (files, manifest, capabilities), tokens (replaceable surfaces), slots (places to add to), sdk, theme (colors and CSS), lua (backend.lua and hooks), ui_lua (cross-platform declarative 15-primitive Lua UI for Web and Android), mobile ([mobile] entry/overlay bundles, sdk.os.*, mobile-safety), modes (kind = \"app\", ui_surfaces, storage = \"auto\", sdk.core.*, PWA manifest), recipes (complete examples). Read overview first, and recipes before writing code.",
+        params_json: r#"{"type":"object","properties":{"topic":{"type":"string","enum":["overview","tokens","slots","sdk","theme","lua","ui_lua","mobile","modes","recipes"]}}}"#,
     }
 }
 
@@ -24,6 +24,8 @@ pub fn ext_docs_page(topic: str) -> Option<str> {
         "theme" => .Some(EXT_DOCS_THEME)
         "lua" => .Some(EXT_DOCS_LUA)
         "ui_lua" => .Some(EXT_DOCS_UI_LUA)
+        "mobile" => .Some(EXT_DOCS_MOBILE)
+        "modes" => .Some(EXT_DOCS_MODES)
         "recipes" => .Some(EXT_DOCS_RECIPES)
         _ => .None
     }
@@ -402,6 +404,126 @@ function on_ui_action(ctx, req)
   return on_ui(ctx, req)
 end
 ```
+"##
+
+priv const EXT_DOCS_MOBILE: str = r##"# Mobile Extensions (`[mobile]`)
+
+Falq extensions can ship native-rendered mobile UI and system overlays alongside (or instead of) Web UI.
+
+## `extension.toml` v2 Mobile Fields
+
+```toml
+id = "pulse"
+name = "Pulse"
+version = "0.1.0"
+api = "2.0"
+kind = "app"                        # "plugin" | "app" | "theme"
+ui_surfaces = ["web", "mobile"]     # surface filter for GET /api/v1/extensions?surface=...
+backend_scope = "both"              # "server" | "device" | "both" | "none"
+
+[mobile]
+entry = "mobile/index.tsx"          # main mobile screen bundle -> dist/mobile.<hash>.js
+overlay = "mobile/overlay.tsx"      # optional system overlay bundle -> dist/overlay.<hash>.js
+runtime = "quickjs"
+min_sdk = 1
+
+[caps]
+mobile_overlay = true
+mobile_notifications = true
+os_notifications = true
+os_haptics = true
+```
+
+## Multi-File Directory Layout
+
+```
+my-ext/
+  extension.toml
+  shared/              # pure TS logic shared by web and mobile (no DOM)
+    model.ts
+  ui/                  # web React UI
+    index.tsx
+    style.css
+  mobile/              # mobile React + nitro-ui-core UI
+    index.tsx
+    overlay.tsx
+  dist/                # generated content-hashed mobile/overlay bundles
+    mobile.<hash>.js
+    overlay.<hash>.js
+```
+
+## Host Externals & Mobile Safety
+
+Mobile bundles are built with `globalThis.__FALQ_MOBILE_SDK__` externals:
+`react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `nitro-ui-core`, `@falq/sdk`, and `@falq/mobile-os`.
+
+`ext_check` and the mobile bundler reject `react-dom` imports and `document.` DOM references inside `mobile/`.
+
+## `sdk.os.*`
+
+Device OS APIs are gated by `os_*` and `mobile_*` capabilities in `[caps]`:
+- `sdk.os.notifications` (`os_notifications`)
+- `sdk.os.haptics` (`os_haptics`)
+- `sdk.os.clipboard` (`os_clipboard`)
+- `sdk.os.share` (`os_share`)
+"##
+
+priv const EXT_DOCS_MODES: str = r##"# Falq Modes (`kind = "app"`)
+
+A **Mode** is a first-class application built on Falq (`kind = "app"`), installable as a standalone PWA at `/app/<id>` and on mobile when `"mobile"` is in `ui_surfaces`.
+
+## `extension.toml` v2 Mode Manifest
+
+```toml
+id = "notes"
+name = "Notes"
+version = "0.1.0"
+api = "2.0"
+kind = "app"
+ui_surfaces = ["web", "mobile"]
+backend_scope = "server"            # "server" | "device" | "both" | "none"
+chrome = "full"                     # "app" | "full"
+storage = "auto"                    # "auto" | "kv" | "shared" | "isolated" | "external"
+icon = "notebook"
+
+[ui]
+entry = "ui/index.tsx"
+
+[mobile]
+entry = "mobile/index.tsx"
+
+[caps]
+sqlite = true
+core_vault = true
+core_models = true
+core_harnesses = true
+core_scheduler = true
+core_voice = true
+core_push = true
+```
+
+## Smart Storage (`storage = "auto"`)
+
+When `storage = "auto"` (the default):
+- **`kv`**: used when `kind = "theme"` or `caps.sqlite = false`.
+- **`shared`**: used when `kind = "plugin"` and `caps.sqlite = true`. Runs against `falq.db` with every table strictly prefixed by `ext_<sanitized_id>_`.
+- **`isolated`**: used when `kind = "app"` and `caps.sqlite = true`. Opens a dedicated SQLite database at `<data_dir>/modes/<sanitized_id>.db` in WAL mode with `PRAGMA incremental_vacuum(256)`.
+
+Query and mutate SQLite storage via `POST /api/v1/extensions/{id}/db` with `{ "op": "query" | "exec", "sql": "...", "params": [...] }`.
+
+## Composable `sdk.core.*` Capabilities
+
+Modes compose Falq's core subsystems via fine-grained `core_*` caps:
+- `core_vault` -> `sdk.core.vault`
+- `core_models` -> `sdk.core.models`
+- `core_harnesses` -> `sdk.core.harnesses`
+- `core_scheduler` -> `sdk.core.scheduler`
+- `core_voice` -> `sdk.core.voice`
+- `core_push` -> `sdk.core.push`
+
+## Per-Mode Web App Manifest (PWA)
+
+Every enabled Mode exposes a standalone Web App Manifest at `GET /app/{id}/manifest.webmanifest` with `name`, `short_name`, `start_url: "/app/<id>"`, and `display: "standalone"`. `GET /api/v1/extensions?surface=web|mobile|all` returns `web_url: "/app/<id>"`, `storage_resolved`, `ui_surfaces`, `chrome`, `icon`, and surface-filtered `bundle_url` / `overlay_bundle_url`.
 "##
 
 priv const EXT_DOCS_RECIPES: str = r##"# Recipes

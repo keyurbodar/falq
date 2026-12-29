@@ -1,0 +1,262 @@
+/// Cross-Platform Build-Less Declarative `ui: "components"` Schema & `panel.check` Validator.
+///
+/// One declarative JSON specification renders natively on BOTH Web (React) and Android (NitroUI)
+/// with zero bundler step, semantic `$token` styling, custom theme overrides, interactive forms,
+/// tables, charts, tabs, cards, stats, diffs, and action callbacks.
+namespace agent
+
+@derive(std.Json)
+pub struct PanelCheckDiagnostic {
+    pub severity: str
+    pub path: str
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct PanelCheckResult {
+    pub ok: bool
+    pub node_count: u64
+    pub max_depth: u64
+    pub interactive_count: u64
+    pub mobile_ready: bool
+    pub web_ready: bool
+    pub diagnostics: Vec<PanelCheckDiagnostic>
+}
+
+priv const PANEL_MAX_NODES: u64 = 512u64
+priv const PANEL_MAX_DEPTH: u64 = 16u64
+
+priv fn is_valid_declarative_kind(kind: str) -> bool {
+    match kind {
+        "stack" | "grid" | "split" | "card" | "tabs" | "divider" | "spacer"
+        | "text" | "stat" | "badge" | "progress" | "list" | "table" | "kv"
+        | "code" | "markdown" | "diff" | "chart" | "empty"
+        | "button" | "actions" | "input" | "select" | "toggle" | "form" => true
+        _ => false
+    }
+}
+
+priv fn is_interactive_kind(kind: str) -> bool {
+    match kind {
+        "button" | "input" | "select" | "toggle" | "form" | "tabs" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_semantic_token(raw: str) -> bool {
+    let s = raw.trim()
+    if !s.starts_with("$") {
+        return true
+    }
+    let name = s[1u64..s.len()]
+    match name {
+        "screen" | "surface" | "elevated" | "card" | "text" | "fg"
+        | "muted" | "border" | "accent" | "primary" | "accentFg" | "primaryFg"
+        | "success" | "warning" | "danger" | "diffAdd" | "diffDel" => true
+        _ => false
+    }
+}
+
+priv fn dui_str(node: std.json.Value, k: str) -> Option<str> {
+    if node.get_view(k) is .Some(v) { v.as_str().map({ move s => s.clone() }) } else { .None }
+}
+
+priv struct CheckCounters {
+    pub nodes: u64 = 0u64
+    pub max_depth: u64 = 0u64
+    pub interactive: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub form_fields: Vec<str> = []
+}
+
+priv fn add_diag(mut diags: Vec<PanelCheckDiagnostic>, mut c: CheckCounters, severity: str, path: str, code: str, message: str) {
+    if severity == "error" {
+        c.errors += 1u64
+    }
+    diags.push(PanelCheckDiagnostic {
+        severity: severity.clone(),
+        path: path.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn check_node(node: std.json.Value, path: str, depth: u64, mut diags: Vec<PanelCheckDiagnostic>, mut c: CheckCounters) {
+    c.nodes += 1u64
+    if depth > c.max_depth {
+        c.max_depth = depth
+    }
+    if c.nodes > PANEL_MAX_NODES {
+        if c.nodes == PANEL_MAX_NODES + 1u64 {
+            add_diag(mut diags, mut c, "error", path, "node_budget_exceeded", "declarative tree exceeds maximum ${PANEL_MAX_NODES} nodes")
+        }
+        return
+    }
+    if depth > PANEL_MAX_DEPTH {
+        add_diag(mut diags, mut c, "error", path, "max_depth_exceeded", "declarative tree nesting exceeds depth ${PANEL_MAX_DEPTH}")
+        return
+    }
+    if !node.is_object() {
+        add_diag(mut diags, mut c, "error", path, "invalid_node", "component node must be a JSON object")
+        return
+    }
+    let kind = (dui_str(node, "type") ?? dui_str(node, "kind") ?? "").trim().lower()
+    if kind.is_empty() || !is_valid_declarative_kind(kind) {
+        add_diag(mut diags, mut c, "error", path, "unknown_component", "unsupported declarative component type '${kind}'")
+        return
+    }
+    if is_interactive_kind(kind) {
+        c.interactive += 1u64
+    }
+
+    // Validate optional `style` object for semantic `$tokens` and mobile width/touch-target hygiene.
+    if node.get_view("style") is .Some(st) {
+        if st is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if values[i].as_str() is .Some(sv) {
+                    if !is_valid_semantic_token(sv) {
+                        add_diag(mut diags, mut c, "error", "${path}.style.${k}", "unknown_theme_token", "unknown semantic theme token '${sv}'")
+                    }
+                }
+                if (k == "minWidth" || k == "width") && values[i].as_i64() is .Some(px) && px > 390i64 {
+                    add_diag(mut diags, mut c, "warning", "${path}.style.${k}", "mobile_overflow_risk", "fixed width ${px}dp exceeds standard 390dp phone viewport")
+                }
+                if k == "minHeight" && is_interactive_kind(kind) && values[i].as_i64() is .Some(h) && h > 0i64 && h < 44i64 {
+                    add_diag(mut diags, mut c, "warning", "${path}.style.${k}", "small_touch_target", "interactive touch target height ${h}dp is below 44dp mobile minimum")
+                }
+            }
+        } else {
+            add_diag(mut diags, mut c, "error", "${path}.style", "invalid_style", "style must be an object")
+        }
+    }
+
+    // Kind-specific checks.
+    if kind == "button" {
+        let label = dui_str(node, "label") ?? ""
+        let action = dui_str(node, "action") ?? ""
+        if label.trim().is_empty() {
+            add_diag(mut diags, mut c, "error", "${path}.label", "missing_label", "button requires a non-empty label")
+        }
+        if action.trim().is_empty() {
+            add_diag(mut diags, mut c, "error", "${path}.action", "missing_action", "button requires a non-empty action id")
+        }
+    } else if kind == "input" || kind == "select" || kind == "toggle" {
+        let fname = (dui_str(node, "name") ?? "").trim()
+        if fname.is_empty() {
+            add_diag(mut diags, mut c, "error", "${path}.name", "missing_field_name", "${kind} requires a non-empty field name")
+        } else if c.form_fields.contains(fname) {
+            add_diag(mut diags, mut c, "warning", "${path}.name", "duplicate_field_name", "duplicate form field name '${fname}'")
+        } else {
+            c.form_fields.push(fname.clone())
+        }
+    } else if kind == "form" {
+        let act = dui_str(node, "submitAction") ?? ""
+        if act.trim().is_empty() {
+            add_diag(mut diags, mut c, "error", "${path}.submitAction", "missing_submit_action", "form requires submitAction")
+        }
+    } else if kind == "grid" {
+        if node.get_view("columns") is .Some(cv) && cv.as_i64() is .Some(cols) && (cols < 1i64 || cols > 6i64) {
+            add_diag(mut diags, mut c, "warning", "${path}.columns", "grid_columns_range", "grid columns (${cols}) should be between 1 and 6 for mobile/web legibility")
+        }
+    }
+
+    // Recurse into children / fields / items / footer.
+    match node.get_view("children") {
+        .Some(.List { items }) => for i in 0u64..items.len() {
+            check_node(items[i].clone(), "${path}.children[${i}]", depth + 1u64, mut diags, mut c)
+        }
+        _ => {}
+    }
+    match node.get_view("fields") {
+        .Some(.List { items }) => for i in 0u64..items.len() {
+            check_node(items[i].clone(), "${path}.fields[${i}]", depth + 1u64, mut diags, mut c)
+        }
+        _ => {}
+    }
+    if kind == "tabs" {
+        match node.get_view("items") {
+            .Some(.List { items }) => for i in 0u64..items.len() {
+                if items[i].get_view("content") is .Some(ct) {
+                    check_node(ct.to_owned(), "${path}.items[${i}].content", depth + 1u64, mut diags, mut c)
+                }
+            }
+            _ => {}
+        }
+    }
+    if node.get_view("footer") is .Some(ft) && ft.is_object() {
+        check_node(ft.to_owned(), "${path}.footer", depth + 1u64, mut diags, mut c)
+    }
+}
+
+/// Validates a build-less declarative `ui: "components"` panel document (`panel.check`).
+pub fn validate_declarative_panel(raw_json: str) -> PanelCheckResult {
+    let diags: Vec<PanelCheckDiagnostic> = []
+    let counters = CheckCounters {}
+    let parsed = match try std.json.Value.parse(raw_json) {
+        .Ok(v) => v
+        .Err(_) => {
+            add_diag(mut diags, mut counters, "error", "$", "invalid_json", "panel definition is not valid JSON")
+            return PanelCheckResult {
+                ok: false,
+                node_count: 0u64,
+                max_depth: 0u64,
+                interactive_count: 0u64,
+                mobile_ready: false,
+                web_ready: false,
+                diagnostics: move diags,
+            }
+        }
+    }
+    if !parsed.is_object() {
+        add_diag(mut diags, mut counters, "error", "$", "root_not_object", "panel root must be a JSON object")
+    } else {
+        if dui_str(parsed, "placement") is .Some(p) {
+            let lp = p.trim().lower()
+            if !lp.is_empty() && lp != "panel" && lp != "slot" && lp != "mode" && lp != "drawer" {
+                add_diag(mut diags, mut counters, "error", "$.placement", "invalid_placement", "placement must be panel, slot, mode, or drawer")
+            }
+        }
+        if parsed.get_view("body") is .Some(body) {
+            check_node(body.to_owned(), "$.body", 1u64, mut diags, mut counters)
+        } else if parsed.get_view("children") is .Some(ch) {
+            match ch {
+                .List { items } => for i in 0u64..items.len() {
+                    check_node(items[i].clone(), "$.children[${i}]", 1u64, mut diags, mut counters)
+                }
+                _ => add_diag(mut diags, mut counters, "error", "$.children", "invalid_children", "children must be an array")
+            }
+        } else if parsed.get_view("type").is_some() || parsed.get_view("kind").is_some() {
+            check_node(parsed.clone(), "$", 1u64, mut diags, mut counters)
+        } else {
+            add_diag(mut diags, mut counters, "error", "$", "missing_body", "declarative panel requires a 'body' node or 'children' array")
+        }
+    }
+    let has_mobile_warn = false
+    for d in diags {
+        if d.code == "mobile_overflow_risk" || d.code == "small_touch_target" {
+            has_mobile_warn = true
+        }
+    }
+    let ok = counters.errors == 0u64
+    PanelCheckResult {
+        ok: ok,
+        node_count: counters.nodes,
+        max_depth: counters.max_depth,
+        interactive_count: counters.interactive,
+        mobile_ready: ok && !has_mobile_warn,
+        web_ready: ok,
+        diagnostics: move diags,
+    }
+}
+
+test "declarative panel.check validates healthy panels and catches bad tokens, missing actions, and mobile overflow" {
+    let good = "{\"version\":1,\"title\":\"Deploy Board\",\"placement\":\"panel\",\"body\":{\"type\":\"stack\",\"gap\":12,\"children\":[{\"type\":\"stat\",\"label\":\"Active Nodes\",\"value\":\"4\",\"trend\":\"up\"},{\"type\":\"button\",\"label\":\"Refresh\",\"action\":\"refresh\",\"style\":{\"bg\":\"$$accent\",\"fg\":\"$$accentFg\"}}]}}"
+    let r = validate_declarative_panel(good)
+    assert r.ok && r.mobile_ready && r.web_ready && r.node_count == 3u64 && r.interactive_count == 1u64
+
+    let bad = "{\"body\":{\"type\":\"button\",\"label\":\"\",\"action\":\"\",\"style\":{\"bg\":\"$$nope\",\"width\":500,\"minHeight\":28}}}"
+    let rb = validate_declarative_panel(bad)
+    assert !rb.ok && !rb.mobile_ready && rb.diagnostics.len() >= 4u64
+}

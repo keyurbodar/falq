@@ -443,9 +443,15 @@ priv fn web_palette_to_mobile_tokens_value(palette: std.json.Value) -> std.json.
 }
 
 /// Normalizes a `theme.json` object so it always carries both Web (`light`/`dark`) and Mobile (`mobile`/`tokens`)
-/// maps when either is present. Preserves every existing author-specified field verbatim.
+/// maps when either is present (or auto-derives WCAG 4.5:1 palettes when a `seed` block is provided).
+/// Preserves every existing author-specified field verbatim.
 pub fn normalize_theme_json_value(raw: std.json.Value) -> std.json.Value {
     let .Object { keys, values } = raw else { return raw.clone() }
+    if raw.get_view("dark").is_none() && raw.get_view("light").is_none() && raw.get_view("seed") is .Some(seed) && seed.is_object() {
+        if agent.derive_theme_from_seed_json(seed.clone()) is .Ok(derived) {
+            return derived
+        }
+    }
     let has_mobile = raw.get_view("mobile").is_some()
     let has_tokens = raw.get_view("tokens").is_some()
     let dark_opt = raw.get_view("dark")

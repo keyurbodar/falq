@@ -12,7 +12,10 @@ pub const UPDATE_SCHEDULED_TASK_TOOL: str = "update_scheduled_task"
 pub const DELETE_SCHEDULED_TASK_TOOL: str = "delete_scheduled_task"
 pub const RUN_SCHEDULED_TASK_TOOL: str = "run_scheduled_task"
 
-/// Eager discovery + scheduling specs added to `/mcp/orchestrator`.
+/// Lean eager MCP specs added to `/mcp/orchestrator`: discovery (`falq_tool_search`, `falq_tool_call`)
+/// plus the 1-call live Control Plane. Operational packs (`schedule`, `worktree`, `thread`, `review`,
+/// `plugin`, `theme`, `doctor`, `computer`) are CLI-first (`falq ... --json`) and also reachable
+/// on-demand through `falq_tool_search` / `falq_tool_call` without bloating eager MCP prompts.
 priv fn orchestrator_catalog_eager_specs() -> Vec<agent.ToolSpec> {
     let out: Vec<agent.ToolSpec> = [
         agent.ToolSpec {
@@ -26,7 +29,6 @@ priv fn orchestrator_catalog_eager_specs() -> Vec<agent.ToolSpec> {
             params_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
         },
     ]
-    out.append_move(agent.schedule_tool_specs())
     out.append_move(agent.control_plane_tool_specs())
     out
 }

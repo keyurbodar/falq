@@ -23,7 +23,7 @@ test "MCP orchestrator exposes falq_tool_search, falq_tool_call, and schedule_ta
             let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
             assert names.contains(FALQ_TOOL_SEARCH)
             assert names.contains(FALQ_TOOL_CALL)
-            assert names.contains(SCHEDULE_TASK_TOOL)
+            assert !names.contains(SCHEDULE_TASK_TOOL)
 
             // Search discovers all packs on demand.
             let found_sched = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"schedule\"}")
@@ -87,7 +87,7 @@ test "plan mode blocks mutating deferred tools via falq_tool_call while allowing
     }
 }
 
-test "MCP orchestrator eagerly exposes all five schedule_task tools with direct CRUD, run, and plan-mode safety" {
+test "MCP orchestrator keeps schedule_task tools off eager list while supporting direct/deferred CRUD, run, and plan-mode safety" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
@@ -96,8 +96,8 @@ test "MCP orchestrator eagerly exposes all five schedule_task tools with direct 
         let claims = card_claims(fx, agent.TurnOptions {})?
         provide { OrchestratorDispatchLive(cell) } {
             let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
-            for wanted in [SCHEDULE_TASK_TOOL, LIST_SCHEDULED_TASKS_TOOL, UPDATE_SCHEDULED_TASK_TOOL, DELETE_SCHEDULED_TASK_TOOL, RUN_SCHEDULED_TASK_TOOL] {
-                assert names.contains(wanted)
+            for deferred_name in [SCHEDULE_TASK_TOOL, LIST_SCHEDULED_TASKS_TOOL, UPDATE_SCHEDULED_TASK_TOOL, DELETE_SCHEDULED_TASK_TOOL, RUN_SCHEDULED_TASK_TOOL] {
+                assert !names.contains(deferred_name)
             }
 
             // Direct CRUD + run_scheduled_task via /mcp/orchestrator tools/call.

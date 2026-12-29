@@ -22,6 +22,56 @@ export interface MobileDiskSpaceStatus {
   readonly level?: MobileDiskLevel;
 }
 
+let latestMobileSystemPressure: MobileDiskSpaceStatus | null = null;
+const mobileSystemPressureListeners = new Set<(status: MobileDiskSpaceStatus) => void>();
+
+/** Returns the latest live `system_pressure_updated` status received over `/ws`, if any. */
+export function getLatestSystemPressure(): MobileDiskSpaceStatus | null {
+  return latestMobileSystemPressure;
+}
+
+/** Subscribes to live `/ws` `system_pressure_updated` pushes for `MobileOsBanners`. */
+export function subscribeSystemPressure(
+  listener: (status: MobileDiskSpaceStatus) => void,
+): () => void {
+  mobileSystemPressureListeners.add(listener);
+  return () => {
+    mobileSystemPressureListeners.delete(listener);
+  };
+}
+
+/** Applies a live `/ws` `system_pressure_updated` payload into mobile banner state immediately. */
+export function applySystemPressureEvent(payload: unknown): MobileDiskSpaceStatus | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
+  const rec = payload as Record<string, unknown>;
+  const total = typeof rec.disk_total_bytes === "number" ? rec.disk_total_bytes : 0;
+  const avail = typeof rec.disk_avail_bytes === "number" ? rec.disk_avail_bytes : 0;
+  const usedPct = typeof rec.disk_used_pct === "number" ? rec.disk_used_pct : 0;
+  const evaluated = evaluateDiskSpaceLevel({
+    disk_total_bytes: total,
+    disk_avail_bytes: avail,
+    disk_used_pct: usedPct,
+  });
+  const levelRaw = rec.level;
+  const level: MobileDiskLevel =
+    levelRaw === "critical" || levelRaw === "warn" || levelRaw === "ok"
+      ? levelRaw
+      : evaluated.level;
+  const lowDiskSpace =
+    typeof rec.low_disk_space === "boolean" ? rec.low_disk_space : evaluated.low_disk_space;
+  const next: MobileDiskSpaceStatus = {
+    disk_total_bytes: total,
+    disk_avail_bytes: avail,
+    disk_used_pct: usedPct,
+    low_disk_space: lowDiskSpace,
+    level,
+    ...(typeof rec.disk_mount_path === "string" ? { disk_mount_path: rec.disk_mount_path } : {}),
+  };
+  latestMobileSystemPressure = next;
+  for (const listener of mobileSystemPressureListeners) listener(next);
+  return next;
+}
+
 export interface MobileMissingDirectoryStatus {
   readonly path: string;
   readonly threadId?: string | null;

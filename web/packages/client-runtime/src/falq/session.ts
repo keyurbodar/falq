@@ -136,6 +136,8 @@ const HOT_SNAPSHOT_MUTATING_EVENTS = new Set<string>([
   "branch_updated",
   "pr_updated",
   "thread_pull_requests_updated",
+  "thread_issue_linked",
+  "config_reloaded",
   "goal_updated",
 ]);
 
@@ -772,7 +774,13 @@ const connectFalq = Effect.fnUntraced(function* (
           ),
     ),
   );
-  run(Effect.promise(() => socket.closed).pipe(Effect.flatMap((e) => fail(socketFailure(e)))));
+  run(
+    Effect.promise(() => socket.closed).pipe(
+      Effect.tap(() => Effect.sync(() => store.setSocketConnected(false))),
+      Effect.flatMap((e) => fail(socketFailure(e))),
+    ),
+  );
+  store.setSocketConnected(true);
 
   const threads = followThreads({
     client,
@@ -872,6 +880,7 @@ const connectFalq = Effect.fnUntraced(function* (
   environment.loadEarlier = threads.loadEarlier;
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
+      store.setSocketConnected(false);
       if (store.hooks === threads.hooks) store.hooks = NO_HOOKS;
       if (environment.openThread === openThread) environment.openThread = null;
       if (environment.loadEarlier === threads.loadEarlier) environment.loadEarlier = null;
@@ -921,7 +930,29 @@ const connectFalq = Effect.fnUntraced(function* (
     onEvent: (event, cursor) => {
       store.applyEvent(event, cursor);
       // The event says only that there is news of the agent.
-      if (event.event === "harness_updated") run(readHarnesses);
+      if (
+        event.event === "harness_updated" ||
+        event.event === "mcp_tools_changed" ||
+        event.event === "mcp_reloaded"
+      ) {
+        run(readHarnesses);
+      }
+      if (event.event === "config_reloaded") {
+        run(readBootstrap.pipe(Effect.ignore));
+        run(readHarnesses);
+      }
+      if (event.event === "thread_issue_linked" && event.data.thread_id !== "") {
+        run(
+          client.thread(event.data.thread_id).pipe(
+            Effect.map((reply) => {
+              if (reply.found && reply.thread != null) {
+                store.setThread(reply.thread);
+              }
+            }),
+            Effect.ignore,
+          ),
+        );
+      }
       if (event.event === "provider_usage_limits_updated") {
         if (event.data && typeof event.data === "object") {
           store.setProviderUsageLimits(event.data as Record<string, unknown>);

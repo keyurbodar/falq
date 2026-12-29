@@ -1,14 +1,174 @@
+import type { DeclarativePanelDocument } from "@falq/client-runtime/plugins";
 import { Slots } from "@falq/sdk";
-import { createElement, useState } from "react";
+import { createElement, useCallback, useMemo, useState, useSyncExternalStore } from "react";
 
+import { DeclarativePanelRenderer } from "~/components/plugins/DeclarativePanelRenderer";
+import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
+import { resolvePrimaryEnvironmentHttpUrl } from "~/environments/primary/target";
+import { getRenderedAppearance, subscribeRenderedAppearance } from "~/hooks/useTheme";
 import { cn } from "~/lib/utils";
 
+import { onExtensionEvent } from "./extensionEvents";
 import { PluginSurface, useSlotEntries } from "./outlets";
 import type { SlotEntry } from "./registry";
 
 // Extensions' tabs in the right panel, after the panel's own.
 
 type PanelTab = SlotEntry<"rightPanel.tabs">;
+
+interface DeclarativePanelRecord {
+  readonly key: string;
+  readonly extId: string;
+  readonly surface: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly document: DeclarativePanelDocument;
+  readonly revision: number;
+}
+
+const declarativePanels = new Map<string, DeclarativePanelRecord>();
+const declarativePanelListeners = new Set<() => void>();
+let declarativePanelsSnapshot: readonly DeclarativePanelRecord[] = [];
+let declarativeRevision = 0;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isDeclarativePanelDocument(value: unknown): value is DeclarativePanelDocument {
+  if (!isRecord(value)) return false;
+  return isRecord(value.root) || Array.isArray(value.nodes);
+}
+
+function notifyDeclarativePanels(): void {
+  declarativePanelsSnapshot = Array.from(declarativePanels.values());
+  for (const listener of declarativePanelListeners) listener();
+}
+
+function upsertDeclarativePanelFromEvent(data: unknown): void {
+  if (!isRecord(data)) return;
+  const extId =
+    (typeof data.ext_id === "string" && data.ext_id.trim()) ||
+    (typeof data.extId === "string" && data.extId.trim()) ||
+    "";
+  if (!extId) return;
+  const surface =
+    typeof data.surface === "string" && data.surface.trim() ? data.surface.trim() : "panel";
+  const threadId =
+    (typeof data.thread_id === "string" && data.thread_id.trim()) ||
+    (typeof data.threadId === "string" && data.threadId.trim()) ||
+    "";
+  const rawDoc = data.document ?? data.tree;
+  if (!isDeclarativePanelDocument(rawDoc)) return;
+  const title =
+    (typeof rawDoc.title === "string" && rawDoc.title.trim()) ||
+    (typeof data.title === "string" && data.title.trim()) ||
+    extId;
+  const key = `${extId}:${surface}`;
+  declarativePanels.set(key, {
+    key,
+    extId,
+    surface,
+    threadId,
+    title,
+    document: rawDoc,
+    revision: ++declarativeRevision,
+  });
+  notifyDeclarativePanels();
+}
+
+onExtensionEvent((event) => {
+  if (event.name === "ext_ui_updated") {
+    upsertDeclarativePanelFromEvent(event.data);
+  }
+});
+
+function subscribeDeclarativePanels(listener: () => void): () => void {
+  declarativePanelListeners.add(listener);
+  return () => {
+    declarativePanelListeners.delete(listener);
+  };
+}
+
+function getDeclarativePanelsSnapshot(): readonly DeclarativePanelRecord[] {
+  return declarativePanelsSnapshot;
+}
+
+export function getDeclarativePanelDocument(
+  extId: string,
+  surface?: string,
+): DeclarativePanelRecord | null {
+  if (surface) {
+    return declarativePanels.get(`${extId}:${surface}`) ?? null;
+  }
+  for (const record of declarativePanels.values()) {
+    if (record.extId === extId) return record;
+  }
+  return null;
+}
+
+export function DeclarativeExtensionPanel({
+  record,
+  threadId,
+}: {
+  readonly record: DeclarativePanelRecord;
+  readonly threadId: string | null;
+}) {
+  const appearance = useSyncExternalStore(subscribeRenderedAppearance, getRenderedAppearance);
+  const mode = appearance === "light" ? "light" : "dark";
+  const handleAction = useCallback(
+    async (
+      action: string,
+      payload?: Record<string, unknown>,
+      formValues?: Record<string, unknown>,
+    ) => {
+      const token = await readPrimaryBearerToken();
+      const url = resolvePrimaryEnvironmentHttpUrl(
+        `/api/v1/extensions/${encodeURIComponent(record.extId)}/ui/action`,
+      );
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          ext_id: record.extId,
+          surface: record.surface,
+          ...(threadId ? { thread_id: threadId } : {}),
+          action_id: action,
+          payload: payload ?? {},
+          form_values: formValues ?? {},
+        }),
+      });
+      if (!res.ok) return;
+      const body: unknown = await res.json().catch(() => null);
+      if (isRecord(body)) {
+        upsertDeclarativePanelFromEvent({
+          ext_id: record.extId,
+          surface: record.surface,
+          thread_id: threadId ?? record.threadId,
+          document: body.document ?? body.tree,
+        });
+      }
+    },
+    [record.extId, record.surface, record.threadId, threadId],
+  );
+  return (
+    <div
+      className="flex min-h-0 flex-1 flex-col overflow-auto p-2"
+      data-declarative-panel={record.key}
+    >
+      <DeclarativePanelRenderer
+        document={record.document}
+        mode={mode}
+        onAction={handleAction}
+      />
+    </div>
+  );
+}
 
 export interface ExtensionPanelTabState {
   readonly entries: readonly PanelTab[];
@@ -22,7 +182,28 @@ export function useExtensionPanelTabs(
   scope: string | null | undefined,
   activeSurfaceId: string | null,
 ): ExtensionPanelTabState {
-  const entries = useSlotEntries(Slots.RightPanelTabs);
+  const slotEntries = useSlotEntries(Slots.RightPanelTabs);
+  const declarativeRecords = useSyncExternalStore(
+    subscribeDeclarativePanels,
+    getDeclarativePanelsSnapshot,
+  );
+  const entries = useMemo<readonly PanelTab[]>(() => {
+    if (declarativeRecords.length === 0) return slotEntries;
+    const declarativeEntries: PanelTab[] = declarativeRecords.map((record, index) => ({
+      id: `declarative:${record.key}`,
+      extId: record.extId,
+      versionHash: `declarative-r${record.revision}`,
+      order: 1000 + index,
+      contribution: {
+        title: record.title,
+        component: ({ threadId }: { readonly threadId: string | null }) => (
+          <DeclarativeExtensionPanel record={record} threadId={threadId} />
+        ),
+      },
+    }));
+    return [...slotEntries, ...declarativeEntries];
+  }, [slotEntries, declarativeRecords]);
+
   const [selected, setSelected] = useState<{
     readonly id: string;
     readonly scope: string | null | undefined;

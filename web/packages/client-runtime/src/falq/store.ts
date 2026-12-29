@@ -83,6 +83,7 @@ import {
   FALQ_APP_CHANNEL,
   type FalqBootstrap,
   type FalqEvent,
+  type FalqExtensionBuildErrorEvent,
   type FalqExtensionEvent,
   type FalqGitPr,
   type FalqGoal,
@@ -95,6 +96,7 @@ import {
   type FalqPendingCard,
   type FalqProject,
   type FalqProjectIdentity,
+  type FalqRoutineAlertEvent,
   type FalqSubagent,
   type FalqTerminal,
   type FalqThread,
@@ -278,6 +280,15 @@ export class FalqStore {
   >();
   #localServers: FalqLocalServerSnapshot = { servers: [], scannedAtMs: 0 };
   readonly #localServerListeners = new Set<Listener<FalqLocalServerSnapshot>>();
+  #socketConnected = false;
+  readonly #socketConnectedListeners = new Set<Listener<boolean>>();
+  #systemPressure: Record<string, unknown> | null = null;
+  readonly #systemPressureListeners = new Set<Listener<Record<string, unknown>>>();
+  readonly #routineAlerts: Array<FalqRoutineAlertEvent> = [];
+  readonly #routineAlertListeners = new Set<Listener<FalqRoutineAlertEvent>>();
+  readonly #extensionBuildErrors: Array<FalqExtensionBuildErrorEvent> = [];
+  readonly #extensionBuildErrorListeners = new Set<Listener<FalqExtensionBuildErrorEvent>>();
+  readonly #threadLinkedIssues = new Map<string, Set<number>>();
   #settings: FalqSettings = {};
   #projectFields: FalqProjectFieldsById = {};
   readonly #eventListeners = new Set<Listener<FalqEvent>>();
@@ -967,8 +978,57 @@ export class FalqStore {
       case "marks_updated":
       case "ext_kv_updated":
       case "ext_ui_updated":
+      case "theme_updated":
+      case "mode_open":
         for (const listener of this.#extensionEventListeners) listener(event);
         return;
+      case "extensions_build_error":
+        this.recordExtensionBuildError(event.data);
+        for (const listener of this.#extensionEventListeners) listener(event);
+        return;
+      case "system_pressure_updated":
+        this.setSystemPressure(event.data);
+        return;
+      case "routine_alert":
+        this.pushRoutineAlert(event.data);
+        return;
+      case "mcp_tools_changed":
+      case "mcp_reloaded":
+        this.#coalescer?.invalidate("/api/v1/mcp/");
+        this.#emitConfig();
+        return;
+      case "config_reloaded": {
+        this.#coalescer?.invalidate("/api/v1/bootstrap");
+        this.#coalescer?.invalidate("/api/v1/settings");
+        if (event.data.settings_json !== "") {
+          const next = decodeFalqSettingsJson(event.data.settings_json);
+          if (next !== null) {
+            this.setSettings(next);
+            return;
+          }
+        }
+        this.#emitConfig();
+        return;
+      }
+      case "thread_issue_linked": {
+        this.#coalescer?.invalidate("/api/v1/github/issues/");
+        this.#coalescer?.invalidate("/api/v1/threads/");
+        const { thread_id: threadId, issue_number: issueNumber, action } = event.data;
+        if (threadId !== "" && issueNumber > 0) {
+          let issues = this.#threadLinkedIssues.get(threadId);
+          if (issues === undefined) {
+            issues = new Set<number>();
+            this.#threadLinkedIssues.set(threadId, issues);
+          }
+          if (action === "unlinked" || action === "removed") {
+            issues.delete(issueNumber);
+          } else {
+            issues.add(issueNumber);
+          }
+          this.#emitThread(threadId);
+        }
+        return;
+      }
       case "thread_read": {
         const { thread_id: threadId, updated_at_ms: updatedAtMs } = event.data;
         const existing = this.#threads.get(threadId);
@@ -2040,6 +2100,73 @@ export class FalqStore {
 
   guestShare(threadId: string): ThreadGuestShare | null {
     return this.#guestShares.get(threadId) ?? null;
+  }
+
+  get isSocketConnected(): boolean {
+    return this.#socketConnected;
+  }
+
+  setSocketConnected(connected: boolean): void {
+    if (this.#socketConnected === connected) return;
+    this.#socketConnected = connected;
+    for (const listener of this.#socketConnectedListeners) listener(connected);
+  }
+
+  listenSocketConnected(listener: Listener<boolean>): () => void {
+    this.#socketConnectedListeners.add(listener);
+    return () => void this.#socketConnectedListeners.delete(listener);
+  }
+
+  systemPressure(): Record<string, unknown> | null {
+    return this.#systemPressure;
+  }
+
+  setSystemPressure(pressure: Record<string, unknown>): void {
+    this.#systemPressure = pressure;
+    for (const listener of this.#systemPressureListeners) listener(pressure);
+  }
+
+  listenSystemPressure(listener: Listener<Record<string, unknown>>): () => void {
+    this.#systemPressureListeners.add(listener);
+    return () => void this.#systemPressureListeners.delete(listener);
+  }
+
+  routineAlerts(): ReadonlyArray<FalqRoutineAlertEvent> {
+    return this.#routineAlerts;
+  }
+
+  pushRoutineAlert(alert: FalqRoutineAlertEvent): void {
+    this.#routineAlerts.push(alert);
+    if (this.#routineAlerts.length > 50) {
+      this.#routineAlerts.splice(0, this.#routineAlerts.length - 50);
+    }
+    for (const listener of this.#routineAlertListeners) listener(alert);
+  }
+
+  listenRoutineAlerts(listener: Listener<FalqRoutineAlertEvent>): () => void {
+    this.#routineAlertListeners.add(listener);
+    return () => void this.#routineAlertListeners.delete(listener);
+  }
+
+  extensionBuildErrors(): ReadonlyArray<FalqExtensionBuildErrorEvent> {
+    return this.#extensionBuildErrors;
+  }
+
+  recordExtensionBuildError(error: FalqExtensionBuildErrorEvent): void {
+    this.#extensionBuildErrors.push(error);
+    if (this.#extensionBuildErrors.length > 50) {
+      this.#extensionBuildErrors.splice(0, this.#extensionBuildErrors.length - 50);
+    }
+    for (const listener of this.#extensionBuildErrorListeners) listener(error);
+  }
+
+  listenExtensionBuildErrors(listener: Listener<FalqExtensionBuildErrorEvent>): () => void {
+    this.#extensionBuildErrorListeners.add(listener);
+    return () => void this.#extensionBuildErrorListeners.delete(listener);
+  }
+
+  threadLinkedIssues(threadId: string): ReadonlyArray<number> {
+    return Array.from(this.#threadLinkedIssues.get(threadId) ?? []);
   }
 
   /** Shows or takes away a thread's guest link, which its row does not tell of. */

@@ -140,3 +140,16 @@ export function applyTheme(theme: FalqTheme | null, doc: Document = document): v
   style.dataset.falqTheme = theme.id;
   style.textContent = compileThemeCss(theme);
 }
+
+/** Applies a live light/dark appearance update to the document root when specified. */
+export function applyThemeAppearance(
+  appearance: string | undefined,
+  doc: Document = document,
+): void {
+  const normalized = appearance?.trim().toLowerCase();
+  if (normalized === "dark") {
+    doc.documentElement.classList.add("dark");
+  } else if (normalized === "light") {
+    doc.documentElement.classList.remove("dark");
+  }
+}

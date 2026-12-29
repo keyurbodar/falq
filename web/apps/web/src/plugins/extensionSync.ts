@@ -2,11 +2,12 @@ import type { ExtensionCapability } from "@falq/sdk";
 
 import { consumeFalqPreload, type FalqHotSnapshotExtensions } from "~/connection/falqHotSnapshot";
 
+import { navigateAppPath } from "./coreCommands";
 import { onExtensionEvent } from "./extensionEvents";
 import { type KeybindingRule, parseUserKeybindings } from "./keybindingEngine";
 import type { UiExtensionDescriptor } from "./loader";
 import type { PluginRuntime } from "./runtime";
-import { applyTheme, type FalqTheme, parseThemeFile } from "./themes";
+import { applyTheme, applyThemeAppearance, type FalqTheme, parseThemeFile } from "./themes";
 
 const REFRESH_DELAY_MS = 150;
 
@@ -304,8 +305,88 @@ export function startExtensionSync({
   };
 
   const stopEvents = onExtensionEvent(({ name, data }) => {
-    // Extensions that show marks or stored values read them again when these change.
+    // Extensions that show marks, panels, or stored values read them again when these change.
     if (name !== "reconnected") runtime.topics.publish(name, data);
+
+    if (name === "theme_updated") {
+      const rec = isRecord(data) ? data : null;
+      const themeId =
+        text(rec?.theme) ??
+        text(rec?.theme_id) ??
+        text(rec?.themeId) ??
+        text(rec?.active_theme) ??
+        "";
+      const appearance =
+        text(rec?.appearance) ?? text(rec?.mode) ?? text(rec?.color_scheme) ?? undefined;
+      if (appearance !== undefined && typeof document !== "undefined") {
+        applyThemeAppearance(appearance);
+      }
+      if (rec && (isRecord(rec.light) || isRecord(rec.dark))) {
+        try {
+          const parsed = parseThemeFile(rec, themeId || "live-theme");
+          applyTheme(parsed.theme);
+          themed = true;
+        } catch {
+          // Fall through to full extension listing refresh below.
+        }
+      } else if (themeId === "" || themeId === "default") {
+        applyTheme(null);
+        themed = false;
+      }
+      force = true;
+      clearTimeout(timer);
+      timer = setTimeout(() => void refresh(), REFRESH_DELAY_MS);
+      return;
+    }
+
+    if (name === "mode_open") {
+      const rec = isRecord(data) ? data : null;
+      const modeId = text(rec?.mode_id) ?? text(rec?.modeId) ?? text(rec?.id) ?? "";
+      const rawPath = text(rec?.path);
+      const targetPath =
+        rawPath && rawPath.startsWith("/")
+          ? rawPath
+          : modeId
+            ? `/app/${encodeURIComponent(modeId)}`
+            : null;
+      if (targetPath !== null) {
+        navigateAppPath(targetPath);
+      }
+      if (typeof globalThis.window !== "undefined") {
+        globalThis.window.dispatchEvent(
+          new CustomEvent("falq:mode-open", {
+            detail: { modeId, path: targetPath, data },
+          }),
+        );
+      }
+      return;
+    }
+
+    if (name === "system_pressure_updated") {
+      if (typeof globalThis.window !== "undefined") {
+        globalThis.window.dispatchEvent(
+          new CustomEvent("falq:system-pressure", { detail: data }),
+        );
+      }
+      return;
+    }
+
+    if (name === "routine_alert") {
+      if (typeof globalThis.window !== "undefined") {
+        globalThis.window.dispatchEvent(new CustomEvent("falq:routine-alert", { detail: data }));
+      }
+      return;
+    }
+
+    if (name === "extensions_build_error") {
+      if (typeof globalThis.window !== "undefined") {
+        globalThis.window.dispatchEvent(
+          new CustomEvent("falq:extensions-build-error", { detail: data }),
+        );
+      }
+      return;
+    }
+
     if (name !== "extensions_reloaded" && name !== "reconnected") return;
     force ||= name === "extensions_reloaded";
     clearTimeout(timer);

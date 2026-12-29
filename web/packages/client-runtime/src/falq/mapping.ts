@@ -166,6 +166,7 @@ export function falqDescriptor(
       databaseStorage: true,
       oneTimeSchedules: true,
       peerLinks: true,
+      guestShareList: true,
     },
   };
 }

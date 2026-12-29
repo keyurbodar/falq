@@ -4551,11 +4551,97 @@ const eventParsers = {
   thread_read: (raw: unknown) => parseFalqThreadReadEvent(raw),
   ext_ui_updated: (raw: unknown) => {
     const o = obj(raw);
+    const decodedTree = o.tree !== undefined && isObj(o.tree) ? tryDecode(parseFalqLuaUiTree, o.tree) : null;
     return {
-      ext_id: str(o, "ext_id"),
+      ext_id: str(o, "ext_id") || str(o, "extId"),
       surface: str(o, "surface"),
-      thread_id: str(o, "thread_id"),
-      tree: parseFalqLuaUiTree(o.tree),
+      thread_id: str(o, "thread_id") || str(o, "threadId"),
+      tree: decodedTree ?? parseFalqLuaUiTree({}),
+      ...(o.document !== undefined
+        ? { document: o.document }
+        : o.tree !== undefined
+          ? { document: o.tree }
+          : {}),
+    };
+  },
+  theme_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      theme:
+        str(o, "theme") ||
+        str(o, "theme_id") ||
+        str(o, "themeId") ||
+        str(o, "active_theme"),
+      appearance: str(o, "appearance") || str(o, "mode") || str(o, "color_scheme"),
+      ...(o.name !== undefined ? { name: str(o, "name") } : {}),
+      ...(o.tokens !== undefined ? { tokens: o.tokens } : {}),
+      ...(o.light !== undefined ? { light: o.light } : {}),
+      ...(o.dark !== undefined ? { dark: o.dark } : {}),
+    };
+  },
+  mode_open: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      mode_id: str(o, "mode_id") || str(o, "modeId") || str(o, "id"),
+      path: str(o, "path"),
+      params: isObj(o.params) ? o.params : {},
+    };
+  },
+  system_pressure_updated: (raw: unknown) => {
+    const o = obj(raw);
+    return { ...o };
+  },
+  routine_alert: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      id: str(o, "id") || str(o, "alert_id"),
+      routine_id: str(o, "routine_id") || str(o, "routineId"),
+      thread_id: str(o, "thread_id") || str(o, "threadId"),
+      title: str(o, "title"),
+      message: str(o, "message") || str(o, "body"),
+      severity: str(o, "severity", "info"),
+      created_at_ms: num(o, "created_at_ms"),
+    };
+  },
+  mcp_tools_changed: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      server: str(o, "server"),
+      tools: unknownArr(o, "tools"),
+    };
+  },
+  mcp_reloaded: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      server: str(o, "server"),
+      reason: str(o, "reason"),
+    };
+  },
+  config_reloaded: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      reason: str(o, "reason"),
+      settings_json: str(o, "settings_json"),
+    };
+  },
+  extensions_build_error: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      ext_id: str(o, "ext_id") || str(o, "extId") || str(o, "id"),
+      message: str(o, "message") || str(o, "error"),
+      file: str(o, "file"),
+      line: num(o, "line"),
+      column: num(o, "column"),
+      timestamp_ms: num(o, "timestamp_ms"),
+    };
+  },
+  thread_issue_linked: (raw: unknown) => {
+    const o = obj(raw);
+    return {
+      thread_id: str(o, "thread_id") || str(o, "threadId"),
+      issue_number: num(o, "issue_number") || num(o, "issueNumber") || num(o, "number"),
+      repository: str(o, "repository") || str(o, "repo"),
+      action: str(o, "action", "linked"),
     };
   },
 } as const;
@@ -4746,8 +4832,27 @@ export function parseFalqLuaUiActionReply(raw: unknown): FalqLuaUiActionReply {
 
 export type FalqExtensionEvent = Extract<
   FalqEvent,
-  { readonly event: "extensions_reloaded" | "marks_updated" | "ext_kv_updated" | "ext_ui_updated" }
+  {
+    readonly event:
+      | "extensions_reloaded"
+      | "marks_updated"
+      | "ext_kv_updated"
+      | "ext_ui_updated"
+      | "theme_updated"
+      | "mode_open"
+      | "extensions_build_error";
+  }
 >;
+
+export type FalqRoutineAlertEvent = Extract<FalqEvent, { readonly event: "routine_alert" }>["data"];
+export type FalqExtensionBuildErrorEvent = Extract<
+  FalqEvent,
+  { readonly event: "extensions_build_error" }
+>["data"];
+export type FalqThreadIssueLinkEvent = Extract<
+  FalqEvent,
+  { readonly event: "thread_issue_linked" }
+>["data"];
 
 export interface FalqHotSnapshotV1 {
   readonly v: 1;

@@ -59,7 +59,12 @@ const deviceHubAccessAtom = Atom.family((environmentId: EnvironmentId) =>
         const prepared = Option.getOrNull(
           get(environmentSession.preparedConnectionValueAtom(environmentId)),
         );
-        return prepared === null || prepared.transport === "falq"
+        // Falq servers do not expose T3's legacy `/api/device-hub` endpoint; never fire dead 404s.
+        const isFalqServer =
+          prepared === null ||
+          prepared.transport === "falq" ||
+          prepared.socketUrl.endsWith("/ws");
+        return isFalqServer
           ? Effect.never
           : resolveDeviceHubAccess({ prepared, hubBasePath: "/api/device-hub" });
       })

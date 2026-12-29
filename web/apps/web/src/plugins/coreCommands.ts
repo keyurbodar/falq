@@ -49,6 +49,13 @@ export function readAppPath(target: unknown): string | null {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+export function navigateAppPath(target: string): boolean {
+  const path = readAppPath(target);
+  if (path === null || router === null) return false;
+  router.history.push(path);
+  return true;
+}
+
 function navigate(args: JsonValue): void {
   const target =
     typeof args === "object" && args !== null && "to" in args ? (args.to as JsonValue) : args;

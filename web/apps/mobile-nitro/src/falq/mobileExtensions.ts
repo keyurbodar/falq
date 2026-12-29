@@ -493,6 +493,14 @@ export type MobileExtensionEventName =
   | "ext_ui_updated"
   | "marks_updated"
   | "ext_kv_updated"
+  | "mode_open"
+  | "system_pressure_updated"
+  | "routine_alert"
+  | "mcp_tools_changed"
+  | "mcp_reloaded"
+  | "config_reloaded"
+  | "extensions_build_error"
+  | "thread_issue_linked"
   | "reconnected";
 
 export interface MobileExtensionEvent {
@@ -507,6 +515,14 @@ const MOBILE_SERVER_EVENTS: readonly MobileExtensionEventName[] = [
   "ext_ui_updated",
   "marks_updated",
   "ext_kv_updated",
+  "mode_open",
+  "system_pressure_updated",
+  "routine_alert",
+  "mcp_tools_changed",
+  "mcp_reloaded",
+  "config_reloaded",
+  "extensions_build_error",
+  "thread_issue_linked",
 ];
 
 function findMobileExtensionEvent(value: unknown, depth = 0): MobileExtensionEvent | null {
@@ -1083,11 +1099,26 @@ export class MobileExtensionHost {
     this.#notify();
   }
 
+  #buildErrors: Array<unknown> = [];
+
+  getBuildErrors(): ReadonlyArray<unknown> {
+    return this.#buildErrors;
+  }
+
+  clearBuildErrors(): void {
+    this.#buildErrors = [];
+    this.#notify();
+  }
+
   /**
    * Handles live server events (`extension_updated`, `extensions_reloaded`, `ext_ui_updated`, etc.)
    * and triggers zero-reload hot-swap without restarting the app.
    */
   handleExtensionEvent(event: MobileExtensionEvent, options?: { readonly immediate?: boolean }): void {
+    if (event.name === "extensions_build_error") {
+      this.#buildErrors = [...this.#buildErrors.slice(-49), event.data];
+      this.#notify();
+    }
     if (event.name !== "reconnected") {
       this.topics.publish(event.name, event.data);
     }

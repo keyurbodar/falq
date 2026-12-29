@@ -28,6 +28,7 @@ import { publicTargetId, resolvePublicThreadId, threadSummary } from "./hostMode
 import { useTokenExtended } from "./hostOutlets";
 import { CommandScope } from "./keybindings";
 import { PluginRouteOutlet, StableOutlet } from "./outlets";
+import { DeclarativeExtensionPanel, getDeclarativePanelDocument } from "./panelTabs";
 import { createPaneRenderers, markPaneUsed, usePaneThreadId, useRegisterPane } from "./paneScope";
 import { useOpenPublicThread } from "./shellOutlets";
 
@@ -290,17 +291,25 @@ const { renderThread, renderDiff } = createPaneRenderers({
 });
 const renderTerminal = (id: string) => <TerminalPane key={`terminal:${id}`} terminalId={id} />;
 const renderFile = (path: string) => <FilePane key={`file:${path}`} path={path} />;
-const renderPage = (route: string) => (
-  <PluginRouteOutlet
-    key={`page:${route}`}
-    path={route}
-    notFound={
-      <PaneNotice>
-        <T>Page not found</T>
-      </PaneNotice>
-    }
-  />
-);
+const renderPage = (route: string) => {
+  const declarativeId = route.replace(/^\/?(?:app\/|ext:)/, "").split("/")[0] ?? "";
+  const declarativePanel = declarativeId ? getDeclarativePanelDocument(declarativeId) : null;
+  return (
+    <PluginRouteOutlet
+      key={`page:${route}`}
+      path={route}
+      notFound={
+        declarativePanel !== null ? (
+          <DeclarativeExtensionPanel record={declarativePanel} threadId={null} />
+        ) : (
+          <PaneNotice>
+            <T>Page not found</T>
+          </PaneNotice>
+        )
+      }
+    />
+  );
+};
 
 /** The area beside the sidebar: the page the address names, until an extension tiles it. */
 export function WorkspaceLayoutOutlet({ children }: { readonly children: ReactNode }) {

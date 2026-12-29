@@ -386,7 +386,6 @@ describe("Falq backend parity wiring", () => {
         if (
           req.pathname === "/api/v1/github/issues/42/comments" ||
           req.pathname === "/api/v1/github/issues/42/reactions" ||
-          req.pathname === "/api/v1/github/issues/42/state" ||
           (req.method === "PATCH" && req.pathname === "/api/v1/github/issues/42")
         ) {
           return { body: { ok: true, comments: [], nextCursor: null } };
@@ -402,7 +401,7 @@ describe("Falq backend parity wiring", () => {
         if (req.pathname === "/api/v1/github/issues/summaries") {
           return { body: { summaries: [{ number: 42, title: "Fix SSE reconnect", state: "open" }] } };
         }
-        if (req.pathname === "/api/v1/github/issues/42/linked-threads") {
+        if (req.pathname === "/api/v1/github/issues/42/threads") {
           return {
             body: {
               threads: [{ id: "thr-1", projectId: "proj-1", title: "Test thread", archivedAt: null, settled: false }],

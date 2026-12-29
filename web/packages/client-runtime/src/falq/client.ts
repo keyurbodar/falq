@@ -2341,7 +2341,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     githubIssueSetState: (number: string, input: Record<string, unknown>) =>
       request(
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
-        `/api/v1/github/issues/${segment(number)}/state`,
+        `/api/v1/github/issues/${segment(number)}`,
         { method: "PATCH", json: input },
       ),
     githubIssueTemplates: (query?: FalqQuery) =>
@@ -2365,7 +2365,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     githubIssueLinkedThreads: (number: string, query?: FalqQuery) =>
       request(
         (raw) => (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}),
-        `/api/v1/github/issues/${segment(number)}/linked-threads`,
+        `/api/v1/github/issues/${segment(number)}/threads`,
         query === undefined ? undefined : { query },
       ),
     githubPrGuide: (number: number, query?: FalqQuery) =>

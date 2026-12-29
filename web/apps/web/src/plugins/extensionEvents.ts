@@ -3,6 +3,16 @@ export type ExtensionEventName =
   | "extensions_reloaded"
   | "marks_updated"
   | "ext_kv_updated"
+  | "ext_ui_updated"
+  | "theme_updated"
+  | "mode_open"
+  | "system_pressure_updated"
+  | "routine_alert"
+  | "mcp_tools_changed"
+  | "mcp_reloaded"
+  | "config_reloaded"
+  | "extensions_build_error"
+  | "thread_issue_linked"
   /** The socket came back: events may have been missed. */
   | "reconnected";
 
@@ -11,7 +21,21 @@ export interface ExtensionEvent {
   readonly data: unknown;
 }
 
-const SERVER_EVENTS = ["extensions_reloaded", "marks_updated", "ext_kv_updated"] as const;
+const SERVER_EVENTS = [
+  "extensions_reloaded",
+  "marks_updated",
+  "ext_kv_updated",
+  "ext_ui_updated",
+  "theme_updated",
+  "mode_open",
+  "system_pressure_updated",
+  "routine_alert",
+  "mcp_tools_changed",
+  "mcp_reloaded",
+  "config_reloaded",
+  "extensions_build_error",
+  "thread_issue_linked",
+] as const;
 
 const listeners = new Set<(event: ExtensionEvent) => void>();
 

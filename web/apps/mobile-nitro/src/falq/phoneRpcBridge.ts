@@ -777,10 +777,39 @@ interface StartPhoneRpcBridgeParams {
   readonly pollIntervalMs?: number;
 }
 
-function startPhoneRpcBridgeForEnv(params: StartPhoneRpcBridgeParams): () => void {
+const liveWsOrigins = new Set<string>();
+const wsStateListeners = new Set<(baseUrl: string, connected: boolean) => void>();
+
+function normalizeWsBaseUrl(httpBaseUrl: string): string {
+  return httpBaseUrl.trim().replace(/\/+$/, "");
+}
+
+/** Reports whether the Falq `/ws` connection for `httpBaseUrl` is currently live. */
+export function isPhoneRpcWsConnected(httpBaseUrl: string): boolean {
+  return liveWsOrigins.has(normalizeWsBaseUrl(httpBaseUrl));
+}
+
+/** Updates `/ws` liveness for `httpBaseUrl` so reverse-RPC HTTP polling pauses while `/ws` is live. */
+export function setPhoneRpcWsConnected(httpBaseUrl: string, connected: boolean): void {
+  const key = normalizeWsBaseUrl(httpBaseUrl);
+  const had = liveWsOrigins.has(key);
+  if (connected) {
+    liveWsOrigins.add(key);
+  } else {
+    liveWsOrigins.delete(key);
+  }
+  if (had !== connected) {
+    for (const listener of wsStateListeners) listener(key, connected);
+  }
+}
+
+export function startPhoneRpcBridgeForEnv(params: StartPhoneRpcBridgeParams): () => void {
   const deviceId = resolveDeviceId(params.deviceId);
+  const baseKey = normalizeWsBaseUrl(params.httpBaseUrl);
+  const pollIntervalMs = params.pollIntervalMs ?? PHONE_RPC_POLL_INTERVAL_MS;
   let stopped = false;
   let pollInFlight = false;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   const refreshCaps = () => {
     if (stopped) return;
@@ -807,19 +836,46 @@ function startPhoneRpcBridgeForEnv(params: StartPhoneRpcBridgeParams): () => voi
     });
   };
 
+  const syncPollTimer = (connected: boolean, catchUpOnConnect: boolean) => {
+    if (stopped) return;
+    if (connected) {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      // Single catch-up poll on connect/reconnect; steady-state requests arrive live over `/ws`.
+      if (catchUpOnConnect) poll();
+      return;
+    }
+    if (pollTimer === null) {
+      pollTimer = setInterval(poll, pollIntervalMs);
+    }
+  };
+
+  const onWsStateChange = (changedBase: string, connected: boolean) => {
+    if (changedBase !== baseKey) return;
+    syncPollTimer(connected, connected);
+  };
+  wsStateListeners.add(onWsStateChange);
+
   refreshCaps();
+  // Single initial catch-up poll; only run periodic polling when `/ws` is disconnected.
   poll();
+  syncPollTimer(isPhoneRpcWsConnected(baseKey), false);
 
   const capTimer = setInterval(
     refreshCaps,
     params.capabilityRefreshMs ?? PHONE_CAPABILITY_REFRESH_INTERVAL_MS,
   );
-  const pollTimer = setInterval(poll, params.pollIntervalMs ?? PHONE_RPC_POLL_INTERVAL_MS);
 
   return () => {
     stopped = true;
+    wsStateListeners.delete(onWsStateChange);
     clearInterval(capTimer);
-    clearInterval(pollTimer);
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
   };
 }
 

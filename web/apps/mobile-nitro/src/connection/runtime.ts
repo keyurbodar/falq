@@ -15,7 +15,7 @@ import * as Atom from "effect/reactivity/Atom";
 import { Platform } from "nitro-ui-core";
 
 import { RELAY_URL } from "../cloud/config.ts";
-import { layerFalqDeviceSync } from "../falq/deviceSync.ts";
+import { layerFalqDeviceSync, setDeviceSyncWsConnected } from "../falq/deviceSync.ts";
 import {
   applyThemeFromServerEvent,
   layerMobileExtensions,
@@ -27,8 +27,13 @@ import {
   applyReviewAnnotationsEvent,
   applyReviewAttributionEvent,
 } from "../falq/MobileDiffReview.tsx";
+import { applySystemPressureEvent } from "../falq/MobileOsBanners.tsx";
 import { applyWorktreeCheckpointEvent } from "../falq/MobileWorkspaceExtras.tsx";
-import { handlePhoneRpcRequest, layerPhoneRpcBridge } from "../falq/phoneRpcBridge.ts";
+import {
+  handlePhoneRpcRequest,
+  layerPhoneRpcBridge,
+  setPhoneRpcWsConnected,
+} from "../falq/phoneRpcBridge.ts";
 import { mergeSyncedPreferences } from "../state/preferences.ts";
 import * as Crypto from "../platform/crypto.ts";
 import { platformFetch } from "../platform/globals.ts";
@@ -41,11 +46,9 @@ import * as Relay from "./relay.ts";
 import * as ConnectionStorage from "./storage.ts";
 
 const tracedConnectionRequests = new Map([
-  ["/.well-known/t3/environment", "Environment descriptor"],
-  ["/api/auth/session", "Auth session"],
-  ["/api/auth/websocket-ticket", "WebSocket ticket"],
-  ["/api/auth/websocket-ticket/rpc", "WebSocket ticket"],
-  ["/api/orchestration/shell", "HTTP shell snapshot"],
+  ["/api/v1/bootstrap", "Bootstrap snapshot"],
+  ["/api/v1/auth/session", "Auth session"],
+  ["/ws", "WebSocket"],
 ]);
 
 const relayOrigin = new URL(RELAY_URL).origin;
@@ -183,6 +186,13 @@ function findServerEventEnvelope(
         candidate === "theme_updated" ||
         candidate === "settings_updated" ||
         candidate === "mode_open" ||
+        candidate === "system_pressure_updated" ||
+        candidate === "routine_alert" ||
+        candidate === "mcp_tools_changed" ||
+        candidate === "mcp_reloaded" ||
+        candidate === "config_reloaded" ||
+        candidate === "extensions_build_error" ||
+        candidate === "thread_issue_linked" ||
         candidate === "review_annotations_updated" ||
         candidate === "review_attribution_updated" ||
         candidate === "worktree_checkpoint_updated"
@@ -231,6 +241,13 @@ export function dispatchLiveFalqWsEvent(
       !rawData.includes("theme_updated") &&
       !rawData.includes("settings_updated") &&
       !rawData.includes("mode_open") &&
+      !rawData.includes("system_pressure_updated") &&
+      !rawData.includes("routine_alert") &&
+      !rawData.includes("mcp_tools_changed") &&
+      !rawData.includes("mcp_reloaded") &&
+      !rawData.includes("config_reloaded") &&
+      !rawData.includes("extensions_build_error") &&
+      !rawData.includes("thread_issue_linked") &&
       !rawData.includes("review_annotations_updated") &&
       !rawData.includes("review_attribution_updated") &&
       !rawData.includes("worktree_checkpoint_updated")
@@ -273,6 +290,14 @@ export function dispatchLiveFalqWsEvent(
     }
     case "settings_updated": {
       mergeSyncedPreferences(envelope.payload);
+      break;
+    }
+    case "config_reloaded": {
+      mergeSyncedPreferences(envelope.payload);
+      break;
+    }
+    case "system_pressure_updated": {
+      applySystemPressureEvent(envelope.payload);
       break;
     }
     case "mode_open": {
@@ -343,6 +368,8 @@ const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>)
   };
   let openedOnce = false;
   raw.addEventListener("open", (e) => {
+    setPhoneRpcWsConnected(httpBaseUrl, true);
+    setDeviceSyncWsConnected(httpBaseUrl, true);
     if (openedOnce) {
       mobileExtensionHost.handleExtensionEvent({ name: "reconnected", data: null });
     }
@@ -357,9 +384,11 @@ const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>)
     );
     adapter.onmessage?.(e as { readonly data: unknown });
   });
-  raw.addEventListener("close", (e) =>
-    adapter.onclose?.(e as unknown as { readonly code: number; readonly reason: string }),
-  );
+  raw.addEventListener("close", (e) => {
+    setPhoneRpcWsConnected(httpBaseUrl, false);
+    setDeviceSyncWsConnected(httpBaseUrl, false);
+    adapter.onclose?.(e as unknown as { readonly code: number; readonly reason: string });
+  });
   return adapter;
 };
 

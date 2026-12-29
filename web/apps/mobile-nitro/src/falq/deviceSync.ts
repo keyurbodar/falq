@@ -190,12 +190,36 @@ export async function syncPushRegistration(endpoint?: string | null): Promise<bo
   return results.some(Boolean);
 }
 
+const liveDeviceSyncWsOrigins = new Set<string>();
+const deviceSyncWsListeners = new Set<(baseUrl: string, connected: boolean) => void>();
+
+/** Reports whether the Falq `/ws` connection for `httpBaseUrl` is currently live. */
+export function isDeviceSyncWsConnected(httpBaseUrl: string): boolean {
+  return liveDeviceSyncWsOrigins.has(normalizedBaseUrl(httpBaseUrl));
+}
+
+/** Updates `/ws` liveness for `httpBaseUrl` so periodic presence polling pauses while `/ws` is live. */
+export function setDeviceSyncWsConnected(httpBaseUrl: string, connected: boolean): void {
+  const key = normalizedBaseUrl(httpBaseUrl);
+  const had = liveDeviceSyncWsOrigins.has(key);
+  if (connected) {
+    liveDeviceSyncWsOrigins.add(key);
+  } else {
+    liveDeviceSyncWsOrigins.delete(key);
+  }
+  if (had !== connected) {
+    for (const listener of deviceSyncWsListeners) listener(key, connected);
+  }
+}
+
 /**
- * Starts UnifiedPush token registration and a 20s foreground/background presence heartbeat
- * for a connected Falq environment. Returns a disposer that stops the heartbeat and listeners.
+ * Starts UnifiedPush token registration and event-driven presence sync for a connected Falq
+ * environment. Periodic polling is paused while `/ws` is live and runs only as a disconnected
+ * fallback. Returns a disposer that stops listeners and timers.
  */
 export function startFalqDeviceSync(params: StartFalqDeviceSyncParams): () => void {
-  const targetKey = `${normalizedBaseUrl(params.httpBaseUrl)}|${params.bearerToken ?? ""}`;
+  const baseKey = normalizedBaseUrl(params.httpBaseUrl);
+  const targetKey = `${baseKey}|${params.bearerToken ?? ""}`;
   activePushTargets.set(targetKey, {
     httpBaseUrl: params.httpBaseUrl,
     bearerToken: params.bearerToken ?? null,
@@ -211,8 +235,10 @@ export function startFalqDeviceSync(params: StartFalqDeviceSyncParams): () => vo
     })();
 
   const readThreadId = params.getActiveThreadId ?? getFalqActiveThreadId;
+  const fallbackIntervalMs = params.intervalMs ?? PRESENCE_HEARTBEAT_INTERVAL_MS;
   let stopped = false;
   let lastState: DevicePresenceState = appStateToPresenceState(currentAppState());
+  let timer: ReturnType<typeof setInterval> | null = null;
 
   const pushEndpoint = params.pushEndpoint ?? getFalqPushEndpoint();
   if (pushEndpoint) {
@@ -235,7 +261,29 @@ export function startFalqDeviceSync(params: StartFalqDeviceSyncParams): () => vo
     });
   };
 
+  const syncTimer = (connected: boolean, sendOnConnect: boolean) => {
+    if (stopped) return;
+    if (connected) {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (sendOnConnect) sendPresence(lastState);
+      return;
+    }
+    if (timer === null) {
+      timer = setInterval(() => sendPresence(lastState), fallbackIntervalMs);
+    }
+  };
+
+  const onWsStateChange = (changedBase: string, connected: boolean) => {
+    if (changedBase !== baseKey) return;
+    syncTimer(connected, connected);
+  };
+  deviceSyncWsListeners.add(onWsStateChange);
+
   sendPresence(lastState);
+  syncTimer(isDeviceSyncWsConnected(baseKey), false);
 
   const stopAppState = onAppStateChange((nextAppState) => {
     const nextState = appStateToPresenceState(nextAppState);
@@ -247,15 +295,14 @@ export function startFalqDeviceSync(params: StartFalqDeviceSyncParams): () => vo
   const onThreadChange = () => sendPresence(lastState);
   activeSyncListeners.add(onThreadChange);
 
-  const timer = setInterval(
-    () => sendPresence(lastState),
-    params.intervalMs ?? PRESENCE_HEARTBEAT_INTERVAL_MS,
-  );
-
   return () => {
     stopped = true;
     activePushTargets.delete(targetKey);
-    clearInterval(timer);
+    deviceSyncWsListeners.delete(onWsStateChange);
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
     stopAppState();
     activeSyncListeners.delete(onThreadChange);
   };

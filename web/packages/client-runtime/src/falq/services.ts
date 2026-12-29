@@ -1,6 +1,6 @@
 /** The app's requests to a Falq server that are about no single thread: projects, tools, storage. */
-import { ProjectId } from "@falq/contracts/baseSchemas";
-import { GuestShareCreateError } from "@falq/contracts/guestShare";
+import { GuestShareId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import { GuestShareCreateError, type GuestShareListResult } from "@falq/contracts/guestShare";
 import { ProviderMcpSignInError } from "@falq/contracts/provider";
 import { WS_METHODS } from "@falq/contracts/rpc";
 import {
@@ -247,6 +247,43 @@ export function serviceHandlers(context: {
         return yield* falqRejection("Falq shared the thread but gave no link to it.");
       }
       return { url, share };
+    }),
+    [WS_METHODS.guestShareList]: Effect.fnUntraced(function* (input?: {
+      readonly threadId?: string;
+    }) {
+      const raw = yield* client.listGuestShares(input?.threadId);
+      const rawShares = Array.isArray(raw.shares) ? raw.shares : [];
+      const shares: Array<GuestShareListResult["shares"][number]> = [];
+      for (const item of rawShares) {
+        if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        if (rec.revoked === true) continue;
+        const threadIdRaw =
+          (typeof rec.thread_id === "string" && rec.thread_id.trim()) ||
+          (typeof rec.threadId === "string" && rec.threadId.trim()) ||
+          "";
+        const shareIdRaw =
+          (typeof rec.share_id === "string" && rec.share_id.trim()) ||
+          (typeof rec.shareId === "string" && rec.shareId.trim()) ||
+          (typeof rec.id === "string" && rec.id.trim()) ||
+          "";
+        if (!threadIdRaw || !shareIdRaw) continue;
+        const titleRaw =
+          (typeof rec.title === "string" && rec.title) ||
+          store.thread(threadIdRaw)?.title ||
+          "";
+        const guestNameRaw =
+          (typeof rec.guest_name === "string" && rec.guest_name.trim()) ||
+          (typeof rec.guestName === "string" && rec.guestName.trim()) ||
+          null;
+        shares.push({
+          threadId: ThreadId.make(threadIdRaw),
+          shareId: GuestShareId.make(shareIdRaw),
+          title: titleRaw,
+          guestName: guestNameRaw,
+        });
+      }
+      return { shares } satisfies GuestShareListResult;
     }),
   };
 }

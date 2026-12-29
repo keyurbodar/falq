@@ -484,23 +484,48 @@ export function diagnosticsHandlers(context: {
 
     // ---- Resource Telemetry, Host Resources, Traces & Process Diagnostics ----
     [WS_METHODS.subscribeResourceTelemetry]: () => {
-      const sample = client
-        .systemPressure()
-        .pipe(
-          Effect.map((raw) => mapPressureToTelemetry(raw, store.now(), resourcePollIntervalMs)),
-        );
-      return Stream.concat(
-        Stream.fromEffect(sample),
-        Stream.fromSchedule(Schedule.spaced(`${resourcePollIntervalMs} millis`)).pipe(
-          Stream.mapEffect(() => sample),
+      const fetchAndCache = client.systemPressure().pipe(
+        Effect.tap((raw) => Effect.sync(() => store.setSystemPressure(raw))),
+        Effect.map((raw) => mapPressureToTelemetry(raw, store.now(), resourcePollIntervalMs)),
+      );
+      const livePushes = listening<ResourceTelemetrySnapshot>((emit) =>
+        store.listenSystemPressure((raw) =>
+          emit(mapPressureToTelemetry(raw, store.now(), resourcePollIntervalMs)),
         ),
       );
+      // Only poll when `/ws` is disconnected; while `/ws` is live, `system_pressure_updated`
+      // pushes drive updates instantaneously with zero redundant HTTP polling.
+      const fallbackPoll = Stream.fromSchedule(
+        Schedule.spaced(`${resourcePollIntervalMs} millis`),
+      ).pipe(
+        Stream.filter(() => !store.isSocketConnected),
+        Stream.mapEffect(() => fetchAndCache),
+      );
+      const initial = Stream.fromEffect(
+        Effect.suspend(() => {
+          const cached = store.systemPressure();
+          if (cached !== null) {
+            return Effect.succeed(
+              mapPressureToTelemetry(cached, store.now(), resourcePollIntervalMs),
+            );
+          }
+          return fetchAndCache;
+        }),
+      );
+      return Stream.concat(initial, Stream.merge(livePushes, fallbackPoll));
     },
 
     [WS_METHODS.serverGetHostResources]: () =>
-      client
-        .systemPressure()
-        .pipe(Effect.map((raw) => mapPressureToHostResources(raw, store.now()))),
+      Effect.suspend(() => {
+        const cached = store.systemPressure();
+        if (cached !== null && store.isSocketConnected) {
+          return Effect.succeed(mapPressureToHostResources(cached, store.now()));
+        }
+        return client.systemPressure().pipe(
+          Effect.tap((raw) => Effect.sync(() => store.setSystemPressure(raw))),
+          Effect.map((raw) => mapPressureToHostResources(raw, store.now())),
+        );
+      }),
 
     [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
       client.systemPressure().pipe(

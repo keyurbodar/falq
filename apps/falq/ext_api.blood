@@ -2314,6 +2314,7 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     add_wave1_routes(mut b, policy)?
     add_wave2_routes(mut b, policy)?
     add_wave3_routes(mut b, policy)?
+    add_wave4_routes(mut b, policy)?
     if default_falq_namespace_registry() is .Ok(reg) {
         let r = reg.clone()
         if r.route_id("limit_recovery", 0u32) is .Ok(base) {
@@ -2683,6 +2684,9 @@ pub fn handle_falq_ext_request(
                         return resp
                     }
                     if dispatch_wave3_route(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
+                    if dispatch_wave4_route(req.route_id, fx, req) is .Some(resp) {
                         return resp
                     }
                 }

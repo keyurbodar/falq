@@ -18,6 +18,7 @@ export interface RedeemedFalqPairing {
   readonly access_key: string;
   readonly environment_id: string;
   readonly server_url: string;
+  readonly routes?: readonly string[] | undefined;
 }
 
 function isParsedPairLink(value: unknown): value is ParsedPairLink {
@@ -121,9 +122,18 @@ export async function redeemFalqPairing(
   if (!isRedeemedFalqPairing(payload)) {
     throw new Error("Invalid pairing response from Falq server.");
   }
+  const serverUrl = payload.server_url.trim() || base;
+  const rawRoutes = (payload as unknown as Record<string, unknown>).routes;
+  const routes = Array.isArray(rawRoutes)
+    ? rawRoutes
+        .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+        .map((r) => r.trim())
+    : [];
+  const mergedRoutes = routes.includes(serverUrl) ? routes : [serverUrl, ...routes];
   return {
     access_key: payload.access_key,
     environment_id: payload.environment_id,
-    server_url: payload.server_url.trim() || base,
+    server_url: serverUrl,
+    ...(mergedRoutes.length > 0 ? { routes: mergedRoutes } : {}),
   };
 }

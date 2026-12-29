@@ -5,32 +5,26 @@ import { useEffect, useRef, useState } from "react";
 import { Platform } from "nitro-ui-core";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
+import { getFalqPushEndpoint, setFalqPushEndpoint, syncPushRegistration } from "../../falq/deviceSync.ts";
 import { onAppStateChange } from "../../platform/deviceSignals.ts";
 import { t3Platform } from "../../platform/native.ts";
-import { cloudAccountAtom, cloudAccountLoadedAtom } from "../../state/cloud.ts";
 import { environmentCatalog } from "../../state/environments.ts";
 import {
   preferencesAtom,
   preferencesLoadedAtom,
   savePreferences,
 } from "../../state/preferences.ts";
-import { appAtomRegistry } from "../../state/registry.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { showAlert } from "../../ui/uikit.ts";
-import {
-  applyLiveActivityUpdatesPreference,
-  isLiveActivityEnvironmentUpdateError,
-} from "../notifications/liveActivityPreferences.ts";
 import {
   type NotificationPermission,
   pushRegistrationAtom,
   readNotificationPermission,
-  readPushSessionClerkToken,
   refreshPushRegistration,
   requestNotificationPermission,
+  updateLiveActivityRegistrationPreference,
 } from "../notifications/pushRegistration.ts";
 import { ActionRow, Note, SettingsPage, ToggleRow } from "./controls.tsx";
-import { openAccount } from "./T3ConnectProfilePage.tsx";
 
 async function alertOpenSettings(title: string, message: string): Promise<void> {
   const buttons = [
@@ -51,11 +45,9 @@ function isAndroidLiveUpdateSettingsSupported(): boolean {
   }
 }
 
-/** Settings → Notifications: Device Notifications and iOS Live Activities / Android Live Updates. */
+/** Settings → Notifications: UnifiedPush / device notifications and ongoing agent activity. */
 export function NotificationsScreen() {
   const m = useMessages();
-  const account = useAtomValue(cloudAccountAtom);
-  const accountLoaded = useAtomValue(cloudAccountLoadedAtom);
   const registration = useAtomValue(pushRegistrationAtom);
   const preferences = useAtomValue(preferencesAtom);
   const preferencesLoaded = useAtomValue(preferencesLoadedAtom);
@@ -68,7 +60,6 @@ export function NotificationsScreen() {
 
   const isAndroid = Platform.OS === "android";
   const supportsAndroidLiveUpdateSettings = isAndroidLiveUpdateSettingsSupported();
-  const isSignedIn = account !== null;
   const environmentCount = catalog.entries.size;
 
   useEffect(() => {
@@ -87,29 +78,7 @@ export function NotificationsScreen() {
     };
   }, []);
 
-  const promptSignInForLiveActivities = async () => {
-    const choice = await showAlert(
-      mNow(msg`Sign in to ${{ product: "T3 Connect" }}`),
-      mNow(
-        msg`Live Activity updates require ${{ product: "T3 Connect" }} so relay can deliver updates to this device.`,
-      ),
-      [{ title: mNow(msg("Cancel")), style: "cancel" }, { title: mNow(msg("Continue")) }],
-    );
-    if (choice === 1) openAccount();
-  };
-
   const enableNotifications = async () => {
-    if (!isSignedIn) {
-      const choice = await showAlert(
-        mNow(msg`Sign in to ${{ product: "T3 Connect" }}`),
-        mNow(
-          msg`Notifications require ${{ product: "T3 Connect" }} so the relay can deliver them to this device.`,
-        ),
-        [{ title: mNow(msg("Cancel")), style: "cancel" }, { title: mNow(msg("Continue")) }],
-      );
-      if (choice === 1) openAccount();
-      return;
-    }
     if (permission === "denied") {
       await alertOpenSettings(
         mNow(msg("Notifications disabled")),
@@ -135,14 +104,12 @@ export function NotificationsScreen() {
       );
       return;
     }
-    const { status, withPushToken } = appAtomRegistry.get(pushRegistrationAtom);
-    if (next === "granted" && !(status === "registered" && withPushToken)) {
-      void showAlert(
-        mNow(msg("Couldn't finish enabling notifications")),
-        mNow(
-          msg`Notification access was granted, but this device could not be registered with ${{ product: "T3 Connect" }}. Notifications will start once registration succeeds.`,
-        ),
-      );
+    const existingEndpoint = getFalqPushEndpoint();
+    if (existingEndpoint) {
+      setFalqPushEndpoint(existingEndpoint);
+      await syncPushRegistration(existingEndpoint);
+    } else {
+      await refreshPushRegistration();
     }
   };
 
@@ -160,16 +127,8 @@ export function NotificationsScreen() {
   const onOnlyWhenNeededChange = async (notificationsOnlyWhenNeeded: boolean) => {
     setSavingOnlyWhenNeeded(true);
     try {
-      // The switch reads memory, so the relay follows it even if the file write fails.
       await savePreferences({ notificationsOnlyWhenNeeded }).catch(() => undefined);
-      if (!(await refreshPushRegistration())) {
-        void showAlert(
-          mNow(msg("Couldn't update notifications")),
-          mNow(
-            msg`Your choice is saved, but this device could not reach ${{ product: "T3 Connect" }}. It will apply the next time you open the app.`,
-          ),
-        );
-      }
+      await refreshPushRegistration();
     } finally {
       setSavingOnlyWhenNeeded(false);
     }
@@ -177,10 +136,6 @@ export function NotificationsScreen() {
 
   const onLiveActivitiesChange = async (enabled: boolean) => {
     if (liveActivityWriteInFlight.current) return;
-    if (enabled && !isSignedIn) {
-      await promptSignInForLiveActivities();
-      return;
-    }
 
     liveActivityWriteInFlight.current = true;
     setLiveActivityUpdating(true);
@@ -204,76 +159,26 @@ export function NotificationsScreen() {
         }
       }
 
-      const clerkToken = isSignedIn ? await readPushSessionClerkToken() : null;
-      if (enabled && !clerkToken) {
-        await promptSignInForLiveActivities();
-        return;
-      }
-
-      const { someUnsupported } = await applyLiveActivityUpdatesPreference({
-        enabled,
-        previousEnabled: preferences.liveActivitiesEnabled,
-        clerkToken,
-      });
-
-      if (someUnsupported) {
-        void showAlert(
-          mNow(msg("Some environments need an update")),
-          mNow(
-            msg(
-              "The device preference was saved. Update older environment servers to apply the setting there.",
-            ),
-          ),
-        );
-      } else if (enabled) {
-        if (appAtomRegistry.get(pushRegistrationAtom).status === "registered") {
-          void showAlert(
-            isAndroid
-              ? mNow(msg("Ongoing activity enabled"))
-              : mNow(msg("Live Activities enabled")),
-            environmentCount > 0
-              ? mNow(msg("Agent activity updates are enabled for eligible environments."))
-              : mNow(
-                  msg(
-                    "Agent activity updates are enabled. Add an environment to start receiving updates.",
-                  ),
-                ),
-          );
-        } else {
-          void showAlert(
-            mNow(msg("Couldn't finish enabling activity updates")),
-            mNow(
-              msg`This device could not be registered with ${{ product: "T3 Connect" }}, so activity updates won't appear yet. They'll start once registration succeeds.`,
-            ),
-          );
-        }
-      }
+      await savePreferences({ liveActivitiesEnabled: enabled });
+      await updateLiveActivityRegistrationPreference(enabled);
     } catch (error) {
-      if (isLiveActivityEnvironmentUpdateError(error)) {
-        void showAlert(
-          mNow(msg("Some environments were updated")),
-          mNow(
-            msg`The device setting was not saved. The new setting was applied to: ${{ environments: error.updatedEnvironments.join(", ") }}.`,
-          ),
-        );
-      } else {
-        void showAlert(
-          isAndroid
-            ? mNow(msg("Ongoing activity unavailable"))
-            : mNow(msg("Live Activities unavailable")),
-          error instanceof Error
-            ? (errorDisplayMessage(error, mNow) ?? error.message)
-            : mNow(msg("Could not enable agent activity updates.")),
-        );
-      }
+      void showAlert(
+        isAndroid
+          ? mNow(msg("Ongoing activity unavailable"))
+          : mNow(msg("Live Activities unavailable")),
+        error instanceof Error
+          ? (errorDisplayMessage(error, mNow) ?? error.message)
+          : mNow(msg("Could not enable agent activity updates.")),
+      );
     } finally {
       liveActivityWriteInFlight.current = false;
       setLiveActivityUpdating(false);
     }
   };
 
-  const notificationsReady = registration.status === "registered" && registration.withPushToken;
-  const deviceRegistered = registration.status === "registered";
+  const notificationsReady =
+    permission === "granted" &&
+    (registration.status === "registered" || getFalqPushEndpoint() !== null || environmentCount > 0);
   const liveActivityTitle = isAndroid
     ? supportsAndroidLiveUpdateSettings
       ? m(msg("Agent Live Updates"))
@@ -282,12 +187,9 @@ export function NotificationsScreen() {
   const liveActivityDescription = isAndroid
     ? m(msg("Show running agents and pending approvals in an ongoing notification"))
     : m(msg("Show running agents and pending approvals on the Lock Screen and Dynamic Island"));
-  const liveActivityChecked =
-    !accountLoaded || !preferencesLoaded
-      ? null
-      : isSignedIn &&
-        (preferences.liveActivitiesEnabled || liveActivityUpdating) &&
-        deviceRegistered;
+  const liveActivityChecked = !preferencesLoaded
+    ? null
+    : preferences.liveActivitiesEnabled || liveActivityUpdating;
 
   return (
     <SettingsPage>
@@ -295,10 +197,10 @@ export function NotificationsScreen() {
         <ToggleRow
           title={m(msg("Device Notifications"))}
           description={m(
-            msg("Approvals, questions and finished work, from every environment on your account"),
+            msg("Approvals, questions and finished work, delivered directly by your Falq server"),
           )}
-          value={permission === "checking" ? null : permission === "granted" && notificationsReady}
-          disabled={!accountLoaded || requesting}
+          value={permission === "checking" ? null : notificationsReady}
+          disabled={requesting}
           onChange={onNotificationsChange}
         />
         <ToggleRow
@@ -312,21 +214,9 @@ export function NotificationsScreen() {
           title={liveActivityTitle}
           description={liveActivityDescription}
           value={liveActivityChecked}
-          disabled={!accountLoaded || !preferencesLoaded || liveActivityUpdating}
+          disabled={!preferencesLoaded || liveActivityUpdating}
           onChange={(value) => void onLiveActivitiesChange(value)}
         />
-        {/* The switch reads off until this device registers, so it cannot turn a saved preference off. */}
-        {(!isSignedIn || !deviceRegistered) &&
-        accountLoaded &&
-        preferencesLoaded &&
-        preferences.liveActivitiesEnabled ? (
-          <ActionRow
-            icon="bolt.circle"
-            title={m(msg("Turn off Live Activity preference"))}
-            disabled={liveActivityUpdating}
-            onPress={() => void onLiveActivitiesChange(false)}
-          />
-        ) : null}
         {supportsAndroidLiveUpdateSettings ? (
           <ActionRow
             icon="bolt.circle"
@@ -344,9 +234,9 @@ export function NotificationsScreen() {
           />
         ) : null}
       </GroupedSection>
-      {!isSignedIn && accountLoaded ? (
+      {environmentCount === 0 ? (
         <Note>
-          {m(msg`Sign in to ${{ product: "T3 Connect" }} to receive notifications on this device.`)}
+          {m(msg("Pair a Falq server in Environments to receive UnifiedPush notifications."))}
         </Note>
       ) : null}
     </SettingsPage>

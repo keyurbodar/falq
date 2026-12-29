@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { Component, type ReactNode, useState, useSyncExternalStore } from "react";
 import { Text, View } from "nitro-ui-renderer";
 
+import { Pressable } from "../ui/Pressable.tsx";
 import {
   activeModeIdAtom,
   activeModePathAtom,
@@ -86,7 +87,7 @@ export class ModeErrorBoundary extends Component<
           padding: 24,
           gap: 12,
         }}
-        backgroundColor="#09090b"
+        style={{ background: "#09090b" }}
       >
         <Text fontSize={16} fontWeight="semibold" color="#f4f4f5">
           Mode crashed
@@ -95,26 +96,24 @@ export class ModeErrorBoundary extends Component<
           {message}
         </Text>
         <View layout={{ flexDirection: "row", gap: 10, marginTop: 8 }}>
-          <View
+          <Pressable
             layout={{ paddingHorizontal: 14, paddingVertical: 8 }}
-            backgroundColor="#27272a"
-            borderRadius={8}
-            onTap={() => this.setState({ error: undefined, quarantined: false })}
+            style={{ background: "#27272a", cornerRadius: 8 }}
+            onPress={() => this.setState({ error: undefined, quarantined: false })}
           >
             <Text fontSize={13} fontWeight="medium" color="#f4f4f5">
               Retry
             </Text>
-          </View>
-          <View
+          </Pressable>
+          <Pressable
             layout={{ paddingHorizontal: 14, paddingVertical: 8 }}
-            backgroundColor="#2563eb"
-            borderRadius={8}
-            onTap={this.props.onExit}
+            style={{ background: "#2563eb", cornerRadius: 8 }}
+            onPress={this.props.onExit}
           >
             <Text fontSize={13} fontWeight="semibold" color="#ffffff">
               Falq Code
             </Text>
-          </View>
+          </Pressable>
         </View>
       </View>
     );
@@ -183,13 +182,21 @@ export function ModeHost({ host = mobileExtensionHost, children }: ModeHostProps
           gap: 6,
         }}
       >
-        <View
-          layout={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 5 }}
-          backgroundColor="rgba(18, 18, 22, 0.76)"
-          borderColor="rgba(255, 255, 255, 0.14)"
-          borderWidth={1}
-          borderRadius={999}
-          onTap={() => {
+        <Pressable
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderWidth: 1,
+          }}
+          style={{
+            background: "rgba(18, 18, 22, 0.76)",
+            borderColor: "rgba(255, 255, 255, 0.14)",
+            cornerRadius: 999,
+          }}
+          onPress={() => {
             if (fullModes.length > 1) {
               setSwitcherOpen((open) => !open);
             } else {
@@ -200,20 +207,21 @@ export function ModeHost({ host = mobileExtensionHost, children }: ModeHostProps
           <Text fontSize={11} fontWeight="medium" color="#e4e4e7">
             ← Falq
           </Text>
-        </View>
+        </Pressable>
 
         {switcherOpen ? (
           <View
-            layout={{ padding: 6, gap: 4, minWidth: 148 }}
-            backgroundColor="rgba(18, 18, 22, 0.94)"
-            borderColor="rgba(255, 255, 255, 0.14)"
-            borderWidth={1}
-            borderRadius={10}
+            layout={{ padding: 6, gap: 4, minWidth: 148, borderWidth: 1 }}
+            style={{
+              background: "rgba(18, 18, 22, 0.94)",
+              borderColor: "rgba(255, 255, 255, 0.14)",
+              cornerRadius: 10,
+            }}
           >
-            <View
+            <Pressable
               layout={{ paddingHorizontal: 10, paddingVertical: 7 }}
-              borderRadius={6}
-              onTap={() => {
+              style={{ cornerRadius: 6 }}
+              onPress={() => {
                 setSwitcherOpen(false);
                 exitActiveMode();
               }}
@@ -221,14 +229,17 @@ export function ModeHost({ host = mobileExtensionHost, children }: ModeHostProps
               <Text fontSize={12} fontWeight="semibold" color="#f4f4f5">
                 Falq Code
               </Text>
-            </View>
+            </Pressable>
             {fullModes.map((mode) => (
-              <View
+              <Pressable
                 key={mode.id}
                 layout={{ paddingHorizontal: 10, paddingVertical: 7 }}
-                backgroundColor={mode.extId === route.extId ? "rgba(59, 130, 246, 0.25)" : "transparent"}
-                borderRadius={6}
-                onTap={() => {
+                style={{
+                  background:
+                    mode.extId === route.extId ? "rgba(59, 130, 246, 0.25)" : "transparent",
+                  cornerRadius: 6,
+                }}
+                onPress={() => {
                   setSwitcherOpen(false);
                   setActiveMode(mode.extId);
                 }}
@@ -236,7 +247,7 @@ export function ModeHost({ host = mobileExtensionHost, children }: ModeHostProps
                 <Text fontSize={12} color="#e4e4e7">
                   {mode.title ?? mode.extId}
                 </Text>
-              </View>
+              </Pressable>
             ))}
           </View>
         ) : null}

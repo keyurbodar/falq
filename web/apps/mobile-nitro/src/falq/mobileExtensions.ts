@@ -30,6 +30,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { createElement, useCallback, useEffect, useState } from "react";
 
 import { platformFetch } from "../platform/globals.ts";
+import { savePreferences } from "../state/preferences.ts";
 import { appAtomRegistry } from "../state/registry.ts";
 import { getFalqCoreNative } from "./falqBridge.ts";
 import { type FalqLuaUiTree, LuaUiTreeView } from "./LuaUiTreeView.tsx";
@@ -100,6 +101,13 @@ export interface MobileThemeSkin {
   readonly name: string;
   readonly light?: Readonly<Record<string, string>> | undefined;
   readonly dark?: Readonly<Record<string, string>> | undefined;
+  readonly tokens?: Readonly<Record<string, string>> | undefined;
+  readonly mobile?:
+    | {
+        readonly light?: Readonly<Record<string, string>> | undefined;
+        readonly dark?: Readonly<Record<string, string>> | undefined;
+      }
+    | undefined;
 }
 
 /**
@@ -133,8 +141,10 @@ export interface MobileExtensionListing {
   readonly allExtensions: readonly MobileExtensionMetadata[];
   /** Extensions eligible to mount on mobile (`bundle_url` non-empty for TSX, or shared `ui.lua`). */
   readonly mountableExtensions: readonly MobileExtensionMetadata[];
-  /** Highest-priority validated `theme.json` skin, or `null`. */
+  /** Active `theme.json` skin (selected by `active_theme`, or highest-priority when omitted), or `null`. */
   readonly theme: MobileThemeSkin | null;
+  /** Server-reported active theme id (`active_theme`), if provided. */
+  readonly activeThemeId?: string | null | undefined;
   readonly tokenPins: Readonly<Record<string, string>>;
 }
 
@@ -214,15 +224,66 @@ export function validateMobileThemeJson(
     }
     return Object.keys(out).length > 0 ? out : undefined;
   };
-  const light = readPalette(parsed.light);
-  const dark = readPalette(parsed.dark);
-  if (!light && !dark) return null;
+  const mobileBlock = isRecord(parsed.mobile) ? parsed.mobile : null;
+  const tokens = readPalette(parsed.tokens);
+  const mobileLight = readPalette(mobileBlock?.light);
+  const mobileDark = readPalette(mobileBlock?.dark);
+  const rawLight = readPalette(parsed.light);
+  const rawDark = readPalette(parsed.dark);
+  const light =
+    rawLight || mobileLight
+      ? { ...(tokens ?? {}), ...(rawLight ?? {}), ...(mobileLight ?? {}) }
+      : undefined;
+  const dark =
+    rawDark || mobileDark
+      ? { ...(tokens ?? {}), ...(rawDark ?? {}), ...(mobileDark ?? {}) }
+      : undefined;
+  if (!light && !dark && !tokens) return null;
+  const mobile =
+    mobileLight || mobileDark
+      ? {
+          ...(mobileLight ? { light: mobileLight } : {}),
+          ...(mobileDark ? { dark: mobileDark } : {}),
+        }
+      : undefined;
   return {
     id: nonEmptyText(parsed.id) ?? id,
     name: nonEmptyText(parsed.name) ?? id,
     ...(light ? { light } : {}),
     ...(dark ? { dark } : {}),
+    ...(tokens ? { tokens } : {}),
+    ...(mobile ? { mobile } : {}),
   };
+}
+
+const DEFAULT_SYSTEM_THEME_IDS: ReadonlySet<string> = new Set([
+  "default",
+  "system",
+  "material-you",
+]);
+
+function isClearedThemeId(themeId: string | null | undefined): boolean {
+  const normalized = themeId?.trim().toLowerCase() ?? "";
+  return normalized.length === 0 || DEFAULT_SYSTEM_THEME_IDS.has(normalized);
+}
+
+function findThemeSkinById(
+  extensions: readonly MobileExtensionMetadata[],
+  themeId: string,
+): MobileThemeSkin | null {
+  const needle = themeId.trim().toLowerCase();
+  if (!needle) return null;
+  for (const ext of extensions) {
+    if (!ext.theme) continue;
+    if (
+      ext.id.toLowerCase() === needle ||
+      ext.theme.id.toLowerCase() === needle ||
+      ext.name.toLowerCase() === needle
+    ) {
+      return ext.theme;
+    }
+  }
+  return null;
 }
 
 /**
@@ -230,6 +291,8 @@ export function validateMobileThemeJson(
  * - Preserves ALL extension entries in `allExtensions` (for Settings).
  * - Filters `mountableExtensions` to exclude disabled/quarantined extensions and Web-only UIs
  *   where `bundle_url` is empty (unless it is a mobile-eligible `ui.lua` extension).
+ * - Selects the active theme skin from `active_theme` when present (clearing to `null` for
+ *   `"default"`, `"system"`, `"material-you"`, or empty).
  */
 export function readMobileExtensionListing(
   body: unknown,
@@ -239,8 +302,19 @@ export function readMobileExtensionListing(
 ): MobileExtensionListing {
   const entries = Array.isArray(body) ? body : isRecord(body) ? body.extensions : null;
   const tokenPins = isRecord(body) ? readTokenPins(body.token_pins) : {};
+  const hasActiveThemeField =
+    isRecord(body) &&
+    (Object.prototype.hasOwnProperty.call(body, "active_theme") ||
+      Object.prototype.hasOwnProperty.call(body, "activeTheme"));
+  const activeThemeId = isRecord(body)
+    ? (nonEmptyText(body.active_theme) ?? nonEmptyText(body.activeTheme))
+    : null;
   if (!Array.isArray(entries)) {
-    return { ...EMPTY_MOBILE_LISTING, tokenPins };
+    return {
+      ...EMPTY_MOBILE_LISTING,
+      ...(hasActiveThemeField ? { activeThemeId } : {}),
+      tokenPins,
+    };
   }
 
   const allExtensions: MobileExtensionMetadata[] = [];
@@ -333,10 +407,18 @@ export function readMobileExtensionListing(
     }
   }
 
+  let selectedTheme: MobileThemeSkin | null = winningTheme?.skin ?? null;
+  if (hasActiveThemeField) {
+    selectedTheme = isClearedThemeId(activeThemeId)
+      ? null
+      : findThemeSkinById(allExtensions, activeThemeId!);
+  }
+
   return {
     allExtensions,
     mountableExtensions,
-    theme: winningTheme?.skin ?? null,
+    theme: selectedTheme,
+    ...(hasActiveThemeField ? { activeThemeId } : {}),
     tokenPins,
   };
 }
@@ -407,6 +489,7 @@ export class ExtensionCrashGuard {
 export type MobileExtensionEventName =
   | "extension_updated"
   | "extensions_reloaded"
+  | "theme_updated"
   | "ext_ui_updated"
   | "marks_updated"
   | "ext_kv_updated"
@@ -420,6 +503,7 @@ export interface MobileExtensionEvent {
 const MOBILE_SERVER_EVENTS: readonly MobileExtensionEventName[] = [
   "extension_updated",
   "extensions_reloaded",
+  "theme_updated",
   "ext_ui_updated",
   "marks_updated",
   "ext_kv_updated",
@@ -680,6 +764,14 @@ interface LoadedMobileExtension {
   readonly dispose: (() => void) | null;
 }
 
+export interface MobileSlotRegistration {
+  readonly id: string;
+  readonly extId: string;
+  readonly versionHash: string;
+  readonly slotName: string;
+  readonly component: import("react").ComponentType<Record<string, unknown>>;
+}
+
 function fingerprintOf(ext: MobileExtensionMetadata): string {
   return JSON.stringify([
     ext.bundleUrl,
@@ -722,12 +814,15 @@ export class MobileExtensionHost {
 
   readonly #options: MobileExtensionHostOptions;
   readonly #loaded = new Map<string, LoadedMobileExtension>();
+  readonly #mobileSlots = new Map<string, MobileSlotRegistration[]>();
   readonly #listeners = new Set<() => void>();
   #states: ReadonlyMap<string, MobileExtensionLoadState> = new Map();
   #allMetadata: readonly MobileExtensionMetadata[] = [];
   #activeTheme: MobileThemeSkin | null = null;
   #lastConnection: MobileServerConnection | null = null;
   #refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #pulledLocalDb = new Set<string>();
+  readonly #localDbPushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   #running: Promise<void> | null = null;
   #queued: {
     readonly listing: MobileExtensionListing;
@@ -887,10 +982,29 @@ export class MobileExtensionHost {
             pageSlots: this.pageSlots,
             topics: this.topics,
             transport,
+            onLocalExec: (extId, sql) => {
+              this.scheduleLocalModeSnapshotPush(extId, {
+                lastSql: sql,
+                updatedAtMs: Date.now(),
+              });
+            },
             ...(this.#options.resolveOsNative
               ? { resolveOsNative: this.#options.resolveOsNative }
               : {}),
           });
+          if (
+            (ext.rawCaps.includes("sqlite") || ext.rawCaps.includes("local_db")) &&
+            !this.#pulledLocalDb.has(ext.id)
+          ) {
+            this.#pulledLocalDb.add(ext.id);
+            void pullLocalModeSnapshot({ connection, extId: ext.id })
+              .then((snapshot) => {
+                if (snapshot !== null) {
+                  this.topics.publish(`local_db_snapshot:${ext.id}`, snapshot);
+                }
+              })
+              .catch(() => undefined);
+          }
           const result = await withTimeout(
             runWithMobileSdkContext(sdk, () => Promise.resolve(setup(sdk))),
             `Setup for "${ext.id}"`,
@@ -939,6 +1053,7 @@ export class MobileExtensionHost {
       for (const [id] of removed) {
         this.registry.deactivate(id);
         this.pageSlots.clearExtension(id);
+        this.#clearMobileSlots(id);
         this.#loaded.delete(id);
       }
       for (const { ext, registrations, loaded } of prepared) {
@@ -972,6 +1087,7 @@ export class MobileExtensionHost {
     if (
       event.name !== "extension_updated" &&
       event.name !== "extensions_reloaded" &&
+      event.name !== "theme_updated" &&
       event.name !== "reconnected"
     ) {
       return;
@@ -987,6 +1103,104 @@ export class MobileExtensionHost {
     this.#refreshTimer = setTimeout(() => {
       void this.syncFromServer(connection);
     }, REFRESH_DEBOUNCE_MS);
+  }
+
+  /** Immediately applies a live server `theme_updated` event and triggers a fast server refresh. */
+  applyThemeFromServerEvent(themeId: string, appearance?: string): void {
+    const normalizedAppearance = appearance?.trim().toLowerCase();
+    if (normalizedAppearance === "light" || normalizedAppearance === "dark") {
+      void savePreferences({ theme: normalizedAppearance });
+    } else if (normalizedAppearance === "system" || normalizedAppearance === "auto") {
+      void savePreferences({ theme: "auto" });
+    }
+
+    if (isClearedThemeId(themeId)) {
+      this.#activeTheme = null;
+      this.#notify();
+    } else {
+      const matched = findThemeSkinById(this.#allMetadata, themeId);
+      if (matched !== null) {
+        this.#activeTheme = matched;
+        this.#notify();
+      }
+    }
+
+    this.handleExtensionEvent(
+      { name: "theme_updated", data: { theme: themeId, appearance } },
+      { immediate: true },
+    );
+  }
+
+  /** Triggers an immediate refresh from the last connected server, if any. */
+  refresh(options?: { readonly immediate?: boolean }): Promise<MobileExtensionListing | null> {
+    if (!this.#lastConnection) return Promise.resolve(null);
+    if (options?.immediate === false) {
+      this.handleExtensionEvent({ name: "extensions_reloaded", data: null });
+      return Promise.resolve(null);
+    }
+    return this.syncFromServer(this.#lastConnection);
+  }
+
+  /** Schedules a debounced `pushLocalModeSnapshot` after `sdk.db.localExec` writes. */
+  scheduleLocalModeSnapshotPush(
+    extId: string,
+    snapshot: JsonValue,
+    debounceMs = 1_500,
+  ): void {
+    const connection = this.#lastConnection;
+    if (!connection) return;
+    const existing = this.#localDbPushTimers.get(extId);
+    if (existing !== undefined) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.#localDbPushTimers.delete(extId);
+      void pushLocalModeSnapshot({
+        connection,
+        extId,
+        snapshot,
+      }).catch(() => undefined);
+    }, Math.max(0, debounceMs));
+    this.#localDbPushTimers.set(extId, timer);
+  }
+
+  /** Registers a mobile-specific slot component (e.g. `thread.header`, `settings.top`). */
+  registerMobileSlot(
+    extId: string,
+    versionHash: string,
+    slotName: string,
+    component: import("react").ComponentType<Record<string, unknown>>,
+  ): Disposer {
+    const entry: MobileSlotRegistration = {
+      id: `${extId}:${slotName}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+      extId,
+      versionHash,
+      slotName,
+      component,
+    };
+    const existing = this.#mobileSlots.get(slotName) ?? [];
+    this.#mobileSlots.set(slotName, [...existing, entry]);
+    this.#notify();
+    return () => {
+      const current = this.#mobileSlots.get(slotName);
+      if (!current) return;
+      const next = current.filter((item) => item.id !== entry.id);
+      if (next.length === 0) this.#mobileSlots.delete(slotName);
+      else this.#mobileSlots.set(slotName, next);
+      this.#notify();
+    };
+  }
+
+  /** Returns all non-quarantined mobile-specific slot registrations for `slotName`. */
+  getMobileSlots(slotName: string): readonly MobileSlotRegistration[] {
+    const list = this.#mobileSlots.get(slotName) ?? [];
+    return list.filter((entry) => !this.registry.isQuarantined(entry.extId));
+  }
+
+  #clearMobileSlots(extId: string): void {
+    for (const [slotName, list] of this.#mobileSlots) {
+      const next = list.filter((entry) => entry.extId !== extId);
+      if (next.length === 0) this.#mobileSlots.delete(slotName);
+      else this.#mobileSlots.set(slotName, next);
+    }
   }
 
   /** Resolves a `chrome = "full"` Mode route by `modeId` (and optional sub-path). */
@@ -1013,6 +1227,12 @@ export class MobileExtensionHost {
 
   dispose(): void {
     clearTimeout(this.#refreshTimer);
+    for (const timer of this.#localDbPushTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.#localDbPushTimers.clear();
+    this.#pulledLocalDb.clear();
+    this.#mobileSlots.clear();
     for (const [id, loaded] of this.#loaded) {
       try {
         loaded.dispose?.();
@@ -1057,6 +1277,11 @@ mobileExtensionHost.subscribe(() => {
   appAtomRegistry.set(mobileExtensionsMetadataAtom, mobileExtensionHost.getAllMetadata());
   appAtomRegistry.set(activeMobileThemeOverlayAtom, mobileExtensionHost.getActiveTheme());
 });
+
+/** Applies a live `/ws` `theme_updated` event immediately and refreshes from the server. */
+export function applyThemeFromServerEvent(themeId: string, appearance?: string): void {
+  mobileExtensionHost.applyThemeFromServerEvent(themeId, appearance);
+}
 
 /** Activates a `chrome = "full"` Mode by id (and optional sub-path). */
 export function setActiveMode(modeId: string | null, path?: string): void {

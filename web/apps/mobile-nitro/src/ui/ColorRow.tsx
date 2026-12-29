@@ -1,3 +1,4 @@
+import { COLOR_SWATCH_ROWS } from "@falq/client-runtime/color-picker";
 import { msg } from "gt-i18n";
 import { Platform } from "nitro-ui-core";
 import { Text, View } from "nitro-ui-renderer";
@@ -28,6 +29,7 @@ export function ColorRow(props: {
   const { label, disabled = false, canClear = false } = props;
   /** What the picker shows, until it closed and that is saved. */
   const [picked, setPicked] = useState<{ readonly color: string | undefined } | null>(null);
+  const [swatchesOpen, setSwatchesOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const last = useRef<{ readonly color: string | undefined } | null>(null);
   // The picker stays open while the page changes, and its color belongs on what is saved by then.
@@ -52,8 +54,14 @@ export function ColorRow(props: {
   const open = () => {
     dismissKeyboard();
     if (Platform.OS === "ios") pickSystemColor(label, color, show, () => void save());
-    else setSheetOpen(true);
+    else setSwatchesOpen((was) => !was);
   };
+  const pickInline = (next: string | undefined) => {
+    show(next);
+    setSwatchesOpen(false);
+    void save();
+  };
+  const quickSwatches = COLOR_SWATCH_ROWS[0] ?? [];
   const text =
     color === undefined
       ? m(msg({ context: "the color when none is chosen" })`Default`)
@@ -116,6 +124,92 @@ export function ColorRow(props: {
           />
         )}
       </Pressable>
+      {Platform.OS !== "ios" && swatchesOpen && !disabled ? (
+        <View
+          layout={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 10,
+            paddingLeft: 18,
+            paddingRight: 18,
+            paddingBottom: 12,
+          }}
+        >
+          {quickSwatches.map(({ color: swatchColor, label: swatchLabel }) => {
+            const selected = color?.toLowerCase() === swatchColor.toLowerCase();
+            return (
+              <Pressable
+                key={swatchColor}
+                onPress={() => pickInline(swatchColor)}
+                accessibilityTitle={m(swatchLabel)}
+                layout={{
+                  width: 32,
+                  height: 32,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderWidth: selected ? 2 : 0,
+                }}
+                style={{ borderColor: theme.foreground, cornerRadius: 16 }}
+              >
+                <View
+                  layout={{ width: 24, height: 24, borderWidth: 1 }}
+                  style={{
+                    background: swatchColor,
+                    borderColor: theme.border,
+                    cornerRadius: 12,
+                  }}
+                />
+              </Pressable>
+            );
+          })}
+          {canClear && color !== undefined ? (
+            <Pressable
+              onPress={() => pickInline(undefined)}
+              accessibilityTitle={m(msg("Use default"))}
+              layout={{
+                height: 30,
+                paddingHorizontal: 10,
+                alignItems: "center",
+                justifyContent: "center",
+                borderWidth: 1,
+              }}
+              style={{
+                background: theme.secondaryFill,
+                borderColor: theme.border,
+                cornerRadius: 15,
+              }}
+            >
+              <Text fontSize={12} color={theme.foreground}>
+                {m(msg({ context: "the color when none is chosen" })`Default`)}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            onPress={() => {
+              setSwatchesOpen(false);
+              setSheetOpen(true);
+            }}
+            accessibilityTitle={m(msg("More colors"))}
+            layout={{
+              height: 30,
+              paddingHorizontal: 10,
+              alignItems: "center",
+              justifyContent: "center",
+              borderWidth: 1,
+            }}
+            style={{
+              background: theme.secondaryFill,
+              borderColor: theme.border,
+              cornerRadius: 15,
+            }}
+          >
+            <Text fontSize={12} color={theme.foreground}>
+              {m(msg("Custom"))}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
       {sheetOpen ? (
         <ColorSheet
           title={label}

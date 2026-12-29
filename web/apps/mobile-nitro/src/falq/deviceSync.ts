@@ -24,6 +24,10 @@ const UNIFIED_PUSH_ENDPOINT_KEY = "falq.unifiedpush.endpoint";
 
 let activeThreadId: string | null = null;
 const activeSyncListeners = new Set<() => void>();
+const activePushTargets = new Map<
+  string,
+  { readonly httpBaseUrl: string; readonly bearerToken: string | null }
+>();
 
 export function getFalqActiveThreadId(): string | null {
   return activeThreadId;
@@ -154,10 +158,48 @@ export interface StartFalqDeviceSyncParams {
 }
 
 /**
+ * Saves an optional new UnifiedPush/FCM endpoint and immediately registers it with every
+ * currently connected Falq environment via `POST /api/v1/push/register`.
+ */
+export async function syncPushRegistration(endpoint?: string | null): Promise<boolean> {
+  if (endpoint !== undefined) {
+    setFalqPushEndpoint(endpoint);
+  }
+  const resolvedEndpoint = endpoint === undefined ? getFalqPushEndpoint() : endpoint?.trim() || null;
+  if (!resolvedEndpoint) return false;
+  if (activePushTargets.size === 0) return true;
+
+  const deviceId = (() => {
+    try {
+      return loadOrCreateDeviceId();
+    } catch {
+      return "ephemeral-mobile-device";
+    }
+  })();
+
+  const results = await Promise.all(
+    Array.from(activePushTargets.values()).map((target) =>
+      registerFalqPushEndpoint({
+        httpBaseUrl: target.httpBaseUrl,
+        bearerToken: target.bearerToken,
+        deviceId,
+        endpoint: resolvedEndpoint,
+      }),
+    ),
+  );
+  return results.some(Boolean);
+}
+
+/**
  * Starts UnifiedPush token registration and a 20s foreground/background presence heartbeat
  * for a connected Falq environment. Returns a disposer that stops the heartbeat and listeners.
  */
 export function startFalqDeviceSync(params: StartFalqDeviceSyncParams): () => void {
+  const targetKey = `${normalizedBaseUrl(params.httpBaseUrl)}|${params.bearerToken ?? ""}`;
+  activePushTargets.set(targetKey, {
+    httpBaseUrl: params.httpBaseUrl,
+    bearerToken: params.bearerToken ?? null,
+  });
   const deviceId =
     params.deviceId ??
     (() => {
@@ -212,6 +254,7 @@ export function startFalqDeviceSync(params: StartFalqDeviceSyncParams): () => vo
 
   return () => {
     stopped = true;
+    activePushTargets.delete(targetKey);
     clearInterval(timer);
     stopAppState();
     activeSyncListeners.delete(onThreadChange);

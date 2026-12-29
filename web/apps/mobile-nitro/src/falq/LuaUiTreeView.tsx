@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { ScrollView, Text, TextInput, View } from "nitro-ui-renderer";
 
+import { Pressable } from "../ui/Pressable.tsx";
+
 export interface FalqLuaUiNode {
   readonly kind: string;
   readonly id: string;
@@ -74,21 +76,22 @@ function LuaInputNode({
         </Text>
       ) : null}
       <TextInput
-        value={draft}
+        defaultValue={node.value}
         placeholder={node.text}
-        onChangeText={(next: string) => setDraft(next)}
-        layout={{ flex: 1, height: 36, paddingHorizontal: 10 }}
-        backgroundColor="#18181b"
-        borderRadius={8}
-        borderWidth={1}
-        borderColor="#3f3f46"
+        onTextChanged={(change) => setDraft(change.text)}
+        layout={{ flex: 1, height: 36, paddingHorizontal: 10, borderWidth: 1 }}
+        style={{
+          background: "#18181b",
+          cornerRadius: 8,
+          borderColor: "#3f3f46",
+        }}
       />
       {node.action_id ? (
-        <View
+        <Pressable
+          disabled={disabled}
           layout={{ paddingHorizontal: 12, paddingVertical: 8 }}
-          backgroundColor="#2563eb"
-          borderRadius={8}
-          onTap={() => {
+          style={{ background: "#2563eb", cornerRadius: 8 }}
+          onPress={() => {
             if (!disabled && onAction) {
               onAction(node.action_id, JSON.stringify({ id: node.id, value: draft }));
             }
@@ -97,7 +100,7 @@ function LuaInputNode({
           <Text fontSize={12} fontWeight="semibold" color="#ffffff">
             Send
           </Text>
-        </View>
+        </Pressable>
       ) : null}
     </View>
   );
@@ -143,7 +146,11 @@ function LuaUiNodeView({
     case "col":
       return <View layout={{ flexDirection: "column", gap: 8 }}>{children()}</View>;
     case "row":
-      return <View layout={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>{children()}</View>;
+      return (
+        <View layout={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          {children()}
+        </View>
+      );
     case "text":
     case "markdown":
       return (
@@ -153,8 +160,11 @@ function LuaUiNodeView({
       );
     case "code":
       return (
-        <ScrollView horizontal layout={{ maxHeight: 240 }}>
-          <View layout={{ padding: 10 }} backgroundColor="#09090b" borderRadius={8} borderWidth={1} borderColor="#27272a">
+        <ScrollView layout={{ maxHeight: 240 }}>
+          <View
+            layout={{ padding: 10, borderWidth: 1 }}
+            style={{ background: "#09090b", cornerRadius: 8, borderColor: "#27272a" }}
+          >
             <Text fontSize={12} color="#e4e4e7">
               {node.text}
             </Text>
@@ -164,11 +174,8 @@ function LuaUiNodeView({
     case "badge":
       return (
         <View
-          layout={{ paddingHorizontal: 8, paddingVertical: 3, alignSelf: "flex-start" }}
-          backgroundColor={colors.bg}
-          borderColor={colors.border}
-          borderWidth={1}
-          borderRadius={999}
+          layout={{ paddingHorizontal: 8, paddingVertical: 3, alignSelf: "flex-start", borderWidth: 1 }}
+          style={{ background: colors.bg, borderColor: colors.border, cornerRadius: 999 }}
         >
           <Text fontSize={11} fontWeight="medium" color={colors.fg}>
             {node.text || node.label}
@@ -179,34 +186,45 @@ function LuaUiNodeView({
     case "action": {
       const btn = toneColor(node.tone || "accent");
       return (
-        <View
-          layout={{ paddingHorizontal: 12, paddingVertical: 8, alignSelf: "flex-start" }}
-          backgroundColor={btn.bg}
-          borderColor={btn.border}
-          borderWidth={1}
-          borderRadius={8}
-          onTap={() => fire()}
+        <Pressable
+          disabled={disabled}
+          layout={{
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            alignSelf: "flex-start",
+            borderWidth: 1,
+          }}
+          style={{ background: btn.bg, borderColor: btn.border, cornerRadius: 8 }}
+          onPress={() => fire()}
         >
           <Text fontSize={13} fontWeight="semibold" color={btn.fg}>
             {node.label || node.text}
           </Text>
-        </View>
+        </Pressable>
       );
     }
     case "input":
       return <LuaInputNode node={node} disabled={disabled} onAction={onAction} />;
     case "toggle":
       return (
-        <View
+        <Pressable
+          disabled={disabled}
           layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}
-          onTap={() => fire(JSON.stringify({ id: node.id, checked: !node.checked }))}
+          onPress={() => fire(JSON.stringify({ id: node.id, checked: !node.checked }))}
         >
           <View
-            layout={{ width: 20, height: 20, alignItems: "center", justifyContent: "center" }}
-            backgroundColor={node.checked ? "#2563eb" : "#27272a"}
-            borderRadius={5}
-            borderWidth={1}
-            borderColor={node.checked ? "#60a5fa" : "#52525b"}
+            layout={{
+              width: 20,
+              height: 20,
+              alignItems: "center",
+              justifyContent: "center",
+              borderWidth: 1,
+            }}
+            style={{
+              background: node.checked ? "#2563eb" : "#27272a",
+              cornerRadius: 5,
+              borderColor: node.checked ? "#60a5fa" : "#52525b",
+            }}
           >
             <Text fontSize={12} color="#ffffff">
               {node.checked ? "✓" : ""}
@@ -215,18 +233,15 @@ function LuaUiNodeView({
           <Text fontSize={13} color="#f4f4f5">
             {node.label || node.text}
           </Text>
-        </View>
+        </Pressable>
       );
     case "list":
       return <View layout={{ flexDirection: "column", gap: 6 }}>{children()}</View>;
     case "card":
       return (
         <View
-          layout={{ flexDirection: "column", gap: 8, padding: 12 }}
-          backgroundColor="#141417"
-          borderColor="#27272a"
-          borderWidth={1}
-          borderRadius={12}
+          layout={{ flexDirection: "column", gap: 8, padding: 12, borderWidth: 1 }}
+          style={{ background: "#141417", borderColor: "#27272a", cornerRadius: 12 }}
         >
           {node.label || node.text ? (
             <Text fontSize={13} fontWeight="semibold" color="#f4f4f5">
@@ -245,8 +260,14 @@ function LuaUiNodeView({
               {node.label}
             </Text>
           ) : null}
-          <View layout={{ height: 6, width: "100%" }} backgroundColor="#27272a" borderRadius={999}>
-            <View layout={{ height: 6, width: `${pct}%` }} backgroundColor="#60a5fa" borderRadius={999} />
+          <View
+            layout={{ height: 6, width: "100%" }}
+            style={{ background: "#27272a", cornerRadius: 999 }}
+          >
+            <View
+              layout={{ height: 6, width: `${pct}%` }}
+              style={{ background: "#60a5fa", cornerRadius: 999 }}
+            />
           </View>
         </View>
       );
@@ -254,13 +275,14 @@ function LuaUiNodeView({
     case "table":
       return (
         <View
-          layout={{ flexDirection: "column" }}
-          borderColor="#27272a"
-          borderWidth={1}
-          borderRadius={8}
+          layout={{ flexDirection: "column", borderWidth: 1 }}
+          style={{ borderColor: "#27272a", cornerRadius: 8 }}
         >
           {node.headers.length > 0 ? (
-            <View layout={{ flexDirection: "row", padding: 8, gap: 8 }} backgroundColor="#1f1f23">
+            <View
+              layout={{ flexDirection: "row", padding: 8, gap: 8 }}
+              style={{ background: "#1f1f23" }}
+            >
               {node.headers.map((h, i) => (
                 <Text key={i} fontSize={12} fontWeight="semibold" color="#e4e4e7" layout={{ flex: 1 }}>
                   {h}
@@ -269,18 +291,26 @@ function LuaUiNodeView({
             </View>
           ) : null}
           {node.rows.map((row, ri) => (
-            <View key={ri} layout={{ flexDirection: "row", padding: 8, gap: 8 }} borderTopWidth={1} borderColor="#27272a">
-              {row.map((cell, ci) => (
-                <Text key={ci} fontSize={12} color="#d4d4d8" layout={{ flex: 1 }}>
-                  {cell}
-                </Text>
-              ))}
+            <View key={ri} layout={{ flexDirection: "column" }}>
+              <View layout={{ height: 1, width: "100%" }} style={{ background: "#27272a" }} />
+              <View layout={{ flexDirection: "row", padding: 8, gap: 8 }}>
+                {row.map((cell, ci) => (
+                  <Text key={ci} fontSize={12} color="#d4d4d8" layout={{ flex: 1 }}>
+                    {cell}
+                  </Text>
+                ))}
+              </View>
             </View>
           ))}
         </View>
       );
     case "divider":
-      return <View layout={{ height: 1, width: "100%", marginVertical: 4 }} backgroundColor="#27272a" />;
+      return (
+        <View
+          layout={{ height: 1, width: "100%", marginVertical: 4 }}
+          style={{ background: "#27272a" }}
+        />
+      );
     default:
       return null;
   }

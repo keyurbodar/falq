@@ -7,7 +7,7 @@ import {
   EnvironmentRegistry,
 } from "@falq/client-runtime/connection";
 import { createEnvironmentPresentationAtoms } from "@falq/client-runtime/state/presentation";
-import { createRuntimeCommand } from "@falq/client-runtime/state/runtime";
+import { createRuntimeCommand, runAtomCommand } from "@falq/client-runtime/state/runtime";
 import {
   createEnvironmentShellAtoms,
   createEnvironmentSnapshotAtom,
@@ -20,8 +20,17 @@ import { Platform } from "nitro-ui-core";
 import { loadOrCreateDeviceId } from "../connection/backgroundActivity.ts";
 import { connectionAtomRuntime } from "../connection/runtime.ts";
 import { type ParsedPairLink, redeemFalqPairing } from "../falq/falqBridge.ts";
+import {
+  getEnvironmentRoutes,
+  raceFalqRoutes,
+  type RacedFalqRoute,
+  saveEnvironmentRoutes,
+} from "../falq/routeRacing.ts";
+import { onAppStateChange } from "../platform/deviceSignals.ts";
+import { platformFetch } from "../platform/globals.ts";
 import { randomUUID } from "../platform/native.ts";
 import { environmentCatalog } from "./environmentCatalog.ts";
+import { appAtomRegistry } from "./registry.ts";
 import { serverEnvironment } from "./server.ts";
 
 export { environmentCatalog };
@@ -121,9 +130,108 @@ export const connectFalqPairing = createRuntimeCommand(connectionAtomRuntime, {
       yield* registry
         .setEnabled(environmentId, true)
         .pipe(Effect.catchTags({ EnvironmentNotRegisteredError: () => Effect.void }));
+      const candidateRoutes =
+        redeemed.routes && redeemed.routes.length > 0 ? redeemed.routes : [httpBaseUrl];
+      saveEnvironmentRoutes(environmentId, candidateRoutes);
       return environmentId;
     }),
 });
+
+/**
+ * Races all saved LAN/Tailscale/HTTPS candidate routes for `environmentId` and switches the
+ * environment's active `httpBaseUrl` to the fastest reachable route if it changed.
+ */
+export async function resolveFastestFalqRoute(
+  environmentId: EnvironmentId,
+  options?: { readonly signal?: AbortSignal; readonly fetchFn?: typeof globalThis.fetch },
+): Promise<RacedFalqRoute | null> {
+  const routes = getEnvironmentRoutes(environmentId);
+  if (routes.length === 0) return null;
+  const fetcher = options?.fetchFn ?? platformFetch;
+  const winner = await raceFalqRoutes(
+    routes,
+    async (url, signal) => {
+      try {
+        const res = await fetcher(`${url}/api/v1/health`, { method: "GET", signal });
+        return res.ok || res.status === 401 || res.status === 404;
+      } catch {
+        return false;
+      }
+    },
+    options?.signal ? { signal: options.signal } : {},
+  );
+  if (!winner) return null;
+
+  try {
+    const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
+    const entry = catalog.entries.get(environmentId);
+    const currentUrl =
+      entry &&
+      entry.target._tag === "BearerConnectionTarget" &&
+      entry.profile._tag === "Some" &&
+      entry.profile.value._tag === "BearerConnectionProfile"
+        ? entry.profile.value.httpBaseUrl.replace(/\/+$/, "")
+        : null;
+    if (currentUrl && currentUrl !== winner.url) {
+      void runAtomCommand(appAtomRegistry, updateBearerConnection, {
+        environmentId,
+        httpBaseUrl: winner.url,
+      });
+    }
+  } catch {
+    // Ignore catalog lookup failures in isolated test environments.
+  }
+
+  return winner;
+}
+
+function readCurrentNetworkType(): string | null {
+  try {
+    const bridge = (
+      globalThis as {
+        readonly __FALQ_OS_BRIDGE__?: { readonly getNetworkType?: () => string };
+        readonly __FALQ_OS_NATIVE__?: { readonly getNetworkType?: () => string };
+      }
+    );
+    const getter = bridge.__FALQ_OS_BRIDGE__?.getNetworkType ?? bridge.__FALQ_OS_NATIVE__?.getNetworkType;
+    return typeof getter === "function" ? getter() : null;
+  } catch {
+    return null;
+  }
+}
+
+let lastObservedNetworkType: string | null = readCurrentNetworkType();
+let routeRacingListenerInstalled = false;
+
+/** Subscribes to foreground resume & network type changes (Wi-Fi <-> 5G) to re-race saved Falq routes. */
+export function ensureFalqRouteRacingObserver(): void {
+  if (routeRacingListenerInstalled) return;
+  routeRacingListenerInstalled = true;
+  try {
+    onAppStateChange((nextState) => {
+      if (nextState !== "active") return;
+      const nextNet = readCurrentNetworkType();
+      const networkChanged = nextNet !== null && nextNet !== lastObservedNetworkType;
+      lastObservedNetworkType = nextNet;
+      try {
+        const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
+        for (const [envId, entry] of catalog.entries) {
+          if (!entry.enabled) continue;
+          const routes = getEnvironmentRoutes(envId);
+          if (routes.length > 1 || (networkChanged && routes.length > 0)) {
+            void resolveFastestFalqRoute(envId);
+          }
+        }
+      } catch {
+        // Ignore when catalog is not initialized.
+      }
+    });
+  } catch {
+    // Non-fatal in headless test environments.
+  }
+}
+
+ensureFalqRouteRacingObserver();
 
 export const connectExpectedPairingUrl = createRuntimeCommand(connectionAtomRuntime, {
   label: "nitro:connection:connect-expected-pairing-url",

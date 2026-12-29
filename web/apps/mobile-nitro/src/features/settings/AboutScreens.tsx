@@ -13,6 +13,11 @@ import { Text, View } from "nitro-ui-renderer";
 import type { SettingsRoutes } from "../../routes.ts";
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { environmentCacheSize } from "../../connection/cache.ts";
+import {
+  checkForFalqMobileUpdate,
+  downloadAndInstallUpdate,
+  type FalqMobileUpdateInfo,
+} from "../../falq/selfUpdate.ts";
 import { openUrl, t3Platform } from "../../platform/native.ts";
 import { clearEnvironmentCaches } from "../../state/clientCache.ts";
 import { environmentCatalog, environmentPresentations } from "../../state/environments.ts";
@@ -27,7 +32,7 @@ import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { copyText, hitchRecorder, shareFile } from "../../ui/uikit.ts";
+import { copyText, hitchRecorder, shareFile, showAlert } from "../../ui/uikit.ts";
 import { WebView } from "../../ui/WebView.tsx";
 import { openStorePage, storePlatform, storeUpdateAtom } from "../appStore/storeUpdate.ts";
 import { ActionRow, ConfirmRow, Note, SettingsPage, TextBlock, ToggleRow } from "./controls.tsx";
@@ -41,6 +46,68 @@ export function AboutScreen() {
   const m = useMessages();
   const storeUpdate = useAtomValue(storeUpdateAtom);
   const isAndroid = Platform.OS === "android";
+  const [updateInfo, setUpdateInfo] = useState<FalqMobileUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+
+  const primaryHttpBaseUrl = (() => {
+    for (const presentation of presentations.values()) {
+      const entry = presentation.entry;
+      if (!entry.enabled) continue;
+      if (entry.target._tag === "PrimaryConnectionTarget") {
+        return entry.target.httpBaseUrl;
+      }
+      if (
+        entry.target._tag === "BearerConnectionTarget" &&
+        entry.profile._tag === "Some" &&
+        entry.profile.value._tag === "BearerConnectionProfile"
+      ) {
+        return entry.profile.value.httpBaseUrl;
+      }
+    }
+    return null;
+  })();
+
+  const handleUpdatePress = async () => {
+    if (checkingUpdate || installingUpdate) return;
+    if (updateInfo?.updateAvailable) {
+      const flavor = updateInfo.artifacts.standard ? "standard" : "full";
+      setInstallingUpdate(true);
+      setUpdateStatus(mNow(msg("Downloading…")));
+      try {
+        const result = await downloadAndInstallUpdate(updateInfo, flavor);
+        if (result.ok) {
+          setUpdateStatus(mNow(msg("Installer opened")));
+        } else {
+          setUpdateStatus(null);
+          void showAlert(mNow(msg("Update failed")), result.error);
+        }
+      } finally {
+        setInstallingUpdate(false);
+      }
+      return;
+    }
+
+    setCheckingUpdate(true);
+    setUpdateStatus(mNow(msg("Checking…")));
+    try {
+      const info = await checkForFalqMobileUpdate({
+        httpBaseUrl: primaryHttpBaseUrl,
+      });
+      setUpdateInfo(info);
+      if (info === null) {
+        setUpdateStatus(mNow(msg("Unavailable")));
+      } else if (info.updateAvailable) {
+        setUpdateStatus(`v${info.latestVersion}`);
+      } else {
+        setUpdateStatus(mNow(msg("Up to date")));
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   return (
     <SettingsPage>
       <GroupedSection
@@ -59,6 +126,17 @@ export function AboutScreen() {
           icon="info.circle"
           title={m(msg("Version"))}
           detail={t3Platform().appVersion()}
+        />
+        <GroupedRow
+          icon="arrow.down.circle"
+          title={
+            updateInfo?.updateAvailable
+              ? m(msg`Install Update v${{ version: updateInfo.latestVersion }}`)
+              : m(msg("Check for Updates"))
+          }
+          {...(updateStatus !== null ? { detail: updateStatus } : {})}
+          chevron={!checkingUpdate && !installingUpdate}
+          onPress={() => void handleUpdatePress()}
         />
         {storeUpdate === null ? null : (
           <GroupedRow

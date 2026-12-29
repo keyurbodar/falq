@@ -17,11 +17,14 @@ import { Platform } from "nitro-ui-core";
 import { RELAY_URL } from "../cloud/config.ts";
 import { layerFalqDeviceSync } from "../falq/deviceSync.ts";
 import {
+  applyThemeFromServerEvent,
   layerMobileExtensions,
   mobileExtensionHost,
   parseMobileExtensionEvent,
+  setActiveMode,
 } from "../falq/mobileExtensions.ts";
-import { layerPhoneRpcBridge } from "../falq/phoneRpcBridge.ts";
+import { handlePhoneRpcRequest, layerPhoneRpcBridge } from "../falq/phoneRpcBridge.ts";
+import { mergeSyncedPreferences } from "../state/preferences.ts";
 import * as Crypto from "../platform/crypto.ts";
 import { platformFetch } from "../platform/globals.ts";
 import { t3Platform } from "../platform/native.ts";
@@ -148,11 +151,139 @@ const traceStartupFetch: typeof platformFetch = (input, init) => {
   );
 };
 
+function wsUrlToHttpBaseUrl(wsUrl: string): string {
+  try {
+    const parsed = new URL(wsUrl);
+    const protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+    return `${protocol}//${parsed.host}`;
+  } catch {
+    return wsUrl.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://").replace(/\/ws.*$/i, "");
+  }
+}
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function findServerEventEnvelope(
+  value: unknown,
+  depth = 0,
+): { readonly name: string; readonly payload: unknown } | null {
+  if (!isRecordObject(value) || depth > 4) return null;
+  for (const key of ["event", "type", "kind", "name", "method"]) {
+    const candidate = value[key];
+    if (typeof candidate === "string" && candidate.length > 0) {
+      if (
+        candidate === "phone_rpc_request" ||
+        candidate === "theme_updated" ||
+        candidate === "settings_updated" ||
+        candidate === "mode_open"
+      ) {
+        return { name: candidate, payload: value.data ?? value.payload ?? value.params ?? value };
+      }
+    }
+  }
+  for (const key of ["event", "data", "payload", "params", "message"]) {
+    const nested = findServerEventEnvelope(value[key], depth + 1);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function dispatchLiveFalqWsEvent(
+  rawData: unknown,
+  httpBaseUrl: string,
+  bearerToken: string | null,
+): void {
+  const extEvent = parseMobileExtensionEvent(rawData);
+  if (extEvent !== null) {
+    if (extEvent.name === "theme_updated") {
+      const rec = isRecordObject(extEvent.data) ? extEvent.data : null;
+      const themeId =
+        (typeof rec?.theme === "string" && rec.theme) ||
+        (typeof rec?.theme_id === "string" && rec.theme_id) ||
+        (typeof rec?.themeId === "string" && rec.themeId) ||
+        (typeof rec?.active_theme === "string" && rec.active_theme) ||
+        "";
+      const appearance =
+        (typeof rec?.appearance === "string" && rec.appearance) ||
+        (typeof rec?.mode === "string" && rec.mode) ||
+        (typeof rec?.color_scheme === "string" && rec.color_scheme) ||
+        undefined;
+      applyThemeFromServerEvent(themeId, appearance);
+      return;
+    }
+    mobileExtensionHost.handleExtensionEvent(extEvent);
+  }
+
+  let parsed: unknown = rawData;
+  if (typeof rawData === "string") {
+    if (
+      !rawData.includes("phone_rpc_request") &&
+      !rawData.includes("theme_updated") &&
+      !rawData.includes("settings_updated") &&
+      !rawData.includes("mode_open")
+    ) {
+      return;
+    }
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+  }
+
+  const envelope = findServerEventEnvelope(parsed);
+  if (!envelope) return;
+
+  switch (envelope.name) {
+    case "phone_rpc_request": {
+      void handlePhoneRpcRequest(envelope.payload, {
+        httpBaseUrl,
+        bearerToken,
+      });
+      break;
+    }
+    case "theme_updated": {
+      const rec = isRecordObject(envelope.payload) ? envelope.payload : null;
+      const themeId =
+        (typeof rec?.theme === "string" && rec.theme) ||
+        (typeof rec?.theme_id === "string" && rec.theme_id) ||
+        (typeof rec?.themeId === "string" && rec.themeId) ||
+        (typeof rec?.active_theme === "string" && rec.active_theme) ||
+        "";
+      const appearance =
+        (typeof rec?.appearance === "string" && rec.appearance) ||
+        (typeof rec?.mode === "string" && rec.mode) ||
+        (typeof rec?.color_scheme === "string" && rec.color_scheme) ||
+        undefined;
+      applyThemeFromServerEvent(themeId, appearance);
+      break;
+    }
+    case "settings_updated": {
+      mergeSyncedPreferences(envelope.payload);
+      break;
+    }
+    case "mode_open": {
+      const rec = isRecordObject(envelope.payload) ? envelope.payload : null;
+      const modeId =
+        (typeof rec?.mode_id === "string" && rec.mode_id) ||
+        (typeof rec?.modeId === "string" && rec.modeId) ||
+        (typeof rec?.id === "string" && rec.id) ||
+        "";
+      const path = typeof rec?.path === "string" ? rec.path : undefined;
+      setActiveMode(modeId || null, path);
+      break;
+    }
+  }
+}
+
 const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>) => {
   const protocolList =
     protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols];
   const bearerProtocol = protocolList.find((p) => p.startsWith("falq.bearer."));
   const bearerToken = bearerProtocol ? bearerProtocol.slice("falq.bearer.".length).trim() : "";
+  const httpBaseUrl = wsUrlToHttpBaseUrl(url);
   const headers: Record<string, string> = {};
   if (protocolList.length > 0) {
     headers["Sec-WebSocket-Protocol"] = protocolList.join(", ");
@@ -169,8 +300,16 @@ const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>)
     get readyState() {
       return raw.readyState;
     },
-    send(data: string | Uint8Array<ArrayBuffer>) {
-      raw.send(typeof data === "string" ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+    send(data: string | ArrayBuffer | Uint8Array<ArrayBuffer>) {
+      raw.send(
+        typeof data === "string"
+          ? data
+          : data instanceof ArrayBuffer
+            ? new Uint8Array(data)
+            : new Uint8Array(
+                data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+              ),
+      );
     },
     close(code?: number, reason?: string) {
       raw.close(code, reason);
@@ -188,10 +327,11 @@ const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>)
     adapter.onopen?.(e as never);
   });
   raw.addEventListener("message", (e) => {
-    const extEvent = parseMobileExtensionEvent((e as { readonly data: unknown }).data);
-    if (extEvent !== null) {
-      mobileExtensionHost.handleExtensionEvent(extEvent);
-    }
+    dispatchLiveFalqWsEvent(
+      (e as { readonly data: unknown }).data,
+      httpBaseUrl,
+      bearerToken.length > 0 ? bearerToken : null,
+    );
     adapter.onmessage?.(e as { readonly data: unknown });
   });
   raw.addEventListener("close", (e) =>

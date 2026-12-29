@@ -14,6 +14,10 @@ import { useSyncExternalStore } from "react";
 import { Platform } from "nitro-ui-core";
 import { Appearance } from "nitro-ui-renderer";
 
+import {
+  activeMobileThemeOverlayAtom,
+  type MobileThemeSkin,
+} from "../falq/mobileExtensions.ts";
 import { preferencesAtom } from "../state/preferences.ts";
 import type { ThemeId } from "../state/preferences.logic.ts";
 import {
@@ -157,14 +161,68 @@ function withVisibleSelection(variables: MobileThemeVariables): MobileThemeVaria
   };
 }
 
+const OVERLAY_TOKEN_ALIASES: Readonly<Record<string, ReadonlyArray<keyof MobileThemeVariables>>> = {
+  "--color-destructive": ["--color-danger-foreground", "--color-danger"],
+  "--color-surface-raised": ["--color-card-alt", "--color-grouped-card"],
+};
+
+function readOverlayPalette(
+  overlay: MobileThemeSkin,
+  appearance: MobileThemeAppearance,
+): Readonly<Record<string, string>> {
+  return {
+    ...(overlay.tokens ?? {}),
+    ...(overlay[appearance] ?? {}),
+    ...(overlay.mobile?.[appearance] ?? {}),
+  };
+}
+
+/**
+ * Merges a validated `MobileThemeSkin` overlay (`tokens` + `mobile?.[appearance]` / `[appearance]`)
+ * onto `base` before constructing the final `Theme` object.
+ */
+export function mergeThemeOverlayVariables(
+  base: MobileThemeVariables,
+  overlay: MobileThemeSkin | null | undefined,
+  appearance: MobileThemeAppearance,
+): MobileThemeVariables {
+  if (!overlay) return base;
+  const palette = readOverlayPalette(overlay, appearance);
+  const entries = Object.entries(palette);
+  if (entries.length === 0) return base;
+
+  const merged: Record<string, string> = { ...base };
+  for (const [rawKey, rawValue] of entries) {
+    const value = rawValue.trim();
+    if (!value) continue;
+    const key = rawKey.startsWith("--") ? rawKey : `--color-${rawKey}`;
+    if (Object.prototype.hasOwnProperty.call(base, key)) {
+      merged[key] = value;
+    }
+    const aliases = OVERLAY_TOKEN_ALIASES[key];
+    if (aliases) {
+      for (const alias of aliases) {
+        if (!Object.prototype.hasOwnProperty.call(palette, alias)) {
+          merged[alias] = value;
+        }
+      }
+    }
+  }
+  return merged as MobileThemeVariables;
+}
+
 /** apps/mobile's theme tokens for a color theme, under the names Nitro's components use. */
-function buildTheme(themeId: ThemeId, appearance: MobileThemeAppearance) {
+function buildTheme(
+  themeId: ThemeId,
+  appearance: MobileThemeAppearance,
+  overlay?: MobileThemeSkin | null,
+) {
   const baseVariables = getMobileThemeVariables(
     themeId === "material-you" ? DEFAULT_MOBILE_THEME_ID : themeId,
     appearance,
   );
   const systemPalettes = themeId === "material-you" ? readSystemColorPalettes() : null;
-  const resolved =
+  const baseResolved =
     themeId === "material-you" && systemPalettes !== null
       ? materialYouPaletteToMobileThemeVariables(
           systemPalettes[appearance],
@@ -172,13 +230,40 @@ function buildTheme(themeId: ThemeId, appearance: MobileThemeAppearance) {
           baseVariables,
         )
       : baseVariables;
+  const resolved = mergeThemeOverlayVariables(baseResolved, overlay, appearance);
+  const overlayPalette = overlay ? readOverlayPalette(overlay, appearance) : null;
   // Material You keeps its palette's own selection roles, as it does in apps/mobile.
-  const v =
-    Platform.OS !== "android"
-      ? withVisibleSelection(applyIosThemeVariables(resolved, themeId, appearance))
-      : themeId === "material-you"
+  let v: MobileThemeVariables;
+  if (Platform.OS !== "android") {
+    v = withVisibleSelection(
+      overlay
         ? resolved
-        : withVisibleSelection(applyAndroidThemeVariables(resolved, themeId, appearance));
+        : applyIosThemeVariables(resolved, themeId, appearance),
+    );
+  } else if (themeId === "material-you" && !overlay) {
+    v = resolved;
+  } else {
+    const androidDerived = applyAndroidThemeVariables(
+      resolved,
+      overlay ? ("t3-dark" as ThemeId) : themeId,
+      appearance,
+    );
+    // Preserve explicit header/drawer overrides from an active theme extension skin.
+    const withExplicitOverlayChrome: MobileThemeVariables = overlayPalette
+      ? {
+          ...androidDerived,
+          ...(overlayPalette["--color-header"] ? { "--color-header": overlayPalette["--color-header"] } : {}),
+          ...(overlayPalette["--color-header-foreground"]
+            ? { "--color-header-foreground": overlayPalette["--color-header-foreground"] }
+            : {}),
+          ...(overlayPalette["--color-drawer"] ? { "--color-drawer": overlayPalette["--color-drawer"] } : {}),
+          ...(overlayPalette["--color-grouped-card"]
+            ? { "--color-grouped-card": overlayPalette["--color-grouped-card"] }
+            : {}),
+        }
+      : androidDerived;
+    v = withVisibleSelection(withExplicitOverlayChrome);
+  }
   // Clerk's profile pages keep its build-time palette (the default theme) under any app theme.
   const clerk = getMobileThemeVariables(DEFAULT_MOBILE_THEME_ID, appearance);
   return {
@@ -261,9 +346,27 @@ function buildTheme(themeId: ThemeId, appearance: MobileThemeAppearance) {
 export type Theme = ReturnType<typeof buildTheme>;
 
 const cache = new Map<string, Theme>();
+const overlayCache = new WeakMap<MobileThemeSkin, Map<string, Theme>>();
 
-export function themeFor(themeId: ThemeId, appearance: MobileThemeAppearance): Theme {
+export function themeFor(
+  themeId: ThemeId,
+  appearance: MobileThemeAppearance,
+  overlay?: MobileThemeSkin | null,
+): Theme {
   const key = `${themeId}:${appearance}`;
+  if (overlay) {
+    let byKey = overlayCache.get(overlay);
+    if (byKey === undefined) {
+      byKey = new Map();
+      overlayCache.set(overlay, byKey);
+    }
+    let theme = byKey.get(key);
+    if (theme === undefined) {
+      theme = buildTheme(themeId, appearance, overlay);
+      byKey.set(key, theme);
+    }
+    return theme;
+  }
   let theme = cache.get(key);
   if (theme === undefined) {
     theme = buildTheme(themeId, appearance);
@@ -309,7 +412,8 @@ export function useTheme(): Theme {
   const themeId = useAtomValue(preferencesAtom, (preferences) =>
     appearance === "dark" ? preferences.darkThemeId : preferences.lightThemeId,
   );
-  return themeFor(themeId, appearance);
+  const overlay = useAtomValue(activeMobileThemeOverlayAtom);
+  return themeFor(themeId, appearance, overlay);
 }
 
 /** apps/mobile's projectMonogramColor: a stable hue from the project's name. */

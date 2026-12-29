@@ -6,6 +6,13 @@ import { useNavigation } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
+import {
+  applyThemeFromServerEvent,
+  type MobileExtensionMetadata,
+  mobileExtensionsMetadataAtom,
+  setActiveMode,
+} from "../../falq/mobileExtensions.ts";
+import { MobileSlot } from "../../falq/MobileSlot.tsx";
 import { SUPPORTED_LOCALES, useMessages, type MessageResolver } from "../../i18n/messages.ts";
 import {
   NAVIGATION_TAB_SETTINGS_LABELS,
@@ -23,7 +30,6 @@ import {
   useSplitRole,
 } from "../../navigation/splitView.ts";
 import type { SettingsRoutes } from "../../routes.ts";
-import { cloudAccountAtom, cloudAccountLoadedAtom } from "../../state/cloud.ts";
 import { environmentCatalog } from "../../state/environments.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
 import { useIOSChromePosture } from "../../ui/chromePosture.ts";
@@ -37,7 +43,6 @@ import { NOT_AVAILABLE_YET } from "./controls.tsx";
 import { useSettingsEnvironmentMenu } from "./EnvironmentPicker.tsx";
 import { NAVIGATION_TAB_ICONS } from "./NavigationTabsScreen.tsx";
 import { filterSettingsSections } from "./settingsSearch.ts";
-import { openAccount } from "./T3ConnectProfilePage.tsx";
 
 type Navigation = StackNavigationProp<SettingsRoutes>;
 
@@ -187,8 +192,7 @@ const OVERFLOW_ROUTE: Readonly<
 function settingsSections(input: {
   readonly overflowTabs: ReadonlyArray<NavigationTab>;
   readonly environmentCount: number;
-  readonly accountLabel: string;
-  readonly accountLoaded: boolean;
+  readonly extensions: ReadonlyArray<MobileExtensionMetadata>;
   readonly noServerTargets: boolean;
   readonly hasAgentFeedback: boolean;
   readonly m: MessageResolver;
@@ -208,26 +212,53 @@ function settingsSections(input: {
             })),
           },
         ];
+  const extensionsSection: ReadonlyArray<SettingsListSection> =
+    input.extensions.length === 0
+      ? []
+      : [
+          {
+            title: m(msg("Modes & Extensions")),
+            rows: input.extensions.map((ext): SettingsListRow => {
+              const isMobileMode =
+                ext.enabled &&
+                (ext.mountableOnMobile || ext.chrome === "full" || ext.uiSurfaces.includes("mobile"));
+              if (ext.renderer === "theme" && ext.enabled) {
+                return {
+                  id: `ext-${ext.id}`,
+                  icon: "paintbrush",
+                  title: ext.name,
+                  detail: m(msg("Theme")),
+                  terms: ["theme", "extension", ext.id, ext.name],
+                  open: () => applyThemeFromServerEvent(ext.id),
+                };
+              }
+              if (isMobileMode && ext.mountableOnMobile) {
+                return {
+                  id: `ext-${ext.id}`,
+                  icon: "square.grid.2x2",
+                  title: ext.name,
+                  detail: ext.chrome === "full" ? m(msg("Mode")) : m(msg("Mobile")),
+                  terms: ["mode", "extension", ext.id, ext.name],
+                  open: () => setActiveMode(ext.id),
+                };
+              }
+              return {
+                id: `ext-${ext.id}`,
+                icon: "globe",
+                title: ext.name,
+                detail: ext.enabled ? `/app/${ext.id} · ${m(msg("Web only"))}` : m(msg("Disabled")),
+                disabled: true,
+                terms: ["mode", "extension", "web", ext.id, ext.name],
+                open: () => undefined,
+              };
+            }),
+          },
+        ];
   return [
     ...overflowSection,
     {
       title: m(msg("Connections")),
       rows: [
-        {
-          id: "account",
-          icon: "person.crop.circle",
-          title: m(msg("T3 Account")),
-          detail: input.accountLabel,
-          disabled: !input.accountLoaded,
-          terms: [
-            msg({ context: "settings search keyword" })`sign in`,
-            msg({ context: "settings search keyword" })`sign out`,
-            msg({ context: "settings search keyword" })`login`,
-            "clerk",
-            msg({ context: "settings search keyword" })`connect`,
-          ],
-          open: () => openAccount(),
-        },
         {
           id: "environments",
           icon: "desktopcomputer",
@@ -518,6 +549,7 @@ function settingsSections(input: {
         },
       ],
     },
+    ...extensionsSection,
     {
       title: m(msg("Code")),
       rows: [
@@ -652,9 +684,8 @@ export function SettingsScreen() {
   const selectedSplitDetail = useSelectedSplitDetail("SettingsTab");
   const selectedRowId = inSidebar ? selectedSettingsRowId(selectedSplitDetail) : null;
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
-  const account = useAtomValue(cloudAccountAtom);
-  const accountLoaded = useAtomValue(cloudAccountLoadedAtom);
   const preferences = useAtomValue(preferencesAtom);
+  const extensions = useAtomValue(mobileExtensionsMetadataAtom);
   const environmentMenu = useSettingsEnvironmentMenu();
   const m = useMessages();
   const [query, setQuery] = useState("");
@@ -662,11 +693,6 @@ export function SettingsScreen() {
     preferences.navigationTabOrder,
     preferences.hiddenNavigationTabs,
   );
-  const accountLabel = !accountLoaded
-    ? m(msg("Checking"))
-    : account === null
-      ? m(msg("Sign in"))
-      : (account.email ?? m(msg("Signed in")));
   const environmentCount = catalog.entries.size;
   const { noServerTargets, hasAgentFeedback } = environmentMenu;
   const allSections = useMemo(
@@ -674,8 +700,7 @@ export function SettingsScreen() {
       settingsSections({
         overflowTabs,
         environmentCount,
-        accountLabel,
-        accountLoaded,
+        extensions,
         noServerTargets,
         hasAgentFeedback,
         m,
@@ -683,8 +708,7 @@ export function SettingsScreen() {
     [
       overflowTabs,
       environmentCount,
-      accountLabel,
-      accountLoaded,
+      extensions,
       noServerTargets,
       hasAgentFeedback,
       m,
@@ -711,6 +735,7 @@ export function SettingsScreen() {
         paddingHorizontal={inSidebar ? rem(1.25) : 16}
         background={inSidebar ? theme.drawer : theme.screen}
       >
+        <MobileSlot key="settings.top" name="settings.top" />
         {sections.length === 0 ? (
           <Text
             key="empty"
@@ -758,6 +783,7 @@ export function SettingsScreen() {
             </GroupedSection>
           ))
         )}
+        <MobileSlot key="settings.footer" name="settings.footer" />
       </ScrollPage>
     </View>
   );

@@ -458,6 +458,7 @@ export interface CreateMobilePluginSdkParams {
   readonly topics: MobileTopicStore;
   readonly transport: MobileExtensionTransport;
   readonly resolveOsNative?: () => FalqOsNativeModule | null;
+  readonly onLocalExec?: (extId: string, sql: string, params: readonly JsonValue[]) => void;
 }
 
 /** Creates the scoped `sdk` instance for one extension version. */
@@ -468,6 +469,7 @@ export function createMobilePluginSdk({
   topics,
   transport,
   resolveOsNative,
+  onLocalExec,
 }: CreateMobilePluginSdkParams): FalqMobilePluginSdk {
   const { id: extId, versionHash } = registrations.meta;
   const useTopic = topics.createUseTopic();
@@ -619,7 +621,12 @@ export function createMobilePluginSdk({
   };
 
   const requireLocalDbCap = (action: string): void => {
-    if (rawCaps.has("db") || rawCaps.has("local_db") || registrations.meta.caps.has("kv")) {
+    if (
+      rawCaps.has("db") ||
+      rawCaps.has("local_db") ||
+      rawCaps.has("sqlite") ||
+      registrations.meta.caps.has("kv")
+    ) {
       return;
     }
     requireRawCap("db", action);
@@ -668,7 +675,9 @@ export function createMobilePluginSdk({
           throw new LocalDbUnavailableError(extId, "localExec");
         }
         const raw = await execFn.call(native, extId, sql, JSON.stringify(params));
-        return parseLocalExecResult(raw);
+        const result = parseLocalExecResult(raw);
+        onLocalExec?.(extId, sql, params);
+        return result;
       },
     }),
     http: async (path: string, init?: RequestInit) => {

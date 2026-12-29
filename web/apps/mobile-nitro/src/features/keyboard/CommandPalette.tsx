@@ -57,6 +57,7 @@ import {
   ViewController,
 } from "nitro-ui-renderer";
 
+import { mobileExtensionsMetadataAtom, setActiveMode } from "../../falq/mobileExtensions.ts";
 import { type MessageResolver, useMessages } from "../../i18n/messages.ts";
 import {
   activeNavigationRouteAtom,
@@ -89,6 +90,7 @@ import { useTheme } from "../../ui/theme.ts";
 import { useCanMoveThreadWorkspace } from "../thread/useThreadWorkspace.ts";
 import { startTriage } from "../triage/useStartTriage.ts";
 import {
+  buildMobileModePaletteItems,
   type CommandPaletteItem,
   type CommandPaletteResult,
   filterCommandPaletteItems,
@@ -143,6 +145,7 @@ const ROW_MIN_HEIGHT = 50;
 
 function itemIcon(item: CommandPaletteItem): string {
   if (item.kind === "thread") return "text.bubble";
+  if (item.key.startsWith("mode:")) return "square.grid.2x2";
   return ACTION_ICONS[item.key] ?? "ellipsis";
 }
 
@@ -312,6 +315,7 @@ function OpenCommandPaletteContent() {
   const threads = useAtomValue(paletteThreadShellsAtom);
   const draft = useAtomValue(newChatDraftAtom);
   const boringSidebarEnabled = useAtomValue(preferencesAtom, (prefs) => prefs.boringSidebarEnabled);
+  const mobileExtensions = useAtomValue(mobileExtensionsMetadataAtom);
 
   const selection = useAtomValue(selectionAtom);
   const inputRef = useRef<TextInputRef | null>(null);
@@ -495,6 +499,9 @@ function OpenCommandPaletteContent() {
         searchTerms: ["restore", "history"],
         run: () => openAppLink({ kind: "settings", screen: { name: "Archive" } }),
       },
+      ...buildMobileModePaletteItems(mobileExtensions, (modeId) =>
+        closeWithAction(() => setActiveMode(modeId)),
+      ),
     ];
 
     if (canToggleActiveInspector()) {
@@ -670,6 +677,7 @@ function OpenCommandPaletteContent() {
     activeThread,
     activeThreadRef,
     boringSidebarEnabled,
+    mobileExtensions,
     canMoveWorkspace,
     shareWithGuestAllowed,
     canTriage,

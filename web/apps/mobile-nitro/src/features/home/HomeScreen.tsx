@@ -154,6 +154,7 @@ import {
   useSidebarRowThreadKey,
   useThreadListOnScreen,
 } from "../../state/threads.ts";
+import { MobileSlot } from "../../falq/MobileSlot.tsx";
 import { type ChipButton, MenuChips } from "../../ui/MenuChips.tsx";
 import {
   type FilterGroup,
@@ -1903,6 +1904,7 @@ function ChatsContent() {
           : {})}
         railCompose
       />
+      <MobileSlot name="home.header" />
       {hasAnyThreads ? (
         chatsList
       ) : (
@@ -1965,6 +1967,7 @@ function ChatsContent() {
           }
         />
       )}
+      <MobileSlot name="home.footer" />
     </View>
   );
 }

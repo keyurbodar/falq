@@ -15,6 +15,8 @@ import {
   type ThreadSearchSubject,
 } from "@falq/shared/paletteSearch";
 
+import type { MobileExtensionMetadata } from "../../falq/mobileExtensions.ts";
+
 export interface CommandPaletteItem {
   readonly key: string;
   readonly kind: "action" | "project" | "thread";
@@ -141,4 +143,25 @@ export function filterCommandPaletteItems(
 
 export function nextPaletteIndex(index: number, direction: -1 | 1, count: number): number {
   return count === 0 ? 0 : (index + direction + count) % count;
+}
+
+/** Builds Command Palette action items for enabled mobile Modes so they are reachable via quick jump. */
+export function buildMobileModePaletteItems(
+  extensions: ReadonlyArray<MobileExtensionMetadata>,
+  openMode: (modeId: string) => void,
+): CommandPaletteItem[] {
+  const items: CommandPaletteItem[] = [];
+  for (const ext of extensions) {
+    if (!ext.enabled || !ext.mountableOnMobile) continue;
+    if (ext.chrome !== "full" && !ext.uiSurfaces.includes("mobile")) continue;
+    items.push({
+      key: `mode:${ext.id}`,
+      kind: "action",
+      title: ext.name,
+      detail: ext.chrome === "full" ? "Mode" : "Extension",
+      searchTerms: ["mode", "extension", "app", ext.id, ext.name],
+      run: () => openMode(ext.id),
+    });
+  }
+  return items;
 }

@@ -202,12 +202,12 @@ describe("ui_surfaces filtering and 3 mobile UI renderers", () => {
   });
 
   it("validates theme.json through native FalqCore.validateTheme when provided", () => {
-    let calledWith: { id: string; json: string } | null = null;
+    const calls: Array<{ id: string; json: string }> = [];
     const skin = validateMobileThemeJson(
       "solarized",
       { name: "Solarized", light: { "--color-screen": "#fdf6e3" } },
       (id, json) => {
-        calledWith = { id, json };
+        calls.push({ id, json });
         return JSON.stringify({
           id,
           name: "Solarized Validated",
@@ -215,7 +215,7 @@ describe("ui_surfaces filtering and 3 mobile UI renderers", () => {
         });
       },
     );
-    expect(calledWith?.id).toBe("solarized");
+    expect(calls[0]?.id).toBe("solarized");
     expect(skin).toEqual({
       id: "solarized",
       name: "Solarized Validated",

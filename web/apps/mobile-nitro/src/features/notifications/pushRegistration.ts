@@ -14,6 +14,11 @@ import { Platform } from "nitro-ui-core";
 
 import { loadDeviceId, loadOrCreateDeviceId } from "../../connection/backgroundActivity.ts";
 import { connectionAtomRuntime } from "../../connection/runtime.ts";
+import {
+  getFalqPushEndpoint,
+  setFalqPushEndpoint,
+  syncPushRegistration,
+} from "../../falq/deviceSync.ts";
 import { m } from "../../i18n/messages.ts";
 import { onAppStateChange } from "../../platform/deviceSignals.ts";
 import { t3Platform } from "../../platform/native.ts";
@@ -134,12 +139,9 @@ function appUrlScheme(bundleId: string): string {
   return bundleId.endsWith(".dev") ? "t3nitro-dev" : "t3nitro";
 }
 
-/** Resolves false only when the relay rejected this registration. */
+/** Registers this device's push endpoint directly with connected Falq servers (UnifiedPush / FCM). */
 async function registerOnce(overrideLiveActivities?: boolean): Promise<boolean> {
-  const current = session;
   const expected = generation;
-  if (current === null) return true;
-  // Sign-in can start this before App reads the saved preferences.
   await loadPreferences();
   if (expected !== generation) return true;
   const liveActivitiesEnabled = overrideLiveActivities ?? isLiveActivitiesEnabled();
@@ -151,7 +153,7 @@ async function registerOnce(overrideLiveActivities?: boolean): Promise<boolean> 
     try {
       t3Platform().configureAndroidAgentNotifications(
         deviceId,
-        current.accountId,
+        session?.accountId ?? "falq-self-hosted",
         appUrlScheme(build.bundleId),
         liveActivitiesEnabled,
       );
@@ -161,76 +163,49 @@ async function registerOnce(overrideLiveActivities?: boolean): Promise<boolean> 
   }
 
   const permission = await t3Platform().getNotificationPermission();
-  // Android FCM data delivery is independent of notification permission; iOS requires permission.
-  const pushToken = permission === "granted" || isAndroid ? await readPushToken() : null;
-  // Read after the waits above so a switch flipped meanwhile is what gets sent.
+  const nativeToken = permission === "granted" || isAndroid ? await readPushToken() : null;
+  const pushEndpoint = nativeToken?.trim() || getFalqPushEndpoint();
   const alertKinds = resolveThreadAlertKinds(readPreferences().notificationsOnlyWhenNeeded);
-  const parsedMajor = Number.parseInt(build.systemVersion.split(".")[0] ?? "", 10);
-  const payload: RelayDeviceRegistrationRequest = isAndroid
-    ? {
-        deviceId,
-        // oxlint-disable-next-line t3code/no-untranslated-copy -- stored by the relay as the device's name
-        label: build.deviceName.trim() || "Android device",
-        platform: "android",
-        androidApiLevel: Number.isFinite(parsedMajor) ? Math.max(parsedMajor, 24) : 26,
-        ...(build.version ? { appVersion: build.version } : {}),
-        bundleId: build.bundleId,
-        ...(pushToken ? { pushToken } : {}),
-        preferences: {
-          liveActivitiesEnabled: liveActivitiesEnabled && permission === "granted",
-          notificationsEnabled: permission === "granted",
-          ...alertKinds,
-        },
-      }
-    : {
-        deviceId,
-        // oxlint-disable-next-line t3code/no-untranslated-copy -- stored by the relay as the device's name
-        label: build.deviceName.trim() || "iOS device",
-        platform: "ios",
-        iosMajorVersion: Number.isFinite(parsedMajor) ? Math.max(parsedMajor, 18) : 18,
-        ...(build.version ? { appVersion: build.version } : {}),
-        bundleId: build.bundleId,
-        apsEnvironment: build.apsEnvironment === "sandbox" ? "sandbox" : "production",
-        ...(pushToken ? { pushToken } : {}),
-        preferences: {
-          liveActivitiesEnabled,
-          notificationsEnabled: permission === "granted",
-          ...alertKinds,
-        },
-      };
-  const signature = JSON.stringify(payload);
+  const signature = JSON.stringify({
+    deviceId,
+    permission,
+    pushEndpoint: pushEndpoint ?? "",
+    liveActivitiesEnabled,
+    alertKinds,
+  });
   if (expected !== generation) return true;
   if (signature === acceptedSignature) {
-    setState({ status: "registered", withPushToken: Boolean(pushToken) });
+    setState({ status: "registered", withPushToken: Boolean(pushEndpoint) });
     return true;
   }
-  markStartupPhase("Push registration authorization started");
-  const clerkToken = await current
-    .readClerkToken()
-    .finally(() => markStartupPhase("Push registration authorization finished"));
-  if (expected !== generation) return true;
-  if (!clerkToken) {
-    setState({ status: "unknown", withPushToken: false });
-    return true;
-  }
+
   markStartupPhase("Push registration requested");
-  // The relay can commit a send whose response is lost, so the old signature may no longer be
-  // what it holds.
   acceptedSignature = null;
-  const result = await runAtomCommand(appAtomRegistry, registerDevice, {
-    clerkToken,
-    payload,
-  }).finally(() => markStartupPhase("Push registration finished"));
-  if (expected !== generation) return true;
-  if (result._tag === "Success") {
+  if (pushEndpoint) {
+    setFalqPushEndpoint(pushEndpoint);
+    const ok = await syncPushRegistration(pushEndpoint).finally(() =>
+      markStartupPhase("Push registration finished"),
+    );
+    if (expected !== generation) return true;
+    if (ok) {
+      acceptedSignature = signature;
+      setState({ status: "registered", withPushToken: true });
+      return true;
+    }
+    if (appAtomRegistry.get(pushRegistrationAtom).status !== "registered") {
+      setState({ status: "failed", withPushToken: false });
+    }
+    return false;
+  }
+
+  markStartupPhase("Push registration finished");
+  if (permission === "granted") {
     acceptedSignature = signature;
-    setState({ status: "registered", withPushToken: Boolean(pushToken) });
+    setState({ status: "registered", withPushToken: false });
     return true;
   }
-  if (appAtomRegistry.get(pushRegistrationAtom).status !== "registered") {
-    setState({ status: "failed", withPushToken: false });
-  }
-  return false;
+  setState({ status: "unknown", withPushToken: false });
+  return true;
 }
 
 // Settings refreshes and the Live Activity switch both read preferences, then send. One at a time

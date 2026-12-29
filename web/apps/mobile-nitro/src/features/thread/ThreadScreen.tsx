@@ -144,6 +144,8 @@ import { notifyClipboardWriteStart, subscribeClipboardWriteStart } from "../../p
 import { useIOSChromePosture } from "../../ui/chromePosture.ts";
 import { appearanceTypographyAtom } from "../../ui/fonts.ts";
 import { KeyboardInset } from "../../ui/KeyboardInset.tsx";
+import { setFalqActiveThreadId } from "../../falq/deviceSync.ts";
+import { MobileSlot } from "../../falq/MobileSlot.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { useBottomInset } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
@@ -572,6 +574,13 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
   }, [threadRef]);
 
   const focused = useIsFocused();
+  useEffect(() => {
+    if (inspectorPreview !== undefined) return;
+    setFalqActiveThreadId(focused ? threadId : null);
+    return () => {
+      setFalqActiveThreadId(null);
+    };
+  }, [focused, inspectorPreview, threadId]);
   const shellRun = shell?.latestRun ?? null;
   useEffect(() => {
     if (focused && inspectorPreview === undefined) reviewPrompt.threadShown(shellRun);
@@ -1440,6 +1449,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
                 },
               })}
         />
+        <MobileSlot name="thread.header" context={{ environmentId, threadId }} />
         <ThreadTimelinePane
           threadRef={threadRef}
           guestShare={guestShare}
@@ -1531,6 +1541,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
             accessory={composerAccessory}
           />
         )}
+        <MobileSlot name="thread.belowComposer" context={{ environmentId, threadId }} />
       </KeyboardInset>
     </ThreadInspectorPreviewContext.Provider>
   );

@@ -2277,6 +2277,7 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     add_plugin_catalog_routes(mut b, policy)?
     add_reliability_routes(mut b, policy)?
     add_limit_recovery_routes(mut b, policy)?
+    add_wave1_routes(mut b, policy)?
     if default_falq_namespace_registry() is .Ok(reg) {
         let r = reg.clone()
         if r.route_id("limit_recovery", 0u32) is .Ok(base) {
@@ -2309,7 +2310,7 @@ pub layer FalqExtApi(
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        provide { agent.AcpSessions.None } {
+        provide { agent.AcpSessions.None, agent.McpTools.None } {
             handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req)
         }
     }
@@ -2323,7 +2324,7 @@ pub fn handle_falq_ext_request(
     access_key: str,
     jwt_secret: str,
     mut req: http.Request,
-) -> http.Response needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+) -> http.Response needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
         match req.route_id {
             ROUTE_EXT_AUTH_CREATE => {
                 let fx = FalqRuntime.from_cell(cell)
@@ -2637,6 +2638,9 @@ pub fn handle_falq_ext_request(
                         return resp
                     }
                     if dispatch_limit_recovery_route(req.route_id, fx, req) is .Some(resp) {
+                        return resp
+                    }
+                    if dispatch_wave1_route(req.route_id, fx, req) is .Some(resp) {
                         return resp
                     }
                 }

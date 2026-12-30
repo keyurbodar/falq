@@ -757,11 +757,7 @@ priv fn load_plugin_schema_decl(fx: FalqRuntime, pid: str) -> Option<ext.PluginS
     }
     let raw = store.run_store<Option<str>>(fx.db) { mut s => s.get_meta(plugin_schema_meta_key(pid)) ?? .None }
     let .Some(text) = raw else { return .None }
-    let decl = (try std.json.decode<ext.PluginSchemaDecl>(text)).ok() ?? return .None
-    let _ = std.sync.Shared.with_mutex<ext.PluginSchemaRegistry, Result<Vec<u32>, str>>(fx.plugin_schemas) { mut r =>
-        r.register(decl.clone())
-    }
-    .Some(decl)
+    (try std.json.decode<ext.PluginSchemaDecl>(text)).ok()
 }
 
 priv fn validate_plugin_pref_value(def: ext.PluginPrefDef, val: std.json.Value) -> Option<str> {
@@ -779,6 +775,12 @@ priv fn validate_plugin_pref_value(def: ext.PluginPrefDef, val: std.json.Value) 
         _ => ()
     }
     .None
+}
+
+priv fn invalidate_plugin_prefs_cache(fx: FalqRuntime, pid: str) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.HotKvCache, ()>(fx.hot_kv) { mut c =>
+        c.delete("plugin_prefs:${pid}")
+    }
 }
 
 priv fn handle_ext_plugin_schema(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
@@ -804,9 +806,7 @@ priv fn handle_ext_plugin_schema(fx: FalqRuntime, raw_id: str, req: http.Request
             let _ = store.run_store<bool>(fx.db) { mut s =>
                 (try s.set_meta(plugin_schema_meta_key(decl.plugin_id), std.json.encode(decl))).is_ok()
             }
-            std.sync.Shared.with_mutex<store.HotKvCache, ()>(fx.hot_kv) { mut c =>
-                c.delete("plugin_prefs:${decl.plugin_id}")
-            }
+            invalidate_plugin_prefs_cache(fx, decl.plugin_id)
             http.Response.json(200u16, PluginSchemaReply { ok: true, plugin_id: decl.plugin_id, table_ids: ids })
         }
         .Err(msg) => http.Response.error_json(400u16, "invalid_schema", msg)
@@ -1003,9 +1003,7 @@ priv fn handle_ext_plugin_prefs_patch(fx: FalqRuntime, raw_plugin: str, req: htt
     if saved is .Err(e) {
         return http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
-    std.sync.Shared.with_mutex<store.HotKvCache, ()>(fx.hot_kv) { mut c =>
-        c.delete("plugin_prefs:${pid}")
-    }
+    invalidate_plugin_prefs_cache(fx, pid)
     let pref_tid = live.plugin_table_id(pid, "__preferences")
     for (k, vjson) in updated_keys {
         let _ = emit_live_commit(fx, live.CommitRecord {

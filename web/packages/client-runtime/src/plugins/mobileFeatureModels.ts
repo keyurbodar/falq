@@ -1030,26 +1030,32 @@ export function reduceWorktreeCheckpointsPayload(
 export function parseCrossHostSessionHits(raw: unknown): readonly CrossHostSessionHit[] {
   const list = Array.isArray(raw)
     ? raw
-    : isRecord(raw) && Array.isArray(raw.sessions)
-      ? raw.sessions
-      : isRecord(raw) && Array.isArray(raw.results)
-        ? raw.results
-        : isRecord(raw) && Array.isArray(raw.hits)
-          ? raw.hits
-          : [];
+    : isRecord(raw) && Array.isArray(raw.matches)
+      ? raw.matches
+      : isRecord(raw) && Array.isArray(raw.sessions)
+        ? raw.sessions
+        : isRecord(raw) && Array.isArray(raw.results)
+          ? raw.results
+          : isRecord(raw) && Array.isArray(raw.hits)
+            ? raw.hits
+            : [];
   const hits: CrossHostSessionHit[] = [];
   for (const item of list) {
     if (!isRecord(item)) continue;
     const threadId = asString(item.threadId ?? item.thread_id ?? item.session_id ?? item.id).trim();
     if (!threadId) continue;
-    const hostId = asString(item.hostId ?? item.host_id ?? item.environment_id, "local").trim();
-    const hostLabel = asString(item.hostLabel ?? item.host_label ?? item.host, hostId).trim();
-    const updatedAt = asString(item.updatedAt ?? item.updated_at).trim() || undefined;
+    const hostId = asString(item.hostId ?? item.host_id ?? item.machine_id ?? item.environment_id, "local").trim();
+    const hostLabel = asString(item.hostLabel ?? item.host_label ?? item.host ?? item.machine_id, hostId).trim();
+    const updatedAt =
+      asString(item.updatedAt ?? item.updated_at).trim() ||
+      (typeof item.updated_at_ms === "number" && Number.isFinite(item.updated_at_ms) && item.updated_at_ms > 0
+        ? new Date(item.updated_at_ms).toISOString()
+        : undefined);
     hits.push({
       id: `${hostId}:${threadId}`,
       threadId,
       title: asString(item.title ?? item.name, threadId),
-      snippet: asString(item.snippet ?? item.preview ?? item.match),
+      snippet: asString(item.snippet ?? item.preview ?? item.match ?? item.first_prompt),
       hostId,
       hostLabel,
       ...(updatedAt ? { updatedAt } : {}),

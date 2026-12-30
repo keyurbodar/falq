@@ -3,9 +3,18 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { createLiveGridBridge } from "../state/liveHolds.ts";
 import { FALQ_ROUTE_COUNT, isKnownFalqRoute } from "./generated/routes.generated.ts";
-import { connectLiveGridToStore, resolvePluginPreferences } from "./liveExtClient.ts";
+import {
+  connectLiveGridToStore,
+  createLiveExtClient,
+  decodePackedLiveSplice,
+  encodePackedLiveSplice,
+  encodePackedWsFrame,
+  resolvePluginPreferences,
+} from "./liveExtClient.ts";
 import { falqDescriptor } from "./mapping.ts";
+import { FalqWsTransport } from "./socket.ts";
 import { FalqStore } from "./store.ts";
+import { socketRecorder } from "./falqTestServer.ts";
 import { decodeFalqEvent } from "./wire.ts";
 
 describe("liveExtClient & LiveGrid WS splice wiring", () => {
@@ -115,6 +124,96 @@ describe("liveExtClient & LiveGrid WS splice wiring", () => {
         value: true,
         isDefault: true,
       },
+    ]);
+  });
+
+  it("streams binary ?encoding=pack live_splice frames through FalqWsTransport into LiveGridBridge", async () => {
+    const descriptor = falqDescriptor("http://127.0.0.1:4243", {
+      status: "ok",
+      engine: "blood",
+      version: "0.1.0",
+    });
+    const store = new FalqStore(descriptor, () => 1_000);
+    const registry = AtomRegistry.make();
+    const bridge = createLiveGridBridge(registry);
+    const disconnect = connectLiveGridToStore(store, bridge);
+
+    const { sockets, webSocket } = socketRecorder();
+    const ws = new FalqWsTransport({
+      url: "ws://127.0.0.1:4243/ws",
+      encoding: "pack",
+      webSocket,
+    });
+    const sock = sockets[0]!;
+    expect(sock.url).toBe("ws://127.0.0.1:4243/ws?encoding=pack");
+    sock.accept();
+    const sub = ws.subscribe("app:events", {
+      onEvent: (evt, cursor) => store.applyEvent(evt, cursor),
+      onReset: () => undefined,
+      onSynchronized: () => undefined,
+    });
+    sock.json({ jsonrpc: "2.0", id: 1, result: { ok: true } });
+    await sub;
+
+    const splice = {
+      view_id: 9,
+      epoch: 2,
+      seq: 1,
+      op: "insert" as const,
+      row_id: "bot-packed",
+      index: 0,
+      old_index: -1,
+      payload_json: JSON.stringify({ name: "PackedBot", mode: "binary" }),
+      total_rows: 1,
+    };
+    expect(decodePackedLiveSplice(encodePackedLiveSplice(splice))).toEqual(splice);
+    sock.receive(
+      encodePackedWsFrame({
+        channel: "app:events",
+        epoch: "2",
+        offset: 1,
+        event: "live_splice",
+        splice,
+      }).buffer,
+    );
+
+    expect(bridge.readOrder(9)).toEqual(["bot-packed"]);
+    expect(bridge.readRow(9, "bot-packed")?.payload).toEqual({
+      name: "PackedBot",
+      mode: "binary",
+    });
+
+    disconnect();
+    ws.close();
+  });
+
+  it("routes createLiveExtClient requests through OpenAPI-generated callRoute with encoded params", async () => {
+    const seen: Array<{ readonly method: string; readonly url: string; readonly body: string | undefined }> = [];
+    const client = createLiveExtClient({
+      baseUrl: "http://127.0.0.1:4243/",
+      authHeader: () => "Bearer tok",
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        seen.push({
+          method: init?.method ?? "GET",
+          url: String(url),
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    await client.liveCatchup(3, 42);
+    await client.invokePluginAction("acme/plug", "run step", { n: 1 });
+    await client.unregisterLiveView(7);
+
+    expect(seen).toEqual([
+      { method: "GET", url: "http://127.0.0.1:4243/api/v1/live/catchup?epoch=3&seq=42", body: undefined },
+      {
+        method: "POST",
+        url: "http://127.0.0.1:4243/api/v1/ext/plugins/acme%2Fplug/action/run%20step",
+        body: JSON.stringify({ args: { n: 1 } }),
+      },
+      { method: "DELETE", url: "http://127.0.0.1:4243/api/v1/live/views/7", body: undefined },
     ]);
   });
 });

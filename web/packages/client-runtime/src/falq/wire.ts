@@ -144,110 +144,97 @@ export function decodeOrThrow<T>(parse: FalqParser<T>, raw: unknown): T {
   }
 }
 
+const SKIP = Symbol("falq.wire.skip");
+interface Field<T, Opt extends boolean = false> {
+  readonly __t?: T;
+  readonly __opt?: Opt;
+  readonly run: (o: Record<string, unknown>, k: string) => unknown;
+}
+type ReqKeys<M> = { [K in keyof M]: M[K] extends Field<unknown, true> ? never : K }[keyof M];
+type OptKeys<M> = { [K in keyof M]: M[K] extends Field<unknown, true> ? K : never }[keyof M];
+type FieldT<F> = F extends Field<infer T, boolean> ? T : never;
+type StructOut<M> = { readonly [K in ReqKeys<M>]: FieldT<M[K]> } & { readonly [K in OptKeys<M>]?: FieldT<M[K]> };
+export type Parsed<P> = P extends FalqParser<infer T> ? T : never;
+
+const fld = <T, Opt extends boolean = false>(run: (o: Record<string, unknown>, k: string) => unknown): Field<T, Opt> => ({ run });
+function struct<M extends Record<string, Field<any, any>>>(specFn: () => M): FalqParser<StructOut<M>> {
+  let entries: ReadonlyArray<readonly [string, Field<any, any>]> | null = null;
+  return (raw: unknown) => {
+    if (entries === null) entries = Object.entries(specFn());
+    const o = obj(raw);
+    const out: Record<string, unknown> = {};
+    for (let i = 0; i < entries.length; i += 1) {
+      const [k, f] = entries[i]!;
+      const v = f.run(o, k);
+      if (v !== SKIP) out[k] = v;
+    }
+    return out as StructOut<M>;
+  };
+}
+
+const RS = fld<string>((o, k) => reqStr(o, k));
+const RN = fld<number>((o, k) => reqNum(o, k));
+const RB = fld<boolean>((o, k) => reqBool(o, k));
+const S = fld<string>((o, k) => str(o, k));
+const Sd = (d: string) => fld<string>((o, k) => str(o, k, d));
+const N = fld<number>((o, k) => num(o, k));
+const Nd = (d: number) => fld<number>((o, k) => num(o, k, d));
+const F = fld<boolean>((o, k) => flag(o, k));
+const Fd = (d: boolean) => fld<boolean>((o, k) => flag(o, k, d));
+const NS = fld<number | string>((o, k) => numOrStr(o, k));
+const NSd = (d: number | string) => fld<number | string>((o, k) => numOrStr(o, k, d));
+const SA = fld<ReadonlyArray<string>>((o, k) => strArr(o, k));
+const NA = fld<ReadonlyArray<number>>((o, k) => numArr(o, k));
+const UA = fld<ReadonlyArray<unknown>>((o, k) => unknownArr(o, k));
+const SR = fld<Readonly<Record<string, string>>>((o, k) => strRec(o, k));
+const U = fld<unknown>((o, k) => o[k]);
+const A = <T>(p: FalqParser<T>) => fld<ReadonlyArray<T>>((o, k) => arr(o, k, p));
+const R = <T>(p: FalqParser<T>) => fld<Readonly<Record<string, T>>>((o, k) => rec(o, k, p));
+const P = <T>(p: FalqParser<T>) => fld<T>((o, k) => p(o[k]));
+const NN = <T>(p: FalqParser<T>) => fld<T | null>((o, k) => optNull(o, k, p) ?? null);
+const OS = fld<string, true>((o, k) => { const v = str(o, k); return v !== "" ? v : SKIP; });
+const O_RS = fld<string, true>((o, k) => (o[k] !== undefined ? reqStr(o, k) : SKIP));
+const O_RN = fld<number, true>((o, k) => (o[k] !== undefined ? reqNum(o, k) : SKIP));
+const O_RB = fld<boolean, true>((o, k) => (o[k] !== undefined ? reqBool(o, k) : SKIP));
+const O_S = fld<string, true>((o, k) => (o[k] !== undefined ? str(o, k) : SKIP));
+const O_Sd = (d: string) => fld<string, true>((o, k) => (o[k] !== undefined ? str(o, k, d) : SKIP));
+const O_N = fld<number, true>((o, k) => (o[k] !== undefined ? num(o, k) : SKIP));
+const O_F = fld<boolean, true>((o, k) => (o[k] !== undefined ? flag(o, k) : SKIP));
+const OSA = fld<ReadonlyArray<string>, true>((o, k) => (o[k] !== undefined ? strArr(o, k) : SKIP));
+const OA = <T>(p: FalqParser<T>) => fld<ReadonlyArray<T>, true>((o, k) => (o[k] !== undefined ? arr(o, k, p) : SKIP));
+const ON = <T>(p: FalqParser<T>) => fld<T | null, true>((o, k) => { const v = optNull(o, k, p); return v !== undefined ? v : SKIP; });
+const FN = <T>(fn: (o: Record<string, unknown>, k: string) => T) => fld<T>((o, k) => fn(o, k));
+const OFN = <T>(fn: (o: Record<string, unknown>, k: string) => T | typeof SKIP) => fld<T, true>((o, k) => fn(o, k));
+
 // ---- Core entities ----
 
-export interface FalqProjectIdentity {
-  readonly canonical_key: string;
-  readonly provider: string;
-  readonly host: string;
-  readonly owner: string;
-  readonly name: string;
-  readonly web_url: string;
-}
+export const parseFalqProjectIdentity = struct(() => ({ canonical_key: S, provider: Sd("github"), host: Sd("github.com"), owner: S, name: S, web_url: S }));
+export type FalqProjectIdentity = Parsed<typeof parseFalqProjectIdentity>;
 
-export const parseFalqProjectIdentity: FalqParser<FalqProjectIdentity> = (raw) => {
-  const o = obj(raw);
-  return {
-    canonical_key: str(o, "canonical_key"),
-    provider: str(o, "provider", "github"),
-    host: str(o, "host", "github.com"),
-    owner: str(o, "owner"),
-    name: str(o, "name"),
-    web_url: str(o, "web_url"),
-  };
-};
-
-export interface FalqProject {
-  readonly id: string;
-  readonly name: string;
-  readonly cwd: string;
-  readonly machine_id: string;
-  readonly setup_script: string;
-  readonly created_at: number;
-  readonly updated_at: number;
-  readonly default_model: string;
-  /** The agent its new threads start with; empty for Falq's own. */
-  readonly default_harness: string;
-  readonly repository_identity?: FalqProjectIdentity | null;
-  readonly ui_meta_json?: string;
-}
-
-export const parseFalqProject: FalqParser<FalqProject> = (raw) => {
-  const o = obj(raw);
-  const repository_identity = optNull(o, "repository_identity", parseFalqProjectIdentity);
-  const ui_meta_json = str(o, "ui_meta_json");
-  return {
-    id: reqStr(o, "id"),
-    name: str(o, "name"),
-    cwd: str(o, "cwd"),
-    machine_id: str(o, "machine_id", "local"),
-    setup_script: str(o, "setup_script"),
-    created_at: num(o, "created_at"),
-    updated_at: num(o, "updated_at"),
-    default_model: str(o, "default_model"),
-    default_harness: str(o, "default_harness"),
-    ...(repository_identity !== undefined ? { repository_identity } : {}),
-    ...(ui_meta_json !== "" ? { ui_meta_json } : {}),
-  };
-};
+export const parseFalqProject = struct(() => ({ id: RS, name: S, cwd: S, machine_id: Sd("local"), setup_script: S, created_at: N, updated_at: N, default_model: S, default_harness: S, repository_identity: ON(parseFalqProjectIdentity), ui_meta_json: OS }));
+export type FalqProject = Parsed<typeof parseFalqProject>;
 
 export interface FalqGoal {
-  readonly objective: string;
-  readonly status: string;
-  readonly tokens_used?: number;
-  readonly token_budget?: number | null;
-  readonly time_used_seconds?: number;
-  readonly checks?: number;
-  readonly last_check?: string;
-  readonly resume_on_wake?: boolean;
+  readonly objective: string; readonly status: string;
+  readonly tokens_used?: number; readonly token_budget?: number | null; readonly time_used_seconds?: number;
+  readonly checks?: number; readonly last_check?: string; readonly resume_on_wake?: boolean;
 }
-
+const pickKey = (o: Record<string, unknown>, ...keys: string[]) => { for (const k of keys) if (o[k] !== undefined) return o[k]; return undefined; };
+const hasAnyKey = (o: Record<string, unknown>, ...keys: string[]) => keys.some((k) => k in o && o[k] !== undefined);
+const optStrictNum = (v: unknown): number | undefined => v == null ? undefined : (typeof v === "number" && !Number.isNaN(v) ? v : fail());
+const optStrictStr = (v: unknown): string | undefined => v == null ? undefined : (typeof v === "string" ? v : fail());
+const optStrictBool = (v: unknown): boolean | undefined => v == null ? undefined : (typeof v === "boolean" ? v : fail());
 export const parseFalqGoal: FalqParser<FalqGoal> = (raw) => {
   const o = obj(raw);
-  const objective = reqStr(o, "objective");
-  const status = str(o, "status", "active");
-  const readOptNum = (snake: string, camel: string): number | undefined => {
-    const v = o[snake] !== undefined ? o[snake] : o[camel];
-    if (v === undefined || v === null) return undefined;
-    return typeof v === "number" && !Number.isNaN(v) ? v : fail();
-  };
-  const readOptNullableNum = (snake: string, camel: string): number | null | undefined => {
-    const hasSnake = snake in o && o[snake] !== undefined;
-    const hasCamel = camel in o && o[camel] !== undefined;
-    if (!hasSnake && !hasCamel) return undefined;
-    const v = hasSnake ? o[snake] : o[camel];
-    if (v === null) return null;
-    return typeof v === "number" && !Number.isNaN(v) ? v : fail();
-  };
-  const readOptStr = (snake: string, camel: string): string | undefined => {
-    const v = o[snake] !== undefined ? o[snake] : o[camel];
-    if (v === undefined || v === null) return undefined;
-    return typeof v === "string" ? v : fail();
-  };
-  const readOptBool = (snake: string, camel: string): boolean | undefined => {
-    const v = o[snake] !== undefined ? o[snake] : o[camel];
-    if (v === undefined || v === null) return undefined;
-    return typeof v === "boolean" ? v : fail();
-  };
-  const tokens_used = readOptNum("tokens_used", "tokensUsed");
-  const token_budget = readOptNullableNum("token_budget", "tokenBudget");
-  const time_used_seconds = readOptNum("time_used_seconds", "timeUsedSeconds");
-  const checks = readOptNum("checks", "checks");
-  const last_check = readOptStr("last_check", "lastCheck");
-  const resume_on_wake = readOptBool("resume_on_wake", "resumeOnWake");
+  const tokens_used = optStrictNum(pickKey(o, "tokens_used", "tokensUsed"));
+  const tbRaw = hasAnyKey(o, "token_budget", "tokenBudget") ? pickKey(o, "token_budget", "tokenBudget") : undefined;
+  const token_budget = tbRaw === undefined ? undefined : tbRaw === null ? null : optStrictNum(tbRaw);
+  const time_used_seconds = optStrictNum(pickKey(o, "time_used_seconds", "timeUsedSeconds"));
+  const checks = optStrictNum(o.checks);
+  const last_check = optStrictStr(pickKey(o, "last_check", "lastCheck"));
+  const resume_on_wake = optStrictBool(pickKey(o, "resume_on_wake", "resumeOnWake"));
   return {
-    objective,
-    status,
+    objective: reqStr(o, "objective"), status: str(o, "status", "active"),
     ...(tokens_used !== undefined ? { tokens_used } : {}),
     ...(token_budget !== undefined ? { token_budget } : {}),
     ...(time_used_seconds !== undefined ? { time_used_seconds } : {}),
@@ -257,1089 +244,170 @@ export const parseFalqGoal: FalqParser<FalqGoal> = (raw) => {
   };
 };
 
-export interface FalqThread {
-  readonly id: string;
-  readonly title: string;
-  readonly cwd: string;
-  readonly model: string;
-  readonly harness: string;
-  readonly machine_id: string;
-  readonly interaction_mode: string;
-  readonly runtime_mode: string;
-  readonly status: string;
-  readonly brief: string;
-  readonly provider_session_ids_json: string;
-  readonly created_at: number;
-  readonly updated_at: number;
-  readonly pinned: boolean;
-  readonly archived: boolean;
-  readonly settled: boolean;
-  readonly snoozed_until_ms: number;
-  readonly unread: boolean;
-  readonly tags_json: string;
-  readonly last_visited_at_ms?: number;
-  readonly last_run_id?: string;
-  readonly last_run_status?: string;
-  readonly last_run_requested_at_ms?: number;
-  readonly last_run_completed_at_ms?: number;
-  readonly last_run_error?: string;
-  readonly has_proposed_plan?: boolean;
-  readonly model_options_json?: string;
-  readonly goal_json?: string;
-  readonly last_read_seq?: number;
-  readonly limit_recovery?: FalqLimitRecovery | null;
-}
+export const parseFalqLimitRecovery = struct(() => ({ thread_id: S, run_id: RS, reset_at: RS, reset_at_ms: N, auto_resume: F, snooze: F, scheduled_routine_id: S, updated_at_ms: N }));
+export type FalqLimitRecovery = Parsed<typeof parseFalqLimitRecovery>;
 
-export interface FalqLimitRecovery {
-  readonly thread_id: string;
-  readonly run_id: string;
-  readonly reset_at: string;
-  readonly reset_at_ms: number;
-  readonly auto_resume: boolean;
-  readonly snooze: boolean;
-  readonly scheduled_routine_id: string;
-  readonly updated_at_ms: number;
-}
+export const parseFalqLimitRecoveryReply = struct(() => ({ ok: Fd(true), thread_id: S, limit_recovery: NN(parseFalqLimitRecovery), error: S }));
+export type FalqLimitRecoveryReply = Parsed<typeof parseFalqLimitRecoveryReply>;
 
-export const parseFalqLimitRecovery: FalqParser<FalqLimitRecovery> = (raw) => {
-  const o = obj(raw);
-  return {
-    thread_id: str(o, "thread_id"),
-    run_id: reqStr(o, "run_id"),
-    reset_at: reqStr(o, "reset_at"),
-    reset_at_ms: num(o, "reset_at_ms"),
-    auto_resume: flag(o, "auto_resume"),
-    snooze: flag(o, "snooze"),
-    scheduled_routine_id: str(o, "scheduled_routine_id"),
-    updated_at_ms: num(o, "updated_at_ms"),
-  };
-};
+export const parseFalqCompactionOverrideReply = struct(() => ({ ok: Fd(true), thread_id: S, overridden: Fd(true), status: Sd("interrupted"), error: S }));
+export type FalqCompactionOverrideReply = Parsed<typeof parseFalqCompactionOverrideReply>;
 
-export interface FalqLimitRecoveryReply {
-  readonly ok: boolean;
-  readonly thread_id: string;
-  readonly limit_recovery: FalqLimitRecovery | null;
-  readonly error: string;
-}
+export const parseFalqThread = struct(() => ({ id: RS, title: S, cwd: S, model: S, harness: S, machine_id: Sd("local"), interaction_mode: Sd("default"), runtime_mode: Sd("full-access"), status: S, brief: S, provider_session_ids_json: Sd("{}"), created_at: N, updated_at: N, pinned: F, archived: F, settled: F, snoozed_until_ms: N, unread: F, tags_json: Sd("[]"), last_visited_at_ms: O_RN, last_run_id: O_RS, last_run_status: O_RS, last_run_requested_at_ms: O_RN, last_run_completed_at_ms: O_RN, last_run_error: O_RS, has_proposed_plan: O_RB, model_options_json: O_Sd("{}"), goal_json: OFN((o) => (o.goal_json !== undefined ? o.goal_json === null ? "" : str(o, "goal_json") : SKIP)), last_read_seq: O_N, limit_recovery: ON(parseFalqLimitRecovery) }));
+export type FalqThread = Parsed<typeof parseFalqThread>;
 
-export const parseFalqLimitRecoveryReply: FalqParser<FalqLimitRecoveryReply> = (raw) => {
-  const o = obj(raw);
-  const limit_recovery = optNull(o, "limit_recovery", parseFalqLimitRecovery) ?? null;
-  return {
-    ok: flag(o, "ok", true),
-    thread_id: str(o, "thread_id"),
-    limit_recovery,
-    error: str(o, "error"),
-  };
-};
+export const parseFalqMachine = struct(() => ({ id: RS, name: S, endpoint: S, status: S, enabled: Fd(true), updated_at: N }));
+export type FalqMachine = Parsed<typeof parseFalqMachine>;
 
-export interface FalqCompactionOverrideReply {
-  readonly ok: boolean;
-  readonly thread_id: string;
-  readonly overridden: boolean;
-  readonly status: string;
-  readonly error: string;
-}
+export const parseFalqModel = struct(() => ({ id: RS, provider: S, display_name: S, owned_by: S, context_length: N, reasoning_efforts: SA, default_effort: OS, current_effort: OS }));
+export type FalqModel = Parsed<typeof parseFalqModel>;
 
-export const parseFalqCompactionOverrideReply: FalqParser<FalqCompactionOverrideReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    thread_id: str(o, "thread_id"),
-    overridden: flag(o, "overridden", true),
-    status: str(o, "status", "interrupted"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqHarness = struct(() => ({ id: RS, driver: S, binary: S, installed: F, path: S }));
+export type FalqHarness = Parsed<typeof parseFalqHarness>;
 
-export const parseFalqThread: FalqParser<FalqThread> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: reqStr(o, "id"),
-    title: str(o, "title"),
-    cwd: str(o, "cwd"),
-    model: str(o, "model"),
-    harness: str(o, "harness"),
-    machine_id: str(o, "machine_id", "local"),
-    interaction_mode: str(o, "interaction_mode", "default"),
-    runtime_mode: str(o, "runtime_mode", "full-access"),
-    status: str(o, "status"),
-    brief: str(o, "brief"),
-    provider_session_ids_json: str(o, "provider_session_ids_json", "{}"),
-    created_at: num(o, "created_at"),
-    updated_at: num(o, "updated_at"),
-    pinned: flag(o, "pinned"),
-    archived: flag(o, "archived"),
-    settled: flag(o, "settled"),
-    snoozed_until_ms: num(o, "snoozed_until_ms"),
-    unread: flag(o, "unread"),
-    tags_json: str(o, "tags_json", "[]"),
-    ...(o.last_visited_at_ms !== undefined
-      ? { last_visited_at_ms: reqNum(o, "last_visited_at_ms") }
-      : {}),
-    ...(o.last_run_id !== undefined ? { last_run_id: reqStr(o, "last_run_id") } : {}),
-    ...(o.last_run_status !== undefined ? { last_run_status: reqStr(o, "last_run_status") } : {}),
-    ...(o.last_run_requested_at_ms !== undefined
-      ? { last_run_requested_at_ms: reqNum(o, "last_run_requested_at_ms") }
-      : {}),
-    ...(o.last_run_completed_at_ms !== undefined
-      ? { last_run_completed_at_ms: reqNum(o, "last_run_completed_at_ms") }
-      : {}),
-    ...(o.last_run_error !== undefined ? { last_run_error: reqStr(o, "last_run_error") } : {}),
-    ...(o.has_proposed_plan !== undefined
-      ? { has_proposed_plan: reqBool(o, "has_proposed_plan") }
-      : {}),
-    ...(o.model_options_json !== undefined
-      ? { model_options_json: str(o, "model_options_json", "{}") }
-      : {}),
-    ...(o.goal_json !== undefined
-      ? { goal_json: o.goal_json === null ? "" : str(o, "goal_json") }
-      : {}),
-    ...(o.last_read_seq !== undefined ? { last_read_seq: num(o, "last_read_seq") } : {}),
-    ...(o.limit_recovery !== undefined
-      ? { limit_recovery: optNull(o, "limit_recovery", parseFalqLimitRecovery) ?? null }
-      : {}),
-  };
-};
+export const parseFalqCommand = struct(() => ({ id: RS, description: S, owner: S, path: OS, scope: OS }));
+export type FalqCommand = Parsed<typeof parseFalqCommand>;
 
-export interface FalqMachine {
-  readonly id: string;
-  readonly name: string;
-  readonly endpoint: string;
-  readonly status: string;
-  readonly enabled: boolean;
-  readonly updated_at: number;
-}
-
-export const parseFalqMachine: FalqParser<FalqMachine> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: reqStr(o, "id"),
-    name: str(o, "name"),
-    endpoint: str(o, "endpoint"),
-    status: str(o, "status"),
-    enabled: flag(o, "enabled", true),
-    updated_at: num(o, "updated_at"),
-  };
-};
-
-export interface FalqModel {
-  readonly id: string;
-  readonly provider: string;
-  readonly display_name: string;
-  readonly owned_by: string;
-  readonly context_length: number;
-  /** Reasoning efforts the model takes, lowest first; empty when it has no such setting. */
-  readonly reasoning_efforts: ReadonlyArray<string>;
-  /** Server-advertised default reasoning effort when available. */
-  readonly default_effort?: string;
-  /** Server-advertised current reasoning effort when available. */
-  readonly current_effort?: string;
-}
-
-export const parseFalqModel: FalqParser<FalqModel> = (raw) => {
-  const o = obj(raw);
-  const default_effort = str(o, "default_effort");
-  const current_effort = str(o, "current_effort");
-  return {
-    id: reqStr(o, "id"),
-    provider: str(o, "provider"),
-    display_name: str(o, "display_name"),
-    owned_by: str(o, "owned_by"),
-    context_length: num(o, "context_length"),
-    reasoning_efforts: strArr(o, "reasoning_efforts"),
-    ...(default_effort !== "" ? { default_effort } : {}),
-    ...(current_effort !== "" ? { current_effort } : {}),
-  };
-};
-
-export interface FalqHarness {
-  readonly id: string;
-  readonly driver: string;
-  readonly binary: string;
-  readonly installed: boolean;
-  readonly path: string;
-}
-
-export const parseFalqHarness: FalqParser<FalqHarness> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: reqStr(o, "id"),
-    driver: str(o, "driver"),
-    binary: str(o, "binary"),
-    installed: flag(o, "installed"),
-    path: str(o, "path"),
-  };
-};
-
-export interface FalqCommand {
-  readonly id: string;
-  readonly description: string;
-  readonly owner: string;
-  readonly path?: string;
-  readonly scope?: string;
-}
-
-export const parseFalqCommand: FalqParser<FalqCommand> = (raw) => {
-  const o = obj(raw);
-  const path = str(o, "path");
-  const scope = str(o, "scope");
-  return {
-    id: reqStr(o, "id"),
-    description: str(o, "description"),
-    owner: str(o, "owner"),
-    ...(path !== "" ? { path } : {}),
-    ...(scope !== "" ? { scope } : {}),
-  };
-};
-
-export interface FalqHarnessCommand {
-  readonly name: string;
-  readonly description: string;
-  readonly input_hint?: string;
-}
-
-export const parseFalqHarnessCommand: FalqParser<FalqHarnessCommand> = (raw) => {
-  const o = obj(raw);
-  const name = str(o, "name") || str(o, "id");
-  if (name === "") fail();
-  const inputHint = str(o, "input_hint");
-  return {
-    name,
-    description: str(o, "description"),
-    ...(inputHint !== "" ? { input_hint: inputHint } : {}),
-  };
-};
+export const parseFalqHarnessCommand = struct(() => ({ name: FN((o) => { const n = str(o, "name") || str(o, "id"); return n === "" ? fail() : n; }), description: S, input_hint: OS }));
+export type FalqHarnessCommand = Parsed<typeof parseFalqHarnessCommand>;
 
 /** `relationship` is `fork`, `subagent` or empty for a thread that came from no other. */
-export interface FalqLineage {
-  readonly thread_id: string;
-  readonly parent_thread_id: string;
-  readonly root_thread_id: string;
-  readonly relationship: string;
-  readonly is_side_chat: boolean;
-  readonly forked_from_turn_id: string;
-  /** The worktree Falq made for the thread, and its branch; empty for one it made none for. */
-  readonly worktree_path: string;
-  readonly worktree_branch: string;
-}
 
-export const parseFalqLineage: FalqParser<FalqLineage> = (raw) => {
-  const o = obj(raw);
-  return {
-    thread_id: reqStr(o, "thread_id"),
-    parent_thread_id: str(o, "parent_thread_id"),
-    root_thread_id: str(o, "root_thread_id"),
-    relationship: str(o, "relationship"),
-    is_side_chat: flag(o, "is_side_chat"),
-    forked_from_turn_id: str(o, "forked_from_turn_id"),
-    worktree_path: str(o, "worktree_path"),
-    worktree_branch: str(o, "worktree_branch"),
-  };
-};
+export const parseFalqLineage = struct(() => ({ thread_id: RS, parent_thread_id: S, root_thread_id: S, relationship: S, is_side_chat: F, forked_from_turn_id: S, worktree_path: S, worktree_branch: S }));
+export type FalqLineage = Parsed<typeof parseFalqLineage>;
 
-export interface FalqThreadPrLink {
-  readonly thread_id: string;
-  readonly host: string;
-  readonly repository: string;
-  readonly number: number;
-  readonly url: string;
-  readonly repository_web_url: string;
-  readonly source: string;
-  readonly review_target: boolean;
-  readonly linked_at: string;
-  readonly linked_at_ms: number;
-  readonly snapshot?: unknown;
-  readonly stack?: unknown;
-  readonly watch?: unknown;
-  readonly ended_watch?: unknown;
-  readonly snapshot_json?: string;
-  readonly stack_json?: string;
-  readonly watch_json?: string;
-  readonly ended_watch_json?: string;
-}
+export const parseFalqThreadPrLink = struct(() => ({ thread_id: S, host: Sd("github.com"), repository: S, number: N, url: S, repository_web_url: S, source: Sd("manual"), review_target: F, linked_at: S, linked_at_ms: N, snapshot: OFN((o) => (o.snapshot !== undefined ? o.snapshot : SKIP)), stack: OFN((o) => (o.stack !== undefined ? o.stack : SKIP)), watch: OFN((o) => (o.watch !== undefined ? o.watch : SKIP)), ended_watch: OFN((o) => (o.ended_watch !== undefined ? o.ended_watch : SKIP)), snapshot_json: O_RS, stack_json: O_RS, watch_json: O_RS, ended_watch_json: O_RS }));
+export type FalqThreadPrLink = Parsed<typeof parseFalqThreadPrLink>;
 
-export const parseFalqThreadPrLink: FalqParser<FalqThreadPrLink> = (raw) => {
-  const o = obj(raw);
-  return {
-    thread_id: str(o, "thread_id"),
-    host: str(o, "host", "github.com"),
-    repository: str(o, "repository"),
-    number: num(o, "number"),
-    url: str(o, "url"),
-    repository_web_url: str(o, "repository_web_url"),
-    source: str(o, "source", "manual"),
-    review_target: flag(o, "review_target"),
-    linked_at: str(o, "linked_at"),
-    linked_at_ms: num(o, "linked_at_ms"),
-    ...(o.snapshot !== undefined ? { snapshot: o.snapshot } : {}),
-    ...(o.stack !== undefined ? { stack: o.stack } : {}),
-    ...(o.watch !== undefined ? { watch: o.watch } : {}),
-    ...(o.ended_watch !== undefined ? { ended_watch: o.ended_watch } : {}),
-    ...(o.snapshot_json !== undefined ? { snapshot_json: reqStr(o, "snapshot_json") } : {}),
-    ...(o.stack_json !== undefined ? { stack_json: reqStr(o, "stack_json") } : {}),
-    ...(o.watch_json !== undefined ? { watch_json: reqStr(o, "watch_json") } : {}),
-    ...(o.ended_watch_json !== undefined
-      ? { ended_watch_json: reqStr(o, "ended_watch_json") }
-      : {}),
-  };
-};
+export const parseFalqLocalServer = struct(() => ({ host: Sd("127.0.0.1"), port: N, url: S, process_name: S, pid: N, terminal_id: S, thread_id: S, source: S }));
+export type FalqLocalServer = Parsed<typeof parseFalqLocalServer>;
 
-export interface FalqLocalServer {
-  readonly host: string;
-  readonly port: number;
-  readonly url: string;
-  readonly process_name: string;
-  readonly pid: number;
-  readonly terminal_id: string;
-  readonly thread_id: string;
-  readonly source: string;
-}
+export const parseFalqLocalServersReply = struct(() => ({ servers: A(parseFalqLocalServer), scanned_at_ms: N }));
+export type FalqLocalServersReply = Parsed<typeof parseFalqLocalServersReply>;
 
-export const parseFalqLocalServer: FalqParser<FalqLocalServer> = (raw) => {
-  const o = obj(raw);
-  return {
-    host: str(o, "host", "127.0.0.1"),
-    port: num(o, "port"),
-    url: str(o, "url"),
-    process_name: str(o, "process_name"),
-    pid: num(o, "pid"),
-    terminal_id: str(o, "terminal_id"),
-    thread_id: str(o, "thread_id"),
-    source: str(o, "source"),
-  };
-};
+export const parseFalqStopLocalServerReply = struct(() => ({ ok: RB, reason: S }));
+export type FalqStopLocalServerReply = Parsed<typeof parseFalqStopLocalServerReply>;
 
-export interface FalqLocalServersReply {
-  readonly servers: ReadonlyArray<FalqLocalServer>;
-  readonly scanned_at_ms: number;
-}
-
-export const parseFalqLocalServersReply: FalqParser<FalqLocalServersReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    servers: arr(o, "servers", parseFalqLocalServer),
-    scanned_at_ms: num(o, "scanned_at_ms"),
-  };
-};
-
-export interface FalqStopLocalServerReply {
-  readonly ok: boolean;
-  readonly reason: string;
-}
-
-export const parseFalqStopLocalServerReply: FalqParser<FalqStopLocalServerReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    reason: str(o, "reason"),
-  };
-};
-
-/** `lineage` says which thread this one came from. An older server leaves it out. */
-export interface FalqBootstrapThread extends FalqThread {
-  readonly lineage?: FalqLineage | null;
-}
-
+export interface FalqBootstrapThread extends FalqThread { readonly lineage?: FalqLineage | null; }
 export const parseFalqBootstrapThread: FalqParser<FalqBootstrapThread> = (raw) => {
-  const o = obj(raw);
-  const thread = parseFalqThread(o);
-  const lineage = optNull(o, "lineage", parseFalqLineage);
+  const o = obj(raw), thread = parseFalqThread(o), lineage = optNull(o, "lineage", parseFalqLineage);
   return lineage !== undefined ? { ...thread, lineage } : thread;
 };
 
-export interface FalqHealth {
-  readonly status: string;
-  readonly engine: string;
-  readonly version: string;
-  readonly environment_id: string;
-  /** The server's machine, for its name and icon in the app. */
-  readonly hostname: string;
-  readonly os: string;
-  readonly tailscale_peer?: boolean;
-}
+export const parseFalqHealth = struct(() => ({ status: S, engine: RS, version: S, environment_id: S, hostname: S, os: Sd("linux"), tailscale_peer: OFN((o) => (typeof o.tailscale_peer === "boolean" ? o.tailscale_peer : SKIP)) }));
+export type FalqHealth = Parsed<typeof parseFalqHealth>;
 
-export const parseFalqHealth: FalqParser<FalqHealth> = (raw) => {
-  const o = obj(raw);
-  return {
-    status: str(o, "status"),
-    engine: reqStr(o, "engine"),
-    version: str(o, "version"),
-    environment_id: str(o, "environment_id"),
-    hostname: str(o, "hostname"),
-    os: str(o, "os", "linux"),
-    ...(typeof o.tailscale_peer === "boolean" ? { tailscale_peer: o.tailscale_peer } : {}),
-  };
-};
+export const parseFalqThreadReply = struct(() => ({ found: RB, thread: ON(parseFalqThread), events: A(struct(() => ({ id: RS, author: S, text: S, created_at: N }))) }));
+export type FalqThreadReply = Parsed<typeof parseFalqThreadReply>;
 
-/** The thread's messages alone; its timeline has the rest too. */
-export interface FalqThreadReply {
-  readonly found: boolean;
-  readonly thread?: FalqThread | null;
-  readonly events: ReadonlyArray<{
-    readonly id: string;
-    readonly author: string;
-    readonly text: string;
-    readonly created_at: number;
-  }>;
-}
-
-export const parseFalqThreadReply: FalqParser<FalqThreadReply> = (raw) => {
-  const o = obj(raw);
-  const thread = optNull(o, "thread", parseFalqThread);
-  return {
-    found: reqBool(o, "found"),
-    ...(thread !== undefined ? { thread } : {}),
-    events: arr(o, "events", (item) => {
-      const e = obj(item);
-      return {
-        id: reqStr(e, "id"),
-        author: str(e, "author"),
-        text: str(e, "text"),
-        created_at: num(e, "created_at"),
-      };
-    }),
-  };
-};
-
-export interface FalqTurn {
-  readonly id: string;
-  readonly thread_id: string;
-  readonly op_id: string;
-  readonly phase: string;
-  readonly prompt: string;
-  readonly pending_call_id: string;
-  readonly error_msg: string;
-  readonly created_at: number;
-  readonly updated_at: number;
-}
-
-export const parseFalqTurn: FalqParser<FalqTurn> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: reqStr(o, "id"),
-    thread_id: reqStr(o, "thread_id"),
-    op_id: str(o, "op_id"),
-    phase: reqStr(o, "phase"),
-    prompt: str(o, "prompt"),
-    pending_call_id: str(o, "pending_call_id"),
-    error_msg: str(o, "error_msg"),
-    created_at: num(o, "created_at"),
-    updated_at: num(o, "updated_at"),
-  };
-};
+export const parseFalqTurn = struct(() => ({ id: RS, thread_id: RS, op_id: S, phase: RS, prompt: S, pending_call_id: S, error_msg: S, created_at: N, updated_at: N }));
+export type FalqTurn = Parsed<typeof parseFalqTurn>;
 
 /** A card that waits for the user. `payload_json` holds what the event that announced it did. */
-export interface FalqPendingCard {
-  readonly thread_id: string;
-  readonly turn_id: string;
-  readonly call_id: string;
-  readonly kind: string;
-  readonly payload_json: string;
-  readonly created_at: number;
-}
 
-export const parseFalqPendingCard: FalqParser<FalqPendingCard> = (raw) => {
-  const o = obj(raw);
-  return {
-    thread_id: str(o, "thread_id"),
-    turn_id: str(o, "turn_id"),
-    call_id: reqStr(o, "call_id"),
-    kind: reqStr(o, "kind"),
-    payload_json: str(o, "payload_json", "{}"),
-    created_at: num(o, "created_at"),
-  };
-};
+export const parseFalqPendingCard = struct(() => ({ thread_id: S, turn_id: S, call_id: RS, kind: RS, payload_json: Sd("{}"), created_at: N }));
+export type FalqPendingCard = Parsed<typeof parseFalqPendingCard>;
 
-export interface FalqPendingTurns {
-  readonly turns: ReadonlyArray<FalqTurn>;
-  readonly pending_requests: ReadonlyArray<FalqPendingCard>;
-}
-
-export const parseFalqPendingTurns: FalqParser<FalqPendingTurns> = (raw) => {
-  const o = obj(raw);
-  return {
-    turns: arr(o, "turns", parseFalqTurn),
-    pending_requests: arr(o, "pending_requests", parseFalqPendingCard),
-  };
-};
+export const parseFalqPendingTurns = struct(() => ({ turns: A(parseFalqTurn), pending_requests: A(parseFalqPendingCard) }));
+export type FalqPendingTurns = Parsed<typeof parseFalqPendingTurns>;
 
 /** One row of a turn's transcript. A message from before there was a timeline has no `turn_id`. */
-export interface FalqTurnItem {
-  readonly seq: number;
-  readonly id: string;
-  readonly thread_id: string;
-  readonly turn_id: string;
-  readonly kind: string;
-  readonly call_id: string;
-  readonly name: string;
-  readonly content: string;
-  readonly meta_json: string;
-  readonly attachment_ids_json: string;
-  readonly created_at: number;
-}
 
-export const parseFalqTurnItem: FalqParser<FalqTurnItem> = (raw) => {
-  const o = obj(raw);
-  return {
-    seq: reqNum(o, "seq"),
-    id: reqStr(o, "id"),
-    thread_id: str(o, "thread_id"),
-    turn_id: str(o, "turn_id"),
-    kind: reqStr(o, "kind"),
-    call_id: str(o, "call_id"),
-    name: str(o, "name"),
-    content: str(o, "content"),
-    meta_json: str(o, "meta_json", "{}"),
-    attachment_ids_json: str(o, "attachment_ids_json", "[]"),
-    created_at: num(o, "created_at"),
-  };
-};
+export const parseFalqTurnItem = struct(() => ({ seq: RN, id: RS, thread_id: S, turn_id: S, kind: RS, call_id: S, name: S, content: S, meta_json: Sd("{}"), attachment_ids_json: Sd("[]"), created_at: N }));
+export type FalqTurnItem = Parsed<typeof parseFalqTurnItem>;
 
-export interface FalqTimeline {
-  readonly items: ReadonlyArray<FalqTurnItem>;
-  readonly pending_requests: ReadonlyArray<FalqPendingCard>;
-  readonly next_after_seq: number;
-}
-
-export const parseFalqTimeline: FalqParser<FalqTimeline> = (raw) => {
-  const o = obj(raw);
-  return {
-    items: arr(o, "items", parseFalqTurnItem),
-    pending_requests: arr(o, "pending_requests", parseFalqPendingCard),
-    next_after_seq: num(o, "next_after_seq"),
-  };
-};
+export const parseFalqTimeline = struct(() => ({ items: A(parseFalqTurnItem), pending_requests: A(parseFalqPendingCard), next_after_seq: N }));
+export type FalqTimeline = Parsed<typeof parseFalqTimeline>;
 
 /** A follow-up that waits for the thread's turn to end. `attachments_json` lists blob ids. */
-export interface FalqQueuedMessage {
-  readonly id: string;
-  readonly thread_id: string;
-  readonly position: number;
-  readonly content: string;
-  readonly attachments_json: string;
-  readonly model: string;
-  readonly harness: string;
-  readonly interaction_mode: string;
-  readonly runtime_mode: string;
-  readonly created_at: number;
-  readonly updated_at: number;
-}
 
-export const parseFalqQueuedMessage: FalqParser<FalqQueuedMessage> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: reqStr(o, "id"),
-    thread_id: str(o, "thread_id"),
-    position: num(o, "position"),
-    content: str(o, "content"),
-    attachments_json: str(o, "attachments_json", "[]"),
-    model: str(o, "model"),
-    harness: str(o, "harness"),
-    interaction_mode: str(o, "interaction_mode"),
-    runtime_mode: str(o, "runtime_mode"),
-    created_at: num(o, "created_at"),
-    updated_at: num(o, "updated_at"),
-  };
-};
+export const parseFalqQueuedMessage = struct(() => ({ id: RS, thread_id: S, position: N, content: S, attachments_json: Sd("[]"), model: S, harness: S, interaction_mode: S, runtime_mode: S, created_at: N, updated_at: N }));
+export type FalqQueuedMessage = Parsed<typeof parseFalqQueuedMessage>;
 
-export interface FalqQueue {
-  readonly items: ReadonlyArray<FalqQueuedMessage>;
-  /** Nothing starts by itself until the queue is resumed. */
-  readonly held: boolean;
-}
+export const parseFalqQueue = struct(() => ({ items: A(parseFalqQueuedMessage), held: F }));
+export type FalqQueue = Parsed<typeof parseFalqQueue>;
 
-export const parseFalqQueue: FalqParser<FalqQueue> = (raw) => {
-  const o = obj(raw);
-  return {
-    items: arr(o, "items", parseFalqQueuedMessage),
-    held: flag(o, "held"),
-  };
-};
+export const parseFalqTodo = struct(() => ({ id: RS, content: S, status: S, priority: S, updated_at: N }));
+export type FalqTodo = Parsed<typeof parseFalqTodo>;
 
-export interface FalqTodo {
-  readonly id: string;
-  readonly content: string;
-  readonly status: string;
-  readonly priority: string;
-  readonly updated_at: number;
-}
+export const parseFalqTodos = struct(() => ({ todos: A(parseFalqTodo) }));
+export type FalqTodos = Parsed<typeof parseFalqTodos>;
 
-export const parseFalqTodo: FalqParser<FalqTodo> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: reqStr(o, "id"),
-    content: str(o, "content"),
-    status: str(o, "status"),
-    priority: str(o, "priority"),
-    updated_at: num(o, "updated_at"),
-  };
-};
+const parseFalqFileStat = struct(() => ({ path: RS, old_path: S, additions: N, deletions: N, binary: F }));
+type FalqFileStat = Parsed<typeof parseFalqFileStat>;
 
-export interface FalqTodos {
-  readonly todos: ReadonlyArray<FalqTodo>;
-}
+export const parseFalqDeferredTurnWork = struct(() => ({ turn_id: RS, first_seq: N, last_seq: N, tool_count: N, thinking_count: N, started_at: N, ended_at: N }));
+export type FalqDeferredTurnWork = Parsed<typeof parseFalqDeferredTurnWork>;
 
-export const parseFalqTodos: FalqParser<FalqTodos> = (raw) => ({
-  todos: arr(obj(raw), "todos", parseFalqTodo),
-});
+const parseAttachmentRef = struct(() => ({ id: RS, mime_type: S, filename: S, size_bytes: N }));
+const parseRecentTurnFile = struct(() => ({ turn_id: RS, ok: Fd(true), files: A(parseFalqFileStat) }));
 
-interface FalqFileStat {
-  readonly path: string;
-  readonly old_path: string;
-  readonly additions: number;
-  readonly deletions: number;
-  readonly binary: boolean;
-}
+export const parseFalqThreadSnapshot = struct(() => ({
+  thread: ON(parseFalqThread), lineage: ON(parseFalqLineage), items: A(parseFalqTurnItem), has_more: F,
+  oldest_seq: N, epoch: S, offset: N, pending_turns: A(parseFalqTurn), pending_requests: A(parseFalqPendingCard),
+  queue: FN((o) => (o.queue === undefined ? { items: [], held: false } : parseFalqQueue(o.queue))),
+  todos: A(parseFalqTodo), context_tokens: N, attachments: A(parseAttachmentRef), recent_turn_files: A(parseRecentTurnFile),
+  deferred_turns: OA(parseFalqDeferredTurnWork), rev: N,
+}));
+export type FalqThreadSnapshot = Parsed<typeof parseFalqThreadSnapshot>;
 
-const parseFalqFileStat: FalqParser<FalqFileStat> = (raw) => {
-  const o = obj(raw);
-  return {
-    path: reqStr(o, "path"),
-    old_path: str(o, "old_path"),
-    additions: num(o, "additions"),
-    deletions: num(o, "deletions"),
-    binary: flag(o, "binary"),
-  };
-};
+export const parseFalqThreadHistoryReply = struct(() => ({
+  items: A(parseFalqTurnItem), has_more: F, oldest_seq: N,
+  next_cursor: ON((v) => (typeof v === "string" ? v : fail())),
+  detached: O_RB, deferred_turns: OA(parseFalqDeferredTurnWork),
+  attachments: A(parseAttachmentRef), recent_turn_files: A(parseRecentTurnFile),
+}));
+export type FalqThreadHistoryReply = Parsed<typeof parseFalqThreadHistoryReply>;
 
-export interface FalqDeferredTurnWork {
-  readonly turn_id: string;
-  readonly first_seq: number;
-  readonly last_seq: number;
-  readonly tool_count: number;
-  readonly thinking_count: number;
-  readonly started_at: number;
-  readonly ended_at: number;
-}
-
-export const parseFalqDeferredTurnWork: FalqParser<FalqDeferredTurnWork> = (raw) => {
-  const o = obj(raw);
-  return {
-    turn_id: reqStr(o, "turn_id"),
-    first_seq: num(o, "first_seq"),
-    last_seq: num(o, "last_seq"),
-    tool_count: num(o, "tool_count"),
-    thinking_count: num(o, "thinking_count"),
-    started_at: num(o, "started_at"),
-    ended_at: num(o, "ended_at"),
-  };
-};
-
-/** The end of a thread with all the app shows around it. An unknown thread has no `thread`. */
-export interface FalqThreadSnapshot {
-  readonly thread?: FalqThread | null;
-  readonly lineage?: FalqLineage | null;
-  /** Oldest first. */
-  readonly items: ReadonlyArray<FalqTurnItem>;
-  /** Whether items come before these, which `before_seq=<oldest_seq>` asks for. */
-  readonly has_more: boolean;
-  readonly oldest_seq: number;
-  readonly epoch: string;
-  readonly offset: number;
-  readonly pending_turns: ReadonlyArray<FalqTurn>;
-  readonly pending_requests: ReadonlyArray<FalqPendingCard>;
-  readonly queue: FalqQueue;
-  readonly todos: ReadonlyArray<FalqTodo>;
-  /** What the thread fills of its model's context window. */
-  readonly context_tokens: number;
-  readonly attachments: ReadonlyArray<{
-    readonly id: string;
-    readonly mime_type: string;
-    readonly filename: string;
-    readonly size_bytes: number;
-  }>;
-  /** The files the last completed turns changed; `ok` is false once that can no longer be told. */
-  readonly recent_turn_files: ReadonlyArray<{
-    readonly turn_id: string;
-    readonly ok: boolean;
-    readonly files: ReadonlyArray<FalqFileStat>;
-  }>;
-  readonly deferred_turns?: ReadonlyArray<FalqDeferredTurnWork>;
-  readonly rev: number;
-}
-
-export const parseFalqThreadSnapshot: FalqParser<FalqThreadSnapshot> = (raw) => {
-  const o = obj(raw);
-  const thread = optNull(o, "thread", parseFalqThread);
-  const lineage = optNull(o, "lineage", parseFalqLineage);
-  const queue = o.queue === undefined ? { items: [], held: false } : parseFalqQueue(o.queue);
-  const deferred_turns =
-    o.deferred_turns === undefined ? undefined : arr(o, "deferred_turns", parseFalqDeferredTurnWork);
-  return {
-    ...(thread !== undefined ? { thread } : {}),
-    ...(lineage !== undefined ? { lineage } : {}),
-    items: arr(o, "items", parseFalqTurnItem),
-    has_more: flag(o, "has_more"),
-    oldest_seq: num(o, "oldest_seq"),
-    epoch: str(o, "epoch"),
-    offset: num(o, "offset"),
-    pending_turns: arr(o, "pending_turns", parseFalqTurn),
-    pending_requests: arr(o, "pending_requests", parseFalqPendingCard),
-    queue,
-    todos: arr(o, "todos", parseFalqTodo),
-    context_tokens: num(o, "context_tokens"),
-    attachments: arr(o, "attachments", (item) => {
-      const a = obj(item);
-      return {
-        id: reqStr(a, "id"),
-        mime_type: str(a, "mime_type"),
-        filename: str(a, "filename"),
-        size_bytes: num(a, "size_bytes"),
-      };
-    }),
-    recent_turn_files: arr(o, "recent_turn_files", (item) => {
-      const f = obj(item);
-      return {
-        turn_id: reqStr(f, "turn_id"),
-        ok: flag(f, "ok", true),
-        files: arr(f, "files", parseFalqFileStat),
-      };
-    }),
-    ...(deferred_turns !== undefined ? { deferred_turns } : {}),
-    rev: num(o, "rev"),
-  };
-};
-
-/** One page of older thread history from `GET /api/v1/threads/{id}/history`. */
-export interface FalqThreadHistoryReply {
-  readonly items: ReadonlyArray<FalqTurnItem>;
-  readonly has_more: boolean;
-  readonly oldest_seq: number;
-  readonly next_cursor?: string | null;
-  readonly detached?: boolean;
-  readonly deferred_turns?: ReadonlyArray<FalqDeferredTurnWork>;
-  readonly attachments: ReadonlyArray<{
-    readonly id: string;
-    readonly mime_type: string;
-    readonly filename: string;
-    readonly size_bytes: number;
-  }>;
-  readonly recent_turn_files: ReadonlyArray<{
-    readonly turn_id: string;
-    readonly ok: boolean;
-    readonly files: ReadonlyArray<FalqFileStat>;
-  }>;
-}
-
-export const parseFalqThreadHistoryReply: FalqParser<FalqThreadHistoryReply> = (raw) => {
-  const o = obj(raw);
-  const deferred_turns =
-    o.deferred_turns === undefined ? undefined : arr(o, "deferred_turns", parseFalqDeferredTurnWork);
-  const next_cursor = optNull(o, "next_cursor", (v) => (typeof v === "string" ? v : fail()));
-  return {
-    items: arr(o, "items", parseFalqTurnItem),
-    has_more: flag(o, "has_more"),
-    oldest_seq: num(o, "oldest_seq"),
-    ...(next_cursor !== undefined ? { next_cursor } : {}),
-    ...(o.detached !== undefined ? { detached: reqBool(o, "detached") } : {}),
-    ...(deferred_turns !== undefined ? { deferred_turns } : {}),
-    attachments: arr(o, "attachments", (item) => {
-      const a = obj(item);
-      return {
-        id: reqStr(a, "id"),
-        mime_type: str(a, "mime_type"),
-        filename: str(a, "filename"),
-        size_bytes: num(a, "size_bytes"),
-      };
-    }),
-    recent_turn_files: arr(o, "recent_turn_files", (item) => {
-      const f = obj(item);
-      return {
-        turn_id: reqStr(f, "turn_id"),
-        ok: flag(f, "ok", true),
-        files: arr(f, "files", parseFalqFileStat),
-      };
-    }),
-  };
-};
-
-/** Full verbatim work items for one turn from `GET /api/v1/threads/{id}/turns/{turn_id}/work`. */
-export interface FalqThreadTurnWorkReply {
-  readonly turn_id: string;
-  readonly items: ReadonlyArray<FalqTurnItem>;
-  readonly has_more: boolean;
-  readonly attachments: ReadonlyArray<{
-    readonly id: string;
-    readonly mime_type: string;
-    readonly filename: string;
-    readonly size_bytes: number;
-  }>;
-}
-
-export const parseFalqThreadTurnWorkReply: FalqParser<FalqThreadTurnWorkReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    turn_id: str(o, "turn_id"),
-    items: arr(o, "items", parseFalqTurnItem),
-    has_more: flag(o, "has_more"),
-    attachments: arr(o, "attachments", (item) => {
-      const a = obj(item);
-      return {
-        id: reqStr(a, "id"),
-        mime_type: str(a, "mime_type"),
-        filename: str(a, "filename"),
-        size_bytes: num(a, "size_bytes"),
-      };
-    }),
-  };
-};
+export const parseFalqThreadTurnWorkReply = struct(() => ({ turn_id: S, items: A(parseFalqTurnItem), has_more: F, attachments: A(parseAttachmentRef) }));
+export type FalqThreadTurnWorkReply = Parsed<typeof parseFalqThreadTurnWorkReply>;
 
 /** A delegated task; `task_id` is also the id of the thread that works on it. */
-export interface FalqSubagent {
-  readonly task_id: string;
-  readonly parent_thread_id: string;
-  readonly prompt: string;
-  readonly status: string;
-  readonly result_text: string;
-  readonly error_msg: string;
-  readonly harness: string;
-  readonly model: string;
-  readonly title: string;
-}
 
-export const parseFalqSubagent: FalqParser<FalqSubagent> = (raw) => {
-  const o = obj(raw);
-  return {
-    task_id: reqStr(o, "task_id"),
-    parent_thread_id: str(o, "parent_thread_id"),
-    prompt: str(o, "prompt"),
-    status: str(o, "status", "running"),
-    result_text: str(o, "result_text"),
-    error_msg: str(o, "error_msg"),
-    harness: str(o, "harness"),
-    model: str(o, "model"),
-    title: str(o, "title"),
-  };
-};
+export const parseFalqSubagent = struct(() => ({ task_id: RS, parent_thread_id: S, prompt: S, status: Sd("running"), result_text: S, error_msg: S, harness: S, model: S, title: S }));
+export type FalqSubagent = Parsed<typeof parseFalqSubagent>;
 
-export interface FalqSubagents {
-  readonly tasks: ReadonlyArray<FalqSubagent>;
-}
+export const parseFalqSubagents = struct(() => ({ tasks: A(parseFalqSubagent) }));
+export type FalqSubagents = Parsed<typeof parseFalqSubagents>;
 
-export const parseFalqSubagents: FalqParser<FalqSubagents> = (raw) => ({
-  tasks: arr(obj(raw), "tasks", parseFalqSubagent),
-});
+export const parseFalqFamily = struct(() => ({ threads: A(struct(() => ({ thread: P(parseFalqThread), lineage: P(parseFalqLineage) }))) }));
+export type FalqFamily = Parsed<typeof parseFalqFamily>;
 
-export interface FalqFamily {
-  readonly threads: ReadonlyArray<{
-    readonly thread: FalqThread;
-    readonly lineage: FalqLineage;
-  }>;
-}
+const parseUsageTotals = struct(() => ({ input_tokens: N, output_tokens: N, cache_read_tokens: N, cost_usd: Sd("0") }));
+type FalqUsageTotals = Parsed<typeof parseUsageTotals>;
 
-export const parseFalqFamily: FalqParser<FalqFamily> = (raw) => ({
-  threads: arr(obj(raw), "threads", (item) => {
-    const t = obj(item);
-    return { thread: parseFalqThread(t.thread), lineage: parseFalqLineage(t.lineage) };
-  }),
-});
-
-interface FalqUsageTotals {
-  readonly input_tokens: number;
-  readonly output_tokens: number;
-  readonly cache_read_tokens: number;
-  readonly cost_usd: string;
-}
-
-const parseUsageTotals: FalqParser<FalqUsageTotals> = (raw) => {
-  const o = obj(raw);
-  return {
-    input_tokens: num(o, "input_tokens"),
-    output_tokens: num(o, "output_tokens"),
-    cache_read_tokens: num(o, "cache_read_tokens"),
-    cost_usd: str(o, "cost_usd", "0"),
-  };
-};
-
-export interface FalqThreadUsage {
-  readonly thread_id: string;
-  readonly direct: FalqUsageTotals;
-  readonly children: FalqUsageTotals;
-  readonly total: FalqUsageTotals;
-  readonly child_count: number;
-}
-
-export const parseFalqThreadUsage: FalqParser<FalqThreadUsage> = (raw) => {
-  const o = obj(raw);
-  return {
-    thread_id: str(o, "thread_id"),
-    direct: parseUsageTotals(o.direct),
-    children: parseUsageTotals(o.children),
-    total: parseUsageTotals(o.total),
-    child_count: num(o, "child_count"),
-  };
-};
+export const parseFalqThreadUsage = struct(() => ({ thread_id: S, direct: P(parseUsageTotals), children: P(parseUsageTotals), total: P(parseUsageTotals), child_count: N }));
+export type FalqThreadUsage = Parsed<typeof parseFalqThreadUsage>;
 
 /** What fills the model's context window. */
-export interface FalqThreadContext {
-  readonly ok: boolean;
-  readonly breakdown?: {
-    readonly model: string;
-    readonly context_window: number;
-    readonly total_tokens: number;
-    readonly usage_pct: number;
-    readonly buckets: ReadonlyArray<unknown>;
-  } | null;
-  readonly error: string;
-}
 
-export const parseFalqThreadContext: FalqParser<FalqThreadContext> = (raw) => {
-  const o = obj(raw);
-  const breakdown = optNull(o, "breakdown", (bRaw) => {
-    const b = obj(bRaw);
-    return {
-      model: str(b, "model"),
-      context_window: num(b, "context_window"),
-      total_tokens: num(b, "total_tokens"),
-      usage_pct: num(b, "usage_pct"),
-      buckets: unknownArr(b, "buckets"),
-    };
-  });
-  return {
-    ok: reqBool(o, "ok"),
-    ...(breakdown !== undefined ? { breakdown } : {}),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqThreadContext = struct(() => ({ ok: RB, breakdown: OFN((o) => { const v = optNull(o, "breakdown", (bRaw) => { const b = obj(bRaw); return { model: str(b, "model"), context_window: num(b, "context_window"), total_tokens: num(b, "total_tokens"), usage_pct: num(b, "usage_pct"), buckets: unknownArr(b, "buckets"), }; }); return v !== undefined ? v : SKIP; }), error: S }));
+export type FalqThreadContext = Parsed<typeof parseFalqThreadContext>;
 
-export interface FalqCompactReply {
-  readonly ok: boolean;
-  readonly turn_id: string;
-  readonly error: string;
-}
+export const parseFalqCompactReply = struct(() => ({ ok: RB, turn_id: S, error: S }));
+export type FalqCompactReply = Parsed<typeof parseFalqCompactReply>;
 
-export const parseFalqCompactReply: FalqParser<FalqCompactReply> = (raw) => {
-  const o = obj(raw);
-  return { ok: reqBool(o, "ok"), turn_id: str(o, "turn_id"), error: str(o, "error") };
-};
-
-export interface FalqMergeBackReply {
-  readonly ok: boolean;
-  readonly parent_thread_id: string;
-  readonly message: string;
-  readonly patch_applied: boolean;
-  readonly error: string;
-}
-
-export const parseFalqMergeBackReply: FalqParser<FalqMergeBackReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    parent_thread_id: str(o, "parent_thread_id"),
-    message: str(o, "message"),
-    patch_applied: flag(o, "patch_applied"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqMergeBackReply = struct(() => ({ ok: RB, parent_thread_id: S, message: S, patch_applied: F, error: S }));
+export type FalqMergeBackReply = Parsed<typeof parseFalqMergeBackReply>;
 
 /** The result payload inside Blood's `BtwReply` (`apps/falq/side_chat.blood`). */
-export interface FalqBtwResult {
-  readonly answer: string;
-  readonly inject_text: string;
-  readonly status: string;
-  readonly error: string;
-  readonly input_tokens: number;
-  readonly output_tokens: number;
-  readonly cached_input_tokens: number;
-  readonly tool_calls: number;
-}
 
-export const parseFalqBtwResult: FalqParser<FalqBtwResult> = (raw) => {
-  const o = obj(raw);
-  return {
-    answer: str(o, "answer"),
-    inject_text: str(o, "inject_text"),
-    status: str(o, "status"),
-    error: str(o, "error"),
-    input_tokens: num(o, "input_tokens"),
-    output_tokens: num(o, "output_tokens"),
-    cached_input_tokens: num(o, "cached_input_tokens"),
-    tool_calls: num(o, "tool_calls"),
-  };
-};
+export const parseFalqBtwResult = struct(() => ({ answer: S, inject_text: S, status: S, error: S, input_tokens: N, output_tokens: N, cached_input_tokens: N, tool_calls: N }));
+export type FalqBtwResult = Parsed<typeof parseFalqBtwResult>;
 
-/** An aside asked with `/btw`, answered beside the thread's own turns. */
-export interface FalqBtwReply {
-  readonly ok: boolean;
-  readonly topic_id: string;
-  readonly turn_id: string;
-  readonly pending: boolean;
-  readonly result?: FalqBtwResult | null;
-  readonly error: string;
-}
+export const parseFalqBtwReply = struct(() => ({ ok: RB, topic_id: S, turn_id: S, pending: F, result: ON(parseFalqBtwResult), error: FN((o) => str(o, "error") || (optNull(o, "result", parseFalqBtwResult)?.error ?? "")) }));
+export type FalqBtwReply = Parsed<typeof parseFalqBtwReply>;
 
-export const parseFalqBtwReply: FalqParser<FalqBtwReply> = (raw) => {
-  const o = obj(raw);
-  const result = optNull(o, "result", parseFalqBtwResult);
-  const rawError = str(o, "error");
-  return {
-    ok: reqBool(o, "ok"),
-    topic_id: str(o, "topic_id"),
-    turn_id: str(o, "turn_id"),
-    pending: flag(o, "pending"),
-    ...(result !== undefined ? { result } : {}),
-    error: rawError || result?.error || "",
-  };
-};
+export const parseFalqBtwTopics = struct(() => ({
+  topics: A(struct(() => ({
+    topic: P(struct(() => ({ id: RS, thread_id: S, title: S, created_at: N, updated_at: N }))),
+    turns: A(struct(() => ({ id: RS, question: S, answer: S, status: S, error: S, inject_text: S }))),
+  }))),
+}));
+export type FalqBtwTopics = Parsed<typeof parseFalqBtwTopics>;
 
-export interface FalqBtwTopics {
-  readonly topics: ReadonlyArray<{
-    readonly topic: {
-      readonly id: string;
-      readonly thread_id: string;
-      readonly title: string;
-      readonly created_at: number;
-      readonly updated_at: number;
-    };
-    readonly turns: ReadonlyArray<{
-      readonly id: string;
-      readonly question: string;
-      readonly answer: string;
-      readonly status: string;
-      readonly error: string;
-      readonly inject_text: string;
-    }>;
-  }>;
-}
-
-export const parseFalqBtwTopics: FalqParser<FalqBtwTopics> = (raw) => ({
-  topics: arr(obj(raw), "topics", (item) => {
-    const t = obj(item);
-    const topic = obj(t.topic);
-    return {
-      topic: {
-        id: reqStr(topic, "id"),
-        thread_id: str(topic, "thread_id"),
-        title: str(topic, "title"),
-        created_at: num(topic, "created_at"),
-        updated_at: num(topic, "updated_at"),
-      },
-      turns: arr(t, "turns", (turnRaw) => {
-        const turn = obj(turnRaw);
-        return {
-          id: reqStr(turn, "id"),
-          question: str(turn, "question"),
-          answer: str(turn, "answer"),
-          status: str(turn, "status"),
-          error: str(turn, "error"),
-          inject_text: str(turn, "inject_text"),
-        };
-      }),
-    };
-  }),
-});
-
-export interface FalqOk {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-}
-
-export const parseFalqOk: FalqParser<FalqOk> = (raw) => {
-  const o = obj(raw);
-  return { ok: reqBool(o, "ok"), error: str(o, "error"), reason: str(o, "reason") };
-};
+export const parseFalqOk = struct(() => ({ ok: RB, error: S, reason: S }));
+export type FalqOk = Parsed<typeof parseFalqOk>;
 
 export interface FalqCreateThreadReply extends FalqOk {
   readonly thread?: FalqThread;
@@ -1352,1620 +420,275 @@ export const parseFalqCreateThreadReply: FalqParser<FalqCreateThreadReply> = (ra
   return thread === undefined ? ok : { ...ok, thread };
 };
 
-export interface FalqSendReply {
-  readonly ok: boolean;
-  readonly turn_id: string;
-  readonly deduplicated: boolean;
-  readonly phase: string;
-  readonly harness: string;
-  readonly error: string;
-}
-
-export const parseFalqSendReply: FalqParser<FalqSendReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    turn_id: str(o, "turn_id"),
-    deduplicated: flag(o, "deduplicated"),
-    phase: str(o, "phase"),
-    harness: str(o, "harness"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqSendReply = struct(() => ({ ok: RB, turn_id: S, deduplicated: F, phase: S, harness: S, error: S }));
+export type FalqSendReply = Parsed<typeof parseFalqSendReply>;
 
 /** `mode` is `steered` into the running turn, or `started` as one of its own. */
-export interface FalqPromoteReply {
-  readonly ok: boolean;
-  readonly mode: string;
-  readonly error: string;
-}
 
-export const parseFalqPromoteReply: FalqParser<FalqPromoteReply> = (raw) => {
-  const o = obj(raw);
-  return { ok: reqBool(o, "ok"), mode: str(o, "mode"), error: str(o, "error") };
-};
+export const parseFalqPromoteReply = struct(() => ({ ok: RB, mode: S, error: S }));
+export type FalqPromoteReply = Parsed<typeof parseFalqPromoteReply>;
 
-export interface FalqSteerReply {
-  readonly ok: boolean;
-  readonly steered: boolean;
-  readonly turn_id: string;
-  readonly error: string;
-}
+export const parseFalqSteerReply = struct(() => ({ ok: RB, steered: F, turn_id: S, error: S }));
+export type FalqSteerReply = Parsed<typeof parseFalqSteerReply>;
 
-export const parseFalqSteerReply: FalqParser<FalqSteerReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    steered: flag(o, "steered"),
-    turn_id: str(o, "turn_id"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqThreadUpdateReply = struct(() => ({ ok: RB, thread: ON(parseFalqThread), error: S }));
+export type FalqThreadUpdateReply = Parsed<typeof parseFalqThreadUpdateReply>;
 
-export interface FalqThreadUpdateReply {
-  readonly ok: boolean;
-  readonly thread?: FalqThread | null;
-  readonly error: string;
-}
-
-export const parseFalqThreadUpdateReply: FalqParser<FalqThreadUpdateReply> = (raw) => {
-  const o = obj(raw);
-  const thread = optNull(o, "thread", parseFalqThread);
-  return {
-    ok: reqBool(o, "ok"),
-    ...(thread !== undefined ? { thread } : {}),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqProjectUpdateReply {
-  readonly ok: boolean;
-  readonly project?: FalqProject | null;
-  readonly error: string;
-}
-
-export const parseFalqProjectUpdateReply: FalqParser<FalqProjectUpdateReply> = (raw) => {
-  const o = obj(raw);
-  const project = optNull(o, "project", parseFalqProject);
-  return {
-    ok: reqBool(o, "ok"),
-    ...(project !== undefined ? { project } : {}),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqProjectUpdateReply = struct(() => ({ ok: RB, project: ON(parseFalqProject), error: S }));
+export type FalqProjectUpdateReply = Parsed<typeof parseFalqProjectUpdateReply>;
 
 /** A project Falq made or found, such as a new one or the scratch folder. */
-export interface FalqProjectReply {
-  readonly ok: boolean;
-  readonly project?: FalqProject | null;
-  readonly scratch_workspace_root: string;
-  readonly error: string;
-}
 
-export const parseFalqProjectReply: FalqParser<FalqProjectReply> = (raw) => {
-  const o = obj(raw);
-  const project = optNull(o, "project", parseFalqProject);
-  return {
-    ok: reqBool(o, "ok"),
-    ...(project !== undefined ? { project } : {}),
-    scratch_workspace_root: str(o, "scratch_workspace_root"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqProjectReply = struct(() => ({ ok: RB, project: ON(parseFalqProject), scratch_workspace_root: S, error: S }));
+export type FalqProjectReply = Parsed<typeof parseFalqProjectReply>;
 
-export interface FalqCloneReply {
-  readonly ok: boolean;
-  readonly clone_id: string;
-  readonly path: string;
-  readonly error: string;
-}
-
-export const parseFalqCloneReply: FalqParser<FalqCloneReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    clone_id: str(o, "clone_id"),
-    path: str(o, "path"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqCloneReply = struct(() => ({ ok: RB, clone_id: S, path: S, error: S }));
+export type FalqCloneReply = Parsed<typeof parseFalqCloneReply>;
 
 /** `paths` start from the project's folder, or the worktree asked about. */
-export interface FalqIgnoredFiles {
-  readonly ok: boolean;
-  readonly paths: ReadonlyArray<string>;
-  readonly truncated: boolean;
-  readonly error: string;
-}
 
-export const parseFalqIgnoredFiles: FalqParser<FalqIgnoredFiles> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    paths: strArr(o, "paths"),
-    truncated: flag(o, "truncated"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqIgnoredFiles = struct(() => ({ ok: RB, paths: SA, truncated: F, error: S }));
+export type FalqIgnoredFiles = Parsed<typeof parseFalqIgnoredFiles>;
 
-export interface FalqPathMetadata {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly exists: boolean;
-  readonly is_dir: boolean;
-  readonly is_file: boolean;
-  readonly size_bytes: number;
-  readonly mtime_ms: number;
-  readonly error: string;
-}
+export const parseFalqPathMetadata = struct(() => ({ ok: RB, path: S, exists: F, is_dir: F, is_file: F, size_bytes: N, mtime_ms: N, error: S }));
+export type FalqPathMetadata = Parsed<typeof parseFalqPathMetadata>;
 
-export const parseFalqPathMetadata: FalqParser<FalqPathMetadata> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    path: str(o, "path"),
-    exists: flag(o, "exists"),
-    is_dir: flag(o, "is_dir"),
-    is_file: flag(o, "is_file"),
-    size_bytes: num(o, "size_bytes"),
-    mtime_ms: num(o, "mtime_ms"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqPathMetadataBatch = struct(() => ({ ok: RB, items: A(parseFalqPathMetadata), error: S }));
+export type FalqPathMetadataBatch = Parsed<typeof parseFalqPathMetadataBatch>;
 
-export interface FalqPathMetadataBatch {
-  readonly ok: boolean;
-  readonly items: ReadonlyArray<FalqPathMetadata>;
-  readonly error: string;
-}
-
-export const parseFalqPathMetadataBatch: FalqParser<FalqPathMetadataBatch> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    items: arr(o, "items", parseFalqPathMetadata),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqStorageStats {
-  readonly total_bytes: number;
-  readonly reclaimable_bytes: number;
-}
-
-export const parseFalqStorageStats: FalqParser<FalqStorageStats> = (raw) => {
-  const o = obj(raw);
-  return {
-    total_bytes: num(o, "total_bytes"),
-    reclaimable_bytes: num(o, "reclaimable_bytes"),
-  };
-};
+export const parseFalqStorageStats = struct(() => ({ total_bytes: N, reclaimable_bytes: N }));
+export type FalqStorageStats = Parsed<typeof parseFalqStorageStats>;
 
 /** A message a guest left on a shared thread. `status` is `pending`, `sent` or `dismissed`. */
-export interface FalqGuestMessage {
-  readonly id: string;
-  readonly share_id: string;
-  readonly thread_id: string;
-  readonly author_name: string;
-  readonly content: string;
-  readonly status: string;
-  readonly created_at_ms: number;
-}
 
-export const parseFalqGuestMessage: FalqParser<FalqGuestMessage> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: reqStr(o, "id"),
-    share_id: str(o, "share_id"),
-    thread_id: str(o, "thread_id"),
-    author_name: str(o, "author_name"),
-    content: str(o, "content"),
-    status: str(o, "status", "pending"),
-    created_at_ms: num(o, "created_at_ms"),
-  };
-};
+export const parseFalqGuestMessage = struct(() => ({ id: RS, share_id: S, thread_id: S, author_name: S, content: S, status: Sd("pending"), created_at_ms: N }));
+export type FalqGuestMessage = Parsed<typeof parseFalqGuestMessage>;
 
-export interface FalqGuestShare {
-  readonly share_id: string;
-  readonly thread_id: string;
-  readonly label: string;
-  readonly allow_comments: boolean;
-  readonly created_at_ms: number;
-  readonly expires_at_ms: number;
-  readonly revoked: boolean;
-}
-
-export const parseFalqGuestShare: FalqParser<FalqGuestShare> = (raw) => {
-  const o = obj(raw);
-  return {
-    share_id: reqStr(o, "share_id"),
-    thread_id: str(o, "thread_id"),
-    label: str(o, "label"),
-    allow_comments: flag(o, "allow_comments", true),
-    created_at_ms: num(o, "created_at_ms"),
-    expires_at_ms: num(o, "expires_at_ms"),
-    revoked: flag(o, "revoked"),
-  };
-};
+export const parseFalqGuestShare = struct(() => ({ share_id: RS, thread_id: S, label: S, allow_comments: Fd(true), created_at_ms: N, expires_at_ms: N, revoked: F }));
+export type FalqGuestShare = Parsed<typeof parseFalqGuestShare>;
 
 /** `token` opens the share; Falq keeps only its hash, so it is told this once. */
-export interface FalqGuestShareReply {
-  readonly ok: boolean;
-  readonly share?: FalqGuestShare | null;
-  readonly messages: ReadonlyArray<FalqGuestMessage>;
-  readonly token: string;
-  readonly url: string;
-  readonly error: string;
-}
 
-export const parseFalqGuestShareReply: FalqParser<FalqGuestShareReply> = (raw) => {
-  const o = obj(raw);
-  const share = optNull(o, "share", parseFalqGuestShare);
-  return {
-    ok: flag(o, "ok", true),
-    ...(share !== undefined ? { share } : {}),
-    messages: arr(o, "messages", parseFalqGuestMessage),
-    token: str(o, "token"),
-    url: str(o, "url"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqGuestShareReply = struct(() => ({ ok: Fd(true), share: ON(parseFalqGuestShare), messages: A(parseFalqGuestMessage), token: S, url: S, error: S }));
+export type FalqGuestShareReply = Parsed<typeof parseFalqGuestShareReply>;
 
-export interface FalqThreadList {
-  readonly threads: ReadonlyArray<FalqThread>;
-}
+export const parseFalqThreadList = struct(() => ({ threads: A(parseFalqThread) }));
+export type FalqThreadList = Parsed<typeof parseFalqThreadList>;
 
-export const parseFalqThreadList: FalqParser<FalqThreadList> = (raw) => ({
-  threads: arr(obj(raw), "threads", parseFalqThread),
-});
+const parseFalqThreadSearchMatch = struct(() => ({
+  thread: P(parseFalqThread), matched_event_id: S, snippet: S, rank: N,
+  source: OFN((o) => { const s = str(o, "source"); return s === "user" || s === "assistant" ? s : SKIP; }),
+  message_created_at: OFN((o) => { const n = num(o, "message_created_at"); return n > 0 ? n : SKIP; }),
+}));
+export type FalqThreadSearchMatch = Parsed<typeof parseFalqThreadSearchMatch>;
+export const parseFalqThreadSearchReply = struct(() => ({
+  threads: A(parseFalqThread),
+  matches: OFN((o) => (Array.isArray(o.matches) ? arr(o, "matches", parseFalqThreadSearchMatch) : SKIP)),
+}));
+export type FalqThreadSearchReply = Parsed<typeof parseFalqThreadSearchReply>;
 
-export interface FalqThreadSearchMatch {
-  readonly thread: FalqThread;
-  readonly matched_event_id: string;
-  readonly snippet: string;
-  readonly rank: number;
-  readonly source?: "user" | "assistant";
-  readonly message_created_at?: number;
-}
+export const parseFalqThreadEventMatch = struct(() => ({ event_id: S, item_id: OS, turn_id: OS, kind: OS, role: S, snippet: S, created_at: N, occurrence_count: OFN((o) => { const v = o.occurrence_count === undefined ? undefined : reqNum(o, "occurrence_count"); return v !== undefined ? v : SKIP; }), offsets: OFN((o) => { const v = o.offsets === undefined ? undefined : numArr(o, "offsets"); return v !== undefined ? v : SKIP; }) }));
+export type FalqThreadEventMatch = Parsed<typeof parseFalqThreadEventMatch>;
 
-export interface FalqThreadSearchReply extends FalqThreadList {
-  readonly matches?: ReadonlyArray<FalqThreadSearchMatch>;
-}
+export const parseFalqThreadEventSearchReply = struct(() => ({ matches: A(parseFalqThreadEventMatch) }));
+export type FalqThreadEventSearchReply = Parsed<typeof parseFalqThreadEventSearchReply>;
 
-const parseFalqThreadSearchMatch: FalqParser<FalqThreadSearchMatch> = (raw) => {
-  const o = obj(raw);
-  const src = str(o, "source");
-  const createdAt = num(o, "message_created_at");
-  return {
-    thread: parseFalqThread(o.thread),
-    matched_event_id: str(o, "matched_event_id"),
-    snippet: str(o, "snippet"),
-    rank: num(o, "rank"),
-    ...(src === "user" || src === "assistant" ? { source: src } : {}),
-    ...(createdAt > 0 ? { message_created_at: createdAt } : {}),
-  };
-};
+export const parseFalqModelsReply = struct(() => ({ models: A(parseFalqModel) }));
+export type FalqModelsReply = Parsed<typeof parseFalqModelsReply>;
 
-export const parseFalqThreadSearchReply: FalqParser<FalqThreadSearchReply> = (raw) => {
-  const o = obj(raw);
-  const threads = arr(o, "threads", parseFalqThread);
-  if (!Array.isArray(o.matches)) return { threads };
-  return {
-    threads,
-    matches: arr(o, "matches", parseFalqThreadSearchMatch),
-  };
-};
+export const parseFalqDiff = struct(() => ({ patch: S }));
+export type FalqDiff = Parsed<typeof parseFalqDiff>;
 
-export interface FalqThreadEventMatch {
-  readonly event_id: string;
-  readonly item_id?: string;
-  readonly turn_id?: string;
-  readonly kind?: string;
-  readonly role: string;
-  readonly snippet: string;
-  readonly created_at: number;
-  readonly occurrence_count?: number;
-  readonly offsets?: ReadonlyArray<number>;
-}
+export const parseFalqUndoReply = struct(() => ({ ok: RB, restored_files: N, error: S }));
+export type FalqUndoReply = Parsed<typeof parseFalqUndoReply>;
 
-export interface FalqThreadEventSearchReply {
-  readonly matches: ReadonlyArray<FalqThreadEventMatch>;
-}
-
-export const parseFalqThreadEventMatch: FalqParser<FalqThreadEventMatch> = (raw) => {
-  const o = obj(raw);
-  const item_id = str(o, "item_id");
-  const turn_id = str(o, "turn_id");
-  const kind = str(o, "kind");
-  const occurrence_count =
-    o.occurrence_count === undefined ? undefined : reqNum(o, "occurrence_count");
-  const offsets = o.offsets === undefined ? undefined : numArr(o, "offsets");
-  return {
-    event_id: str(o, "event_id"),
-    ...(item_id !== "" ? { item_id } : {}),
-    ...(turn_id !== "" ? { turn_id } : {}),
-    ...(kind !== "" ? { kind } : {}),
-    role: str(o, "role"),
-    snippet: str(o, "snippet"),
-    created_at: num(o, "created_at"),
-    ...(occurrence_count !== undefined ? { occurrence_count } : {}),
-    ...(offsets !== undefined ? { offsets } : {}),
-  };
-};
-
-export const parseFalqThreadEventSearchReply: FalqParser<FalqThreadEventSearchReply> = (raw) => ({
-  matches: arr(obj(raw), "matches", parseFalqThreadEventMatch),
-});
-
-export interface FalqModelsReply {
-  readonly models: ReadonlyArray<FalqModel>;
-}
-
-export const parseFalqModelsReply: FalqParser<FalqModelsReply> = (raw) => ({
-  models: arr(obj(raw), "models", parseFalqModel),
-});
-
-export interface FalqDiff {
-  readonly patch: string;
-}
-
-export const parseFalqDiff: FalqParser<FalqDiff> = (raw) => ({
-  patch: str(obj(raw), "patch"),
-});
-
-export interface FalqUndoReply {
-  readonly ok: boolean;
-  readonly restored_files: number;
-  readonly error: string;
-}
-
-export const parseFalqUndoReply: FalqParser<FalqUndoReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    restored_files: num(o, "restored_files"),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqWorkspaceEntries {
-  readonly path: string;
-  readonly entries: ReadonlyArray<{
-    readonly name: string;
-    readonly path: string;
-    readonly kind: string;
-    readonly ignored?: boolean;
-  }>;
-  readonly truncated: boolean;
-}
-
-export const parseFalqWorkspaceEntries: FalqParser<FalqWorkspaceEntries> = (raw) => {
-  const o = obj(raw);
-  return {
-    path: str(o, "path"),
-    entries: arr(o, "entries", (item) => {
-      const e = obj(item);
-      return {
-        name: str(e, "name"),
-        path: reqStr(e, "path"),
-        kind: reqStr(e, "kind"),
-        ...(e.ignored !== undefined ? { ignored: flag(e, "ignored") } : {}),
-      };
-    }),
-    truncated: flag(o, "truncated"),
-  };
-};
-
-export interface FalqWorkspaceEntriesBatchItem extends FalqWorkspaceEntries {
-  readonly ok: boolean;
-  readonly error: string;
-}
-
-export interface FalqWorkspaceEntriesBatch {
-  readonly ok: boolean;
-  readonly items: ReadonlyArray<FalqWorkspaceEntriesBatchItem>;
-  readonly directories: ReadonlyArray<FalqWorkspaceEntries>;
-}
-
+export const parseFalqWorkspaceEntries = struct(() => ({ path: S, entries: A(struct(() => ({ name: S, path: RS, kind: RS, ignored: O_F }))), truncated: F }));
+export type FalqWorkspaceEntries = Parsed<typeof parseFalqWorkspaceEntries>;
+export interface FalqWorkspaceEntriesBatchItem extends FalqWorkspaceEntries { readonly ok: boolean; readonly error: string; }
+export interface FalqWorkspaceEntriesBatch { readonly ok: boolean; readonly items: ReadonlyArray<FalqWorkspaceEntriesBatchItem>; readonly directories: ReadonlyArray<FalqWorkspaceEntries>; }
 export const parseFalqWorkspaceEntriesBatch: FalqParser<FalqWorkspaceEntriesBatch> = (raw) => {
-  const o = obj(raw);
-  const ok = o.ok !== undefined ? flag(o, "ok") : true;
+  const o = obj(raw), ok = o.ok !== undefined ? flag(o, "ok") : true;
   if (o.items !== undefined) {
-    const items = arr(o, "items", (item) => {
-      const itemObj = obj(item);
-      const base = parseFalqWorkspaceEntries(itemObj);
-      return {
-        ...base,
-        ok: itemObj.ok !== undefined ? flag(itemObj, "ok") : true,
-        error: str(itemObj, "error"),
-      };
-    });
-    return {
-      ok,
-      items,
-      directories: items.filter((item) => item.ok),
-    };
+    const items = arr(o, "items", (item) => { const io = obj(item); return { ...parseFalqWorkspaceEntries(io), ok: io.ok !== undefined ? flag(io, "ok") : true, error: str(io, "error") }; });
+    return { ok, items, directories: items.filter((i) => i.ok) };
   }
   const directories = arr(o, "directories", parseFalqWorkspaceEntries);
-  return {
-    ok,
-    items: directories.map((dir) => ({ ...dir, ok: true, error: "" })),
-    directories,
-  };
+  return { ok, items: directories.map((d) => ({ ...d, ok: true, error: "" })), directories };
 };
 
-export interface FalqWorkspaceSearch {
-  readonly results: ReadonlyArray<{
-    readonly path: string;
-    readonly score: number;
-    readonly positions: ReadonlyArray<number>;
-  }>;
-  readonly truncated: boolean;
-}
+export const parseFalqWorkspaceSearch = struct(() => ({ results: A(struct(() => ({ path: RS, score: N, positions: NA }))), truncated: F }));
+export type FalqWorkspaceSearch = Parsed<typeof parseFalqWorkspaceSearch>;
 
-export const parseFalqWorkspaceSearch: FalqParser<FalqWorkspaceSearch> = (raw) => {
-  const o = obj(raw);
-  return {
-    results: arr(o, "results", (item) => {
-      const r = obj(item);
-      return {
-        path: reqStr(r, "path"),
-        score: num(r, "score"),
-        positions: numArr(r, "positions"),
-      };
-    }),
-    truncated: flag(o, "truncated"),
-  };
-};
+export const parseFalqWorkspaceGrep = struct(() => ({ matches: A(struct(() => ({ path: RS, line: RN, column: Nd(1), snippet: S }))), truncated: F }));
+export type FalqWorkspaceGrep = Parsed<typeof parseFalqWorkspaceGrep>;
 
-/** `column` is the 1-based byte the match starts at. */
-export interface FalqWorkspaceGrep {
-  readonly matches: ReadonlyArray<{
-    readonly path: string;
-    readonly line: number;
-    readonly column: number;
-    readonly snippet: string;
-  }>;
-  readonly truncated: boolean;
-}
+export const parseFalqWorkspaceFile = struct(() => ({ ok: RB, path: S, content: S, size_bytes: N, is_binary: F, mime_type: S, truncated: F, revision: S, total_lines: N, start_line: N, end_line: N, syntax: ON(parseFalqWorkspaceSyntaxTokens), error: S }));
+export type FalqWorkspaceFile = Parsed<typeof parseFalqWorkspaceFile>;
 
-export const parseFalqWorkspaceGrep: FalqParser<FalqWorkspaceGrep> = (raw) => {
-  const o = obj(raw);
-  return {
-    matches: arr(o, "matches", (item) => {
-      const m = obj(item);
-      return {
-        path: reqStr(m, "path"),
-        line: reqNum(m, "line"),
-        column: num(m, "column", 1),
-        snippet: str(m, "snippet"),
-      };
-    }),
-    truncated: flag(o, "truncated"),
-  };
-};
+export const parseFalqWorkspaceFileLinesReply = struct(() => ({ ok: Fd(true), path: S, total_lines: N, start_line: N, end_line: N, lines: SA, size_bytes: N, has_more: F, query_matches: OFN((o) => { const v = o.query_matches === undefined ? undefined : numArr(o, "query_matches"); return v !== undefined ? v : SKIP; }), matches: OFN((o) => { const v = o.matches === undefined ? undefined : arr(o, "matches", (item) => { const m = obj(item); return { line: num(m, "line"), text: str(m, "text"), }; }); return v !== undefined ? v : SKIP; }), error: S }));
+export type FalqWorkspaceFileLinesReply = Parsed<typeof parseFalqWorkspaceFileLinesReply>;
 
-export interface FalqWorkspaceFile {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly content: string;
-  readonly size_bytes: number;
-  readonly is_binary: boolean;
-  readonly mime_type: string;
-  readonly truncated: boolean;
-  /** Names this content for `if_revision`; empty when the server keeps none. */
-  readonly revision: string;
-  readonly total_lines: number;
-  readonly start_line: number;
-  readonly end_line: number;
-  /** Optional inline Blood syntax tokens when requested with `?syntax=1`. */
-  readonly syntax?: FalqWorkspaceSyntaxTokens | null;
-  readonly error: string;
-}
+export const parseFalqMarkdownOutlineHeading = struct(() => ({ level: N, slug: S, text: S, start_line: N, end_line: N, byte_start: N, byte_end: N }));
+export type FalqMarkdownOutlineHeading = Parsed<typeof parseFalqMarkdownOutlineHeading>;
 
-export const parseFalqWorkspaceFile: FalqParser<FalqWorkspaceFile> = (raw) => {
-  const o = obj(raw);
-  const syntax = optNull(o, "syntax", parseFalqWorkspaceSyntaxTokens);
-  return {
-    ok: reqBool(o, "ok"),
-    path: str(o, "path"),
-    content: str(o, "content"),
-    size_bytes: num(o, "size_bytes"),
-    is_binary: flag(o, "is_binary"),
-    mime_type: str(o, "mime_type"),
-    truncated: flag(o, "truncated"),
-    revision: str(o, "revision"),
-    total_lines: num(o, "total_lines"),
-    start_line: num(o, "start_line"),
-    end_line: num(o, "end_line"),
-    ...(syntax !== undefined ? { syntax } : {}),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqWorkspaceFileLinesReply {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly total_lines: number;
-  readonly start_line: number;
-  readonly end_line: number;
-  readonly lines: ReadonlyArray<string>;
-  readonly size_bytes: number;
-  readonly has_more: boolean;
-  readonly query_matches?: ReadonlyArray<number>;
-  readonly matches?: ReadonlyArray<{ readonly line: number; readonly text: string }>;
-  readonly error: string;
-}
-
-export const parseFalqWorkspaceFileLinesReply: FalqParser<FalqWorkspaceFileLinesReply> = (raw) => {
-  const o = obj(raw);
-  const queryMatches =
-    o.query_matches === undefined ? undefined : numArr(o, "query_matches");
-  const matches =
-    o.matches === undefined
-      ? undefined
-      : arr(o, "matches", (item) => {
-          const m = obj(item);
-          return {
-            line: num(m, "line"),
-            text: str(m, "text"),
-          };
-        });
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    total_lines: num(o, "total_lines"),
-    start_line: num(o, "start_line"),
-    end_line: num(o, "end_line"),
-    lines: strArr(o, "lines"),
-    size_bytes: num(o, "size_bytes"),
-    has_more: flag(o, "has_more"),
-    ...(queryMatches !== undefined ? { query_matches: queryMatches } : {}),
-    ...(matches !== undefined ? { matches } : {}),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqMarkdownOutlineHeading {
-  readonly level: number;
-  readonly slug: string;
-  readonly text: string;
-  readonly start_line: number;
-  readonly end_line: number;
-  readonly byte_start: number;
-  readonly byte_end: number;
-}
-
-export const parseFalqMarkdownOutlineHeading: FalqParser<FalqMarkdownOutlineHeading> = (raw) => {
-  const o = obj(raw);
-  return {
-    level: num(o, "level"),
-    slug: str(o, "slug"),
-    text: str(o, "text"),
-    start_line: num(o, "start_line"),
-    end_line: num(o, "end_line"),
-    byte_start: num(o, "byte_start"),
-    byte_end: num(o, "byte_end"),
-  };
-};
-
-export interface FalqWorkspaceMarkdownOutline {
-  readonly path: string;
-  readonly title: string;
-  readonly total_bytes: number;
-  readonly total_lines: number;
-  readonly headings: ReadonlyArray<FalqMarkdownOutlineHeading>;
-  readonly headings_truncated: boolean;
-}
-
-export const parseFalqWorkspaceMarkdownOutline: FalqParser<FalqWorkspaceMarkdownOutline> = (
-  raw,
-) => {
-  const o = obj(raw);
-  return {
-    path: str(o, "path"),
-    title: str(o, "title"),
-    total_bytes: num(o, "total_bytes"),
-    total_lines: num(o, "total_lines"),
-    headings: arr(o, "headings", parseFalqMarkdownOutlineHeading),
-    headings_truncated: flag(o, "headings_truncated"),
-  };
-};
-
-export interface FalqMarkdownChunk {
-  readonly text: string;
-  readonly start_line: number;
-  readonly end_line: number;
-  readonly byte_start: number;
-  readonly byte_end: number;
-}
-
-export const parseFalqMarkdownChunk: FalqParser<FalqMarkdownChunk> = (raw) => {
-  const o = obj(raw);
-  return {
-    text: str(o, "text"),
-    start_line: num(o, "start_line"),
-    end_line: num(o, "end_line"),
-    byte_start: num(o, "byte_start"),
-    byte_end: num(o, "byte_end"),
-  };
-};
-
-export interface FalqMarkdownChunksReply {
-  readonly path: string;
-  readonly title: string;
-  readonly total_bytes: number;
-  readonly total_lines: number;
-  readonly headings: ReadonlyArray<FalqMarkdownOutlineHeading>;
-  readonly headings_truncated: boolean;
-  readonly frontmatter: string;
-  readonly definitions: string;
-  readonly chunks: ReadonlyArray<FalqMarkdownChunk>;
-}
-
-export const parseFalqMarkdownChunksReply: FalqParser<FalqMarkdownChunksReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    path: str(o, "path"),
-    title: str(o, "title"),
-    total_bytes: num(o, "total_bytes"),
-    total_lines: num(o, "total_lines"),
-    headings: arr(o, "headings", parseFalqMarkdownOutlineHeading),
-    headings_truncated: flag(o, "headings_truncated"),
-    frontmatter: str(o, "frontmatter"),
-    definitions: str(o, "definitions"),
-    chunks: arr(o, "chunks", parseFalqMarkdownChunk),
-  };
-};
-
-export interface FalqMarkdownRenderReply {
-  readonly ok: boolean;
-  readonly html: string;
-  readonly title: string;
-  readonly excerpt: string;
-}
-
-export const parseFalqMarkdownRenderReply: FalqParser<FalqMarkdownRenderReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: o.ok === undefined ? true : reqBool(o, "ok"),
-    html: str(o, "html"),
-    title: str(o, "title"),
-    excerpt: str(o, "excerpt"),
-  };
-};
-
-export interface FalqMarkdownRenderBatchItem {
-  readonly id: string;
-  readonly ok: boolean;
-  readonly html: string;
-  readonly title: string;
-  readonly excerpt: string;
-  readonly error: string;
-}
-
-export interface FalqMarkdownRenderBatchReply {
-  readonly ok: boolean;
-  readonly items: ReadonlyArray<FalqMarkdownRenderBatchItem>;
-}
-
-const parseFalqMarkdownRenderBatchItem: FalqParser<FalqMarkdownRenderBatchItem> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: str(o, "id"),
-    ok: flag(o, "ok", true),
-    html: str(o, "html"),
-    title: str(o, "title"),
-    excerpt: str(o, "excerpt"),
-    error: str(o, "error"),
-  };
-};
-
-export const parseFalqMarkdownRenderBatchReply: FalqParser<FalqMarkdownRenderBatchReply> = (
-  raw,
-) => {
-  const o = obj(raw);
-  const key = Array.isArray(o.items) ? "items" : "results";
-  return {
-    ok: flag(o, "ok", true),
-    items: arr(o, key, parseFalqMarkdownRenderBatchItem),
-  };
-};
-
-export interface FalqDocumentSearchHit {
-  readonly id: string;
-  readonly title: string;
-  readonly path: string;
-  readonly snippet: string;
-  readonly score: number;
-  readonly updated_at: number;
-}
-
-const parseFalqDocumentSearchHit: FalqParser<FalqDocumentSearchHit> = (raw) => {
-  const o = obj(raw);
-  return {
-    id: str(o, "id"),
-    title: str(o, "title"),
-    path: str(o, "path"),
-    snippet: str(o, "snippet"),
-    score: num(o, "score"),
-    updated_at: num(o, "updated_at"),
-  };
-};
-
-export interface FalqDocumentSearchReply {
-  readonly documents: ReadonlyArray<FalqDocumentSearchHit>;
-}
-
-export const parseFalqDocumentSearchReply: FalqParser<FalqDocumentSearchReply> = (raw) => {
-  const o = obj(raw);
-  const key = Array.isArray(o.documents) ? "documents" : "results";
-  return {
-    documents: arr(o, key, parseFalqDocumentSearchHit),
-  };
-};
+export const parseFalqWorkspaceMarkdownOutline = struct(() => ({ path: S, title: S, total_bytes: N, total_lines: N, headings: A(parseFalqMarkdownOutlineHeading), headings_truncated: F }));
+export type FalqWorkspaceMarkdownOutline = Parsed<typeof parseFalqWorkspaceMarkdownOutline>;
+export const parseFalqMarkdownChunk = struct(() => ({ text: S, start_line: N, end_line: N, byte_start: N, byte_end: N }));
+export type FalqMarkdownChunk = Parsed<typeof parseFalqMarkdownChunk>;
+export const parseFalqMarkdownChunksReply = struct(() => ({ path: S, title: S, total_bytes: N, total_lines: N, headings: A(parseFalqMarkdownOutlineHeading), headings_truncated: F, frontmatter: S, definitions: S, chunks: A(parseFalqMarkdownChunk) }));
+export type FalqMarkdownChunksReply = Parsed<typeof parseFalqMarkdownChunksReply>;
+export const parseFalqMarkdownRenderReply = struct(() => ({ ok: FN((o) => (o.ok === undefined ? true : reqBool(o, "ok"))), html: S, title: S, excerpt: S }));
+export type FalqMarkdownRenderReply = Parsed<typeof parseFalqMarkdownRenderReply>;
+const parseFalqMarkdownRenderBatchItem = struct(() => ({ id: S, ok: Fd(true), html: S, title: S, excerpt: S, error: S }));
+export type FalqMarkdownRenderBatchItem = Parsed<typeof parseFalqMarkdownRenderBatchItem>;
+export const parseFalqMarkdownRenderBatchReply = struct(() => ({ ok: Fd(true), items: FN((o) => arr(o, Array.isArray(o.items) ? "items" : "results", parseFalqMarkdownRenderBatchItem)) }));
+export type FalqMarkdownRenderBatchReply = Parsed<typeof parseFalqMarkdownRenderBatchReply>;
+const parseFalqDocumentSearchHit = struct(() => ({ id: S, title: S, path: S, snippet: S, score: N, updated_at: N }));
+export type FalqDocumentSearchHit = Parsed<typeof parseFalqDocumentSearchHit>;
+export const parseFalqDocumentSearchReply = struct(() => ({ documents: FN((o) => arr(o, Array.isArray(o.documents) ? "documents" : "results", parseFalqDocumentSearchHit)) }));
+export type FalqDocumentSearchReply = Parsed<typeof parseFalqDocumentSearchReply>;
 
 // ---- Blood 0.0.23 Server Mermaid & Workspace Previews ----
 
-export interface FalqMermaidReply {
-  readonly ok: boolean;
-  readonly svg: string;
-  readonly error: string;
-}
+export const parseFalqMermaidReply = struct(() => ({ ok: Fd(true), svg: S, error: S }));
+export type FalqMermaidReply = Parsed<typeof parseFalqMermaidReply>;
 
-export const parseFalqMermaidReply: FalqParser<FalqMermaidReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    svg: str(o, "svg"),
-    error: str(o, "error"),
-  };
-};
+const parseStringRows = (o: Record<string, unknown>, k: string) =>
+  arr(o, k, (r) => (Array.isArray(r) ? r.map((c) => (typeof c === "string" ? c : String(c ?? ""))) : fail()));
+const parseArchiveEntry = struct(() => ({
+  name: FN((e) => str(e, "name") || str(e, "path")),
+  path: FN((e) => str(e, "name") || str(e, "path")),
+  size: N, compressed_size: N, is_dir: F, mtime_ms: N,
+}));
+export type FalqWorkspaceArchiveEntry = Parsed<typeof parseArchiveEntry>;
+export const parseFalqWorkspaceArchivePreview = struct(() => ({ ok: Fd(true), path: S, format: S, entries: A(parseArchiveEntry), total_entries: N, total_uncompressed_bytes: N, truncated: F, error: S }));
+export type FalqWorkspaceArchivePreview = Parsed<typeof parseFalqWorkspaceArchivePreview>;
+export const parseFalqWorkspaceArchiveEntryPreview = struct(() => ({ ok: Fd(true), path: S, entry: S, mime: S, truncated: F, size_bytes: N, text: FN((o) => (typeof o.text === "string" ? o.text : null)), base64: FN((o) => (typeof o.base64 === "string" ? o.base64 : null)), error: S }));
+export type FalqWorkspaceArchiveEntryPreview = Parsed<typeof parseFalqWorkspaceArchiveEntryPreview>;
 
-export interface FalqWorkspaceArchiveEntry {
-  readonly name: string;
-  readonly path: string;
-  readonly size: number;
-  readonly compressed_size: number;
-  readonly is_dir: boolean;
-  readonly mtime_ms: number;
-}
+export const parseFalqWorkspaceCsvPreview = struct(() => ({
+  ok: Fd(true), path: S, delimiter: Sd(","), headers: SA,
+  rows: FN((o) => parseStringRows(o, "rows")), offset: N,
+  returned: FN((o) => num(o, "returned", parseStringRows(o, "rows").length)),
+  has_more: FN((o) => flag(o, "has_more", flag(o, "truncated"))), total_bytes: N,
+  total_rows: FN((o) => num(o, "total_rows", num(o, "offset") + num(o, "returned", parseStringRows(o, "rows").length))),
+  truncated: FN((o) => flag(o, "truncated", flag(o, "has_more", flag(o, "truncated")))), error: S,
+}));
+export type FalqWorkspaceCsvPreview = Parsed<typeof parseFalqWorkspaceCsvPreview>;
 
-export interface FalqWorkspaceArchivePreview {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly format: string;
-  readonly entries: ReadonlyArray<FalqWorkspaceArchiveEntry>;
-  readonly total_entries: number;
-  readonly total_uncompressed_bytes: number;
-  readonly truncated: boolean;
-  readonly error: string;
-}
+export interface FalqSyntaxToken { readonly kind: string; readonly start: number; readonly end: number; }
+export interface FalqWorkspaceSyntaxTokens { readonly ok: boolean; readonly lang: string; readonly supported: boolean; readonly kinds: ReadonlyArray<string>; readonly lines: ReadonlyArray<ReadonlyArray<FalqSyntaxToken>>; readonly error: string; }
 
-export const parseFalqWorkspaceArchivePreview: FalqParser<FalqWorkspaceArchivePreview> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    format: str(o, "format"),
-    entries: arr(o, "entries", (item) => {
-      const e = obj(item);
-      const name = str(e, "name") || str(e, "path");
-      return {
-        name,
-        path: name,
-        size: num(e, "size"),
-        compressed_size: num(e, "compressed_size"),
-        is_dir: flag(e, "is_dir"),
-        mtime_ms: num(e, "mtime_ms"),
-      };
-    }),
-    total_entries: num(o, "total_entries"),
-    total_uncompressed_bytes: num(o, "total_uncompressed_bytes"),
-    truncated: flag(o, "truncated"),
-    error: str(o, "error"),
-  };
-};
+const parseDocPage = struct(() => ({ title: S, html: S }));
+export type FalqDocumentPreviewPage = Parsed<typeof parseDocPage>;
+const parseDocSheet = struct(() => ({ name: S, headers: SA, rows: FN((s) => parseStringRows(s, "rows")), total_rows: FN((s) => num(s, "total_rows", parseStringRows(s, "rows").length)), truncated: F }));
+export type FalqDocumentPreviewSheet = Parsed<typeof parseDocSheet>;
+const parseDocToc = struct(() => ({ id: S, level: Nd(1), text: S }));
+export type FalqDocumentPreviewTocItem = Parsed<typeof parseDocToc>;
+export const parseFalqWorkspacePreviewDocument = struct(() => ({ ok: Fd(true), path: S, format: S, title: S, html: S, toc: A(parseDocToc), pages: A(parseDocPage), sheets: A(parseDocSheet), total_bytes: N, truncated: F, error: S }));
+export type FalqWorkspacePreviewDocument = Parsed<typeof parseFalqWorkspacePreviewDocument>;
 
-export interface FalqWorkspaceArchiveEntryPreview {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly entry: string;
-  readonly mime: string;
-  readonly truncated: boolean;
-  readonly size_bytes: number;
-  readonly text: string | null;
-  readonly base64: string | null;
-  readonly error: string;
-}
+const parsePdfMatch = struct(() => ({ page: N, count: Nd(1), snippet: FN((m) => str(m, "excerpt") || str(m, "snippet")) }));
+export type FalqPdfSearchMatch = Parsed<typeof parsePdfMatch>;
+export const parseFalqWorkspacePreviewPdfMeta = struct(() => ({ ok: Fd(true), path: S, page_count: N, size_bytes: FN((o) => num(o, "size_bytes", num(o, "total_bytes"))), title: S, author: S, encrypted: F, matches: A(parsePdfMatch), error: S }));
+export type FalqWorkspacePreviewPdfMeta = Parsed<typeof parseFalqWorkspacePreviewPdfMeta>;
 
-export const parseFalqWorkspaceArchiveEntryPreview: FalqParser<FalqWorkspaceArchiveEntryPreview> = (
-  raw,
-) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    entry: str(o, "entry"),
-    mime: str(o, "mime"),
-    truncated: flag(o, "truncated"),
-    size_bytes: num(o, "size_bytes"),
-    text: typeof o.text === "string" ? o.text : null,
-    base64: typeof o.base64 === "string" ? o.base64 : null,
-    error: str(o, "error"),
-  };
-};
+const optStatStr = (o: Record<string, unknown>, k: string): string | null => o[k] == null ? null : (typeof o[k] === "string" ? o[k] : String(o[k]));
+const optStatNum = (o: Record<string, unknown>, k: string): number | null => typeof o[k] === "number" && !Number.isNaN(o[k]) ? o[k] : null;
+const parseParquetCol = struct(() => ({ name: S, physical_type: FN((c) => str(c, "physical_type") || str(c, "type")), logical_type: S, nullable: Fd(true), null_count: FN((c) => optStatNum(c, "null_count")), min_value: FN((c) => optStatStr(c, "min_value") ?? optStatStr(c, "min")), max_value: FN((c) => optStatStr(c, "max_value") ?? optStatStr(c, "max")), distinct_count: FN((c) => optStatNum(c, "distinct_count")) }));
+export type FalqParquetColumn = Parsed<typeof parseParquetCol>;
+const parseParquetRg = struct(() => ({ index: N, row_count: FN((g) => num(g, "row_count", num(g, "num_rows"))), total_byte_size: FN((g) => num(g, "total_byte_size", num(g, "uncompressed_bytes"))), compressed_bytes: N }));
+export type FalqParquetRowGroup = Parsed<typeof parseParquetRg>;
+export const parseFalqWorkspacePreviewParquet = struct(() => ({
+  ok: Fd(true), path: S, row_count: FN((o) => num(o, "row_count", num(o, "num_rows"))),
+  row_group_count: FN((o) => num(o, "row_group_count", typeof o.row_groups === "number" && !Number.isNaN(o.row_groups) ? o.row_groups : (Array.isArray(o.row_groups) ? o.row_groups.length : 0))),
+  size_bytes: FN((o) => num(o, "size_bytes", num(o, "total_bytes"))), created_by: S, columns: A(parseParquetCol),
+  row_groups: FN((o) => (Array.isArray(o.row_groups) ? arr(o, "row_groups", parseParquetRg) : [])), error: S,
+}));
+export type FalqWorkspacePreviewParquet = Parsed<typeof parseFalqWorkspacePreviewParquet>;
 
-export interface FalqWorkspaceCsvPreview {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly delimiter: string;
-  readonly headers: ReadonlyArray<string>;
-  readonly rows: ReadonlyArray<ReadonlyArray<string>>;
-  readonly offset: number;
-  readonly returned: number;
-  readonly has_more: boolean;
-  readonly total_bytes: number;
-  readonly total_rows: number;
-  readonly truncated: boolean;
-  readonly error: string;
-}
+const parseBinSection = struct(() => ({ name: S, size: N, offset: N, address: FN((s) => (typeof s.address === "number" ? `0x${s.address.toString(16)}` : str(s, "address"))), flags: S }));
+export type FalqBinarySection = Parsed<typeof parseBinSection>;
+export const parseFalqWorkspacePreviewBinaryInfo = struct(() => ({
+  ok: Fd(true), path: S, format: S, arch: FN((o) => str(o, "arch") || str(o, "architecture") || str(o, "machine")),
+  bits: N, endian: S, file_type: FN((o) => str(o, "file_type") || str(o, "kind")),
+  entry_point: FN((o) => (typeof o.entry_point === "number" ? `0x${o.entry_point.toString(16)}` : str(o, "entry_point"))),
+  size_bytes: FN((o) => num(o, "size_bytes", num(o, "total_bytes"))), sections: A(parseBinSection),
+  libraries: FN((o) => (Array.isArray(o.imports_or_needed) ? strArr(o, "imports_or_needed") : Array.isArray(o.libraries) ? strArr(o, "libraries") : Array.isArray(o.dynamic_libraries) ? strArr(o, "dynamic_libraries") : Array.isArray(o.imports) ? strArr(o, "imports") : [])),
+  imports: SA, exports: SA, error: S,
+}));
+export type FalqWorkspacePreviewBinaryInfo = Parsed<typeof parseFalqWorkspacePreviewBinaryInfo>;
 
-export const parseFalqWorkspaceCsvPreview: FalqParser<FalqWorkspaceCsvPreview> = (raw) => {
-  const o = obj(raw);
-  const rows = arr(o, "rows", (rowRaw) => {
-    if (!Array.isArray(rowRaw)) fail();
-    return rowRaw.map((cell) => (typeof cell === "string" ? cell : String(cell ?? "")));
-  });
-  const offset = num(o, "offset");
-  const returned = num(o, "returned", rows.length);
-  const hasMore = flag(o, "has_more", flag(o, "truncated"));
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    delimiter: str(o, "delimiter", ","),
-    headers: strArr(o, "headers"),
-    rows,
-    offset,
-    returned,
-    has_more: hasMore,
-    total_bytes: num(o, "total_bytes"),
-    total_rows: num(o, "total_rows", offset + returned),
-    truncated: flag(o, "truncated", hasMore),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqSyntaxToken {
-  readonly kind: string;
-  readonly start: number;
-  readonly end: number;
-}
-
-export interface FalqWorkspaceSyntaxTokens {
-  readonly ok: boolean;
-  readonly lang: string;
-  readonly supported: boolean;
-  readonly kinds: ReadonlyArray<string>;
-  readonly lines: ReadonlyArray<ReadonlyArray<FalqSyntaxToken>>;
-  readonly error: string;
-}
-
-// ---- Wave 25B Workspace Previews & Symbols ----
-
-export interface FalqDocumentPreviewPage {
-  readonly title: string;
-  readonly html: string;
-}
-
-export interface FalqDocumentPreviewSheet {
-  readonly name: string;
-  readonly headers: ReadonlyArray<string>;
-  readonly rows: ReadonlyArray<ReadonlyArray<string>>;
-  readonly total_rows: number;
-  readonly truncated: boolean;
-}
-
-export interface FalqDocumentPreviewTocItem {
-  readonly id: string;
-  readonly level: number;
-  readonly text: string;
-}
-
-export interface FalqWorkspacePreviewDocument {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly format: string;
-  readonly title: string;
-  readonly html: string;
-  readonly toc: ReadonlyArray<FalqDocumentPreviewTocItem>;
-  readonly pages: ReadonlyArray<FalqDocumentPreviewPage>;
-  readonly sheets: ReadonlyArray<FalqDocumentPreviewSheet>;
-  readonly total_bytes: number;
-  readonly truncated: boolean;
-  readonly error: string;
-}
-
-export const parseFalqWorkspacePreviewDocument: FalqParser<FalqWorkspacePreviewDocument> = (
-  raw,
-) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    format: str(o, "format"),
-    title: str(o, "title"),
-    html: str(o, "html"),
-    toc: arr(o, "toc", (item) => {
-      const t = obj(item);
-      return {
-        id: str(t, "id"),
-        level: num(t, "level", 1),
-        text: str(t, "text"),
-      };
-    }),
-    pages: arr(o, "pages", (item) => {
-      const p = obj(item);
-      return { title: str(p, "title"), html: str(p, "html") };
-    }),
-    sheets: arr(o, "sheets", (item) => {
-      const s = obj(item);
-      const rows = arr(s, "rows", (rowRaw) => {
-        if (!Array.isArray(rowRaw)) fail();
-        return rowRaw.map((cell) => (typeof cell === "string" ? cell : String(cell ?? "")));
-      });
-      return {
-        name: str(s, "name"),
-        headers: strArr(s, "headers"),
-        rows,
-        total_rows: num(s, "total_rows", rows.length),
-        truncated: flag(s, "truncated"),
-      };
-    }),
-    total_bytes: num(o, "total_bytes"),
-    truncated: flag(o, "truncated"),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqPdfSearchMatch {
-  readonly page: number;
-  readonly count: number;
-  readonly snippet: string;
-}
-
-export interface FalqWorkspacePreviewPdfMeta {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly page_count: number;
-  readonly size_bytes: number;
-  readonly title: string;
-  readonly author: string;
-  readonly encrypted: boolean;
-  readonly matches: ReadonlyArray<FalqPdfSearchMatch>;
-  readonly error: string;
-}
-
-export const parseFalqWorkspacePreviewPdfMeta: FalqParser<FalqWorkspacePreviewPdfMeta> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    page_count: num(o, "page_count"),
-    size_bytes: num(o, "size_bytes", num(o, "total_bytes")),
-    title: str(o, "title"),
-    author: str(o, "author"),
-    encrypted: flag(o, "encrypted"),
-    matches: arr(o, "matches", (item) => {
-      const m = obj(item);
-      return {
-        page: num(m, "page"),
-        count: num(m, "count", 1),
-        snippet: str(m, "excerpt") || str(m, "snippet"),
-      };
-    }),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqParquetColumn {
-  readonly name: string;
-  readonly physical_type: string;
-  readonly logical_type: string;
-  readonly nullable: boolean;
-  readonly null_count: number | null;
-  readonly min_value: string | null;
-  readonly max_value: string | null;
-  readonly distinct_count: number | null;
-}
-
-export interface FalqParquetRowGroup {
-  readonly index: number;
-  readonly row_count: number;
-  readonly total_byte_size: number;
-  readonly compressed_bytes: number;
-}
-
-export interface FalqWorkspacePreviewParquet {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly row_count: number;
-  readonly row_group_count: number;
-  readonly size_bytes: number;
-  readonly created_by: string;
-  readonly columns: ReadonlyArray<FalqParquetColumn>;
-  readonly row_groups: ReadonlyArray<FalqParquetRowGroup>;
-  readonly error: string;
-}
-
-const optStatStr = (o: Record<string, unknown>, k: string): string | null => {
-  const v = o[k];
-  if (v === undefined || v === null) return null;
-  return typeof v === "string" ? v : String(v);
-};
-
-const optStatNum = (o: Record<string, unknown>, k: string): number | null => {
-  const v = o[k];
-  if (v === undefined || v === null) return null;
-  return typeof v === "number" && !Number.isNaN(v) ? v : null;
-};
-
-export const parseFalqWorkspacePreviewParquet: FalqParser<FalqWorkspacePreviewParquet> = (raw) => {
-  const o = obj(raw);
-  const rowGroups: ReadonlyArray<FalqParquetRowGroup> = Array.isArray(o.row_groups)
-    ? arr(o, "row_groups", (item) => {
-        const g = obj(item);
-        return {
-          index: num(g, "index"),
-          row_count: num(g, "row_count", num(g, "num_rows")),
-          total_byte_size: num(g, "total_byte_size", num(g, "uncompressed_bytes")),
-          compressed_bytes: num(g, "compressed_bytes"),
-        };
-      })
-    : [];
-  const rowGroupsNum =
-    typeof o.row_groups === "number" && !Number.isNaN(o.row_groups)
-      ? o.row_groups
-      : rowGroups.length;
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    row_count: num(o, "row_count", num(o, "num_rows")),
-    row_group_count: num(o, "row_group_count", rowGroupsNum),
-    size_bytes: num(o, "size_bytes", num(o, "total_bytes")),
-    created_by: str(o, "created_by"),
-    columns: arr(o, "columns", (item) => {
-      const c = obj(item);
-      return {
-        name: str(c, "name"),
-        physical_type: str(c, "physical_type") || str(c, "type"),
-        logical_type: str(c, "logical_type"),
-        nullable: flag(c, "nullable", true),
-        null_count: optStatNum(c, "null_count"),
-        min_value: optStatStr(c, "min_value") ?? optStatStr(c, "min"),
-        max_value: optStatStr(c, "max_value") ?? optStatStr(c, "max"),
-        distinct_count: optStatNum(c, "distinct_count"),
-      };
-    }),
-    row_groups: rowGroups,
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqBinarySection {
-  readonly name: string;
-  readonly size: number;
-  readonly offset: number;
-  readonly address: string;
-  readonly flags: string;
-}
-
-export interface FalqWorkspacePreviewBinaryInfo {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly format: string;
-  readonly arch: string;
-  readonly bits: number;
-  readonly endian: string;
-  readonly file_type: string;
-  readonly entry_point: string;
-  readonly size_bytes: number;
-  readonly sections: ReadonlyArray<FalqBinarySection>;
-  readonly libraries: ReadonlyArray<string>;
-  readonly imports: ReadonlyArray<string>;
-  readonly exports: ReadonlyArray<string>;
-  readonly error: string;
-}
-
-export const parseFalqWorkspacePreviewBinaryInfo: FalqParser<FalqWorkspacePreviewBinaryInfo> = (
-  raw,
-) => {
-  const o = obj(raw);
-  const libraries = Array.isArray(o.imports_or_needed)
-    ? strArr(o, "imports_or_needed")
-    : Array.isArray(o.libraries)
-      ? strArr(o, "libraries")
-      : Array.isArray(o.dynamic_libraries)
-        ? strArr(o, "dynamic_libraries")
-        : Array.isArray(o.imports)
-          ? strArr(o, "imports")
-          : [];
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    format: str(o, "format"),
-    arch: str(o, "arch") || str(o, "architecture") || str(o, "machine"),
-    bits: num(o, "bits"),
-    endian: str(o, "endian"),
-    file_type: str(o, "file_type") || str(o, "kind"),
-    entry_point:
-      typeof o.entry_point === "number"
-        ? `0x${o.entry_point.toString(16)}`
-        : str(o, "entry_point"),
-    size_bytes: num(o, "size_bytes", num(o, "total_bytes")),
-    sections: arr(o, "sections", (item) => {
-      const s = obj(item);
-      return {
-        name: str(s, "name"),
-        size: num(s, "size"),
-        offset: num(s, "offset"),
-        address:
-          typeof s.address === "number" ? `0x${s.address.toString(16)}` : str(s, "address"),
-        flags: str(s, "flags"),
-      };
-    }),
-    libraries,
-    imports: strArr(o, "imports"),
-    exports: strArr(o, "exports"),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqWorkspaceSymbol {
-  readonly name: string;
-  readonly kind: string;
-  readonly path: string;
-  readonly line: number;
-  readonly end_line: number;
-  readonly column: number;
-  readonly depth: number;
-  readonly container: string;
-  readonly signature: string;
-}
-
-export interface FalqWorkspaceSymbolsReply {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly symbols: ReadonlyArray<FalqWorkspaceSymbol>;
-  readonly truncated: boolean;
-  readonly error: string;
-}
-
-export const parseFalqWorkspaceSymbolsReply: FalqParser<FalqWorkspaceSymbolsReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    path: str(o, "path"),
-    symbols: arr(o, "symbols", (item) => {
-      const s = obj(item);
-      const line = num(s, "line", num(s, "start_line", 1));
-      return {
-        name: str(s, "name"),
-        kind: str(s, "kind", "symbol"),
-        path: str(s, "path"),
-        line,
-        end_line: num(s, "end_line", line),
-        column: num(s, "col", num(s, "column")),
-        depth: num(s, "depth", 0),
-        container: str(s, "container"),
-        signature: str(s, "signature"),
-      };
-    }),
-    truncated: flag(o, "truncated"),
-    error: str(o, "error"),
-  };
-};
+const parseWsSymbol = struct(() => ({ name: S, kind: Sd("symbol"), path: S, line: FN((s) => num(s, "line", num(s, "start_line", 1))), end_line: FN((s) => num(s, "end_line", num(s, "line", num(s, "start_line", 1)))), column: FN((s) => num(s, "col", num(s, "column"))), depth: N, container: S, signature: S }));
+export type FalqWorkspaceSymbol = Parsed<typeof parseWsSymbol>;
+export const parseFalqWorkspaceSymbolsReply = struct(() => ({ ok: Fd(true), path: S, symbols: A(parseWsSymbol), truncated: F, error: S }));
+export type FalqWorkspaceSymbolsReply = Parsed<typeof parseFalqWorkspaceSymbolsReply>;
 
 export const parseFalqWorkspaceSyntaxTokens: FalqParser<FalqWorkspaceSyntaxTokens> = (raw) => {
-  const o = obj(raw);
-  const kinds = strArr(o, "kinds");
+  const o = obj(raw), kinds = strArr(o, "kinds");
   return {
-    ok: flag(o, "ok", true),
-    lang: str(o, "lang"),
-    supported: flag(o, "supported", str(o, "lang").length > 0),
-    kinds,
+    ok: flag(o, "ok", true), lang: str(o, "lang"), supported: flag(o, "supported", str(o, "lang").length > 0), kinds,
     lines: arr(o, "lines", (lineRaw) => {
       if (!Array.isArray(lineRaw)) fail();
-      return lineRaw.map((tokRaw) => {
-        if (Array.isArray(tokRaw)) {
-          const start = typeof tokRaw[0] === "number" ? tokRaw[0] : 0;
-          const end = typeof tokRaw[1] === "number" ? tokRaw[1] : start;
-          const kindIdx = typeof tokRaw[2] === "number" ? tokRaw[2] : -1;
-          return {
-            kind: kindIdx >= 0 && kindIdx < kinds.length ? (kinds[kindIdx] ?? "plain") : "plain",
-            start,
-            end,
-          };
-        }
-        const t = obj(tokRaw);
-        return {
-          kind: str(t, "kind"),
-          start: num(t, "start"),
-          end: num(t, "end"),
-        };
-      });
+      return lineRaw.map((t) => Array.isArray(t)
+        ? { kind: typeof t[2] === "number" && t[2] >= 0 && t[2] < kinds.length ? (kinds[t[2]] ?? "plain") : "plain", start: typeof t[0] === "number" ? t[0] : 0, end: typeof t[1] === "number" ? t[1] : (typeof t[0] === "number" ? t[0] : 0) }
+        : { kind: str(obj(t), "kind"), start: num(obj(t), "start"), end: num(obj(t), "end") });
     }),
     error: str(o, "error"),
   };
 };
 
-export interface FalqBrowse {
-  readonly path: string;
-  readonly parent: string;
-  readonly entries: ReadonlyArray<{
-    readonly name: string;
-    readonly path: string;
-    readonly kind: string;
-    readonly is_git_repo: boolean;
-  }>;
-  readonly truncated: boolean;
-}
-
-export const parseFalqBrowse: FalqParser<FalqBrowse> = (raw) => {
-  const o = obj(raw);
-  return {
-    path: str(o, "path"),
-    parent: str(o, "parent"),
-    entries: arr(o, "entries", (item) => {
-      const e = obj(item);
-      return {
-        name: str(e, "name"),
-        path: reqStr(e, "path"),
-        kind: str(e, "kind", "dir"),
-        is_git_repo: flag(e, "is_git_repo"),
-      };
-    }),
-    truncated: flag(o, "truncated"),
-  };
-};
+export const parseFalqBrowse = struct(() => ({ path: S, parent: S, entries: A(struct(() => ({ name: S, path: RS, kind: Sd("dir"), is_git_repo: F }))), truncated: F }));
+export type FalqBrowse = Parsed<typeof parseFalqBrowse>;
 
 // ---- Git & PRs ----
 
-export interface FalqGitFileChange {
-  readonly path: string;
-  readonly insertions: number;
-  readonly deletions: number;
-  readonly staged: boolean;
-  readonly unstaged: boolean;
-  readonly untracked: boolean;
-  readonly conflicted: boolean;
-}
+export const parseFalqGitFileChange = struct(() => ({ path: RS, insertions: N, deletions: N, staged: F, unstaged: F, untracked: F, conflicted: F }));
+export type FalqGitFileChange = Parsed<typeof parseFalqGitFileChange>;
 
-export const parseFalqGitFileChange: FalqParser<FalqGitFileChange> = (raw) => {
-  const o = obj(raw);
-  return {
-    path: reqStr(o, "path"),
-    insertions: num(o, "insertions"),
-    deletions: num(o, "deletions"),
-    staged: flag(o, "staged"),
-    unstaged: flag(o, "unstaged"),
-    untracked: flag(o, "untracked"),
-    conflicted: flag(o, "conflicted"),
-  };
-};
+export const parseFalqGitBranchChanges = struct(() => ({ base_ref: S, insertions: N, deletions: N }));
+export type FalqGitBranchChanges = Parsed<typeof parseFalqGitBranchChanges>;
 
-export interface FalqGitBranchChanges {
-  readonly base_ref: string;
-  readonly insertions: number;
-  readonly deletions: number;
-}
+export const parseFalqGitPr = struct(() => ({ number: N, title: S, url: S, base_ref: S, head_ref: S, state: Sd("open"), is_draft: F, updated_at: S }));
+export type FalqGitPr = Parsed<typeof parseFalqGitPr>;
 
-export const parseFalqGitBranchChanges: FalqParser<FalqGitBranchChanges> = (raw) => {
-  const o = obj(raw);
-  return {
-    base_ref: str(o, "base_ref"),
-    insertions: num(o, "insertions"),
-    deletions: num(o, "deletions"),
-  };
-};
+const parseGitRichFields = struct(() => ({
+  cwd: S, repo_root: S, branch: S, detached: F, head_oid: S, is_default_ref: F, has_primary_remote: F,
+  provider_kind: S, provider_name: S, provider_base_url: S, upstream_ref: S, has_upstream: F,
+  ahead: N, behind: N, ahead_of_default: N, operation_state: S, stash_count: N,
+  staged_count: N, unstaged_count: N, untracked_count: N, conflicted_count: N, insertions: N, deletions: N,
+  files_digest: S, files: A(parseFalqGitFileChange), branch_changes: ON(parseFalqGitBranchChanges), refs_revision: NSd(0), pr: ON(parseFalqGitPr),
+}));
+export type FalqGitRichFields = Parsed<typeof parseGitRichFields>;
 
-export interface FalqGitPr {
-  readonly number: number;
-  readonly title: string;
-  readonly url: string;
-  readonly base_ref: string;
-  readonly head_ref: string;
-  readonly state: string;
-  readonly is_draft: boolean;
-  readonly updated_at: string;
-}
-
-export const parseFalqGitPr: FalqParser<FalqGitPr> = (raw) => {
-  const o = obj(raw);
-  return {
-    number: num(o, "number"),
-    title: str(o, "title"),
-    url: str(o, "url"),
-    base_ref: str(o, "base_ref"),
-    head_ref: str(o, "head_ref"),
-    state: str(o, "state", "open"),
-    is_draft: flag(o, "is_draft"),
-    updated_at: str(o, "updated_at"),
-  };
-};
-
-export interface FalqGitRichFields {
-  readonly cwd: string;
-  readonly repo_root: string;
-  readonly branch: string;
-  readonly detached: boolean;
-  readonly head_oid: string;
-  readonly is_default_ref: boolean;
-  readonly has_primary_remote: boolean;
-  readonly provider_kind: string;
-  readonly provider_name: string;
-  readonly provider_base_url: string;
-  readonly upstream_ref: string;
-  readonly has_upstream: boolean;
-  readonly ahead: number;
-  readonly behind: number;
-  readonly ahead_of_default: number;
-  readonly operation_state: string;
-  readonly stash_count: number;
-  readonly staged_count: number;
-  readonly unstaged_count: number;
-  readonly untracked_count: number;
-  readonly conflicted_count: number;
-  readonly insertions: number;
-  readonly deletions: number;
-  readonly files_digest: string;
-  readonly files: ReadonlyArray<FalqGitFileChange>;
-  readonly branch_changes?: FalqGitBranchChanges | null;
-  readonly refs_revision: number | string;
-  readonly pr?: FalqGitPr | null;
-}
-
-function parseGitRichFields(o: Record<string, unknown>): FalqGitRichFields {
-  const branch_changes = optNull(o, "branch_changes", parseFalqGitBranchChanges);
-  const pr = optNull(o, "pr", parseFalqGitPr);
-  return {
-    cwd: str(o, "cwd"),
-    repo_root: str(o, "repo_root"),
-    branch: str(o, "branch"),
-    detached: flag(o, "detached"),
-    head_oid: str(o, "head_oid"),
-    is_default_ref: flag(o, "is_default_ref"),
-    has_primary_remote: flag(o, "has_primary_remote"),
-    provider_kind: str(o, "provider_kind"),
-    provider_name: str(o, "provider_name"),
-    provider_base_url: str(o, "provider_base_url"),
-    upstream_ref: str(o, "upstream_ref"),
-    has_upstream: flag(o, "has_upstream"),
-    ahead: num(o, "ahead"),
-    behind: num(o, "behind"),
-    ahead_of_default: num(o, "ahead_of_default"),
-    operation_state: str(o, "operation_state"),
-    stash_count: num(o, "stash_count"),
-    staged_count: num(o, "staged_count"),
-    unstaged_count: num(o, "unstaged_count"),
-    untracked_count: num(o, "untracked_count"),
-    conflicted_count: num(o, "conflicted_count"),
-    insertions: num(o, "insertions"),
-    deletions: num(o, "deletions"),
-    files_digest: str(o, "files_digest"),
-    files: arr(o, "files", parseFalqGitFileChange),
-    ...(branch_changes !== undefined ? { branch_changes } : {}),
-    refs_revision: numOrStr(o, "refs_revision", 0),
-    ...(pr !== undefined ? { pr } : {}),
-  };
-}
-
-export interface FalqGitStatus extends FalqGitRichFields {
-  readonly ok: boolean;
-  readonly summary?: {
-    readonly repo_root: string;
-    readonly branch: string;
-    readonly head_oid: string;
-    readonly changed_files: number;
-  } | null;
-  readonly rev: number;
-  readonly error: string;
-}
-
+const parseGitSummary = struct(() => ({ repo_root: S, branch: S, head_oid: S, changed_files: N }));
+export type FalqGitStatus = FalqGitRichFields & { readonly ok: boolean; readonly summary?: Parsed<typeof parseGitSummary> | null; readonly rev: number; readonly error: string };
 export const parseFalqGitStatus: FalqParser<FalqGitStatus> = (raw) => {
-  const o = obj(raw);
-  const summary = optNull(o, "summary", (sRaw) => {
-    const s = obj(sRaw);
-    return {
-      repo_root: str(s, "repo_root"),
-      branch: str(s, "branch"),
-      head_oid: str(s, "head_oid"),
-      changed_files: num(s, "changed_files"),
-    };
-  });
-  return {
-    ok: reqBool(o, "ok"),
-    ...(summary !== undefined ? { summary } : {}),
-    ...parseGitRichFields(o),
-    rev: num(o, "rev"),
-    error: str(o, "error"),
-  };
+  const o = obj(raw), summary = optNull(o, "summary", parseGitSummary);
+  return { ok: reqBool(o, "ok"), ...(summary !== undefined ? { summary } : {}), ...parseGitRichFields(o), rev: num(o, "rev"), error: str(o, "error") };
 };
 
-export interface FalqGitRefs {
-  readonly ok: boolean;
-  readonly refs: ReadonlyArray<{
-    readonly name: string;
-    readonly is_current: boolean;
-    readonly is_remote: boolean;
-    readonly is_default: boolean;
-    readonly upstream_ref: string;
-    readonly worktree_path: string;
-    readonly is_at_repo_root: boolean;
-  }>;
-  readonly error: string;
-}
+export const parseFalqGitRefs = struct(() => ({ ok: RB, refs: A(struct(() => ({ name: RS, is_current: F, is_remote: F, is_default: F, upstream_ref: S, worktree_path: S, is_at_repo_root: F }))), error: S }));
+export type FalqGitRefs = Parsed<typeof parseFalqGitRefs>;
 
-export const parseFalqGitRefs: FalqParser<FalqGitRefs> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    refs: arr(o, "refs", (item) => {
-      const r = obj(item);
-      return {
-        name: reqStr(r, "name"),
-        is_current: flag(r, "is_current"),
-        is_remote: flag(r, "is_remote"),
-        is_default: flag(r, "is_default"),
-        upstream_ref: str(r, "upstream_ref"),
-        worktree_path: str(r, "worktree_path"),
-        is_at_repo_root: flag(r, "is_at_repo_root"),
-      };
-    }),
-    error: str(o, "error"),
-  };
-};
+const parseGitCommit = struct(() => ({ hash: RS, author: S, date: S, subject: S }));
+export const parseFalqGitBranchCommits = struct(() => ({ ok: RB, merge_base: S, commits: A(parseGitCommit), error: S }));
+export type FalqGitBranchCommits = Parsed<typeof parseFalqGitBranchCommits>;
 
-export interface FalqGitBranchCommits {
-  readonly ok: boolean;
-  readonly merge_base: string;
-  readonly commits: ReadonlyArray<{
-    readonly hash: string;
-    readonly author: string;
-    readonly date: string;
-    readonly subject: string;
-  }>;
-  readonly error: string;
-}
+export const parseFalqGitPrCreateReply = struct(() => ({ ok: RB, error: S, number: N, title: S, url: S, base_ref: S, head_ref: S, state: Sd("open"), is_draft: F }));
+export type FalqGitPrCreateReply = Parsed<typeof parseFalqGitPrCreateReply>;
 
-export const parseFalqGitBranchCommits: FalqParser<FalqGitBranchCommits> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    merge_base: str(o, "merge_base"),
-    commits: arr(o, "commits", (item) => {
-      const c = obj(item);
-      return {
-        hash: reqStr(c, "hash"),
-        author: str(c, "author"),
-        date: str(c, "date"),
-        subject: str(c, "subject"),
-      };
-    }),
-    error: str(o, "error"),
-  };
-};
+const parseResolvedPrInfo = struct(() => ({ number: N, title: S, url: S, base_ref: S, head_ref: S, state: Sd("open"), is_draft: F, host: Sd("github.com"), repository: S }));
+type FalqResolvedPrInfo = Parsed<typeof parseResolvedPrInfo>;
 
-export interface FalqGitPrCreateReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly number: number;
-  readonly title: string;
-  readonly url: string;
-  readonly base_ref: string;
-  readonly head_ref: string;
-  readonly state: string;
-  readonly is_draft: boolean;
-}
+export const parseFalqGitPrResolveReply = struct(() => ({ ok: RB, error: S, reason: S, pull_request: ON(parseResolvedPrInfo) }));
+export type FalqGitPrResolveReply = Parsed<typeof parseFalqGitPrResolveReply>;
 
-export const parseFalqGitPrCreateReply: FalqParser<FalqGitPrCreateReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    number: num(o, "number"),
-    title: str(o, "title"),
-    url: str(o, "url"),
-    base_ref: str(o, "base_ref"),
-    head_ref: str(o, "head_ref"),
-    state: str(o, "state", "open"),
-    is_draft: flag(o, "is_draft"),
-  };
-};
+export const parseFalqGitPrPrepareThreadReply = struct(() => ({ ok: RB, error: S, reason: S, branch: S, worktree_path: S, pull_request: ON(parseResolvedPrInfo) }));
+export type FalqGitPrPrepareThreadReply = Parsed<typeof parseFalqGitPrPrepareThreadReply>;
 
-interface FalqResolvedPrInfo {
-  readonly number: number;
-  readonly title: string;
-  readonly url: string;
-  readonly base_ref: string;
-  readonly head_ref: string;
-  readonly state: string;
-  readonly is_draft: boolean;
-  readonly host: string;
-  readonly repository: string;
-}
-
-const parseResolvedPrInfo: FalqParser<FalqResolvedPrInfo> = (raw) => {
-  const o = obj(raw);
-  return {
-    number: num(o, "number"),
-    title: str(o, "title"),
-    url: str(o, "url"),
-    base_ref: str(o, "base_ref"),
-    head_ref: str(o, "head_ref"),
-    state: str(o, "state", "open"),
-    is_draft: flag(o, "is_draft"),
-    host: str(o, "host", "github.com"),
-    repository: str(o, "repository"),
-  };
-};
-
-export interface FalqGitPrResolveReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly pull_request?: FalqResolvedPrInfo | null;
-}
-
-export const parseFalqGitPrResolveReply: FalqParser<FalqGitPrResolveReply> = (raw) => {
-  const o = obj(raw);
-  const pull_request = optNull(o, "pull_request", parseResolvedPrInfo);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    ...(pull_request !== undefined ? { pull_request } : {}),
-  };
-};
-
-export interface FalqGitPrPrepareThreadReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly branch: string;
-  readonly worktree_path: string;
-  readonly pull_request?: FalqResolvedPrInfo | null;
-}
-
-export const parseFalqGitPrPrepareThreadReply: FalqParser<FalqGitPrPrepareThreadReply> = (raw) => {
-  const o = obj(raw);
-  const pull_request = optNull(o, "pull_request", parseResolvedPrInfo);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    branch: str(o, "branch"),
-    worktree_path: str(o, "worktree_path"),
-    ...(pull_request !== undefined ? { pull_request } : {}),
-  };
-};
-
-export interface FalqThreadPrLinksReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly links: ReadonlyArray<FalqThreadPrLink>;
-}
-
-export const parseFalqThreadPrLinksReply: FalqParser<FalqThreadPrLinksReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    links: arr(o, "links", parseFalqThreadPrLink),
-  };
-};
+export const parseFalqThreadPrLinksReply = struct(() => ({ ok: RB, error: S, reason: S, links: A(parseFalqThreadPrLink) }));
+export type FalqThreadPrLinksReply = Parsed<typeof parseFalqThreadPrLinksReply>;
 
 function makePrUnknownReplyParser<K extends string>(
   field: K,
@@ -2996,698 +719,105 @@ export const parseFalqPrActivityReply = makePrUnknownReplyParser("activity");
 export const parseFalqPrThreadCommentsReply = makePrUnknownReplyParser("result");
 export const parseFalqPrChangeBreakdownReply = makePrUnknownReplyParser("breakdown");
 
-export interface FalqPrViewReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly summary?: unknown;
-  readonly detail?: unknown;
-  readonly preview?: unknown;
-  readonly checks?: unknown;
-  readonly activity?: unknown;
-  readonly files_viewed?: ReadonlyArray<unknown> | null;
-  readonly files_viewed_truncated?: boolean;
-}
+export const parseFalqPrViewReply = struct(() => ({
+  ok: RB, error: S, reason: S,
+  summary: OFN((o) => (o.summary !== undefined ? o.summary : SKIP)),
+  detail: OFN((o) => (o.detail !== undefined ? o.detail : SKIP)),
+  preview: OFN((o) => (o.preview !== undefined ? o.preview : SKIP)),
+  checks: OFN((o) => (o.checks !== undefined ? o.checks : SKIP)),
+  activity: OFN((o) => (o.activity !== undefined ? o.activity : SKIP)),
+  files_viewed: OFN((o) => (o.files_viewed === null ? null : o.files_viewed !== undefined ? unknownArr(o, "files_viewed") : SKIP)),
+  files_viewed_truncated: O_RB,
+}));
+export type FalqPrViewReply = Parsed<typeof parseFalqPrViewReply>;
 
-export const parseFalqPrViewReply: FalqParser<FalqPrViewReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    ...(o.summary !== undefined ? { summary: o.summary } : {}),
-    ...(o.detail !== undefined ? { detail: o.detail } : {}),
-    ...(o.preview !== undefined ? { preview: o.preview } : {}),
-    ...(o.checks !== undefined ? { checks: o.checks } : {}),
-    ...(o.activity !== undefined ? { activity: o.activity } : {}),
-    ...(o.files_viewed === null
-      ? { files_viewed: null }
-      : o.files_viewed !== undefined
-        ? { files_viewed: unknownArr(o, "files_viewed") }
-        : {}),
-    ...(o.files_viewed_truncated !== undefined
-      ? { files_viewed_truncated: reqBool(o, "files_viewed_truncated") }
-      : {}),
-  };
-};
+export const parseFalqPrDiffFileContentsReply = struct(() => ({ ok: RB, error: S, reason: S, old_contents: S, new_contents: S }));
+export type FalqPrDiffFileContentsReply = Parsed<typeof parseFalqPrDiffFileContentsReply>;
+export const parseFalqPrFilesViewedReply = struct(() => ({ ok: RB, error: S, reason: S, files: UA, truncated: F }));
+export type FalqPrFilesViewedReply = Parsed<typeof parseFalqPrFilesViewedReply>;
+export const parseFalqPrCandidatesReply = struct(() => ({ ok: RB, error: S, reason: S, candidates: UA, truncated: F }));
+export type FalqPrCandidatesReply = Parsed<typeof parseFalqPrCandidatesReply>;
+export const parseFalqPrLinkedThreadsReply = struct(() => ({ ok: RB, error: S, reason: S, thread_ids: SA }));
+export type FalqPrLinkedThreadsReply = Parsed<typeof parseFalqPrLinkedThreadsReply>;
+export const parseFalqSourceControlDiscoverReply = struct(() => ({ ok: RB, error: S, reason: S, providers: UA }));
+export type FalqSourceControlDiscoverReply = Parsed<typeof parseFalqSourceControlDiscoverReply>;
+export const parseFalqGitBranches = struct(() => ({ ok: RB, branches: A(struct(() => ({ name: RS, current: F }))), error: S }));
+export type FalqGitBranches = Parsed<typeof parseFalqGitBranches>;
+export const parseFalqGitLog = struct(() => ({ ok: RB, commits: A(parseGitCommit), error: S }));
+export type FalqGitLog = Parsed<typeof parseFalqGitLog>;
+export const parseFalqGitDiffFile = struct(() => ({ path: RS, previous_path: FN((o) => str(o, "previous_path") || str(o, "old_path")), change_type: FN((o) => str(o, "change_type") || str(o, "change") || str(o, "status")), additions: FN((o) => num(o, "additions") || num(o, "insertions")), deletions: N, binary: F }));
+export type FalqGitDiffFile = Parsed<typeof parseFalqGitDiffFile>;
+export const parseFalqGitDiff = struct(() => ({ ok: RB, patch: S, truncated: F, patch_hash: O_RS, files: OA(parseFalqGitDiffFile), error: S }));
+export type FalqGitDiff = Parsed<typeof parseFalqGitDiff>;
+const optNullableStr = (o: Record<string, unknown>, k: string): string | null => o[k] == null ? null : typeof o[k] === "string" ? o[k] : fail();
+export const parseFalqGitDiffFileContentsReply = struct(() => ({ ok: RB, path: S, old_contents: FN((o) => optNullableStr(o, "old_contents")), new_contents: FN((o) => optNullableStr(o, "new_contents")), binary: F, error: S }));
+export type FalqGitDiffFileContentsReply = Parsed<typeof parseFalqGitDiffFileContentsReply>;
+export const parseFalqGitFile = struct(() => ({ ok: RB, content: S, error: S }));
+export type FalqGitFile = Parsed<typeof parseFalqGitFile>;
+export const parseFalqGitUpstream = struct(() => ({ ok: RB, status: ON(struct(() => ({ has_primary_remote: F, has_upstream: F, upstream_ref: S, ahead: N, behind: N }))), remote_branches: SA, error: S }));
+export type FalqGitUpstream = Parsed<typeof parseFalqGitUpstream>;
+export const parseFalqGitWorktrees = struct(() => ({ ok: RB, worktrees: A(struct(() => ({ path: RS, head: S, branch: S }))), error: S }));
+export type FalqGitWorktrees = Parsed<typeof parseFalqGitWorktrees>;
 
-export interface FalqPrDiffFileContentsReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly old_contents: string;
-  readonly new_contents: string;
-}
+export const parseFalqBlob = struct(() => ({ ok: RB, id: S, sha256: S, mime_type: S, size_bytes: N, url: S, error: S }));
+export type FalqBlob = Parsed<typeof parseFalqBlob>;
 
-export const parseFalqPrDiffFileContentsReply: FalqParser<FalqPrDiffFileContentsReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    old_contents: str(o, "old_contents"),
-    new_contents: str(o, "new_contents"),
-  };
-};
+export const parseFalqBlobFile = struct(() => ({ found: RB, meta: OFN((o) => { const v = optNull(o, "meta", (mRaw) => ({ filename: str(obj(mRaw), "filename") })); return v !== undefined ? v : SKIP; }) }));
+export type FalqBlobFile = Parsed<typeof parseFalqBlobFile>;
 
-export interface FalqPrFilesViewedReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly files: ReadonlyArray<unknown>;
-  readonly truncated: boolean;
-}
+export const parseFalqTerminal = struct(() => ({ id: RS, cwd: S, rows: Nd(24), cols: Nd(80), pid: N, has_running_subprocess: F, label: S, status: Sd("running"), exit_code: OFN((o) => { const v = optNull(o, "exit_code", (v) => typeof v === "number" && !Number.isNaN(v) ? v : fail(), ); return v !== undefined ? v : SKIP; }), exit_signal: OFN((o) => { const v = optNull(o, "exit_signal", (v) => typeof v === "string" || (typeof v === "number" && !Number.isNaN(v)) ? v : fail(), ); return v !== undefined ? v : SKIP; }) }));
+export type FalqTerminal = Parsed<typeof parseFalqTerminal>;
 
-export const parseFalqPrFilesViewedReply: FalqParser<FalqPrFilesViewedReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    files: unknownArr(o, "files"),
-    truncated: flag(o, "truncated"),
-  };
-};
+export const parseFalqTerminals = struct(() => ({ terminals: A(parseFalqTerminal) }));
+export type FalqTerminals = Parsed<typeof parseFalqTerminals>;
 
-export interface FalqPrCandidatesReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly candidates: ReadonlyArray<unknown>;
-  readonly truncated: boolean;
-}
+const parseHarnessCommandsRec = (
+  o: Record<string, unknown>,
+): Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>> | typeof SKIP =>
+  o.harness_commands !== undefined
+    ? rec(o, "harness_commands", (list): ReadonlyArray<FalqHarnessCommand> => (Array.isArray(list) ? list.map(parseFalqHarnessCommand) : fail()))
+    : SKIP;
 
-export const parseFalqPrCandidatesReply: FalqParser<FalqPrCandidatesReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    candidates: unknownArr(o, "candidates"),
-    truncated: flag(o, "truncated"),
-  };
-};
+export const parseFalqBootstrap = struct(() => ({
+  epoch: RS, server_time_ms: N, sequence: RN, hostname: S, os: S, version: S,
+  projects: A(parseFalqProject), project_identities: R(parseFalqProjectIdentity),
+  threads: A(parseFalqBootstrapThread), child_threads: A(parseFalqBootstrapThread),
+  pending_turns: A(parseFalqTurn), pending_requests: A(parseFalqPendingCard),
+  subagents: A(parseFalqSubagent), terminals: A(parseFalqTerminal), local_servers: A(parseFalqLocalServer),
+  thread_branches: SR, branch_prs: R(parseFalqGitPr), project_t3_json: SR,
+  extensions: OFN((o) => (o.extensions !== undefined ? o.extensions : SKIP)),
+  thread_pull_requests: A(parseFalqThreadPrLink), waiting_thread_ids: SA,
+  machines: A(parseFalqMachine), models: A(parseFalqModel), harnesses: A(parseFalqHarness), commands: A(parseFalqCommand),
+  harness_commands: OFN(parseHarnessCommandsRec), scratch_workspace_root: S, projects_dir: S, environment_id: S,
+  tailscale_peer: OFN((o) => (typeof o.tailscale_peer === "boolean" ? o.tailscale_peer : SKIP)),
+  settings_json: OS,
+}));
+export type FalqBootstrap = Parsed<typeof parseFalqBootstrap>;
 
-export interface FalqPrLinkedThreadsReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly thread_ids: ReadonlyArray<string>;
-}
+export const parseFalqHarnesses = struct(() => ({ harnesses: A(parseFalqHarness) }));
+export type FalqHarnesses = Parsed<typeof parseFalqHarnesses>;
+export const parseFalqMachineWorktreeReply = struct(() => ({ ok: F, output: S, path: S, branch: S, error: S }));
+export type FalqMachineWorktreeReply = Parsed<typeof parseFalqMachineWorktreeReply>;
+const parseMachineFsEntry = struct(() => ({ name: S, path: S, is_dir: F, size: N }));
+export type FalqMachineFsEntry = Parsed<typeof parseMachineFsEntry>;
+export const parseFalqMachineFsEntriesReply = struct(() => ({ ok: F, path: S, entries: A(parseMachineFsEntry), truncated: F, error: S }));
+export type FalqMachineFsEntriesReply = Parsed<typeof parseFalqMachineFsEntriesReply>;
+export const parseFalqHarnessProbe = struct(() => ({ ok: RB, version: S, models: A(parseFalqModel), error: S }));
+export type FalqHarnessProbe = Parsed<typeof parseFalqHarnessProbe>;
+export const parseFalqHarnessStatuses = struct(() => ({ harnesses: A(struct(() => ({ harness_id: RS, ok: F, error: S, probed_at_ms: N, version: S, commands: OA(parseFalqHarnessCommand) }))) }));
+export type FalqHarnessStatuses = Parsed<typeof parseFalqHarnessStatuses>;
 
-export const parseFalqPrLinkedThreadsReply: FalqParser<FalqPrLinkedThreadsReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    thread_ids: strArr(o, "thread_ids"),
-  };
-};
+const parseCatalogEntry = struct(() => ({ harness_id: FN((h) => str(h, "harness_id") || reqStr(h, "id")), commands: A(parseFalqHarnessCommand), skills: A(parseFalqCommand) }));
+export type FalqHarnessCatalogEntry = Parsed<typeof parseCatalogEntry>;
+export const parseFalqHarnessCatalogSkill = struct(() => ({ name: FN((o) => { const n = str(o, "name") || str(o, "id"); return n === "" ? fail() : n; }), description: S, path: S, scope: S, source: S, kind: S, input_hint: OS }));
+export type FalqHarnessCatalogSkill = Parsed<typeof parseFalqHarnessCatalogSkill>;
+export const parseFalqHarnessCatalog = struct(() => ({ cwd: S, harnesses: A(parseCatalogEntry), commands: OA(parseFalqCommand), skills: OA(parseFalqHarnessCatalogSkill), harness_commands: OFN(parseHarnessCommandsRec) }));
+export type FalqHarnessCatalog = Parsed<typeof parseFalqHarnessCatalog>;
 
-export interface FalqSourceControlDiscoverReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly reason: string;
-  readonly providers: ReadonlyArray<unknown>;
-}
-
-export const parseFalqSourceControlDiscoverReply: FalqParser<FalqSourceControlDiscoverReply> = (
-  raw,
-) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    reason: str(o, "reason"),
-    providers: unknownArr(o, "providers"),
-  };
-};
-
-export interface FalqGitBranches {
-  readonly ok: boolean;
-  readonly branches: ReadonlyArray<{ readonly name: string; readonly current: boolean }>;
-  readonly error: string;
-}
-
-export const parseFalqGitBranches: FalqParser<FalqGitBranches> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    branches: arr(o, "branches", (item) => {
-      const b = obj(item);
-      return { name: reqStr(b, "name"), current: flag(b, "current") };
-    }),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqGitLog {
-  readonly ok: boolean;
-  readonly commits: ReadonlyArray<{
-    readonly hash: string;
-    readonly author: string;
-    readonly date: string;
-    readonly subject: string;
-  }>;
-  readonly error: string;
-}
-
-export const parseFalqGitLog: FalqParser<FalqGitLog> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    commits: arr(o, "commits", (item) => {
-      const c = obj(item);
-      return {
-        hash: reqStr(c, "hash"),
-        author: str(c, "author"),
-        date: str(c, "date"),
-        subject: str(c, "subject"),
-      };
-    }),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqGitDiffFile {
-  readonly path: string;
-  readonly previous_path: string;
-  readonly change_type: string;
-  readonly additions: number;
-  readonly deletions: number;
-  readonly binary: boolean;
-}
-
-export const parseFalqGitDiffFile: FalqParser<FalqGitDiffFile> = (raw) => {
-  const o = obj(raw);
-  const previousPath = str(o, "previous_path") || str(o, "old_path");
-  const changeType = str(o, "change_type") || str(o, "change") || str(o, "status");
-  return {
-    path: reqStr(o, "path"),
-    previous_path: previousPath,
-    change_type: changeType,
-    additions: num(o, "additions") || num(o, "insertions"),
-    deletions: num(o, "deletions"),
-    binary: flag(o, "binary"),
-  };
-};
-
-export interface FalqGitDiff {
-  readonly ok: boolean;
-  readonly patch: string;
-  readonly truncated: boolean;
-  readonly patch_hash?: string;
-  readonly files?: ReadonlyArray<FalqGitDiffFile>;
-  readonly error: string;
-}
-
-export const parseFalqGitDiff: FalqParser<FalqGitDiff> = (raw) => {
-  const o = obj(raw);
-  const files = o.files === undefined ? undefined : arr(o, "files", parseFalqGitDiffFile);
-  return {
-    ok: reqBool(o, "ok"),
-    patch: str(o, "patch"),
-    truncated: flag(o, "truncated"),
-    ...(o.patch_hash !== undefined ? { patch_hash: reqStr(o, "patch_hash") } : {}),
-    ...(files !== undefined ? { files } : {}),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqGitDiffFileContentsReply {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly old_contents: string | null;
-  readonly new_contents: string | null;
-  readonly binary: boolean;
-  readonly error: string;
-}
-
-const optNullableStr = (o: Record<string, unknown>, k: string): string | null => {
-  const v = o[k];
-  if (v === undefined || v === null) return null;
-  if (typeof v !== "string") fail();
-  return v;
-};
-
-export const parseFalqGitDiffFileContentsReply: FalqParser<FalqGitDiffFileContentsReply> = (
-  raw,
-) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    path: str(o, "path"),
-    old_contents: optNullableStr(o, "old_contents"),
-    new_contents: optNullableStr(o, "new_contents"),
-    binary: flag(o, "binary"),
-    error: str(o, "error"),
-  };
-};
-
-/** Falq answers `ok: false` for a path the ref does not hold. */
-export interface FalqGitFile {
-  readonly ok: boolean;
-  readonly content: string;
-  readonly error: string;
-}
-
-export const parseFalqGitFile: FalqParser<FalqGitFile> = (raw) => {
-  const o = obj(raw);
-  return { ok: reqBool(o, "ok"), content: str(o, "content"), error: str(o, "error") };
-};
-
-export interface FalqGitUpstream {
-  readonly ok: boolean;
-  readonly status?: {
-    readonly has_primary_remote: boolean;
-    readonly has_upstream: boolean;
-    readonly upstream_ref: string;
-    readonly ahead: number;
-    readonly behind: number;
-  } | null;
-  /** `<remote>/<branch>` names. */
-  readonly remote_branches: ReadonlyArray<string>;
-  readonly error: string;
-}
-
-export const parseFalqGitUpstream: FalqParser<FalqGitUpstream> = (raw) => {
-  const o = obj(raw);
-  const status = optNull(o, "status", (sRaw) => {
-    const s = obj(sRaw);
-    return {
-      has_primary_remote: flag(s, "has_primary_remote"),
-      has_upstream: flag(s, "has_upstream"),
-      upstream_ref: str(s, "upstream_ref"),
-      ahead: num(s, "ahead"),
-      behind: num(s, "behind"),
-    };
-  });
-  return {
-    ok: reqBool(o, "ok"),
-    ...(status !== undefined ? { status } : {}),
-    remote_branches: strArr(o, "remote_branches"),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqGitWorktrees {
-  readonly ok: boolean;
-  readonly worktrees: ReadonlyArray<{
-    readonly path: string;
-    readonly head: string;
-    readonly branch: string;
-  }>;
-  readonly error: string;
-}
-
-export const parseFalqGitWorktrees: FalqParser<FalqGitWorktrees> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    worktrees: arr(o, "worktrees", (item) => {
-      const w = obj(item);
-      return { path: reqStr(w, "path"), head: str(w, "head"), branch: str(w, "branch") };
-    }),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqBlob {
-  readonly ok: boolean;
-  readonly id: string;
-  readonly sha256: string;
-  readonly mime_type: string;
-  readonly size_bytes: number;
-  readonly url: string;
-  readonly error: string;
-}
-
-export const parseFalqBlob: FalqParser<FalqBlob> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    id: str(o, "id"),
-    sha256: str(o, "sha256"),
-    mime_type: str(o, "mime_type"),
-    size_bytes: num(o, "size_bytes"),
-    url: str(o, "url"),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqBlobFile {
-  readonly found: boolean;
-  readonly meta?: { readonly filename: string } | null;
-}
-
-export const parseFalqBlobFile: FalqParser<FalqBlobFile> = (raw) => {
-  const o = obj(raw);
-  const meta = optNull(o, "meta", (mRaw) => ({ filename: str(obj(mRaw), "filename") }));
-  return {
-    found: reqBool(o, "found"),
-    ...(meta !== undefined ? { meta } : {}),
-  };
-};
-
-export interface FalqTerminal {
-  readonly id: string;
-  readonly cwd: string;
-  readonly rows: number;
-  readonly cols: number;
-  readonly pid: number;
-  readonly has_running_subprocess: boolean;
-  readonly label: string;
-  readonly status: string;
-  readonly exit_code?: number | null;
-  readonly exit_signal?: number | string | null;
-}
-
-export const parseFalqTerminal: FalqParser<FalqTerminal> = (raw) => {
-  const o = obj(raw);
-  const exit_code = optNull(o, "exit_code", (v) =>
-    typeof v === "number" && !Number.isNaN(v) ? v : fail(),
-  );
-  const exit_signal = optNull(o, "exit_signal", (v) =>
-    typeof v === "string" || (typeof v === "number" && !Number.isNaN(v)) ? v : fail(),
-  );
-  return {
-    id: reqStr(o, "id"),
-    cwd: str(o, "cwd"),
-    rows: num(o, "rows", 24),
-    cols: num(o, "cols", 80),
-    pid: num(o, "pid"),
-    has_running_subprocess: flag(o, "has_running_subprocess"),
-    label: str(o, "label"),
-    status: str(o, "status", "running"),
-    ...(exit_code !== undefined ? { exit_code } : {}),
-    ...(exit_signal !== undefined ? { exit_signal } : {}),
-  };
-};
-
-export interface FalqTerminals {
-  readonly terminals: ReadonlyArray<FalqTerminal>;
-}
-
-export const parseFalqTerminals: FalqParser<FalqTerminals> = (raw) => ({
-  terminals: arr(obj(raw), "terminals", parseFalqTerminal),
-});
-
-export interface FalqBootstrap {
-  readonly epoch: string;
-  readonly server_time_ms: number;
-  readonly sequence: number;
-  readonly hostname: string;
-  readonly os: string;
-  readonly version: string;
-  readonly projects: ReadonlyArray<FalqProject>;
-  readonly project_identities: Readonly<Record<string, FalqProjectIdentity>>;
-  readonly threads: ReadonlyArray<FalqBootstrapThread>;
-  /** The latest subagents and side chats, which `threads` leaves out. */
-  readonly child_threads: ReadonlyArray<FalqBootstrapThread>;
-  readonly pending_turns: ReadonlyArray<FalqTurn>;
-  readonly pending_requests: ReadonlyArray<FalqPendingCard>;
-  readonly subagents: ReadonlyArray<FalqSubagent>;
-  readonly terminals: ReadonlyArray<FalqTerminal>;
-  readonly local_servers: ReadonlyArray<FalqLocalServer>;
-  readonly thread_branches: Readonly<Record<string, string>>;
-  readonly branch_prs: Readonly<Record<string, FalqGitPr>>;
-  readonly project_t3_json: Readonly<Record<string, string>>;
-  readonly extensions?: unknown;
-  readonly thread_pull_requests: ReadonlyArray<FalqThreadPrLink>;
-  readonly waiting_thread_ids: ReadonlyArray<string>;
-  readonly machines: ReadonlyArray<FalqMachine>;
-  readonly models: ReadonlyArray<FalqModel>;
-  readonly harnesses: ReadonlyArray<FalqHarness>;
-  readonly commands: ReadonlyArray<FalqCommand>;
-  readonly harness_commands?: Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>>;
-  /** The folder of threads that belong to no project; empty when the server has none. */
-  readonly scratch_workspace_root: string;
-  /** Where new and cloned projects go. */
-  readonly projects_dir: string;
-  /** Stable UUID reported by the server for this environment; empty on older servers. */
-  readonly environment_id: string;
-  /** Server-persisted UI settings JSON; omitted or "{}" on older/fresh servers. */
-  readonly settings_json?: string;
-  /** True when the server sees this peer directly over Tailscale. */
-  readonly tailscale_peer?: boolean;
-}
-
-export const parseFalqBootstrap: FalqParser<FalqBootstrap> = (raw) => {
-  const o = obj(raw);
-  const settings_json = str(o, "settings_json");
-  return {
-    epoch: reqStr(o, "epoch"),
-    server_time_ms: num(o, "server_time_ms"),
-    sequence: reqNum(o, "sequence"),
-    hostname: str(o, "hostname"),
-    os: str(o, "os"),
-    version: str(o, "version"),
-    projects: arr(o, "projects", parseFalqProject),
-    project_identities: rec(o, "project_identities", parseFalqProjectIdentity),
-    threads: arr(o, "threads", parseFalqBootstrapThread),
-    child_threads: arr(o, "child_threads", parseFalqBootstrapThread),
-    pending_turns: arr(o, "pending_turns", parseFalqTurn),
-    pending_requests: arr(o, "pending_requests", parseFalqPendingCard),
-    subagents: arr(o, "subagents", parseFalqSubagent),
-    terminals: arr(o, "terminals", parseFalqTerminal),
-    local_servers: arr(o, "local_servers", parseFalqLocalServer),
-    thread_branches: strRec(o, "thread_branches"),
-    branch_prs: rec(o, "branch_prs", parseFalqGitPr),
-    project_t3_json: strRec(o, "project_t3_json"),
-    ...(o.extensions !== undefined ? { extensions: o.extensions } : {}),
-    thread_pull_requests: arr(o, "thread_pull_requests", parseFalqThreadPrLink),
-    waiting_thread_ids: strArr(o, "waiting_thread_ids"),
-    machines: arr(o, "machines", parseFalqMachine),
-    models: arr(o, "models", parseFalqModel),
-    harnesses: arr(o, "harnesses", parseFalqHarness),
-    commands: arr(o, "commands", parseFalqCommand),
-    ...(o.harness_commands !== undefined
-      ? {
-          harness_commands: rec(o, "harness_commands", (list) =>
-            Array.isArray(list) ? list.map(parseFalqHarnessCommand) : fail(),
-          ),
-        }
-      : {}),
-    scratch_workspace_root: str(o, "scratch_workspace_root"),
-    projects_dir: str(o, "projects_dir"),
-    environment_id: str(o, "environment_id"),
-    ...(typeof o.tailscale_peer === "boolean" ? { tailscale_peer: o.tailscale_peer } : {}),
-    ...(settings_json !== "" ? { settings_json } : {}),
-  };
-};
-
-export interface FalqHarnesses {
-  readonly harnesses: ReadonlyArray<FalqHarness>;
-}
-
-export const parseFalqHarnesses: FalqParser<FalqHarnesses> = (raw) => ({
-  harnesses: arr(obj(raw), "harnesses", parseFalqHarness),
-});
-
-export interface FalqMachineWorktreeReply {
-  readonly ok: boolean;
-  readonly output: string;
-  readonly path: string;
-  readonly branch: string;
-  readonly error: string;
-}
-
-export const parseFalqMachineWorktreeReply: FalqParser<FalqMachineWorktreeReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok"),
-    output: str(o, "output"),
-    path: str(o, "path"),
-    branch: str(o, "branch"),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqMachineFsEntry {
-  readonly name: string;
-  readonly path: string;
-  readonly is_dir: boolean;
-  readonly size: number;
-}
-
-export interface FalqMachineFsEntriesReply {
-  readonly ok: boolean;
-  readonly path: string;
-  readonly entries: ReadonlyArray<FalqMachineFsEntry>;
-  readonly truncated: boolean;
-  readonly error: string;
-}
-
-export const parseFalqMachineFsEntriesReply: FalqParser<FalqMachineFsEntriesReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok"),
-    path: str(o, "path"),
-    entries: arr(o, "entries", (item) => {
-      const e = obj(item);
-      return {
-        name: str(e, "name"),
-        path: str(e, "path"),
-        is_dir: flag(e, "is_dir"),
-        size: num(e, "size"),
-      };
-    }),
-    truncated: flag(o, "truncated"),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqHarnessProbe {
-  readonly ok: boolean;
-  readonly version: string;
-  readonly models: ReadonlyArray<FalqModel>;
-  readonly error: string;
-}
-
-export const parseFalqHarnessProbe: FalqParser<FalqHarnessProbe> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    version: str(o, "version"),
-    models: arr(o, "models", parseFalqModel),
-    error: str(o, "error"),
-  };
-};
-
-/** What Falq last learned of each agent by starting it. */
-export interface FalqHarnessStatuses {
-  readonly harnesses: ReadonlyArray<{
-    readonly harness_id: string;
-    readonly ok: boolean;
-    readonly error: string;
-    readonly probed_at_ms: number;
-    readonly version: string;
-    readonly commands?: ReadonlyArray<FalqHarnessCommand>;
-  }>;
-}
-
-export const parseFalqHarnessStatuses: FalqParser<FalqHarnessStatuses> = (raw) => ({
-  harnesses: arr(obj(raw), "harnesses", (item) => {
-    const h = obj(item);
-    return {
-      harness_id: reqStr(h, "harness_id"),
-      ok: flag(h, "ok"),
-      error: str(h, "error"),
-      probed_at_ms: num(h, "probed_at_ms"),
-      version: str(h, "version"),
-      ...(h.commands !== undefined ? { commands: arr(h, "commands", parseFalqHarnessCommand) } : {}),
-    };
-  }),
-});
-
-export interface FalqHarnessCatalogEntry {
-  readonly harness_id: string;
-  readonly commands: ReadonlyArray<FalqHarnessCommand>;
-  readonly skills: ReadonlyArray<FalqCommand>;
-}
-
-export interface FalqHarnessCatalogSkill {
-  readonly name: string;
-  readonly description: string;
-  readonly path: string;
-  readonly scope: string;
-  readonly source: string;
-  readonly kind: string;
-  readonly input_hint?: string;
-}
-
-export const parseFalqHarnessCatalogSkill: FalqParser<FalqHarnessCatalogSkill> = (raw) => {
-  const o = obj(raw);
-  const name = str(o, "name") || str(o, "id");
-  if (name === "") fail();
-  const inputHint = str(o, "input_hint");
-  return {
-    name,
-    description: str(o, "description"),
-    path: str(o, "path"),
-    scope: str(o, "scope"),
-    source: str(o, "source"),
-    kind: str(o, "kind"),
-    ...(inputHint !== "" ? { input_hint: inputHint } : {}),
-  };
-};
-
-export interface FalqHarnessCatalog {
-  readonly cwd: string;
-  readonly harnesses: ReadonlyArray<FalqHarnessCatalogEntry>;
-  readonly commands?: ReadonlyArray<FalqCommand>;
-  readonly skills?: ReadonlyArray<FalqHarnessCatalogSkill>;
-  readonly harness_commands?: Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>>;
-}
-
-export const parseFalqHarnessCatalog: FalqParser<FalqHarnessCatalog> = (raw) => {
-  const o = obj(raw);
-  return {
-    cwd: str(o, "cwd"),
-    harnesses: arr(o, "harnesses", (item) => {
-      const h = obj(item);
-      return {
-        harness_id: str(h, "harness_id") || reqStr(h, "id"),
-        commands: arr(h, "commands", parseFalqHarnessCommand),
-        skills: arr(h, "skills", parseFalqCommand),
-      };
-    }),
-    ...(o.commands !== undefined ? { commands: arr(o, "commands", parseFalqCommand) } : {}),
-    ...(o.skills !== undefined ? { skills: arr(o, "skills", parseFalqHarnessCatalogSkill) } : {}),
-    ...(o.harness_commands !== undefined
-      ? {
-          harness_commands: rec(o, "harness_commands", (list) =>
-            Array.isArray(list) ? list.map(parseFalqHarnessCommand) : fail(),
-          ),
-        }
-      : {}),
-  };
-};
-
-/** Conversations an agent keeps itself, which a thread can take over. */
-export interface FalqHarnessSessions {
-  readonly sessions: ReadonlyArray<{
-    readonly session_id: string;
-    readonly cwd: string;
-    readonly title: string;
-    readonly updated_at: string;
-  }>;
-  readonly next_cursor: string;
-}
-
-export const parseFalqHarnessSessions: FalqParser<FalqHarnessSessions> = (raw) => {
-  const o = obj(raw);
-  return {
-    sessions: arr(o, "sessions", (item) => {
-      const s = obj(item);
-      return {
-        session_id: reqStr(s, "session_id"),
-        cwd: str(s, "cwd"),
-        title: str(s, "title"),
-        updated_at: str(s, "updated_at"),
-      };
-    }),
-    next_cursor: str(o, "next_cursor"),
-  };
-};
-
-export interface FalqHarnessSessionReply {
-  readonly ok: boolean;
-  readonly session_id: string;
-  readonly thread_id: string;
-  readonly error: string;
-}
-
-export const parseFalqHarnessSessionReply: FalqParser<FalqHarnessSessionReply> = (raw) => {
-  const o = obj(raw);
-  return {
-    ok: reqBool(o, "ok"),
-    session_id: str(o, "session_id"),
-    thread_id: str(o, "thread_id"),
-    error: str(o, "error"),
-  };
-};
+export const parseFalqHarnessSessions = struct(() => ({ sessions: A(struct(() => ({ session_id: RS, cwd: S, title: S, updated_at: S }))), next_cursor: S }));
+export type FalqHarnessSessions = Parsed<typeof parseFalqHarnessSessions>;
+export const parseFalqHarnessSessionReply = struct(() => ({ ok: RB, session_id: S, thread_id: S, error: S }));
+export type FalqHarnessSessionReply = Parsed<typeof parseFalqHarnessSessionReply>;
 
 export interface FalqSecretRequestField {
   readonly name: string;
@@ -3720,659 +850,184 @@ export function parseFalqSecretRequestFields(
   return fields.length > 0 ? fields : undefined;
 }
 
-export interface FalqMcpTools {
-  readonly tools: ReadonlyArray<{ readonly server: string; readonly name: string }>;
-  readonly exposed_tools: ReadonlyArray<{ readonly server: string; readonly name: string }>;
-}
-
-const parseMcpToolItem = (item: unknown) => {
-  const t = obj(item);
-  return { server: str(t, "server"), name: str(t, "name") };
-};
-
-export const parseFalqMcpTools: FalqParser<FalqMcpTools> = (raw) => {
-  const o = obj(raw);
-  return {
-    tools: arr(o, "tools", parseMcpToolItem),
-    exposed_tools: arr(o, "exposed_tools", parseMcpToolItem),
-  };
-};
+export const parseFalqMcpTools = struct(() => ({ tools: A(struct(() => ({ server: S, name: S }))), exposed_tools: A(struct(() => ({ server: S, name: S }))) }));
+export type FalqMcpTools = Parsed<typeof parseFalqMcpTools>;
 
 export type FalqMcpGatewaySignInState = "signed-in" | "signed-out" | "no-sign-in" | "unreachable";
-export type FalqMcpGatewayUnavailableReason =
-  | "turned-off"
-  | "labs-off"
-  | "runs-locally"
-  | "insecure-address";
+export type FalqMcpGatewayUnavailableReason = "turned-off" | "labs-off" | "runs-locally" | "insecure-address";
+const MCP_SIGN_IN = new Set(["signed-in", "signed-out", "no-sign-in", "unreachable"]);
+const MCP_UNAVAIL = new Set(["turned-off", "labs-off", "runs-locally", "insecure-address"]);
 
-export interface FalqMcpGatewayServer {
-  readonly name: string;
-  readonly summary: string;
-  readonly sign_in: FalqMcpGatewaySignInState;
-  readonly icon?: string;
-  readonly unavailable?: FalqMcpGatewayUnavailableReason;
-  readonly unreachable_reason?: "untrusted-certificate";
-}
+const parseFalqMcpGatewayServer = struct(() => ({
+  name: RS,
+  summary: FN((o) => str(o, "summary") || str(o, "url")),
+  sign_in: FN((o): FalqMcpGatewaySignInState => { const r = str(o, "sign_in") || str(o, "signIn"); return MCP_SIGN_IN.has(r) ? (r as FalqMcpGatewaySignInState) : o.signed_in === true ? "signed-in" : o.signed_in === false ? "signed-out" : "no-sign-in"; }),
+  icon: OS,
+  unavailable: OFN((o): FalqMcpGatewayUnavailableReason | typeof SKIP => { const r = str(o, "unavailable"); return MCP_UNAVAIL.has(r) ? (r as FalqMcpGatewayUnavailableReason) : SKIP; }),
+  unreachable_reason: OFN((o): "untrusted-certificate" | typeof SKIP => ((str(o, "unreachable_reason") || str(o, "unreachableReason")) === "untrusted-certificate" ? "untrusted-certificate" : SKIP)),
+}));
+export type FalqMcpGatewayServer = Parsed<typeof parseFalqMcpGatewayServer>;
+export const parseFalqMcpGateway = struct(() => ({ enabled: Fd(true), servers: A(parseFalqMcpGatewayServer), project_id: OFN((o) => { const p = str(o, "project_id") || str(o, "projectId"); return p ? p : SKIP; }) }));
+export type FalqMcpGateway = Parsed<typeof parseFalqMcpGateway>;
 
-export interface FalqMcpGateway {
-  readonly enabled: boolean;
-  readonly servers: ReadonlyArray<FalqMcpGatewayServer>;
-  readonly project_id?: string;
-}
+export const parseFalqMcpOAuthStart = struct(() => ({
+  ok: FN((o) => (typeof o.ok === "boolean" ? o.ok : (str(o, "authorize_url") || str(o, "authorization_url") || str(o, "authorizationUrl") || str(o, "signed_in_at") || str(o, "signedInAt")) !== "")),
+  authorize_url: FN((o) => str(o, "authorize_url") || str(o, "authorization_url") || str(o, "authorizationUrl")),
+  signed_in_at: OFN((o) => { const s = str(o, "signed_in_at") || str(o, "signedInAt"); return s ? s : SKIP; }),
+  state: S, error: S,
+}));
+export type FalqMcpOAuthStart = Parsed<typeof parseFalqMcpOAuthStart>;
+export const parseFalqMcpOAuthComplete = struct(() => ({ ok: Fd(true), signed_in_at: OFN((o) => { const s = str(o, "signed_in_at") || str(o, "signedInAt"); return s ? s : SKIP; }), error: S }));
+export type FalqMcpOAuthComplete = Parsed<typeof parseFalqMcpOAuthComplete>;
 
-const parseMcpGatewaySignInState = (o: Record<string, unknown>): FalqMcpGatewaySignInState => {
-  const raw = str(o, "sign_in") || str(o, "signIn");
-  if (
-    raw === "signed-in" ||
-    raw === "signed-out" ||
-    raw === "no-sign-in" ||
-    raw === "unreachable"
-  ) {
-    return raw;
-  }
-  if (o.signed_in === true) return "signed-in";
-  if (o.signed_in === false) return "signed-out";
-  return "no-sign-in";
-};
-
-const parseMcpGatewayUnavailable = (
-  o: Record<string, unknown>,
-): FalqMcpGatewayUnavailableReason | undefined => {
-  const raw = str(o, "unavailable");
-  if (
-    raw === "turned-off" ||
-    raw === "labs-off" ||
-    raw === "runs-locally" ||
-    raw === "insecure-address"
-  ) {
-    return raw;
-  }
-  return undefined;
-};
-
-const parseFalqMcpGatewayServer: FalqParser<FalqMcpGatewayServer> = (raw) => {
-  const o = obj(raw);
-  const icon = str(o, "icon");
-  const unavailable = parseMcpGatewayUnavailable(o);
-  const unreachableRaw = str(o, "unreachable_reason") || str(o, "unreachableReason");
-  return {
-    name: reqStr(o, "name"),
-    summary: str(o, "summary") || str(o, "url"),
-    sign_in: parseMcpGatewaySignInState(o),
-    ...(icon !== "" ? { icon } : {}),
-    ...(unavailable !== undefined ? { unavailable } : {}),
-    ...(unreachableRaw === "untrusted-certificate"
-      ? { unreachable_reason: "untrusted-certificate" as const }
-      : {}),
-  };
-};
-
-export const parseFalqMcpGateway: FalqParser<FalqMcpGateway> = (raw) => {
-  const o = obj(raw);
-  const project_id = str(o, "project_id") || str(o, "projectId");
-  return {
-    enabled: flag(o, "enabled", true),
-    servers: arr(o, "servers", parseFalqMcpGatewayServer),
-    ...(project_id !== "" ? { project_id } : {}),
-  };
-};
-
-export interface FalqMcpOAuthStart {
-  readonly ok: boolean;
-  readonly authorize_url: string;
-  readonly signed_in_at?: string;
-  readonly state: string;
-  readonly error: string;
-}
-
-export const parseFalqMcpOAuthStart: FalqParser<FalqMcpOAuthStart> = (raw) => {
-  const o = obj(raw);
-  const authorize_url =
-    str(o, "authorize_url") || str(o, "authorization_url") || str(o, "authorizationUrl");
-  const signed_in_at = str(o, "signed_in_at") || str(o, "signedInAt");
-  return {
-    ok: typeof o.ok === "boolean" ? o.ok : authorize_url !== "" || signed_in_at !== "",
-    authorize_url,
-    ...(signed_in_at !== "" ? { signed_in_at } : {}),
-    state: str(o, "state"),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqMcpOAuthComplete {
-  readonly ok: boolean;
-  readonly signed_in_at?: string;
-  readonly error: string;
-}
-
-export const parseFalqMcpOAuthComplete: FalqParser<FalqMcpOAuthComplete> = (raw) => {
-  const o = obj(raw);
-  const signed_in_at = str(o, "signed_in_at") || str(o, "signedInAt");
-  return {
-    ok: flag(o, "ok", true),
-    ...(signed_in_at !== "" ? { signed_in_at } : {}),
-    error: str(o, "error"),
-  };
-};
-
-export interface FalqLinkAnswerReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly status?: string;
-  readonly linked_environment_id?: string;
-  readonly linked_label?: string;
-  readonly linked_access?: string;
-  readonly failure?: string;
-}
-
-export const parseFalqLinkAnswerReply: FalqParser<FalqLinkAnswerReply> = (raw) => {
-  const o = obj(raw);
-  const status = str(o, "status");
-  const linked_environment_id = str(o, "linked_environment_id");
-  const linked_label = str(o, "linked_label");
-  const linked_access = str(o, "linked_access");
-  const failure = str(o, "failure");
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    ...(status !== "" ? { status } : {}),
-    ...(linked_environment_id !== "" ? { linked_environment_id } : {}),
-    ...(linked_label !== "" ? { linked_label } : {}),
-    ...(linked_access !== "" ? { linked_access } : {}),
-    ...(failure !== "" ? { failure } : {}),
-  };
-};
-
-export interface FalqHandoffAnswerReply {
-  readonly ok: boolean;
-  readonly error: string;
-  readonly status?: string;
-  readonly accepted_environment_id?: string;
-  readonly accepted_label?: string;
-  readonly accepted_handoff_id?: string;
-  readonly failure?: string;
-}
-
-export const parseFalqHandoffAnswerReply: FalqParser<FalqHandoffAnswerReply> = (raw) => {
-  const o = obj(raw);
-  const status = str(o, "status");
-  const accepted_environment_id = str(o, "accepted_environment_id");
-  const accepted_label = str(o, "accepted_label");
-  const accepted_handoff_id = str(o, "accepted_handoff_id");
-  const failure = str(o, "failure");
-  return {
-    ok: reqBool(o, "ok"),
-    error: str(o, "error"),
-    ...(status !== "" ? { status } : {}),
-    ...(accepted_environment_id !== "" ? { accepted_environment_id } : {}),
-    ...(accepted_label !== "" ? { accepted_label } : {}),
-    ...(accepted_handoff_id !== "" ? { accepted_handoff_id } : {}),
-    ...(failure !== "" ? { failure } : {}),
-  };
-};
+export const parseFalqLinkAnswerReply = struct(() => ({ ok: RB, error: S, status: OS, linked_environment_id: OS, linked_label: OS, linked_access: OS, failure: OS }));
+export type FalqLinkAnswerReply = Parsed<typeof parseFalqLinkAnswerReply>;
+export const parseFalqHandoffAnswerReply = struct(() => ({ ok: RB, error: S, status: OS, accepted_environment_id: OS, accepted_label: OS, accepted_handoff_id: OS, failure: OS }));
+export type FalqHandoffAnswerReply = Parsed<typeof parseFalqHandoffAnswerReply>;
 
 export type FalqRegistryDistribution = "binary" | "npx" | "uvx";
+export const parseFalqAcpRegistry = struct(() => ({
+  agents: A(struct(() => ({
+    id: RS, name: S, version: S, description: S, authors: SA, license: S, website: S, repository: S, icon: S,
+    distribution: FN((a): FalqRegistryDistribution => a.distribution === undefined ? "npx" : a.distribution === "binary" || a.distribution === "npx" || a.distribution === "uvx" ? a.distribution : fail()),
+    installed: F,
+  }))),
+}));
+export type FalqAcpRegistry = Parsed<typeof parseFalqAcpRegistry>;
 
-/** Agents of the ACP registry that Falq can install. */
-export interface FalqAcpRegistry {
-  readonly agents: ReadonlyArray<{
-    readonly id: string;
-    readonly name: string;
-    readonly version: string;
-    readonly description: string;
-    readonly authors: ReadonlyArray<string>;
-    readonly license: string;
-    readonly website: string;
-    readonly repository: string;
-    readonly icon: string;
-    readonly distribution: FalqRegistryDistribution;
-    readonly installed: boolean;
-  }>;
-}
+export interface FalqWebhookFilter { readonly path: string; readonly op: "equals" | "notEquals" | "startsWith" | "in" | "exists"; readonly value?: string | ReadonlyArray<string>; readonly values?: ReadonlyArray<string>; }
+export interface FalqWebhookDedupe { readonly replayKey?: string; readonly coalesceKey?: string; readonly coalesceWindowSeconds?: number; }
+export interface FalqWebhookSignature { readonly header: string; readonly encoding: "hex" | "base64"; readonly prefix: string; readonly secret?: string; readonly secretRef?: string; }
 
-export const parseFalqAcpRegistry: FalqParser<FalqAcpRegistry> = (raw) => ({
-  agents: arr(obj(raw), "agents", (item) => {
-    const a = obj(item);
-    const dist = a.distribution;
-    let distribution: FalqRegistryDistribution = "npx";
-    if (dist !== undefined) {
-      if (dist === "binary" || dist === "npx" || dist === "uvx") distribution = dist;
-      else fail();
-    }
-    return {
-      id: reqStr(a, "id"),
-      name: str(a, "name"),
-      version: str(a, "version"),
-      description: str(a, "description"),
-      authors: strArr(a, "authors"),
-      license: str(a, "license"),
-      website: str(a, "website"),
-      repository: str(a, "repository"),
-      icon: str(a, "icon"),
-      distribution,
-      installed: flag(a, "installed"),
-    };
-  }),
-});
-
-export interface FalqWebhookFilter {
-  readonly path: string;
-  readonly op: "equals" | "notEquals" | "startsWith" | "in" | "exists";
-  readonly value?: string | ReadonlyArray<string>;
-  readonly values?: ReadonlyArray<string>;
-}
-
-export interface FalqWebhookDedupe {
-  readonly replayKey?: string;
-  readonly coalesceKey?: string;
-  readonly coalesceWindowSeconds?: number;
-}
-
-export interface FalqWebhookSignature {
-  readonly header: string;
-  readonly encoding: "hex" | "base64";
-  readonly prefix: string;
-  readonly secret?: string;
-  readonly secretRef?: string;
-}
-
-function parseWebhookFilter(raw: unknown): FalqWebhookFilter | null {
-  if (!isObj(raw)) return null;
-  const path = str(raw, "path");
-  const opRaw = str(raw, "op");
-  if (path === "") return null;
-  if (opRaw === "exists") {
-    return { path, op: "exists" };
-  }
-  if (opRaw === "in") {
-    const rawList = Array.isArray(raw.values)
-      ? raw.values
-      : Array.isArray(raw.value)
-        ? raw.value
-        : [];
-    const list = rawList.filter((item): item is string => typeof item === "string");
-    return { path, op: "in", value: list, values: list };
-  }
-  if (opRaw === "equals" || opRaw === "notEquals" || opRaw === "startsWith") {
-    const value = typeof raw.value === "string" ? raw.value : "";
-    return { path, op: opRaw, value };
-  }
-  return null;
-}
+const parseJsonMaybe = (raw: unknown): unknown => {
+  if (typeof raw !== "string") return raw;
+  if (raw.trim() === "") return undefined;
+  try { return JSON.parse(raw); } catch { return undefined; }
+};
+const optFinNum = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) ? v : undefined;
+const optNonEmptyStr = (v: unknown): string | undefined => typeof v === "string" && v !== "" ? v : undefined;
+const optBoolVal = (v: unknown): boolean | undefined => typeof v === "boolean" ? v : undefined;
+const optOneOf = <T extends string>(v: unknown, allowed: ReadonlySet<string>): T | undefined => typeof v === "string" && allowed.has(v) ? (v as T) : undefined;
 
 function parseWebhookFiltersField(raw: unknown): ReadonlyArray<FalqWebhookFilter> | undefined {
-  let source = raw;
-  if (typeof source === "string") {
-    if (source.trim() === "") return undefined;
-    try {
-      source = JSON.parse(source);
-    } catch {
-      return undefined;
+  const src = parseJsonMaybe(raw);
+  if (!Array.isArray(src)) return undefined;
+  return src.flatMap((item): ReadonlyArray<FalqWebhookFilter> => {
+    if (!isObj(item)) return [];
+    const path = str(item, "path"), op = str(item, "op");
+    if (!path) return [];
+    if (op === "exists") return [{ path, op }];
+    if (op === "in") {
+      const list = (Array.isArray(item.values) ? item.values : Array.isArray(item.value) ? item.value : []).filter((x): x is string => typeof x === "string");
+      return [{ path, op, value: list, values: list }];
     }
-  }
-  if (!Array.isArray(source)) return undefined;
-  const out: Array<FalqWebhookFilter> = [];
-  for (const item of source) {
-    const parsed = parseWebhookFilter(item);
-    if (parsed !== null) out.push(parsed);
-  }
-  return out;
+    return op === "equals" || op === "notEquals" || op === "startsWith" ? [{ path, op, value: typeof item.value === "string" ? item.value : "" }] : [];
+  });
 }
 
 function parseWebhookDedupeField(raw: unknown): FalqWebhookDedupe | undefined {
-  let source = raw;
-  if (typeof source === "string") {
-    if (source.trim() === "") return undefined;
-    try {
-      source = JSON.parse(source);
-    } catch {
-      return undefined;
-    }
-  }
-  if (!isObj(source)) return undefined;
-  const replayKey =
-    typeof source.replayKey === "string" && source.replayKey !== ""
-      ? source.replayKey
-      : typeof source.replay_key === "string" && source.replay_key !== ""
-        ? source.replay_key
-        : undefined;
-  const coalesceKey =
-    typeof source.coalesceKey === "string" && source.coalesceKey !== ""
-      ? source.coalesceKey
-      : typeof source.coalesce_key === "string" && source.coalesce_key !== ""
-        ? source.coalesce_key
-        : undefined;
-  const rawWindow = source.coalesceWindowSeconds ?? source.coalesce_window_seconds;
-  const coalesceWindowSeconds =
-    typeof rawWindow === "number" && Number.isFinite(rawWindow) ? rawWindow : undefined;
-  if (replayKey === undefined && coalesceKey === undefined && coalesceWindowSeconds === undefined) {
-    return undefined;
-  }
-  return {
-    ...(replayKey !== undefined ? { replayKey } : {}),
-    ...(coalesceKey !== undefined ? { coalesceKey } : {}),
-    ...(coalesceWindowSeconds !== undefined ? { coalesceWindowSeconds } : {}),
-  };
+  const src = parseJsonMaybe(raw);
+  if (!isObj(src)) return undefined;
+  const replayKey = optNonEmptyStr(src.replayKey ?? src.replay_key);
+  const coalesceKey = optNonEmptyStr(src.coalesceKey ?? src.coalesce_key);
+  const coalesceWindowSeconds = optFinNum(src.coalesceWindowSeconds ?? src.coalesce_window_seconds);
+  return replayKey === undefined && coalesceKey === undefined && coalesceWindowSeconds === undefined
+    ? undefined
+    : { ...(replayKey !== undefined ? { replayKey } : {}), ...(coalesceKey !== undefined ? { coalesceKey } : {}), ...(coalesceWindowSeconds !== undefined ? { coalesceWindowSeconds } : {}) };
 }
 
 function parseWebhookSignatureField(raw: unknown): FalqWebhookSignature | null | undefined {
-  if (raw === undefined) return undefined;
-  if (raw === null) return null;
-  let source = raw;
-  if (typeof source === "string") {
-    if (source.trim() === "") return undefined;
-    try {
-      source = JSON.parse(source);
-    } catch {
-      return undefined;
-    }
-  }
-  if (!isObj(source)) return undefined;
-  const header = str(source, "header");
-  if (header === "") return null;
-  const encodingRaw = str(source, "encoding", "hex");
-  const encoding: "hex" | "base64" = encodingRaw === "base64" ? "base64" : "hex";
-  const prefix = str(source, "prefix");
-  const secret =
-    typeof source.secret === "string" && source.secret !== "" ? source.secret : undefined;
-  const secretRef =
-    typeof source.secretRef === "string" && source.secretRef !== ""
-      ? source.secretRef
-      : typeof source.secret_ref === "string" && source.secret_ref !== ""
-        ? source.secret_ref
-        : undefined;
-  return {
-    header,
-    encoding,
-    prefix,
-    ...(secret !== undefined ? { secret } : {}),
-    ...(secretRef !== undefined ? { secretRef } : {}),
-  };
+  if (raw === undefined || raw === null) return raw;
+  const src = parseJsonMaybe(raw);
+  if (!isObj(src)) return undefined;
+  const header = str(src, "header");
+  if (!header) return null;
+  const secret = optNonEmptyStr(src.secret), secretRef = optNonEmptyStr(src.secretRef ?? src.secret_ref);
+  return { header, encoding: str(src, "encoding", "hex") === "base64" ? "base64" : "hex", prefix: str(src, "prefix"), ...(secret !== undefined ? { secret } : {}), ...(secretRef !== undefined ? { secretRef } : {}) };
 }
 
+const SCHED_TYPES = new Set(["interval", "fixed_time", "once", "cron", "webhook"]);
+const SESS_MODES = new Set(["fresh", "reuse", "continue"]);
+const MISSED_POLICIES = new Set(["skip", "run_once"]);
+const NOTIFY_POLICIES = new Set(["always", "on_change", "condition_met"]);
+
 export interface FalqRoutine {
-  readonly id: string;
-  readonly name: string;
-  readonly schedule: string;
-  readonly machine_id: string;
-  readonly prompt: string;
-  readonly last_hash: string;
-  readonly enabled: boolean;
-  readonly consecutive_failures: number;
-  readonly updated_at: number;
-  readonly watch_cmd: string;
-  readonly thread_id: string;
-  readonly timezone_offset_min: number;
-  readonly last_output: string;
+  readonly id: string; readonly name: string; readonly schedule: string; readonly machine_id: string;
+  readonly prompt: string; readonly last_hash: string; readonly enabled: boolean; readonly consecutive_failures: number;
+  readonly updated_at: number; readonly watch_cmd: string; readonly thread_id: string; readonly timezone_offset_min: number; readonly last_output: string;
   readonly schedule_type?: "interval" | "fixed_time" | "once" | "cron" | "webhook";
-  readonly interval_ms?: number;
-  readonly everyMs?: number;
-  readonly time_of_day?: string;
-  readonly timeOfDay?: string;
-  readonly weekdays?: ReadonlyArray<number>;
-  readonly one_shot?: boolean;
-  readonly run_at_ms?: number;
-  readonly run_at?: string;
-  readonly runAt?: string;
-  readonly session_mode?: "fresh" | "reuse" | "continue";
-  readonly sessionMode?: "fresh" | "reuse" | "continue";
-  readonly guard_command?: string;
-  readonly guardCommand?: string;
-  readonly missed_policy?: "skip" | "run_once";
-  readonly missedPolicy?: "skip" | "run_once";
-  readonly max_failures?: number;
-  readonly maxFailures?: number;
-  readonly consecutiveFailures?: number;
-  readonly breaker_open?: boolean;
-  readonly breakerOpen?: boolean;
-  readonly next_run_at?: string | null;
-  readonly nextRunAt?: string | null;
-  readonly notify_policy?: "always" | "on_change" | "condition_met";
-  readonly notifyPolicy?: "always" | "on_change" | "condition_met";
-  readonly filters?: ReadonlyArray<FalqWebhookFilter>;
-  readonly dedupe?: FalqWebhookDedupe;
-  readonly maxDeliveryAgeMinutes?: number | null;
-  readonly signature?: FalqWebhookSignature | null;
-  readonly webhook_path?: string;
-  readonly webhook_url?: string | null;
-  readonly webhook_has_secret?: boolean;
+  readonly interval_ms?: number; readonly everyMs?: number; readonly time_of_day?: string; readonly timeOfDay?: string;
+  readonly weekdays?: ReadonlyArray<number>; readonly one_shot?: boolean; readonly run_at_ms?: number; readonly run_at?: string; readonly runAt?: string;
+  readonly session_mode?: "fresh" | "reuse" | "continue"; readonly sessionMode?: "fresh" | "reuse" | "continue";
+  readonly guard_command?: string; readonly guardCommand?: string; readonly missed_policy?: "skip" | "run_once"; readonly missedPolicy?: "skip" | "run_once";
+  readonly max_failures?: number; readonly maxFailures?: number; readonly consecutiveFailures?: number;
+  readonly breaker_open?: boolean; readonly breakerOpen?: boolean; readonly next_run_at?: string | null; readonly nextRunAt?: string | null;
+  readonly notify_policy?: "always" | "on_change" | "condition_met"; readonly notifyPolicy?: "always" | "on_change" | "condition_met";
+  readonly filters?: ReadonlyArray<FalqWebhookFilter>; readonly dedupe?: FalqWebhookDedupe; readonly maxDeliveryAgeMinutes?: number | null;
+  readonly signature?: FalqWebhookSignature | null; readonly webhook_path?: string; readonly webhook_url?: string | null; readonly webhook_has_secret?: boolean;
 }
 
 export const parseFalqRoutine: FalqParser<FalqRoutine> = (raw) => {
-  const o = obj(raw);
-  const rawScheduleType =
-    typeof o.schedule_type === "string"
-      ? o.schedule_type
-      : typeof o.scheduleType === "string"
-        ? o.scheduleType
-        : undefined;
-  const schedule_type =
-    rawScheduleType === "interval" ||
-    rawScheduleType === "fixed_time" ||
-    rawScheduleType === "once" ||
-    rawScheduleType === "cron" ||
-    rawScheduleType === "webhook"
-      ? rawScheduleType
-      : undefined;
-  const rawInterval = o.interval_ms ?? o.everyMs ?? o.every_ms;
-  const interval_ms =
-    typeof rawInterval === "number" && Number.isFinite(rawInterval) ? rawInterval : undefined;
-  const rawTimeOfDay = o.time_of_day ?? o.timeOfDay;
-  const time_of_day =
-    typeof rawTimeOfDay === "string" && rawTimeOfDay !== "" ? rawTimeOfDay : undefined;
-  const weekdays = Array.isArray(o.weekdays)
-    ? o.weekdays.filter(
-        (day): day is number =>
-          typeof day === "number" && Number.isInteger(day) && day >= 0 && day <= 6,
-      )
-    : undefined;
-  const rawOneShot = o.one_shot ?? o.oneShot;
-  const one_shot = typeof rawOneShot === "boolean" ? rawOneShot : undefined;
-  const rawRunAtMs = o.run_at_ms ?? o.runAtMs;
-  const run_at_ms =
-    typeof rawRunAtMs === "number" && Number.isFinite(rawRunAtMs) ? rawRunAtMs : undefined;
-  const rawRunAt = o.run_at ?? o.runAt;
-  const run_at = typeof rawRunAt === "string" && rawRunAt !== "" ? rawRunAt : undefined;
-  const rawSessionMode = o.session_mode ?? o.sessionMode;
-  const session_mode =
-    rawSessionMode === "fresh" || rawSessionMode === "reuse" || rawSessionMode === "continue"
-      ? rawSessionMode
-      : undefined;
-  const rawGuard = o.guard_command ?? o.guardCommand;
-  const guard_command =
-    typeof rawGuard === "string" && rawGuard !== "" ? rawGuard : undefined;
-  const rawMissed = o.missed_policy ?? o.missedPolicy;
-  const missed_policy =
-    rawMissed === "skip" || rawMissed === "run_once" ? rawMissed : undefined;
-  const rawMaxFailures = o.max_failures ?? o.maxFailures;
-  const max_failures =
-    typeof rawMaxFailures === "number" && Number.isFinite(rawMaxFailures)
-      ? rawMaxFailures
-      : undefined;
-  const rawConsecutive = o.consecutive_failures ?? o.consecutiveFailures;
-  const consecutive_failures =
-    typeof rawConsecutive === "number" && Number.isFinite(rawConsecutive) ? rawConsecutive : 0;
-  const rawBreakerOpen = o.breaker_open ?? o.breakerOpen;
-  const breaker_open = typeof rawBreakerOpen === "boolean" ? rawBreakerOpen : undefined;
-  const hasNextRunAt = "next_run_at" in o || "nextRunAt" in o;
-  const rawNextRunAt = o.next_run_at !== undefined ? o.next_run_at : o.nextRunAt;
-  const next_run_at = hasNextRunAt
-    ? rawNextRunAt === null
-      ? null
-      : typeof rawNextRunAt === "string"
-        ? rawNextRunAt
-        : undefined
-    : undefined;
-  const rawNotify = o.notify_policy ?? o.notifyPolicy;
-  const notify_policy =
-    rawNotify === "always" || rawNotify === "on_change" || rawNotify === "condition_met"
-      ? rawNotify
-      : undefined;
-  const filters = parseWebhookFiltersField(o.filters ?? o.webhook_filters ?? o.filters_json);
-  const dedupe = parseWebhookDedupeField(o.dedupe ?? o.webhook_dedupe ?? o.dedupe_json);
-  const hasMaxAge =
-    "maxDeliveryAgeMinutes" in o ||
-    "max_delivery_age_minutes" in o ||
-    "webhook_max_delivery_age_minutes" in o;
-  const rawMaxAge =
-    o.maxDeliveryAgeMinutes !== undefined
-      ? o.maxDeliveryAgeMinutes
-      : o.max_delivery_age_minutes !== undefined
-        ? o.max_delivery_age_minutes
-        : o.webhook_max_delivery_age_minutes;
-  const maxDeliveryAgeMinutes = hasMaxAge
-    ? rawMaxAge === null
-      ? null
-      : typeof rawMaxAge === "number" && Number.isFinite(rawMaxAge)
-        ? rawMaxAge
-        : undefined
-    : undefined;
-  const signature = parseWebhookSignatureField(
-    o.signature !== undefined
-      ? o.signature
-      : o.webhook_signature !== undefined
-        ? o.webhook_signature
-        : o.signature_json,
-  );
-  const webhookObj = isObj(o.webhook) ? o.webhook : null;
-  const webhook_path =
-    typeof o.webhook_path === "string" && o.webhook_path !== ""
-      ? o.webhook_path
-      : typeof o.webhookPath === "string" && o.webhookPath !== ""
-        ? o.webhookPath
-        : webhookObj !== null && typeof webhookObj.path === "string" && webhookObj.path !== ""
-          ? webhookObj.path
-          : undefined;
-  const rawWebhookUrl =
-    o.webhook_url !== undefined
-      ? o.webhook_url
-      : o.webhookUrl !== undefined
-        ? o.webhookUrl
-        : webhookObj?.url;
-  const webhook_url =
-    rawWebhookUrl === null
-      ? null
-      : typeof rawWebhookUrl === "string"
-        ? rawWebhookUrl
-        : undefined;
-  const rawHasSecret =
-    o.webhook_has_secret !== undefined
-      ? o.webhook_has_secret
-      : o.webhookHasSecret !== undefined
-        ? o.webhookHasSecret
-        : webhookObj?.hasSecret;
-  const webhook_has_secret = typeof rawHasSecret === "boolean" ? rawHasSecret : undefined;
+  const o = obj(raw), wh = isObj(o.webhook) ? o.webhook : null;
+  const schedule_type = optOneOf<NonNullable<FalqRoutine["schedule_type"]>>(pickKey(o, "schedule_type", "scheduleType"), SCHED_TYPES);
+  const interval_ms = optFinNum(pickKey(o, "interval_ms", "everyMs", "every_ms"));
+  const time_of_day = optNonEmptyStr(pickKey(o, "time_of_day", "timeOfDay"));
+  const weekdays = Array.isArray(o.weekdays) ? o.weekdays.filter((d): d is number => typeof d === "number" && Number.isInteger(d) && d >= 0 && d <= 6) : undefined;
+  const one_shot = optBoolVal(pickKey(o, "one_shot", "oneShot"));
+  const run_at_ms = optFinNum(pickKey(o, "run_at_ms", "runAtMs"));
+  const run_at = optNonEmptyStr(pickKey(o, "run_at", "runAt"));
+  const session_mode = optOneOf<NonNullable<FalqRoutine["session_mode"]>>(pickKey(o, "session_mode", "sessionMode"), SESS_MODES);
+  const guard_command = optNonEmptyStr(pickKey(o, "guard_command", "guardCommand"));
+  const missed_policy = optOneOf<NonNullable<FalqRoutine["missed_policy"]>>(pickKey(o, "missed_policy", "missedPolicy"), MISSED_POLICIES);
+  const max_failures = optFinNum(pickKey(o, "max_failures", "maxFailures"));
+  const breaker_open = optBoolVal(pickKey(o, "breaker_open", "breakerOpen"));
+  const rawNext = hasAnyKey(o, "next_run_at", "nextRunAt") ? pickKey(o, "next_run_at", "nextRunAt") : undefined;
+  const next_run_at = rawNext === null ? null : typeof rawNext === "string" ? rawNext : undefined;
+  const notify_policy = optOneOf<NonNullable<FalqRoutine["notify_policy"]>>(pickKey(o, "notify_policy", "notifyPolicy"), NOTIFY_POLICIES);
+  const filters = parseWebhookFiltersField(pickKey(o, "filters", "webhook_filters", "filters_json"));
+  const dedupe = parseWebhookDedupeField(pickKey(o, "dedupe", "webhook_dedupe", "dedupe_json"));
+  const rawMaxAge = hasAnyKey(o, "maxDeliveryAgeMinutes", "max_delivery_age_minutes", "webhook_max_delivery_age_minutes") ? pickKey(o, "maxDeliveryAgeMinutes", "max_delivery_age_minutes", "webhook_max_delivery_age_minutes") : undefined;
+  const maxDeliveryAgeMinutes = rawMaxAge === null ? null : optFinNum(rawMaxAge);
+  const signature = parseWebhookSignatureField(pickKey(o, "signature", "webhook_signature", "signature_json"));
+  const webhook_path = optNonEmptyStr(pickKey(o, "webhook_path", "webhookPath")) ?? optNonEmptyStr(wh?.path);
+  const rawWhUrl = pickKey(o, "webhook_url", "webhookUrl") ?? wh?.url;
+  const webhook_url = rawWhUrl === null ? null : typeof rawWhUrl === "string" ? rawWhUrl : undefined;
+  const webhook_has_secret = optBoolVal(pickKey(o, "webhook_has_secret", "webhookHasSecret") ?? wh?.hasSecret);
   return {
-    id: reqStr(o, "id"),
-    name: str(o, "name"),
-    schedule: str(o, "schedule"),
-    machine_id: str(o, "machine_id", "local"),
-    prompt: str(o, "prompt"),
-    last_hash: str(o, "last_hash"),
-    enabled: flag(o, "enabled", true),
-    consecutive_failures,
-    updated_at: num(o, "updated_at"),
-    watch_cmd: str(o, "watch_cmd"),
-    thread_id: str(o, "thread_id"),
-    timezone_offset_min: num(o, "timezone_offset_min"),
-    last_output: str(o, "last_output"),
-    ...(schedule_type !== undefined ? { schedule_type } : {}),
-    ...(interval_ms !== undefined ? { interval_ms } : {}),
-    ...(time_of_day !== undefined ? { time_of_day } : {}),
-    ...(weekdays !== undefined ? { weekdays } : {}),
-    ...(one_shot !== undefined ? { one_shot } : {}),
-    ...(run_at_ms !== undefined ? { run_at_ms } : {}),
-    ...(run_at !== undefined ? { run_at } : {}),
-    ...(session_mode !== undefined ? { session_mode } : {}),
-    ...(guard_command !== undefined ? { guard_command } : {}),
-    ...(missed_policy !== undefined ? { missed_policy } : {}),
-    ...(max_failures !== undefined ? { max_failures } : {}),
-    ...(breaker_open !== undefined ? { breaker_open } : {}),
-    ...(next_run_at !== undefined ? { next_run_at } : {}),
-    ...(notify_policy !== undefined ? { notify_policy } : {}),
-    ...(filters !== undefined ? { filters } : {}),
-    ...(dedupe !== undefined ? { dedupe } : {}),
-    ...(maxDeliveryAgeMinutes !== undefined ? { maxDeliveryAgeMinutes } : {}),
-    ...(signature !== undefined ? { signature } : {}),
-    ...(webhook_path !== undefined ? { webhook_path } : {}),
-    ...(webhook_url !== undefined ? { webhook_url } : {}),
+    id: reqStr(o, "id"), name: str(o, "name"), schedule: str(o, "schedule"), machine_id: str(o, "machine_id", "local"),
+    prompt: str(o, "prompt"), last_hash: str(o, "last_hash"), enabled: flag(o, "enabled", true),
+    consecutive_failures: optFinNum(pickKey(o, "consecutive_failures", "consecutiveFailures")) ?? 0,
+    updated_at: num(o, "updated_at"), watch_cmd: str(o, "watch_cmd"), thread_id: str(o, "thread_id"),
+    timezone_offset_min: num(o, "timezone_offset_min"), last_output: str(o, "last_output"),
+    ...(schedule_type !== undefined ? { schedule_type } : {}), ...(interval_ms !== undefined ? { interval_ms } : {}),
+    ...(time_of_day !== undefined ? { time_of_day } : {}), ...(weekdays !== undefined ? { weekdays } : {}),
+    ...(one_shot !== undefined ? { one_shot } : {}), ...(run_at_ms !== undefined ? { run_at_ms } : {}),
+    ...(run_at !== undefined ? { run_at } : {}), ...(session_mode !== undefined ? { session_mode } : {}),
+    ...(guard_command !== undefined ? { guard_command } : {}), ...(missed_policy !== undefined ? { missed_policy } : {}),
+    ...(max_failures !== undefined ? { max_failures } : {}), ...(breaker_open !== undefined ? { breaker_open } : {}),
+    ...(next_run_at !== undefined ? { next_run_at } : {}), ...(notify_policy !== undefined ? { notify_policy } : {}),
+    ...(filters !== undefined ? { filters } : {}), ...(dedupe !== undefined ? { dedupe } : {}),
+    ...(maxDeliveryAgeMinutes !== undefined ? { maxDeliveryAgeMinutes } : {}), ...(signature !== undefined ? { signature } : {}),
+    ...(webhook_path !== undefined ? { webhook_path } : {}), ...(webhook_url !== undefined ? { webhook_url } : {}),
     ...(webhook_has_secret !== undefined ? { webhook_has_secret } : {}),
   };
 };
+export const parseFalqRoutines = struct(() => ({ routines: A(parseFalqRoutine) }));
+export type FalqRoutines = Parsed<typeof parseFalqRoutines>;
 
-export interface FalqRoutines {
-  readonly routines: ReadonlyArray<FalqRoutine>;
-}
-
-export const parseFalqRoutines: FalqParser<FalqRoutines> = (raw) => ({
-  routines: arr(obj(raw), "routines", parseFalqRoutine),
-});
-
-export interface FalqWebhook {
-  readonly id: string;
-  readonly name: string;
-  readonly prompt: string;
-  readonly thread_id: string;
-  readonly enabled: boolean;
-  readonly updated_at: number;
-  readonly path?: string;
-  readonly url?: string | null;
-  readonly has_secret?: boolean;
-  readonly filters?: ReadonlyArray<FalqWebhookFilter>;
-  readonly dedupe?: FalqWebhookDedupe;
-  readonly maxDeliveryAgeMinutes?: number | null;
-  readonly signature?: FalqWebhookSignature | null;
-}
-
-export const parseFalqWebhook: FalqParser<FalqWebhook> = (raw) => {
-  const o = obj(raw);
-  const filters = parseWebhookFiltersField(o.filters ?? o.webhook_filters ?? o.filters_json);
-  const dedupe = parseWebhookDedupeField(o.dedupe ?? o.webhook_dedupe ?? o.dedupe_json);
-  const hasMaxAge = "maxDeliveryAgeMinutes" in o || "max_delivery_age_minutes" in o;
-  const rawMaxAge =
-    o.maxDeliveryAgeMinutes !== undefined ? o.maxDeliveryAgeMinutes : o.max_delivery_age_minutes;
-  const maxDeliveryAgeMinutes = hasMaxAge
-    ? rawMaxAge === null
-      ? null
-      : typeof rawMaxAge === "number" && Number.isFinite(rawMaxAge)
-        ? rawMaxAge
-        : undefined
-    : undefined;
-  const signature = parseWebhookSignatureField(
-    o.signature !== undefined ? o.signature : o.signature_json,
-  );
-  const path = str(o, "path");
-  const url = o.url === null ? null : typeof o.url === "string" ? o.url : undefined;
-  const has_secret =
-    typeof o.has_secret === "boolean"
-      ? o.has_secret
-      : typeof o.hasSecret === "boolean"
-        ? o.hasSecret
-        : undefined;
-  return {
-    id: reqStr(o, "id"),
-    name: str(o, "name"),
-    prompt: str(o, "prompt"),
-    thread_id: str(o, "thread_id") || str(o, "threadId"),
-    enabled: flag(o, "enabled", true),
-    updated_at: num(o, "updated_at"),
-    ...(path !== "" ? { path } : {}),
-    ...(url !== undefined ? { url } : {}),
-    ...(has_secret !== undefined ? { has_secret } : {}),
-    ...(filters !== undefined ? { filters } : {}),
-    ...(dedupe !== undefined ? { dedupe } : {}),
-    ...(maxDeliveryAgeMinutes !== undefined ? { maxDeliveryAgeMinutes } : {}),
-    ...(signature !== undefined ? { signature } : {}),
-  };
-};
-
-export interface FalqWebhooks {
-  readonly webhooks: ReadonlyArray<FalqWebhook>;
-}
-
-export const parseFalqWebhooks: FalqParser<FalqWebhooks> = (raw) => ({
-  webhooks: arr(obj(raw), "webhooks", parseFalqWebhook),
-});
+export const parseFalqWebhook = struct(() => ({
+  id: RS, name: S, prompt: S, thread_id: FN((o) => str(o, "thread_id") || str(o, "threadId")), enabled: Fd(true), updated_at: N,
+  path: OS,
+  url: OFN((o) => (o.url === null ? null : typeof o.url === "string" ? o.url : SKIP)),
+  has_secret: OFN((o) => { const v = optBoolVal(pickKey(o, "has_secret", "hasSecret")); return v !== undefined ? v : SKIP; }),
+  filters: OFN((o) => parseWebhookFiltersField(pickKey(o, "filters", "webhook_filters", "filters_json")) ?? SKIP),
+  dedupe: OFN((o) => parseWebhookDedupeField(pickKey(o, "dedupe", "webhook_dedupe", "dedupe_json")) ?? SKIP),
+  maxDeliveryAgeMinutes: OFN((o) => { const r = hasAnyKey(o, "maxDeliveryAgeMinutes", "max_delivery_age_minutes") ? pickKey(o, "maxDeliveryAgeMinutes", "max_delivery_age_minutes") : undefined; return r === null ? null : (optFinNum(r) ?? SKIP); }),
+  signature: OFN((o) => { const v = parseWebhookSignatureField(pickKey(o, "signature", "signature_json")); return v !== undefined ? v : SKIP; }),
+}));
+export type FalqWebhook = Parsed<typeof parseFalqWebhook>;
+export const parseFalqWebhooks = struct(() => ({ webhooks: A(parseFalqWebhook) }));
+export type FalqWebhooks = Parsed<typeof parseFalqWebhooks>;
 
 // ---- Live WS Events ----
 
@@ -4404,167 +1059,29 @@ function parseUsage(raw: unknown): FalqUsage {
 const eventParsers = {
   // Channel events, sent before anything else a subscription gets.
   epoch_reset: (raw: unknown) => ({ epoch: str(obj(raw), "epoch") }),
-  history_gap: (raw: unknown) => {
-    const o = obj(raw);
-    return { after: num(o, "after"), resumes_at: num(o, "resumes_at") };
-  },
-  synchronized: (raw: unknown) => {
-    const o = obj(raw);
-    return { offset: num(o, "offset"), recovered: flag(o, "recovered") };
-  },
+  history_gap: struct(() => ({ after: N, resumes_at: N })),
+  synchronized: struct(() => ({ offset: N, recovered: F })),
   // `thread:<id>`
   text_delta: (raw: unknown) => ({ text: str(obj(raw), "text") }),
   thinking_delta: (raw: unknown) => ({ text: str(obj(raw), "text") }),
-  tool_output_delta: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      call_id: reqStr(o, "call_id"),
-      name: str(o, "name"),
-      chunk: str(o, "chunk"),
-      is_stderr: flag(o, "is_stderr"),
-    };
-  },
+  tool_output_delta: struct(() => ({ call_id: RS, name: S, chunk: S, is_stderr: F })),
   stream_reset: (raw: unknown) => {
     obj(raw);
     return {};
   },
-  tool_started: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      call_id: reqStr(o, "call_id"),
-      name: str(o, "name"),
-      args_json: str(o, "args_json"),
-    };
-  },
+  tool_started: struct(() => ({ call_id: RS, name: S, args_json: S })),
   /** `output` is what the tool answered the agent, absent when Falq could not keep it. */
-  tool_finished: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      call_id: reqStr(o, "call_id"),
-      name: str(o, "name"),
-      output: str(o, "output"),
-      blocked: flag(o, "blocked"),
-    };
-  },
-  step_finished: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      step: num(o, "step"),
-      tool_calls: num(o, "tool_calls"),
-      usage: parseUsage(o.usage),
-      cumulative: parseUsage(o.cumulative),
-    };
-  },
-  turn_finished: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      steps: num(o, "steps"),
-      input_tokens: num(o, "input_tokens"),
-      output_tokens: num(o, "output_tokens"),
-      cache_read_tokens: num(o, "cache_read_tokens"),
-      cost_micro_usd: num(o, "cost_micro_usd"),
-    };
-  },
-  confirm_requested: (raw: unknown) => {
-    const o = obj(raw);
-    const thread_id = str(o, "thread_id");
-    const turn_id = str(o, "turn_id");
-    const request_kind = str(o, "request_kind");
-    return {
-      ...(thread_id !== "" ? { thread_id } : {}),
-      ...(turn_id !== "" ? { turn_id } : {}),
-      call_id: reqStr(o, "call_id"),
-      tool: str(o, "tool"),
-      args_json: str(o, "args_json"),
-      ...(request_kind !== "" ? { request_kind } : {}),
-    };
-  },
+  tool_finished: struct(() => ({ call_id: RS, name: S, output: S, blocked: F })),
+  step_finished: struct(() => ({ step: N, tool_calls: N, usage: P(parseUsage), cumulative: P(parseUsage) })),
+  turn_finished: struct(() => ({ steps: N, input_tokens: N, output_tokens: N, cache_read_tokens: N, cost_micro_usd: N })),
+  confirm_requested: struct(() => ({ thread_id: OS, turn_id: OS, call_id: RS, tool: S, args_json: S, request_kind: OS })),
   turn_cancelled: (raw: unknown) => ({ steps: num(obj(raw), "steps") }),
-  question_requested: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      call_id: reqStr(o, "call_id"),
-      question: str(o, "question"),
-      options: strArr(o, "options"),
-    };
-  },
-  secret_requested: (raw: unknown) => {
-    const o = obj(raw);
-    const url = str(o, "url");
-    const placeholder = str(o, "placeholder");
-    const delivery = str(o, "delivery");
-    const fields = parseFalqSecretRequestFields(o.fields);
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      call_id: reqStr(o, "call_id"),
-      key: str(o, "key"),
-      prompt: str(o, "prompt"),
-      ...(url !== "" ? { url } : {}),
-      ...(placeholder !== "" ? { placeholder } : {}),
-      ...(delivery !== "" ? { delivery } : {}),
-      ...(fields !== undefined ? { fields } : {}),
-    };
-  },
-  proposed_plan: (raw: unknown) => {
-    const o = obj(raw);
-    const title = str(o, "title");
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      plan_id: str(o, "plan_id"),
-      markdown: str(o, "markdown"),
-      ...(title !== "" ? { title } : {}),
-      open: flag(o, "open", false),
-    };
-  },
-  link_requested: (raw: unknown) => {
-    const o = obj(raw);
-    const url = str(o, "url");
-    const environment_id = str(o, "environment_id");
-    const label = str(o, "label");
-    const hint = str(o, "hint");
-    const requested_access = str(o, "requested_access");
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      call_id: reqStr(o, "call_id"),
-      ...(url !== "" ? { url } : {}),
-      reason: str(o, "reason"),
-      ...(environment_id !== "" ? { environment_id } : {}),
-      ...(label !== "" ? { label } : {}),
-      ...(hint !== "" ? { hint } : {}),
-      ...(requested_access !== "" ? { requested_access } : {}),
-    };
-  },
-  handoff_requested: (raw: unknown) => {
-    const o = obj(raw);
-    const environment_id = str(o, "environment_id");
-    const label = str(o, "label");
-    const project_id = str(o, "project_id");
-    const continuation_prompt = str(o, "continuation_prompt");
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      call_id: reqStr(o, "call_id"),
-      ...(environment_id !== "" ? { environment_id } : {}),
-      ...(label !== "" ? { label } : {}),
-      ...(project_id !== "" ? { project_id } : {}),
-      ...(continuation_prompt !== "" ? { continuation_prompt } : {}),
-    };
-  },
-  mcp_sign_in_requested: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      call_id: str(o, "call_id"),
-      server: reqStr(o, "server"),
-      requested: flag(o, "requested", true),
-    };
-  },
+  question_requested: struct(() => ({ thread_id: S, turn_id: S, call_id: RS, question: S, options: SA })),
+  secret_requested: struct(() => ({ thread_id: S, turn_id: S, call_id: RS, key: S, prompt: S, url: OS, placeholder: OS, delivery: OS, fields: OFN((o) => { const v = parseFalqSecretRequestFields(o.fields); return v !== undefined ? v : SKIP; }) })),
+  proposed_plan: struct(() => ({ thread_id: S, turn_id: S, plan_id: S, markdown: S, title: OS, open: Fd(false) })),
+  link_requested: struct(() => ({ thread_id: S, turn_id: S, call_id: RS, url: OS, reason: S, environment_id: OS, label: OS, hint: OS, requested_access: OS })),
+  handoff_requested: struct(() => ({ thread_id: S, turn_id: S, call_id: RS, environment_id: OS, label: OS, project_id: OS, continuation_prompt: OS })),
+  mcp_sign_in_requested: struct(() => ({ thread_id: S, turn_id: S, call_id: S, server: RS, requested: Fd(true) })),
   card_resolved: (raw: unknown) => {
     const o = obj(raw);
     const outcomeRaw = o["outcome"];
@@ -4596,204 +1113,31 @@ const eventParsers = {
       ...(failure !== "" ? { failure } : {}),
     };
   },
-  turn_steered: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      text: str(o, "text"),
-      created_at: num(o, "created_at"),
-    };
-  },
-  compaction_started: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-    };
-  },
-  compaction_completed: (raw: unknown) => {
-    const o = obj(raw);
-    const status = str(o, "status");
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      summary: str(o, "summary"),
-      before_tokens: num(o, "before_tokens"),
-      after_tokens: num(o, "after_tokens"),
-      ...(status !== "" ? { status } : {}),
-      ...(o.overridden !== undefined ? { overridden: flag(o, "overridden") } : {}),
-    };
-  },
-  thread_limit_recovery_updated: (raw: unknown) => {
-    const o = obj(raw);
-    const limit_recovery = optNull(o, "limit_recovery", parseFalqLimitRecovery) ?? null;
-    return {
-      thread_id: reqStr(o, "thread_id"),
-      limit_recovery,
-    };
-  },
-  goal_updated: (raw: unknown) => {
-    const o = obj(raw);
-    const goal = optNull(o, "goal", parseFalqGoal) ?? null;
-    return {
-      thread_id: str(o, "thread_id"),
-      goal,
-    };
-  },
-  context_handoff: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      from_harness: str(o, "from_harness"),
-      from_model: str(o, "from_model"),
-      to_harness: str(o, "to_harness"),
-      to_model: str(o, "to_model"),
-      status: str(o, "status", "completed"),
-      summary: str(o, "summary"),
-    };
-  },
-  todo_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      todos: arr(o, "todos", parseFalqTodo),
-    };
-  },
-  queue_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      items: arr(o, "items", parseFalqQueuedMessage),
-    };
-  },
-  queue_held: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      held: flag(o, "held"),
-    };
-  },
-  btw_delta: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      topic_id: str(o, "topic_id"),
-      turn_id: str(o, "turn_id"),
-      delta: str(o, "delta"),
-    };
-  },
-  btw_done: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      topic_id: str(o, "topic_id"),
-      turn_id: str(o, "turn_id"),
-      status: str(o, "status"),
-      answer: str(o, "answer"),
-      inject_text: str(o, "inject_text"),
-      error: str(o, "error"),
-    };
-  },
+  turn_steered: struct(() => ({ thread_id: S, turn_id: S, text: S, created_at: N })),
+  compaction_started: struct(() => ({ thread_id: S, turn_id: S })),
+  compaction_completed: struct(() => ({ thread_id: S, turn_id: S, summary: S, before_tokens: N, after_tokens: N, status: OS, overridden: O_F })),
+  thread_limit_recovery_updated: struct(() => ({ thread_id: RS, limit_recovery: NN(parseFalqLimitRecovery) })),
+  goal_updated: struct(() => ({ thread_id: S, goal: NN(parseFalqGoal) })),
+  context_handoff: struct(() => ({ thread_id: S, turn_id: S, from_harness: S, from_model: S, to_harness: S, to_model: S, status: Sd("completed"), summary: S })),
+  todo_updated: struct(() => ({ thread_id: S, todos: A(parseFalqTodo) })),
+  queue_updated: struct(() => ({ thread_id: S, items: A(parseFalqQueuedMessage) })),
+  queue_held: struct(() => ({ thread_id: S, held: F })),
+  btw_delta: struct(() => ({ thread_id: S, topic_id: S, turn_id: S, delta: S })),
+  btw_done: struct(() => ({ thread_id: S, topic_id: S, turn_id: S, status: S, answer: S, inject_text: S, error: S })),
   // `thread:<id>` and `app:events`
-  turn_settled: (raw: unknown) => {
-    const o = obj(raw);
-    const error_code = str(o, "error_code");
-    const reset_at = str(o, "reset_at");
-    return {
-      turn_id: reqStr(o, "turn_id"),
-      thread_id: str(o, "thread_id"),
-      phase: reqStr(o, "phase"),
-      text: str(o, "text"),
-      error: str(o, "error"),
-      completed_at: num(o, "completed_at"),
-      has_proposed_plan: flag(o, "has_proposed_plan"),
-      ...(error_code !== "" ? { error_code } : {}),
-      ...(reset_at !== "" ? { reset_at } : {}),
-    };
-  },
-  request_resolved: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      call_id: reqStr(o, "call_id"),
-      kind: str(o, "kind"),
-    };
-  },
+  turn_settled: struct(() => ({ turn_id: RS, thread_id: S, phase: RS, text: S, error: S, completed_at: N, has_proposed_plan: F, error_code: OS, reset_at: OS })),
+  request_resolved: struct(() => ({ thread_id: S, turn_id: S, call_id: RS, kind: S })),
   // `app:events`
-  thread_wait_changed: (raw: unknown) => {
-    const o = obj(raw);
-    return { thread_id: reqStr(o, "thread_id"), waiting: flag(o, "waiting") };
-  },
-  thread_updated: (raw: unknown) => {
-    const o = obj(raw);
-    const lineage = optNull(o, "lineage", parseFalqLineage);
-    const pull_requests =
-      o.pull_requests !== undefined ? arr(o, "pull_requests", parseFalqThreadPrLink) : undefined;
-    return {
-      thread: parseFalqThread(o.thread),
-      ...(lineage !== undefined ? { lineage } : {}),
-      ...(pull_requests !== undefined ? { pull_requests } : {}),
-    };
-  },
+  thread_wait_changed: struct(() => ({ thread_id: RS, waiting: F })),
+  thread_updated: struct(() => ({ thread: P(parseFalqThread), lineage: ON(parseFalqLineage), pull_requests: OA(parseFalqThreadPrLink) })),
   thread_removed: (raw: unknown) => ({ thread_id: reqStr(obj(raw), "thread_id") }),
   project_updated: (raw: unknown) => ({ project: parseFalqProject(obj(raw).project) }),
   project_removed: (raw: unknown) => ({ project_id: reqStr(obj(raw), "project_id") }),
-  turn_started: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      turn_id: reqStr(o, "turn_id"),
-      thread_id: str(o, "thread_id"),
-      phase: str(o, "phase"),
-      prompt: str(o, "prompt"),
-      created_at: num(o, "created_at"),
-    };
-  },
-  approval_pending: (raw: unknown) => {
-    const o = obj(raw);
-    const request_kind = str(o, "request_kind");
-    return {
-      thread_id: reqStr(o, "thread_id"),
-      turn_id: str(o, "turn_id"),
-      call_id: reqStr(o, "call_id"),
-      tool: str(o, "tool"),
-      ...(request_kind !== "" ? { request_kind } : {}),
-    };
-  },
-  subagent_started: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      task_id: reqStr(o, "task_id"),
-      parent_thread_id: str(o, "parent_thread_id"),
-      prompt: str(o, "prompt"),
-      harness: str(o, "harness"),
-      model: str(o, "model"),
-      title: str(o, "title"),
-    };
-  },
-  subagent_progress: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      task_id: reqStr(o, "task_id"),
-      parent_thread_id: str(o, "parent_thread_id"),
-      progress: str(o, "progress"),
-    };
-  },
-  subagent_finished: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      task_id: reqStr(o, "task_id"),
-      parent_thread_id: str(o, "parent_thread_id"),
-      status: str(o, "status", "completed"),
-      result_text: str(o, "result_text"),
-      error: str(o, "error"),
-      harness: str(o, "harness"),
-      model: str(o, "model"),
-      title: str(o, "title"),
-    };
-  },
+  turn_started: struct(() => ({ turn_id: RS, thread_id: S, phase: S, prompt: S, created_at: N })),
+  approval_pending: struct(() => ({ thread_id: RS, turn_id: S, call_id: RS, tool: S, request_kind: OS })),
+  subagent_started: struct(() => ({ task_id: RS, parent_thread_id: S, prompt: S, harness: S, model: S, title: S })),
+  subagent_progress: struct(() => ({ task_id: RS, parent_thread_id: S, progress: S })),
+  subagent_finished: struct(() => ({ task_id: RS, parent_thread_id: S, status: Sd("completed"), result_text: S, error: S, harness: S, model: S, title: S })),
   vcs_status_changed: (raw: unknown) => {
     const o = obj(raw);
     return {
@@ -4803,132 +1147,23 @@ const eventParsers = {
     };
   },
   /** `workspace_id` is the project's id, and `kind` can be `rescan` for a whole folder. */
-  workspace_changed: (raw: unknown) => {
-    const o = obj(raw);
-    return { workspace_id: str(o, "workspace_id"), path: str(o, "path"), kind: str(o, "kind") };
-  },
+  workspace_changed: struct(() => ({ workspace_id: S, path: S, kind: S })),
   /** `status` is `started`, `output` with a `chunk`, `completed` or `failed`. */
-  worktree_setup: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      project_id: str(o, "project_id"),
-      path: str(o, "path"),
-      terminal_id: str(o, "terminal_id"),
-      thread_id: str(o, "thread_id"),
-      worktree_path: str(o, "worktree_path"),
-      status: str(o, "status"),
-      chunk: str(o, "chunk"),
-      error: str(o, "error"),
-    };
-  },
+  worktree_setup: struct(() => ({ project_id: S, path: S, terminal_id: S, thread_id: S, worktree_path: S, status: S, chunk: S, error: S })),
   /** `status` is `queued`, `cloning`, `completed` with a `project_id`, `failed` or `cancelled`. */
-  project_clone_progress: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      clone_id: reqStr(o, "clone_id"),
-      url: str(o, "url"),
-      status: str(o, "status"),
-      path: str(o, "path"),
-      project_id: str(o, "project_id"),
-      error: str(o, "error"),
-    };
-  },
+  project_clone_progress: struct(() => ({ clone_id: RS, url: S, status: S, path: S, project_id: S, error: S })),
   routine_fired: (raw: unknown) => ({ routine_id: reqStr(obj(raw), "routine_id") }),
-  harness_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      harness_id: reqStr(o, "harness_id"),
-      ok: flag(o, "ok"),
-      ...(o.commands !== undefined ? { commands: arr(o, "commands", parseFalqHarnessCommand) } : {}),
-    };
-  },
-  terminal_updated: (raw: unknown) => {
-    const o = obj(raw);
-    const exit_code = optNull(o, "exit_code", (v) =>
-      typeof v === "number" && !Number.isNaN(v) ? v : fail(),
-    );
-    const exit_signal = optNull(o, "exit_signal", (v) =>
-      typeof v === "string" || (typeof v === "number" && !Number.isNaN(v)) ? v : fail(),
-    );
-    return {
-      terminal_id: reqStr(o, "terminal_id"),
-      kind: str(o, "kind"),
-      cwd: str(o, "cwd"),
-      pid: num(o, "pid"),
-      rows: num(o, "rows"),
-      cols: num(o, "cols"),
-      has_running_subprocess: flag(o, "has_running_subprocess"),
-      label: str(o, "label"),
-      ...(exit_code !== undefined ? { exit_code } : {}),
-      ...(exit_signal !== undefined ? { exit_signal } : {}),
-    };
-  },
-  local_servers_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      servers: arr(o, "servers", parseFalqLocalServer),
-      scanned_at_ms: num(o, "scanned_at_ms"),
-    };
-  },
-  pull_request_refreshed: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      host: str(o, "host"),
-      repository: str(o, "repository"),
-      number: num(o, "number"),
-      kind: str(o, "kind"),
-      thread_ids: strArr(o, "thread_ids"),
-    };
-  },
-  pr_checks_updated: (raw: unknown) => {
-    const o = obj(raw);
-    const observedAt =
-      typeof o.observedAt === "number" && !Number.isNaN(o.observedAt) ? o.observedAt : undefined;
-    const workflowApprovalsRequired =
-      typeof o.workflowApprovalsRequired === "number" &&
-      !Number.isNaN(o.workflowApprovalsRequired)
-        ? o.workflowApprovalsRequired
-        : undefined;
-    return {
-      host: str(o, "host", "github.com"),
-      repository: str(o, "repository"),
-      number: num(o, "number"),
-      state: str(o, "state"),
-      status: str(o, "status"),
-      conclusion: str(o, "conclusion"),
-      ...(observedAt !== undefined ? { observedAt } : {}),
-      ...(workflowApprovalsRequired !== undefined ? { workflowApprovalsRequired } : {}),
-      ...(o.checks !== undefined ? { checks: o.checks } : {}),
-      thread_ids: strArr(o, "thread_ids"),
-    };
-  },
-  machine_status_changed: (raw: unknown) => {
-    const o = obj(raw);
-    return { machine_id: reqStr(o, "machine_id"), status: str(o, "status") };
-  },
+  harness_updated: struct(() => ({ harness_id: RS, ok: F, commands: OA(parseFalqHarnessCommand) })),
+  terminal_updated: struct(() => ({ terminal_id: RS, kind: S, cwd: S, pid: N, rows: N, cols: N, has_running_subprocess: F, label: S, exit_code: OFN((o) => { const v = optNull(o, "exit_code", (v) => typeof v === "number" && !Number.isNaN(v) ? v : fail(), ); return v !== undefined ? v : SKIP; }), exit_signal: OFN((o) => { const v = optNull(o, "exit_signal", (v) => typeof v === "string" || (typeof v === "number" && !Number.isNaN(v)) ? v : fail(), ); return v !== undefined ? v : SKIP; }) })),
+  local_servers_updated: struct(() => ({ servers: A(parseFalqLocalServer), scanned_at_ms: N })),
+  pull_request_refreshed: struct(() => ({ host: S, repository: S, number: N, kind: S, thread_ids: SA })),
+  pr_checks_updated: struct(() => ({ host: Sd("github.com"), repository: S, number: N, state: S, status: S, conclusion: S, observedAt: OFN((o) => { const v = typeof o.observedAt === "number" && !Number.isNaN(o.observedAt) ? o.observedAt : undefined; return v !== undefined ? v : SKIP; }), workflowApprovalsRequired: OFN((o) => { const v = typeof o.workflowApprovalsRequired === "number" && !Number.isNaN(o.workflowApprovalsRequired) ? o.workflowApprovalsRequired : undefined; return v !== undefined ? v : SKIP; }), checks: OFN((o) => (o.checks !== undefined ? o.checks : SKIP)), thread_ids: SA })),
+  machine_status_changed: struct(() => ({ machine_id: RS, status: S })),
   models_updated: parseFalqModelsReply,
-  settings_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return { settings_json: str(o, "settings_json", "{}") };
-  },
-  extensions_reloaded: (raw: unknown) => {
-    const o = obj(raw);
-    return { epoch: num(o, "epoch"), reason: str(o, "reason"), ext_id: str(o, "ext_id") };
-  },
-  marks_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      ext_id: str(o, "ext_id"),
-      kind: str(o, "kind"),
-      entity: str(o, "entity"),
-      name: str(o, "name"),
-      deleted: flag(o, "deleted"),
-    };
-  },
-  ext_kv_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return { ext_id: str(o, "ext_id"), key: str(o, "key"), deleted: flag(o, "deleted") };
-  },
+  settings_updated: struct(() => ({ settings_json: Sd("{}") })),
+  extensions_reloaded: struct(() => ({ epoch: N, reason: S, ext_id: S })),
+  marks_updated: struct(() => ({ ext_id: S, kind: S, entity: S, name: S, deleted: F })),
+  ext_kv_updated: struct(() => ({ ext_id: S, key: S, deleted: F })),
   thread_read: (raw: unknown) => parseFalqThreadReadEvent(raw),
   ext_ui_updated: (raw: unknown) => {
     const o = obj(raw);
@@ -4945,116 +1180,22 @@ const eventParsers = {
           : {}),
     };
   },
-  theme_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      theme:
-        str(o, "theme") ||
-        str(o, "theme_id") ||
-        str(o, "themeId") ||
-        str(o, "active_theme"),
-      appearance: str(o, "appearance") || str(o, "mode") || str(o, "color_scheme"),
-      ...(o.name !== undefined ? { name: str(o, "name") } : {}),
-      ...(o.tokens !== undefined ? { tokens: o.tokens } : {}),
-      ...(o.light !== undefined ? { light: o.light } : {}),
-      ...(o.dark !== undefined ? { dark: o.dark } : {}),
-    };
-  },
-  mode_open: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      mode_id: str(o, "mode_id") || str(o, "modeId") || str(o, "id"),
-      path: str(o, "path"),
-      params: isObj(o.params) ? o.params : {},
-    };
-  },
+  theme_updated: struct(() => ({ theme: FN((o) => str(o, "theme") || str(o, "theme_id") || str(o, "themeId") || str(o, "active_theme")), appearance: FN((o) => str(o, "appearance") || str(o, "mode") || str(o, "color_scheme")), name: O_S, tokens: OFN((o) => (o.tokens !== undefined ? o.tokens : SKIP)), light: OFN((o) => (o.light !== undefined ? o.light : SKIP)), dark: OFN((o) => (o.dark !== undefined ? o.dark : SKIP)) })),
+  mode_open: struct(() => ({ mode_id: FN((o) => str(o, "mode_id") || str(o, "modeId") || str(o, "id")), path: S, params: FN((o) => isObj(o.params) ? o.params : {}) })),
   system_pressure_updated: (raw: unknown) => {
     const o = obj(raw);
     return { ...o };
   },
-  routine_alert: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      id: str(o, "id") || str(o, "alert_id"),
-      routine_id: str(o, "routine_id") || str(o, "routineId"),
-      thread_id: str(o, "thread_id") || str(o, "threadId"),
-      title: str(o, "title"),
-      message: str(o, "message") || str(o, "body"),
-      severity: str(o, "severity", "info"),
-      created_at_ms: num(o, "created_at_ms"),
-    };
-  },
-  mcp_tools_changed: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      server: str(o, "server"),
-      tools: unknownArr(o, "tools"),
-    };
-  },
-  mcp_reloaded: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      server: str(o, "server"),
-      reason: str(o, "reason"),
-    };
-  },
-  config_reloaded: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      reason: str(o, "reason"),
-      settings_json: str(o, "settings_json"),
-    };
-  },
-  extensions_build_error: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      ext_id: str(o, "ext_id") || str(o, "extId") || str(o, "id"),
-      message: str(o, "message") || str(o, "error"),
-      file: str(o, "file"),
-      line: num(o, "line"),
-      column: num(o, "column"),
-      timestamp_ms: num(o, "timestamp_ms"),
-    };
-  },
-  thread_issue_linked: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      thread_id: str(o, "thread_id") || str(o, "threadId"),
-      issue_number: num(o, "issue_number") || num(o, "issueNumber") || num(o, "number"),
-      repository: str(o, "repository") || str(o, "repo"),
-      action: str(o, "action", "linked"),
-    };
-  },
+  routine_alert: struct(() => ({ id: FN((o) => str(o, "id") || str(o, "alert_id")), routine_id: FN((o) => str(o, "routine_id") || str(o, "routineId")), thread_id: FN((o) => str(o, "thread_id") || str(o, "threadId")), title: S, message: FN((o) => str(o, "message") || str(o, "body")), severity: Sd("info"), created_at_ms: N })),
+  mcp_tools_changed: struct(() => ({ server: S, tools: UA })),
+  mcp_reloaded: struct(() => ({ server: S, reason: S })),
+  config_reloaded: struct(() => ({ reason: S, settings_json: S })),
+  extensions_build_error: struct(() => ({ ext_id: FN((o) => str(o, "ext_id") || str(o, "extId") || str(o, "id")), message: FN((o) => str(o, "message") || str(o, "error")), file: S, line: N, column: N, timestamp_ms: N })),
+  thread_issue_linked: struct(() => ({ thread_id: FN((o) => str(o, "thread_id") || str(o, "threadId")), issue_number: FN((o) => num(o, "issue_number") || num(o, "issueNumber") || num(o, "number")), repository: FN((o) => str(o, "repository") || str(o, "repo")), action: Sd("linked") })),
   provider_usage_limits_updated: (raw: unknown) => (isObj(raw) ? raw : {}),
-  preview_event: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      action: str(o, "action"),
-      session_id: str(o, "session_id") || str(o, "sessionId") || str(o, "id"),
-      session: isObj(o.session) ? o.session : null,
-      status: isObj(o.status) ? o.status : null,
-      raw: o,
-    };
-  },
-  peer_links_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      action: str(o, "action"),
-      peer_id: str(o, "peer_id") || str(o, "peerId") || str(o, "environment_id") || str(o, "environmentId"),
-      thread_id: str(o, "thread_id") || str(o, "threadId"),
-      raw: o,
-    };
-  },
-  device_state_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      action: str(o, "action"),
-      device_id: str(o, "device_id") || str(o, "deviceId") || str(o, "id"),
-      host_id: str(o, "host_id") || str(o, "hostId"),
-      revision: num(o, "revision", 0),
-      raw: o,
-    };
-  },
+  preview_event: struct(() => ({ action: S, session_id: FN((o) => str(o, "session_id") || str(o, "sessionId") || str(o, "id")), session: FN((o) => isObj(o.session) ? o.session : null), status: FN((o) => isObj(o.status) ? o.status : null), raw: FN((o) => o) })),
+  peer_links_updated: struct(() => ({ action: S, peer_id: FN((o) => str(o, "peer_id") || str(o, "peerId") || str(o, "environment_id") || str(o, "environmentId")), thread_id: FN((o) => str(o, "thread_id") || str(o, "threadId")), raw: FN((o) => o) })),
+  device_state_updated: struct(() => ({ action: S, device_id: FN((o) => str(o, "device_id") || str(o, "deviceId") || str(o, "id")), host_id: FN((o) => str(o, "host_id") || str(o, "hostId")), revision: Nd(0), raw: FN((o) => o) })),
   workflow_runs_changed: (raw: unknown) => {
     const o = obj(raw);
     const closed = arr(o, "closed", (item) => {
@@ -5093,77 +1234,13 @@ const eventParsers = {
       ...(unlisted !== undefined ? { unlisted } : {}),
     };
   },
-  guest_message_added: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      id: str(o, "id"),
-      share_id: str(o, "share_id") || str(o, "shareId"),
-      thread_id: str(o, "thread_id") || str(o, "threadId"),
-      author_name: str(o, "author_name") || str(o, "authorName"),
-      body: str(o, "body") || str(o, "content"),
-      status: str(o, "status", "pending"),
-      created_at_ms: num(o, "created_at_ms"),
-    };
-  },
-  ext_push_notice: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      ext_id: str(o, "ext_id") || str(o, "extId"),
-      thread_id: str(o, "thread_id") || str(o, "threadId"),
-      kind: str(o, "kind", "ext_notice"),
-      title: str(o, "title"),
-      message: str(o, "message") || str(o, "body"),
-      created_at_ms: num(o, "created_at_ms"),
-    };
-  },
-  mcp_progress: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      server: str(o, "server"),
-      token: str(o, "token") || str(o, "progressToken"),
-      progress: num(o, "progress", 0),
-      total: num(o, "total", 0),
-      message: str(o, "message"),
-    };
-  },
-  mcp_notification: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      server: str(o, "server"),
-      method: str(o, "method"),
-      level: str(o, "level", "info"),
-      message: str(o, "message"),
-      raw: o,
-    };
-  },
-  phone_rpc_request: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      id: str(o, "id") || str(o, "request_id"),
-      device_id: str(o, "device_id") || str(o, "deviceId"),
-      tool: str(o, "tool") || str(o, "method"),
-      args_json: str(o, "args_json") || (isObj(o.args) ? JSON.stringify(o.args) : "{}"),
-      created_at_ms: num(o, "created_at_ms"),
-    };
-  },
-  doc_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      id: str(o, "id") || str(o, "doc_id"),
-      title: str(o, "title"),
-      action: str(o, "action", "updated"),
-      updated_at_ms: num(o, "updated_at_ms"),
-    };
-  },
-  memory_updated: (raw: unknown) => {
-    const o = obj(raw);
-    return {
-      id: str(o, "id") || str(o, "key"),
-      kind: str(o, "kind", "memory"),
-      action: str(o, "action", "updated"),
-      updated_at_ms: num(o, "updated_at_ms"),
-    };
-  },
+  guest_message_added: struct(() => ({ id: S, share_id: FN((o) => str(o, "share_id") || str(o, "shareId")), thread_id: FN((o) => str(o, "thread_id") || str(o, "threadId")), author_name: FN((o) => str(o, "author_name") || str(o, "authorName")), body: FN((o) => str(o, "body") || str(o, "content")), status: Sd("pending"), created_at_ms: N })),
+  ext_push_notice: struct(() => ({ ext_id: FN((o) => str(o, "ext_id") || str(o, "extId")), thread_id: FN((o) => str(o, "thread_id") || str(o, "threadId")), kind: Sd("ext_notice"), title: S, message: FN((o) => str(o, "message") || str(o, "body")), created_at_ms: N })),
+  mcp_progress: struct(() => ({ server: S, token: FN((o) => str(o, "token") || str(o, "progressToken")), progress: Nd(0), total: Nd(0), message: S })),
+  mcp_notification: struct(() => ({ server: S, method: S, level: Sd("info"), message: S, raw: FN((o) => o) })),
+  phone_rpc_request: struct(() => ({ id: FN((o) => str(o, "id") || str(o, "request_id")), device_id: FN((o) => str(o, "device_id") || str(o, "deviceId")), tool: FN((o) => str(o, "tool") || str(o, "method")), args_json: FN((o) => str(o, "args_json") || (isObj(o.args) ? JSON.stringify(o.args) : "{}")), created_at_ms: N })),
+  doc_updated: struct(() => ({ id: FN((o) => str(o, "id") || str(o, "doc_id")), title: S, action: Sd("updated"), updated_at_ms: N })),
+  memory_updated: struct(() => ({ id: FN((o) => str(o, "id") || str(o, "key")), kind: Sd("memory"), action: Sd("updated"), updated_at_ms: N })),
   live_splice: (raw: unknown) => {
     const o = obj(raw);
     const rawOp = str(o, "op", "update");
@@ -5197,47 +1274,6 @@ export type FalqEvent = {
   };
 }[keyof EventParsers];
 
-export interface FalqThreadReadEvent {
-  readonly thread_id: string;
-  readonly last_read_seq: number;
-  readonly updated_at_ms: number;
-}
-
-export interface FalqDevicePresence {
-  readonly device_id: string;
-  readonly platform: string;
-  readonly active_thread_id: string;
-  readonly focused: boolean;
-  readonly last_seen_ms: number;
-}
-
-export interface FalqPresenceReply {
-  readonly ok: boolean;
-  readonly devices: ReadonlyArray<FalqDevicePresence>;
-}
-
-export interface FalqPairingTokenReply {
-  readonly ok: boolean;
-  readonly token: string;
-  readonly pair_uri: string;
-  readonly expires_at_ms: number;
-}
-
-export interface FalqPushDevice {
-  readonly device_id: string;
-  readonly platform: string;
-  readonly kind: string;
-  readonly endpoint: string;
-  readonly label: string;
-  readonly created_at_ms: number;
-  readonly last_seen_ms: number;
-}
-
-export interface FalqPushDevicesReply {
-  readonly ok: boolean;
-  readonly devices: ReadonlyArray<FalqPushDevice>;
-}
-
 export interface FalqLuaUiNode {
   readonly kind: string;
   readonly id: string;
@@ -5263,70 +1299,23 @@ export interface FalqLuaUiTree {
   readonly nodes: ReadonlyArray<FalqLuaUiNode>;
 }
 
-export interface FalqLuaUiActionReply {
-  readonly ok: boolean;
-  readonly tree: FalqLuaUiTree;
-  readonly toast: string;
-}
+export const parseFalqThreadReadEvent = struct(() => ({ thread_id: S, last_read_seq: N, updated_at_ms: N }));
+export type FalqThreadReadEvent = Parsed<typeof parseFalqThreadReadEvent>;
 
-export function parseFalqThreadReadEvent(raw: unknown): FalqThreadReadEvent {
-  const o = obj(raw);
-  return {
-    thread_id: str(o, "thread_id"),
-    last_read_seq: num(o, "last_read_seq"),
-    updated_at_ms: num(o, "updated_at_ms"),
-  };
-}
+export const parseFalqDevicePresence = struct(() => ({ device_id: S, platform: Sd("web"), active_thread_id: S, focused: F, last_seen_ms: N }));
+export type FalqDevicePresence = Parsed<typeof parseFalqDevicePresence>;
 
-export function parseFalqDevicePresence(raw: unknown): FalqDevicePresence {
-  const o = obj(raw);
-  return {
-    device_id: str(o, "device_id"),
-    platform: str(o, "platform", "web"),
-    active_thread_id: str(o, "active_thread_id"),
-    focused: flag(o, "focused"),
-    last_seen_ms: num(o, "last_seen_ms"),
-  };
-}
+export const parseFalqPresenceReply = struct(() => ({ ok: Fd(true), devices: A(parseFalqDevicePresence) }));
+export type FalqPresenceReply = Parsed<typeof parseFalqPresenceReply>;
 
-export function parseFalqPresenceReply(raw: unknown): FalqPresenceReply {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    devices: arr(o, "devices", parseFalqDevicePresence),
-  };
-}
+export const parseFalqPairingTokenReply = struct(() => ({ ok: Fd(true), token: S, pair_uri: S, expires_at_ms: N }));
+export type FalqPairingTokenReply = Parsed<typeof parseFalqPairingTokenReply>;
 
-export function parseFalqPairingTokenReply(raw: unknown): FalqPairingTokenReply {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    token: str(o, "token"),
-    pair_uri: str(o, "pair_uri"),
-    expires_at_ms: num(o, "expires_at_ms"),
-  };
-}
+export const parseFalqPushDevice = struct(() => ({ device_id: S, platform: Sd("android"), kind: Sd("unifiedpush"), endpoint: S, label: S, created_at_ms: N, last_seen_ms: N }));
+export type FalqPushDevice = Parsed<typeof parseFalqPushDevice>;
 
-export function parseFalqPushDevice(raw: unknown): FalqPushDevice {
-  const o = obj(raw);
-  return {
-    device_id: str(o, "device_id"),
-    platform: str(o, "platform", "android"),
-    kind: str(o, "kind", "unifiedpush"),
-    endpoint: str(o, "endpoint"),
-    label: str(o, "label"),
-    created_at_ms: num(o, "created_at_ms"),
-    last_seen_ms: num(o, "last_seen_ms"),
-  };
-}
-
-export function parseFalqPushDevicesReply(raw: unknown): FalqPushDevicesReply {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    devices: arr(o, "devices", parseFalqPushDevice),
-  };
-}
+export const parseFalqPushDevicesReply = struct(() => ({ ok: Fd(true), devices: A(parseFalqPushDevice) }));
+export type FalqPushDevicesReply = Parsed<typeof parseFalqPushDevicesReply>;
 
 export function parseFalqLuaUiNode(raw: unknown, depth = 0): FalqLuaUiNode {
   const o = obj(raw);
@@ -5364,14 +1353,8 @@ export function parseFalqLuaUiTree(raw: unknown): FalqLuaUiTree {
   };
 }
 
-export function parseFalqLuaUiActionReply(raw: unknown): FalqLuaUiActionReply {
-  const o = obj(raw);
-  return {
-    ok: flag(o, "ok", true),
-    tree: parseFalqLuaUiTree(o.tree),
-    toast: str(o, "toast"),
-  };
-}
+export const parseFalqLuaUiActionReply = struct(() => ({ ok: Fd(true), tree: P(parseFalqLuaUiTree), toast: S }));
+export type FalqLuaUiActionReply = Parsed<typeof parseFalqLuaUiActionReply>;
 
 export type FalqExtensionEvent = Extract<
   FalqEvent,

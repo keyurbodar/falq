@@ -1,8 +1,8 @@
 {
-  "wave": "wave-d2-g",
+  "wave": "wave-f",
   "current_budget": {
-    "apps_falq_loc": 74500,
-    "apps_falq_files": 106,
+    "apps_falq_loc": 74400,
+    "apps_falq_files": 105,
     "apps_falq_deps": 43,
     "bsqlite_refs": 0,
     "manual_route_consts": 245,
@@ -11,7 +11,7 @@
     "json_writer_new": 86,
     "peer_curl_calls": 0,
     "pkg_title_loc": 1476,
-    "client_runtime_falq_loc": 36362,
+    "client_runtime_falq_loc": 16300,
     "web_mobile_plugin_loc": 6500,
     "uncalled_falqcore_jni": 0,
     "web_window_prompt": 0

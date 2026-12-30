@@ -2,7 +2,14 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { FalqRpcError, FalqSocketClosedError } from "./errors.ts";
 import { FalqTestServer, socketRecorder } from "./falqTestServer.ts";
-import { type FalqChannelListener, type FalqCursors, FalqWsTransport } from "./socket.ts";
+import {
+  decodePackedLiveSplice,
+  encodePackedLiveSplice,
+  encodePackedWsFrame,
+  type FalqChannelListener,
+  type FalqCursors,
+  FalqWsTransport,
+} from "./socket.ts";
 import { FalqTerminalSocket } from "./terminal.ts";
 
 function recorder() {
@@ -166,6 +173,110 @@ describe("FalqWsTransport", () => {
     await expect(waiting).resolves.toBeUndefined();
     // Subsequent awaitCall after close also resolves immediately.
     await expect(transport.awaitCall()).resolves.toBeUndefined();
+  });
+
+  it("negotiates ?encoding=pack, decodes binary bind.Pack live_splice frames, and falls back to JSON transparently", async () => {
+    const { sockets, webSocket } = socketRecorder();
+    const transport = new FalqWsTransport({
+      url: "wss://falq.test/ws?v=1",
+      token: "k3y",
+      encoding: "pack",
+      webSocket,
+    });
+    const socket = sockets[0]!;
+    expect(socket.url).toBe("wss://falq.test/ws?v=1&encoding=pack");
+    expect(socket.binaryType).toBe("arraybuffer");
+
+    socket.accept();
+    const events: Array<{ readonly event: string; readonly data: unknown; readonly offset: number }> = [];
+    const sub = transport.subscribe("app:events", {
+      onEvent: (evt, cursor) => events.push({ event: evt.event, data: evt.data, offset: cursor.offset }),
+      onReset: () => undefined,
+      onSynchronized: () => undefined,
+    });
+    socket.json({ jsonrpc: "2.0", id: 1, result: { ok: true } });
+    await sub;
+
+    // 1) Raw Blood `live.pack_splice(RowSplice)` binary frame (ZigZag old_index = -1)
+    const rawSplice = {
+      view_id: 42,
+      epoch: 1,
+      seq: 1,
+      op: "insert" as const,
+      row_id: "row-α",
+      index: 0,
+      old_index: -1,
+      payload_json: JSON.stringify({ title: "Hello €", active: true }),
+      total_rows: 1,
+    };
+    const rawBytes = encodePackedLiveSplice(rawSplice);
+    expect(decodePackedLiveSplice(rawBytes)).toEqual(rawSplice);
+    socket.receive(rawBytes.buffer);
+
+    // 2) Framed "FPK\x01" binary envelope with move splice
+    const moveSplice = {
+      view_id: 42,
+      epoch: 1,
+      seq: 2,
+      op: "move" as const,
+      row_id: "row-α",
+      index: 3,
+      old_index: 0,
+      payload_json: "",
+      total_rows: 4,
+    };
+    const framed = encodePackedWsFrame({
+      channel: "app:events",
+      epoch: "1",
+      offset: 2,
+      event: "live_splice",
+      splice: moveSplice,
+    });
+    socket.receive(framed.buffer);
+
+    // 3) Transparent UTF-8 JSON inside binary frame fallback
+    const jsonBinary = new TextEncoder().encode(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "event",
+        params: {
+          channel: "app:events",
+          epoch: "1",
+          offset: 3,
+          event: "live_splice",
+          data: { ...moveSplice, seq: 3, op: "remove", index: 0, old_index: 3, total_rows: 3 },
+        },
+      }),
+    );
+    socket.receive(jsonBinary.buffer);
+
+    // 4) Transparent plain JSON text frame fallback on the same pack-negotiated socket
+    socket.json({
+      jsonrpc: "2.0",
+      method: "event",
+      params: {
+        channel: "app:events",
+        epoch: "1",
+        offset: 4,
+        event: "extensions_reloaded",
+        data: { epoch: 2, ext_id: "acme", reason: "apply" },
+      },
+    });
+
+    // 5) Malformed binary frame is safely ignored
+    socket.receive(new Uint8Array([0xff, 0xff, 0xff]).buffer);
+
+    expect(transport.inboundBinaryFrames).toBe(3);
+    expect(events).toEqual([
+      { event: "live_splice", data: rawSplice, offset: 1 },
+      { event: "live_splice", data: moveSplice, offset: 2 },
+      {
+        event: "live_splice",
+        data: { ...moveSplice, seq: 3, op: "remove", index: 0, old_index: 3, total_rows: 3 },
+        offset: 3,
+      },
+      { event: "extensions_reloaded", data: { epoch: 2, ext_id: "acme", reason: "apply" }, offset: 4 },
+    ]);
   });
 });
 

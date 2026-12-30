@@ -3,10 +3,33 @@
  * Durable v2 (`/api/v1/durable/*`), and Plugin OS (`/api/v1/ext/*`).
  *
  * Shared by BOTH Web (`apps/web`) and Android (`apps/mobile-nitro`) — zero duplicated
- * transport or store logic.
+ * transport or store logic, powered by OpenAPI-generated `callRoute`.
  */
 import type { LiveGridBridge, LiveRowSplice } from "../state/liveHolds.ts";
+import {
+  callRoute,
+  type GeneratedFalqRequestOptions,
+  type GeneratedFalqTransport,
+} from "./generated/client.generated.ts";
+import type { FalqRouteMethod } from "./generated/routes.generated.ts";
+import {
+  decodePackedLiveSplice,
+  decodePackedWsFrame,
+  encodePackedLiveSplice,
+  encodePackedWsFrame,
+  type FalqWsEncoding,
+  negotiateFalqWsUrl,
+} from "./socket.ts";
 import type { FalqStore } from "./store.ts";
+
+export {
+  decodePackedLiveSplice,
+  decodePackedWsFrame,
+  encodePackedLiveSplice,
+  encodePackedWsFrame,
+  type FalqWsEncoding,
+  negotiateFalqWsUrl,
+};
 
 export interface LiveViewRegistration {
   readonly ok: boolean;
@@ -89,8 +112,8 @@ export function resolvePluginPreferences(
 }
 
 /**
- * Connects live `/ws` `live_splice` events from `FalqStore` directly into `LiveGridBridge`
- * (Effect `AtomRegistry`) so every Blood `pkg/live` commit updates ONLY affected row atoms.
+ * Connects live `/ws` `live_splice` events (JSON or binary `bind.Pack`) from `FalqStore`
+ * directly into `LiveGridBridge` (Effect `AtomRegistry`).
  */
 export function connectLiveGridToStore(store: FalqStore, bridge: LiveGridBridge): () => void {
   const unsubSplice = store.listenLiveSplices((splice) => {
@@ -117,9 +140,14 @@ export interface LiveExtHttpClient {
     readonly col_mask?: number;
     readonly limit?: number;
   }) => Promise<LiveViewRegistration>;
-  readonly unregisterLiveView: (viewId: number) => Promise<{ readonly ok: boolean; readonly removed: boolean }>;
+  readonly unregisterLiveView: (
+    viewId: number,
+  ) => Promise<{ readonly ok: boolean; readonly removed: boolean }>;
   readonly liveCatchup: (epoch: number, seq: number) => Promise<Record<string, unknown>>;
-  readonly listBuiltinModules: () => Promise<{ readonly ok: boolean; readonly modules: ReadonlyArray<BuiltinModuleInfo> }>;
+  readonly listBuiltinModules: () => Promise<{
+    readonly ok: boolean;
+    readonly modules: ReadonlyArray<BuiltinModuleInfo>;
+  }>;
   readonly toggleBuiltinModule: (
     moduleId: string,
     enabled: boolean,
@@ -150,7 +178,10 @@ export interface LiveExtHttpClient {
     readonly input_json?: string;
     readonly uncapped?: boolean;
   }) => Promise<Record<string, unknown>>;
-  readonly listPluginSources: () => Promise<{ readonly ok: boolean; readonly sources: ReadonlyArray<Record<string, unknown>> }>;
+  readonly listPluginSources: () => Promise<{
+    readonly ok: boolean;
+    readonly sources: ReadonlyArray<Record<string, unknown>>;
+  }>;
   readonly installPluginSource: (input: {
     readonly plugin_id: string;
     readonly source_spec?: string;
@@ -173,50 +204,51 @@ export function createLiveExtClient(input: {
   const base = input.baseUrl.replace(/\/+$/, "");
   const fetchFn = input.fetchImpl ?? fetch;
 
-  async function call<T>(method: string, routePath: string, body?: unknown): Promise<T> {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    const auth = input.authHeader?.();
-    if (auth) headers.Authorization = auth;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    const res = await fetchFn(`${base}${routePath}`, {
-      method,
-      headers,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    const text = await res.text();
-    const parsed = text === "" ? {} : JSON.parse(text);
-    if (!res.ok) {
-      throw new Error(`Falq HTTP ${res.status} on ${method} ${routePath}: ${text}`);
-    }
-    return parsed as T;
-  }
+  const transport: GeneratedFalqTransport = {
+    async request<T>(method: FalqRouteMethod, routePath: string, opts?: GeneratedFalqRequestOptions): Promise<T> {
+      const headers: Record<string, string> = { Accept: "application/json", ...opts?.headers };
+      const auth = input.authHeader?.();
+      if (auth) headers.Authorization = auth;
+      if (opts?.json !== undefined) headers["Content-Type"] = "application/json";
+      const res = await fetchFn(`${base}${routePath}`, {
+        method,
+        headers,
+        ...(opts?.json !== undefined
+          ? { body: JSON.stringify(opts.json) }
+          : opts?.body !== undefined
+            ? { body: opts.body }
+            : {}),
+      });
+      const text = await res.text();
+      const parsed = text === "" ? {} : JSON.parse(text);
+      if (!res.ok) {
+        throw new Error(`Falq HTTP ${res.status} on ${method} ${routePath}: ${text}`);
+      }
+      return parsed as T;
+    },
+  };
 
   return {
-    liveStats: () => call("GET", "/api/v1/live/stats"),
-    registerLiveView: (body) => call("POST", "/api/v1/live/views", body),
-    unregisterLiveView: (viewId) => call("DELETE", `/api/v1/live/views/${encodeURIComponent(String(viewId))}`),
-    liveCatchup: (epoch, seq) => call("GET", `/api/v1/live/catchup?epoch=${epoch}&seq=${seq}`),
-    listBuiltinModules: () => call("GET", "/api/v1/ext/modules"),
-    toggleBuiltinModule: (moduleId, enabled) =>
-      call("POST", `/api/v1/ext/modules/${encodeURIComponent(moduleId)}/toggle`, { enabled }),
-    getPluginPreferences: (pluginId) =>
-      call("GET", `/api/v1/ext/plugins/${encodeURIComponent(pluginId)}/preferences`),
-    patchPluginPreferences: (pluginId, patch) =>
-      call("PATCH", `/api/v1/ext/plugins/${encodeURIComponent(pluginId)}/preferences`, patch),
-    invokePluginAction: (pluginId, action, args) =>
-      call(
-        "POST",
-        `/api/v1/ext/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(action)}`,
-        { args: args ?? {} },
-      ),
-    hotReloadPlugin: (pluginId, entry) =>
-      call("POST", `/api/v1/ext/plugins/${encodeURIComponent(pluginId)}/hot-reload`, entry ? { entry } : {}),
-    runLuaCodeMode: (body) => call("POST", "/api/v1/ext/codemode/lua", body),
-    listPluginSources: () => call("GET", "/api/v1/ext/sources"),
-    installPluginSource: (body) => call("POST", "/api/v1/ext/sources/install", body),
-    updatePluginSource: (pluginId) =>
-      call("POST", `/api/v1/ext/sources/${encodeURIComponent(pluginId)}/update`, {}),
-    getPluginSourceDocs: (pluginId) =>
-      call("GET", `/api/v1/ext/sources/${encodeURIComponent(pluginId)}/docs`),
+    liveStats: () => callRoute(transport, "GET", "/api/v1/live/stats"),
+    registerLiveView: (json) => callRoute(transport, "POST", "/api/v1/live/views", undefined, { json }),
+    unregisterLiveView: (viewId) => callRoute(transport, "DELETE", "/api/v1/live/views/{id}", { id: viewId }),
+    liveCatchup: (epoch, seq) =>
+      callRoute(transport, "GET", "/api/v1/live/catchup", undefined, { query: { epoch, seq } }),
+    listBuiltinModules: () => callRoute(transport, "GET", "/api/v1/ext/modules"),
+    toggleBuiltinModule: (id, enabled) =>
+      callRoute(transport, "POST", "/api/v1/ext/modules/{id}/toggle", { id }, { json: { enabled } }),
+    getPluginPreferences: (id) =>
+      callRoute(transport, "GET", "/api/v1/ext/plugins/{id}/preferences", { id }),
+    patchPluginPreferences: (id, json) =>
+      callRoute(transport, "PATCH", "/api/v1/ext/plugins/{id}/preferences", { id }, { json }),
+    invokePluginAction: (id, action, args) =>
+      callRoute(transport, "POST", "/api/v1/ext/plugins/{id}/action/{action}", { id, action }, { json: { args: args ?? {} } }),
+    hotReloadPlugin: (id, entry) =>
+      callRoute(transport, "POST", "/api/v1/ext/plugins/{id}/hot-reload", { id }, { json: entry ? { entry } : {} }),
+    runLuaCodeMode: (json) => callRoute(transport, "POST", "/api/v1/ext/codemode/lua", undefined, { json }),
+    listPluginSources: () => callRoute(transport, "GET", "/api/v1/ext/sources"),
+    installPluginSource: (json) => callRoute(transport, "POST", "/api/v1/ext/sources/install", undefined, { json }),
+    updatePluginSource: (id) => callRoute(transport, "POST", "/api/v1/ext/sources/{id}/update", { id }, { json: {} }),
+    getPluginSourceDocs: (id) => callRoute(transport, "GET", "/api/v1/ext/sources/{id}/docs", { id }),
   };
 }

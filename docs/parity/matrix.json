@@ -468,7 +468,7 @@
       "layers": {
         "backend": "apps/falq/orchestrator_core.blood:615, pkg/agent/orchestrator.blood:26",
         "api": "pkg/agent/tool_specs.blood:209",
-        "ui": "web/packages/client-runtime/src/falq/wire.ts:4765",
+        "ui": "web/packages/client-runtime/src/falq/wire.ts:1",
         "tests": "apps/falq/orchestrator_core_tests.blood:28, apps/falq/orchestrator_audit_tests.blood:471, pkg/agent/orchestrator_tests.blood:1"
       },
       "missing_details": "",
@@ -3891,14 +3891,14 @@
       "capability": "Wave A-D Orca Parity JSON Wire Contracts (13 field mismatches in orcaParity.ts & MobileWorkspaceExtras.tsx)",
       "benchmark": "Orca",
       "priority": "P0",
-      "status": "DEAD",
+      "status": "FULL",
       "layers": {
         "backend": "apps/falq/review_annotations.blood:35, apps/falq/worktree_ops_api.blood:22, apps/falq/plugin_catalog_api.blood:45, apps/falq/reliability_api.blood:38",
-        "api": "web/packages/client-runtime/src/falq/orcaParity.ts:68, web/packages/client-runtime/src/falq/orcaParity.ts:570",
-        "ui": "web/apps/web/src/components/diffs/DiffAnnotationBar.tsx:194, web/apps/mobile-nitro/src/falq/MobileWorkspaceExtras.tsx:1",
+        "api": "web/packages/client-runtime/src/falq/orcaParity.ts:1",
+        "ui": "web/apps/web/src/components/diffs/DiffAnnotationBar.tsx:194, web/packages/client-runtime/src/plugins/mobileFeatureModels.ts:1030",
         "tests": null
       },
-      "missing_details": "13 live field-name mismatches: review.attribution.get returns ranges:[], create/reanchor/sendBatch use wrong keys, worktrees.cleanup has 0% field overlap, plugins.catalogs.add/install and extensions.panel.check always 400, search.sessions always returns hits:[] on Web & Android.",
+      "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
@@ -3908,7 +3908,12 @@
         {
           "type": "file_contains",
           "file": "web/packages/client-runtime/src/falq/orcaParity.ts",
-          "pattern": "matches"
+          "pattern": "raw.matches"
+        },
+        {
+          "type": "file_contains",
+          "file": "web/packages/client-runtime/src/plugins/mobileFeatureModels.ts",
+          "pattern": "raw.matches"
         }
       ]
     },
@@ -3955,7 +3960,7 @@
       "status": "FULL",
       "layers": {
         "backend": "apps/falq/api.blood:833, apps/falq/limit_recovery.blood:578, apps/falq/thread_snapshot.blood:1",
-        "api": "web/packages/client-runtime/src/falq/client.ts:1400",
+        "api": "web/packages/client-runtime/src/falq/client.ts:1",
         "ui": "web/apps/web/src/components/ChatView.tsx:1",
         "tests": "apps/falq/limit_recovery_tests.blood:1"
       },

@@ -1,12 +1,12 @@
 /**
- * Falq's one `/ws` connection: JSON-RPC calls out, channel events in.
+ * Falq's one `/ws` connection: JSON-RPC calls out, channel events in (JSON or binary `bind.Pack`).
  *
  * It opens once and never reconnects by itself; the connection supervisor owns retries and opens a
  * new transport. Cursors outlive a transport so the next one resumes where this one stopped.
  */
 import { FalqRpcError, FalqSocketClosedError } from "./errors.ts";
 import { falqSocketProtocols } from "./url.ts";
-import { decodeFalqEvent, type FalqEvent } from "./wire.ts";
+import { decodeFalqEvent, type FalqEvent, type FalqLiveSpliceEvent } from "./wire.ts";
 
 /** The last event seen on a channel; `offset` only counts within its `epoch`. */
 export interface FalqCursor {
@@ -36,6 +36,8 @@ export const browserWebSocket: FalqWebSocketConstructor = (url, protocols) =>
 /** Why a channel's history does not reach back to the client's cursor. */
 export type FalqResetReason = "epoch_reset" | "history_gap";
 
+export type FalqWsEncoding = "json" | "pack";
+
 export interface FalqChannelListener {
   /** An event not seen before, in order. */
   readonly onEvent: (event: FalqEvent, cursor: FalqCursor) => void;
@@ -50,6 +52,8 @@ export interface FalqWsTransportOptions {
   readonly token?: string | null;
   readonly cursors?: FalqCursors;
   readonly webSocket?: FalqWebSocketConstructor;
+  /** Negotiate compact binary `bind.Pack` frames (`?encoding=pack`) with transparent JSON fallback. */
+  readonly encoding?: FalqWsEncoding;
 }
 
 interface PendingCall {
@@ -64,12 +68,228 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 /** Close code Falq uses when the session's token expired. */
 export const FALQ_TOKEN_EXPIRED_CLOSE = 4001;
 
+// ---- Blood `bind.Pack` binary codec for LiveGrid `RowSplice` & framed WS events ----
+
+const PACK_FRAME_MAGIC = [0x46, 0x50, 0x4b, 0x01] as const; // "FPK\x01"
+const isSpliceOp = (op: string): op is FalqLiveSpliceEvent["op"] =>
+  op === "insert" || op === "update" || op === "move" || op === "remove" || op === "reset";
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const textEncoder = new TextEncoder();
+
+interface PackReader {
+  readonly bytes: Uint8Array;
+  at: number;
+}
+
+function readUleb128(r: PackReader): number | null {
+  let result = 0n;
+  let shift = 0n;
+  for (let i = 0; i < 10; i += 1) {
+    if (r.at >= r.bytes.length) return null;
+    const b = r.bytes[r.at++]!;
+    result |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return Number(result);
+    shift += 7n;
+  }
+  return null;
+}
+
+function readSlebZigzag(r: PackReader): number | null {
+  let raw = 0n;
+  let shift = 0n;
+  for (let i = 0; i < 10; i += 1) {
+    if (r.at >= r.bytes.length) return null;
+    const b = r.bytes[r.at++]!;
+    raw |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) {
+      const signed = (raw >> 1n) ^ -(raw & 1n);
+      return Number(signed);
+    }
+    shift += 7n;
+  }
+  return null;
+}
+
+function readPackStr(r: PackReader): string | null {
+  const len = readUleb128(r);
+  if (len === null || len < 0 || r.at + len > r.bytes.length) return null;
+  const slice = r.bytes.subarray(r.at, r.at + len);
+  r.at += len;
+  try {
+    return textDecoder.decode(slice);
+  } catch {
+    return null;
+  }
+}
+
+function writeUleb128(out: number[], value: number | bigint): void {
+  let v = typeof value === "bigint" ? value : BigInt(Math.max(0, Math.trunc(value)));
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  out.push(Number(v));
+}
+
+function writeSlebZigzag(out: number[], value: number): void {
+  const n = BigInt(Math.trunc(value));
+  const zz = n >= 0n ? n << 1n : ((-n) << 1n) - 1n;
+  writeUleb128(out, zz);
+}
+
+function writePackStr(out: number[], text: string): void {
+  const encoded = textEncoder.encode(text);
+  writeUleb128(out, encoded.length);
+  for (let i = 0; i < encoded.length; i += 1) out.push(encoded[i]!);
+}
+
+/** Encodes a `FalqLiveSpliceEvent` in Blood `@derive(bind.Pack)` canonical binary layout (`pkg/live/types.blood`). */
+export function encodePackedLiveSplice(splice: FalqLiveSpliceEvent): Uint8Array<ArrayBuffer> {
+  const out: number[] = [];
+  writeUleb128(out, splice.view_id);
+  writeUleb128(out, splice.epoch);
+  writeUleb128(out, splice.seq);
+  writePackStr(out, splice.op);
+  writePackStr(out, splice.row_id);
+  writeUleb128(out, splice.index);
+  writeSlebZigzag(out, splice.old_index);
+  writePackStr(out, splice.payload_json);
+  writeUleb128(out, splice.total_rows);
+  return new Uint8Array(out);
+}
+
+/** Decodes a Blood `@derive(bind.Pack)` binary `RowSplice` from `bytes` starting at `offset`. */
+export function decodePackedLiveSplice(
+  bytes: Uint8Array,
+  offset = 0,
+): FalqLiveSpliceEvent | null {
+  const r: PackReader = { bytes, at: offset };
+  const view_id = readUleb128(r);
+  const epoch = readUleb128(r);
+  const seq = readUleb128(r);
+  const op = readPackStr(r);
+  const row_id = readPackStr(r);
+  const index = readUleb128(r);
+  const old_index = readSlebZigzag(r);
+  const payload_json = readPackStr(r);
+  const total_rows = readUleb128(r);
+  if (
+    view_id === null ||
+    epoch === null ||
+    seq === null ||
+    op === null ||
+    !isSpliceOp(op) ||
+    row_id === null ||
+    index === null ||
+    old_index === null ||
+    payload_json === null ||
+    total_rows === null ||
+    r.at !== bytes.length
+  ) {
+    return null;
+  }
+  return { view_id, epoch, seq, op, row_id, index, old_index, payload_json, total_rows };
+}
+
+/** Encodes a framed binary WS event envelope (`"FPK\x01" + channel + epoch + offset + event + payload`). */
+export function encodePackedWsFrame(frame: {
+  readonly channel: string;
+  readonly epoch: string;
+  readonly offset: number;
+  readonly event: string;
+  readonly splice?: FalqLiveSpliceEvent;
+  readonly data?: unknown;
+}): Uint8Array<ArrayBuffer> {
+  const out: number[] = [...PACK_FRAME_MAGIC];
+  writePackStr(out, frame.channel);
+  writePackStr(out, frame.epoch);
+  writeUleb128(out, frame.offset);
+  writePackStr(out, frame.event);
+  if (frame.event === "live_splice" && frame.splice !== undefined) {
+    const packed = encodePackedLiveSplice(frame.splice);
+    for (let i = 0; i < packed.length; i += 1) out.push(packed[i]!);
+  } else {
+    const jsonBytes = textEncoder.encode(JSON.stringify(frame.data ?? {}));
+    for (let i = 0; i < jsonBytes.length; i += 1) out.push(jsonBytes[i]!);
+  }
+  return new Uint8Array(out);
+}
+
+/** Decodes a binary `/ws` payload (`FPK\x01` envelope, raw `bind.Pack` `RowSplice`, or UTF-8 JSON fallback). */
+export function decodePackedWsFrame(input: ArrayBuffer | ArrayBufferView): Record<string, unknown> | null {
+  const bytes =
+    input instanceof ArrayBuffer
+      ? new Uint8Array(input)
+      : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  if (bytes.length === 0) return null;
+
+  // 1) Framed "FPK\x01" binary envelope
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === PACK_FRAME_MAGIC[0] &&
+    bytes[1] === PACK_FRAME_MAGIC[1] &&
+    bytes[2] === PACK_FRAME_MAGIC[2] &&
+    bytes[3] === PACK_FRAME_MAGIC[3]
+  ) {
+    const r: PackReader = { bytes, at: 4 };
+    const channel = readPackStr(r);
+    const epoch = readPackStr(r);
+    const offset = readUleb128(r);
+    const event = readPackStr(r);
+    if (channel === null || epoch === null || offset === null || event === null) return null;
+    if (event === "live_splice") {
+      const splice = decodePackedLiveSplice(bytes, r.at);
+      if (splice === null) return null;
+      return { channel, epoch, offset, event, data: splice };
+    }
+    try {
+      const data = JSON.parse(textDecoder.decode(bytes.subarray(r.at)));
+      return { channel, epoch, offset, event, data };
+    } catch {
+      return null;
+    }
+  }
+
+  // 2) Transparent UTF-8 JSON fallback inside a binary frame
+  if (bytes[0] === 0x7b /* '{' */) {
+    try {
+      const parsed: unknown = JSON.parse(textDecoder.decode(bytes));
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      // Fall through to raw packed RowSplice attempt
+    }
+  }
+
+  // 3) Raw Blood `live.pack_splice(RowSplice)` binary frame on `app:events`
+  const splice = decodePackedLiveSplice(bytes, 0);
+  if (splice !== null) {
+    return {
+      channel: "app:events",
+      epoch: String(splice.epoch),
+      offset: splice.seq,
+      event: "live_splice",
+      data: splice,
+    };
+  }
+  return null;
+}
+
+/** Appends `?encoding=pack` to a `/ws` URL when `encoding === "pack"`, preserving existing query params. */
+export function negotiateFalqWsUrl(url: string, encoding?: FalqWsEncoding): string {
+  if (encoding !== "pack") return url;
+  if (/[?&]encoding=/.test(url)) return url;
+  return url.includes("?") ? `${url}&encoding=pack` : `${url}?encoding=pack`;
+}
+
 export class FalqWsTransport {
   readonly opened: Promise<void>;
   readonly closed: Promise<FalqSocketClosedError>;
   readonly cursors: FalqCursors;
+  readonly encoding: FalqWsEncoding;
   /** Frames received so far. */
   inboundFrames = 0;
+  /** Binary `bind.Pack` frames decoded so far. */
+  inboundBinaryFrames = 0;
   /** Whether a call went out after the last frame came in. */
   awaitingReply = false;
 
@@ -83,10 +303,12 @@ export class FalqWsTransport {
 
   constructor(options: FalqWsTransportOptions) {
     this.cursors = options.cursors ?? new Map();
+    this.encoding = options.encoding ?? "json";
     this.#socket = (options.webSocket ?? browserWebSocket)(
-      options.url,
+      negotiateFalqWsUrl(options.url, this.encoding),
       falqSocketProtocols(options.token),
     );
+    this.#socket.binaryType = "arraybuffer";
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       const onPageHide = () => this.close();
       window.addEventListener("pagehide", onPageHide);
@@ -173,6 +395,13 @@ export class FalqWsTransport {
   #receive(data: unknown): void {
     this.inboundFrames += 1;
     this.awaitingReply = false;
+    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+      const decoded = decodePackedWsFrame(data);
+      if (decoded === null) return;
+      this.inboundBinaryFrames += 1;
+      this.#handleMessage(decoded);
+      return;
+    }
     if (typeof data !== "string") return;
     let message: unknown;
     try {
@@ -181,8 +410,21 @@ export class FalqWsTransport {
       return;
     }
     if (!isRecord(message)) return;
+    this.#handleMessage(message);
+  }
+
+  #handleMessage(message: Record<string, unknown>): void {
     if (message.method === "event" && isRecord(message.params)) {
       this.#dispatch(message.params);
+      return;
+    }
+    if (
+      typeof message.channel === "string" &&
+      typeof message.epoch === "string" &&
+      typeof message.offset === "number" &&
+      typeof message.event === "string"
+    ) {
+      this.#dispatch(message);
       return;
     }
     if (typeof message.id !== "number") return;

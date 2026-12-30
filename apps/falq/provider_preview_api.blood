@@ -1372,6 +1372,47 @@ priv fn handle_w3_preview_profiles_clear(
     http.Response.json(200u16, Wave3PreviewProfilesClearReply { ok: true, cleared: true })
 }
 
+priv fn handle_w3_preview_session_action(
+    fx: FalqRuntime,
+    raw_id: str,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
+    let id = raw_id.trim()
+    if !w3_is_safe_id(id) {
+        return http.Response.error_json(400u16, "bad_request", "valid preview session id is required")
+    }
+    let sessions = w3_load_preview_sessions(fx)
+    let found: Option<Wave3PreviewSession> = .None
+    for s in sessions {
+        if s.id == id { found = .Some(s.clone()); break }
+    }
+    let .Some(sess) = found else {
+        return http.Response.error_json(404u16, "not_found", "preview session '${id}' not found")
+    }
+    let body = match w3_parse_json_obj(req) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let action = w3_json_str(body, "action", "snapshot").trim().lower()
+    let target_url = w3_json_str(body, "url").trim()
+    let eff_url = if w3_is_valid_http_url(target_url) { target_url } else { sess.url.clone() }
+    let payload = "{\"url\":${std.json.encode(eff_url)},\"width\":${sess.width},\"height\":${sess.height},\"action\":${std.json.encode(action)},\"selector\":${std.json.encode(w3_json_str(body, "selector"))},\"text\":${std.json.encode(w3_json_str(body, "text"))},\"script\":${std.json.encode(w3_json_str(body, "script"))}}"
+    let driver = "scripts/falq_preview_driver.mjs"
+    let ran = try std.sys.Process.run_status(std.sys.Command {
+        program: "node",
+        args: [driver, payload],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 20_000_000_000u64,
+    })
+    match ran {
+        .Ok(out) if !out.stdout.trim().is_empty() => http.Response.ok(out.stdout.trim()).with_content_type("application/json; charset=utf-8")
+        .Ok(out) => http.Response.error_json(502u16, "preview_driver_error", if out.stderr.trim().is_empty() { "preview driver returned empty output" } else { out.stderr.trim() })
+        .Err(_) => http.Response.error_json(502u16, "preview_driver_unavailable", "could not launch node scripts/falq_preview_driver.mjs")
+    }
+}
+
 priv fn handle_w3_preview_status(
     fx: FalqRuntime,
     req: http.Request,
@@ -1815,6 +1856,7 @@ pub fn add_wave3_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fai
     b.add(.Post, "/api/v1/preview/sessions", ROUTE_W3_PREVIEW_SESSIONS_CREATE, policy)?
     b.add(.Patch, "/api/v1/preview/sessions/{id}", ROUTE_W3_PREVIEW_SESSIONS_PATCH, policy)?
     b.add(.Delete, "/api/v1/preview/sessions/{id}", ROUTE_W3_PREVIEW_SESSIONS_DELETE, policy)?
+    b.add(.Post, "/api/v1/preview/sessions/{id}/action", 10099u32, policy)?
     b.add(.Post, "/api/v1/preview/profiles/clear", ROUTE_W3_PREVIEW_PROFILES_CLEAR, policy)?
     b.add(.Post, "/api/v1/preview/status", ROUTE_W3_PREVIEW_STATUS, policy)?
 
@@ -1866,6 +1908,7 @@ pub fn dispatch_wave3_route(
         ROUTE_W3_PREVIEW_SESSIONS_CREATE => .Some(handle_w3_preview_sessions_create(fx, req))
         ROUTE_W3_PREVIEW_SESSIONS_PATCH => .Some(handle_w3_preview_sessions_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
         ROUTE_W3_PREVIEW_SESSIONS_DELETE => .Some(handle_w3_preview_sessions_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        10099u32 => .Some(handle_w3_preview_session_action(fx, decode_path_segment(req.param(0u64) ?? ""), req))
         ROUTE_W3_PREVIEW_PROFILES_CLEAR => .Some(handle_w3_preview_profiles_clear(fx))
         ROUTE_W3_PREVIEW_STATUS => .Some(handle_w3_preview_status(fx, req))
         ROUTE_W3_SERVER_PROBE => .Some(handle_w3_server_probe())

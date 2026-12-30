@@ -2,14 +2,44 @@
 /// and AI vs. human line attribution (`9850u32..9857u32`).
 namespace server
 
-priv const ROUTE_REVIEW_ANNOTATIONS_LIST: u32 = 9850u32
-priv const ROUTE_REVIEW_ANNOTATIONS_CREATE: u32 = 9851u32
-priv const ROUTE_REVIEW_ANNOTATIONS_PATCH: u32 = 9852u32
-priv const ROUTE_REVIEW_ANNOTATIONS_DELETE: u32 = 9853u32
-priv const ROUTE_REVIEW_ANNOTATIONS_REANCHOR: u32 = 9854u32
-priv const ROUTE_REVIEW_ANNOTATIONS_SEND_BATCH: u32 = 9855u32
-priv const ROUTE_REVIEW_ATTRIBUTION_GET: u32 = 9856u32
-priv const ROUTE_REVIEW_ATTRIBUTION_POST: u32 = 9857u32
+@derive(Copy, Eq)
+priv enum ReviewAnnotationsRoute {
+    AnnotationsList
+    AnnotationsCreate
+    AnnotationsPatch
+    AnnotationsDelete
+    AnnotationsReanchor
+    AnnotationsSendBatch
+    AttributionGet
+    AttributionPost
+}
+
+priv fn ReviewAnnotationsRoute.id(r: ReviewAnnotationsRoute) -> u32 {
+    match r {
+        .AnnotationsList => 9850u32
+        .AnnotationsCreate => 9851u32
+        .AnnotationsPatch => 9852u32
+        .AnnotationsDelete => 9853u32
+        .AnnotationsReanchor => 9854u32
+        .AnnotationsSendBatch => 9855u32
+        .AttributionGet => 9856u32
+        .AttributionPost => 9857u32
+    }
+}
+
+priv fn ReviewAnnotationsRoute.from_id(id: u32) -> Option<ReviewAnnotationsRoute> {
+    match id {
+        9850u32 => .Some(.AnnotationsList)
+        9851u32 => .Some(.AnnotationsCreate)
+        9852u32 => .Some(.AnnotationsPatch)
+        9853u32 => .Some(.AnnotationsDelete)
+        9854u32 => .Some(.AnnotationsReanchor)
+        9855u32 => .Some(.AnnotationsSendBatch)
+        9856u32 => .Some(.AttributionGet)
+        9857u32 => .Some(.AttributionPost)
+        _ => .None
+    }
+}
 
 priv const REVIEW_ANNOTATIONS_META_KEY: str = scm.REVIEW_ANNOTATIONS_META_KEY
 priv const REVIEW_ATTRIBUTION_META_KEY: str = scm.REVIEW_ATTRIBUTION_META_KEY
@@ -568,14 +598,14 @@ pub fn handle_review_attribution_post(
 }
 
 pub fn add_review_annotation_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/review/annotations", ROUTE_REVIEW_ANNOTATIONS_LIST, policy)?
-    b.add(.Post, "/api/v1/review/annotations", ROUTE_REVIEW_ANNOTATIONS_CREATE, policy)?
-    b.add(.Post, "/api/v1/review/annotations/reanchor", ROUTE_REVIEW_ANNOTATIONS_REANCHOR, policy)?
-    b.add(.Post, "/api/v1/review/annotations/send-batch", ROUTE_REVIEW_ANNOTATIONS_SEND_BATCH, policy)?
-    b.add(.Patch, "/api/v1/review/annotations/{id}", ROUTE_REVIEW_ANNOTATIONS_PATCH, policy)?
-    b.add(.Delete, "/api/v1/review/annotations/{id}", ROUTE_REVIEW_ANNOTATIONS_DELETE, policy)?
-    b.add(.Get, "/api/v1/review/attribution", ROUTE_REVIEW_ATTRIBUTION_GET, policy)?
-    b.add(.Post, "/api/v1/review/attribution", ROUTE_REVIEW_ATTRIBUTION_POST, policy)?
+    b.add(.Get, "/api/v1/review/annotations", ReviewAnnotationsRoute.id(.AnnotationsList), policy)?
+    b.add(.Post, "/api/v1/review/annotations", ReviewAnnotationsRoute.id(.AnnotationsCreate), policy)?
+    b.add(.Post, "/api/v1/review/annotations/reanchor", ReviewAnnotationsRoute.id(.AnnotationsReanchor), policy)?
+    b.add(.Post, "/api/v1/review/annotations/send-batch", ReviewAnnotationsRoute.id(.AnnotationsSendBatch), policy)?
+    b.add(.Patch, "/api/v1/review/annotations/{id}", ReviewAnnotationsRoute.id(.AnnotationsPatch), policy)?
+    b.add(.Delete, "/api/v1/review/annotations/{id}", ReviewAnnotationsRoute.id(.AnnotationsDelete), policy)?
+    b.add(.Get, "/api/v1/review/attribution", ReviewAnnotationsRoute.id(.AttributionGet), policy)?
+    b.add(.Post, "/api/v1/review/attribution", ReviewAnnotationsRoute.id(.AttributionPost), policy)?
 }
 
 pub fn dispatch_review_annotation_route(
@@ -583,20 +613,18 @@ pub fn dispatch_review_annotation_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
-    if route_id >= ROUTE_REVIEW_ANNOTATIONS_LIST && route_id <= ROUTE_REVIEW_ATTRIBUTION_POST {
-        if !check_builtin_module_enabled(fx, "review") {
-            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'review' is disabled"))
-        }
+    let .Some(route) = ReviewAnnotationsRoute.from_id(route_id) else { return .None }
+    if !check_builtin_module_enabled(fx, "review") {
+        return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'review' is disabled"))
     }
-    match route_id {
-        ROUTE_REVIEW_ANNOTATIONS_LIST => .Some(handle_review_annotations_list(fx, req))
-        ROUTE_REVIEW_ANNOTATIONS_CREATE => .Some(handle_review_annotations_create(fx, req))
-        ROUTE_REVIEW_ANNOTATIONS_PATCH => .Some(handle_review_annotations_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_REVIEW_ANNOTATIONS_DELETE => .Some(handle_review_annotations_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_REVIEW_ANNOTATIONS_REANCHOR => .Some(handle_review_annotations_reanchor(fx, req))
-        ROUTE_REVIEW_ANNOTATIONS_SEND_BATCH => .Some(handle_review_annotations_send_batch(fx, req))
-        ROUTE_REVIEW_ATTRIBUTION_GET => .Some(handle_review_attribution_get(fx, req))
-        ROUTE_REVIEW_ATTRIBUTION_POST => .Some(handle_review_attribution_post(fx, req))
-        _ => .None
+    match route {
+        .AnnotationsList => .Some(handle_review_annotations_list(fx, req))
+        .AnnotationsCreate => .Some(handle_review_annotations_create(fx, req))
+        .AnnotationsPatch => .Some(handle_review_annotations_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .AnnotationsDelete => .Some(handle_review_annotations_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .AnnotationsReanchor => .Some(handle_review_annotations_reanchor(fx, req))
+        .AnnotationsSendBatch => .Some(handle_review_annotations_send_batch(fx, req))
+        .AttributionGet => .Some(handle_review_attribution_get(fx, req))
+        .AttributionPost => .Some(handle_review_attribution_post(fx, req))
     }
 }

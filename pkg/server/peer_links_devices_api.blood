@@ -2,23 +2,68 @@
 /// Bridge, Thread Handoff, and Android/ADB Device Panel Controller (`10070u32..10084u32`, `10098u32`).
 namespace server
 
-priv const ROUTE_W4_PEER_LINKS_LIST: u32 = 10070u32
-priv const ROUTE_W4_PEER_LINKS_LINK: u32 = 10071u32
-priv const ROUTE_W4_PEER_LINKS_UNLINK: u32 = 10072u32
-priv const ROUTE_W4_PEER_LINKS_PAIR_CLIENT: u32 = 10073u32
-priv const ROUTE_W4_PEER_LINKS_PAIR_LINK: u32 = 10074u32
-priv const ROUTE_W4_PEER_LINKS_THREAD_HISTORY: u32 = 10075u32
-priv const ROUTE_W4_PEER_LINKS_THREAD_ITEM: u32 = 10076u32
+@derive(Copy, Eq)
+priv enum PeerLinksDevicesRoute {
+    PeerLinksList
+    PeerLinksLink
+    PeerLinksUnlink
+    PeerLinksPairClient
+    PeerLinksPairLink
+    PeerLinksThreadHistory
+    PeerLinksThreadItem
+    DevicesList
+    DevicesConfigure
+    DevicesTestHost
+    DevicesOpen
+    DevicesClose
+    DevicesShutdown
+    DevicesDetail
+    DevicesAction
+    ThreadHandoffStart
+}
 
-priv const ROUTE_W4_DEVICES_LIST: u32 = 10077u32
-priv const ROUTE_W4_DEVICES_CONFIGURE: u32 = 10078u32
-priv const ROUTE_W4_DEVICES_TEST_HOST: u32 = 10079u32
-priv const ROUTE_W4_DEVICES_OPEN: u32 = 10080u32
-priv const ROUTE_W4_DEVICES_CLOSE: u32 = 10081u32
-priv const ROUTE_W4_DEVICES_SHUTDOWN: u32 = 10082u32
-priv const ROUTE_W4_DEVICES_DETAIL: u32 = 10083u32
-priv const ROUTE_W4_DEVICES_ACTION: u32 = 10084u32
-priv const ROUTE_W4_THREAD_HANDOFF_START: u32 = 10098u32
+priv fn PeerLinksDevicesRoute.id(r: PeerLinksDevicesRoute) -> u32 {
+    match r {
+        .PeerLinksList => 10070u32
+        .PeerLinksLink => 10071u32
+        .PeerLinksUnlink => 10072u32
+        .PeerLinksPairClient => 10073u32
+        .PeerLinksPairLink => 10074u32
+        .PeerLinksThreadHistory => 10075u32
+        .PeerLinksThreadItem => 10076u32
+        .DevicesList => 10077u32
+        .DevicesConfigure => 10078u32
+        .DevicesTestHost => 10079u32
+        .DevicesOpen => 10080u32
+        .DevicesClose => 10081u32
+        .DevicesShutdown => 10082u32
+        .DevicesDetail => 10083u32
+        .DevicesAction => 10084u32
+        .ThreadHandoffStart => 10098u32
+    }
+}
+
+priv fn PeerLinksDevicesRoute.from_id(id: u32) -> Option<PeerLinksDevicesRoute> {
+    match id {
+        10070u32 => .Some(.PeerLinksList)
+        10071u32 => .Some(.PeerLinksLink)
+        10072u32 => .Some(.PeerLinksUnlink)
+        10073u32 => .Some(.PeerLinksPairClient)
+        10074u32 => .Some(.PeerLinksPairLink)
+        10075u32 => .Some(.PeerLinksThreadHistory)
+        10076u32 => .Some(.PeerLinksThreadItem)
+        10077u32 => .Some(.DevicesList)
+        10078u32 => .Some(.DevicesConfigure)
+        10079u32 => .Some(.DevicesTestHost)
+        10080u32 => .Some(.DevicesOpen)
+        10081u32 => .Some(.DevicesClose)
+        10082u32 => .Some(.DevicesShutdown)
+        10083u32 => .Some(.DevicesDetail)
+        10084u32 => .Some(.DevicesAction)
+        10098u32 => .Some(.ThreadHandoffStart)
+        _ => .None
+    }
+}
 
 // ---- Exported Wire Types ----
 
@@ -855,23 +900,23 @@ priv fn handle_w4_devices_action(
 // ---- Exported Router Registration & Dispatch ----
 
 pub fn add_wave4_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/peer-links", ROUTE_W4_PEER_LINKS_LIST, policy)?
-    b.add(.Post, "/api/v1/peer-links/link", ROUTE_W4_PEER_LINKS_LINK, policy)?
-    b.add(.Post, "/api/v1/peer-links/unlink", ROUTE_W4_PEER_LINKS_UNLINK, policy)?
-    b.add(.Post, "/api/v1/peer-links/pair-client", ROUTE_W4_PEER_LINKS_PAIR_CLIENT, policy)?
-    b.add(.Post, "/api/v1/peer-links/pair-link", ROUTE_W4_PEER_LINKS_PAIR_LINK, policy)?
-    b.add(.Get, "/api/v1/peer-links/{peer_id}/threads/{thread_id}/history", ROUTE_W4_PEER_LINKS_THREAD_HISTORY, policy)?
-    b.add(.Get, "/api/v1/peer-links/{peer_id}/threads/{thread_id}/items/{item_id}", ROUTE_W4_PEER_LINKS_THREAD_ITEM, policy)?
+    b.add(.Get, "/api/v1/peer-links", PeerLinksDevicesRoute.id(.PeerLinksList), policy)?
+    b.add(.Post, "/api/v1/peer-links/link", PeerLinksDevicesRoute.id(.PeerLinksLink), policy)?
+    b.add(.Post, "/api/v1/peer-links/unlink", PeerLinksDevicesRoute.id(.PeerLinksUnlink), policy)?
+    b.add(.Post, "/api/v1/peer-links/pair-client", PeerLinksDevicesRoute.id(.PeerLinksPairClient), policy)?
+    b.add(.Post, "/api/v1/peer-links/pair-link", PeerLinksDevicesRoute.id(.PeerLinksPairLink), policy)?
+    b.add(.Get, "/api/v1/peer-links/{peer_id}/threads/{thread_id}/history", PeerLinksDevicesRoute.id(.PeerLinksThreadHistory), policy)?
+    b.add(.Get, "/api/v1/peer-links/{peer_id}/threads/{thread_id}/items/{item_id}", PeerLinksDevicesRoute.id(.PeerLinksThreadItem), policy)?
 
-    b.add(.Get, "/api/v1/devices", ROUTE_W4_DEVICES_LIST, policy)?
-    b.add(.Post, "/api/v1/devices/configure", ROUTE_W4_DEVICES_CONFIGURE, policy)?
-    b.add(.Post, "/api/v1/devices/test-host", ROUTE_W4_DEVICES_TEST_HOST, policy)?
-    b.add(.Post, "/api/v1/devices/{id}/open", ROUTE_W4_DEVICES_OPEN, policy)?
-    b.add(.Post, "/api/v1/devices/{id}/close", ROUTE_W4_DEVICES_CLOSE, policy)?
-    b.add(.Post, "/api/v1/devices/{id}/shutdown", ROUTE_W4_DEVICES_SHUTDOWN, policy)?
-    b.add(.Get, "/api/v1/devices/{id}/detail", ROUTE_W4_DEVICES_DETAIL, policy)?
-    b.add(.Post, "/api/v1/devices/{id}/action", ROUTE_W4_DEVICES_ACTION, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/handoff/start", ROUTE_W4_THREAD_HANDOFF_START, policy)?
+    b.add(.Get, "/api/v1/devices", PeerLinksDevicesRoute.id(.DevicesList), policy)?
+    b.add(.Post, "/api/v1/devices/configure", PeerLinksDevicesRoute.id(.DevicesConfigure), policy)?
+    b.add(.Post, "/api/v1/devices/test-host", PeerLinksDevicesRoute.id(.DevicesTestHost), policy)?
+    b.add(.Post, "/api/v1/devices/{id}/open", PeerLinksDevicesRoute.id(.DevicesOpen), policy)?
+    b.add(.Post, "/api/v1/devices/{id}/close", PeerLinksDevicesRoute.id(.DevicesClose), policy)?
+    b.add(.Post, "/api/v1/devices/{id}/shutdown", PeerLinksDevicesRoute.id(.DevicesShutdown), policy)?
+    b.add(.Get, "/api/v1/devices/{id}/detail", PeerLinksDevicesRoute.id(.DevicesDetail), policy)?
+    b.add(.Post, "/api/v1/devices/{id}/action", PeerLinksDevicesRoute.id(.DevicesAction), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/handoff/start", PeerLinksDevicesRoute.id(.ThreadHandoffStart), policy)?
 }
 
 pub fn dispatch_wave4_route(
@@ -879,33 +924,36 @@ pub fn dispatch_wave4_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
-    if route_id >= ROUTE_W4_PEER_LINKS_LIST && route_id <= ROUTE_W4_PEER_LINKS_THREAD_ITEM {
-        if !check_builtin_module_enabled(fx, "peer_links") {
-            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'peer_links' is disabled"))
+    let .Some(route) = PeerLinksDevicesRoute.from_id(route_id) else { return .None }
+    match route {
+        .PeerLinksList | .PeerLinksLink | .PeerLinksUnlink | .PeerLinksPairClient | .PeerLinksPairLink | .PeerLinksThreadHistory | .PeerLinksThreadItem => {
+            if !check_builtin_module_enabled(fx, "peer_links") {
+                return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'peer_links' is disabled"))
+            }
         }
-    }
-    if route_id >= ROUTE_W4_DEVICES_LIST && route_id <= ROUTE_W4_DEVICES_ACTION {
-        if !check_builtin_module_enabled(fx, "devices") {
-            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'devices' is disabled"))
+        .DevicesList | .DevicesConfigure | .DevicesTestHost | .DevicesOpen | .DevicesClose | .DevicesShutdown | .DevicesDetail | .DevicesAction => {
+            if !check_builtin_module_enabled(fx, "devices") {
+                return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'devices' is disabled"))
+            }
         }
+        .ThreadHandoffStart => {}
     }
-    match route_id {
-        ROUTE_W4_PEER_LINKS_LIST => .Some(handle_w4_peer_links_list(fx))
-        ROUTE_W4_PEER_LINKS_LINK => .Some(handle_w4_peer_links_link(fx, req))
-        ROUTE_W4_PEER_LINKS_UNLINK => .Some(handle_w4_peer_links_unlink(fx, req))
-        ROUTE_W4_PEER_LINKS_PAIR_CLIENT => .Some(handle_w4_peer_links_pair_client(fx))
-        ROUTE_W4_PEER_LINKS_PAIR_LINK => .Some(handle_w4_peer_links_pair_link(fx, req))
-        ROUTE_W4_PEER_LINKS_THREAD_HISTORY => .Some(handle_w4_peer_thread_history(fx, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? "")))
-        ROUTE_W4_PEER_LINKS_THREAD_ITEM => .Some(handle_w4_peer_thread_item(fx, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? ""), decode_path_segment(req.param(2u64) ?? "")))
-        ROUTE_W4_DEVICES_LIST => .Some(handle_w4_devices_list(fx))
-        ROUTE_W4_DEVICES_CONFIGURE => .Some(handle_w4_devices_configure(fx, req))
-        ROUTE_W4_DEVICES_TEST_HOST => .Some(handle_w4_devices_test_host(fx, req))
-        ROUTE_W4_DEVICES_OPEN => .Some(handle_w4_devices_open(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_W4_DEVICES_CLOSE => .Some(handle_w4_devices_close(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_W4_DEVICES_SHUTDOWN => .Some(handle_w4_devices_shutdown(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_W4_DEVICES_DETAIL => .Some(handle_w4_devices_detail(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_W4_DEVICES_ACTION => .Some(handle_w4_devices_action(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_W4_THREAD_HANDOFF_START => .Some(handle_w4_thread_handoff_start(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        _ => .None
+    match route {
+        .PeerLinksList => .Some(handle_w4_peer_links_list(fx))
+        .PeerLinksLink => .Some(handle_w4_peer_links_link(fx, req))
+        .PeerLinksUnlink => .Some(handle_w4_peer_links_unlink(fx, req))
+        .PeerLinksPairClient => .Some(handle_w4_peer_links_pair_client(fx))
+        .PeerLinksPairLink => .Some(handle_w4_peer_links_pair_link(fx, req))
+        .PeerLinksThreadHistory => .Some(handle_w4_peer_thread_history(fx, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? "")))
+        .PeerLinksThreadItem => .Some(handle_w4_peer_thread_item(fx, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? ""), decode_path_segment(req.param(2u64) ?? "")))
+        .DevicesList => .Some(handle_w4_devices_list(fx))
+        .DevicesConfigure => .Some(handle_w4_devices_configure(fx, req))
+        .DevicesTestHost => .Some(handle_w4_devices_test_host(fx, req))
+        .DevicesOpen => .Some(handle_w4_devices_open(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .DevicesClose => .Some(handle_w4_devices_close(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .DevicesShutdown => .Some(handle_w4_devices_shutdown(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .DevicesDetail => .Some(handle_w4_devices_detail(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .DevicesAction => .Some(handle_w4_devices_action(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ThreadHandoffStart => .Some(handle_w4_thread_handoff_start(fx, decode_path_segment(req.param(0u64) ?? ""), req))
     }
 }

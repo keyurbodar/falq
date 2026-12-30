@@ -4,8 +4,26 @@
 /// during a turn (node tunnels above all, since the turn may be waiting on one) cannot run on it.
 namespace server
 
-priv const ROUTE_TUNNEL_WS: u32 = 9910u32
-priv const ROUTE_TERMINAL_WS: u32 = 9911u32
+@derive(Copy, Eq)
+priv enum GatewayRoute {
+    TunnelWs
+    TerminalWs
+}
+
+priv fn GatewayRoute.id(r: GatewayRoute) -> u32 {
+    match r {
+        .TunnelWs => 9910u32
+        .TerminalWs => 9911u32
+    }
+}
+
+priv fn GatewayRoute.from_id(id: u32) -> Option<GatewayRoute> {
+    match id {
+        9910u32 => .Some(.TunnelWs)
+        9911u32 => .Some(.TerminalWs)
+        _ => .None
+    }
+}
 /// Live WebSockets served at once, one worker each.
 pub const MAX_WS_SESSIONS: u64 = 64u64
 /// How long a client may take between its reservation and the socket handover. An older one has vanished.
@@ -183,19 +201,19 @@ pub layer FalqGateway(
 ): http.Exchange needs { store.FalqDb, http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Fs, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
-        b.add(.Get, "/api/v1/tunnel/ws", ROUTE_TUNNEL_WS, http.RoutePolicy { route_kind: .Upgrade })?
-        b.add(.Get, "/ws/terminals/{id}", ROUTE_TERMINAL_WS, http.RoutePolicy { route_kind: .Upgrade })?
+        b.add(.Get, "/api/v1/tunnel/ws", GatewayRoute.id(.TunnelWs), http.RoutePolicy { route_kind: .Upgrade })?
+        b.add(.Get, "/ws/terminals/{id}", GatewayRoute.id(.TerminalWs), http.RoutePolicy { route_kind: .Upgrade })?
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        if req.route_id == ROUTE_TUNNEL_WS || req.route_id == ROUTE_TERMINAL_WS {
+        if GatewayRoute.from_id(req.route_id) is .Some(_) {
             return .Proceed
         }
         http.Exchange.check_head(meta, req)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if req.route_id != ROUTE_TUNNEL_WS && req.route_id != ROUTE_TERMINAL_WS {
+        let .Some(route) = GatewayRoute.from_id(req.route_id) else {
             return http.Exchange.handle(meta, mut req, body)
         }
         m.requests.inc()
@@ -204,11 +222,11 @@ pub layer FalqGateway(
         if !within_rate(limiter, m, limiter.client_key(req, upgrade_token(req), access_key, jwt_secret, now_sec)) {
             return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
         }
-        let allowed_origins: Vec<str> = if req.route_id == ROUTE_TERMINAL_WS { limiter.cors_origins } else { [] }
+        let allowed_origins: Vec<str> = if route == .TerminalWs { limiter.cors_origins } else { [] }
         if refuses_page(limiter, req, allowed_origins) {
             return .Reply(cross_origin_refusal())
         }
-        let target: UpgradeTarget = if req.route_id == ROUTE_TUNNEL_WS {
+        let target: UpgradeTarget = if route == .TunnelWs {
             match authorize_node(req, jwt_secret, now_sec) {
                 .Err(refusal) => {
                     m.auth_rejected.inc()
@@ -228,7 +246,7 @@ pub layer FalqGateway(
             }
             terminal_target(req)
         }
-        let protocol = if req.route_id == ROUTE_TERMINAL_WS { terminal_protocol(req) } else { "" }
+        let protocol = if route == .TerminalWs { terminal_protocol(req) } else { "" }
         let head = match ws_upgrade_head(req, protocol) {
             .Ok(h) => h
             .Err(refusal) => return .Reply(refusal)

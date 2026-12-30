@@ -7,15 +7,47 @@
 /// Route IDs: `9880u32..9888u32` (disjoint from all other modules).
 namespace server
 
-priv const ROUTE_PLUGIN_CATALOGS_LIST: u32 = 9880u32
-priv const ROUTE_PLUGIN_CATALOGS_ADD: u32 = 9881u32
-priv const ROUTE_PLUGIN_CATALOGS_DELETE: u32 = 9882u32
-priv const ROUTE_PLUGIN_CATALOGS_REFRESH: u32 = 9883u32
-priv const ROUTE_PLUGIN_CATALOGS_INSTALL: u32 = 9884u32
-priv const ROUTE_EXT_PANEL_GET: u32 = 9885u32
-priv const ROUTE_EXT_PANEL_ACTION: u32 = 9886u32
-priv const ROUTE_EXT_PANEL_CHECK: u32 = 9887u32
-priv const ROUTE_THEME_DERIVE: u32 = 9888u32
+@derive(Copy, Eq)
+priv enum PluginCatalogRoute {
+    CatalogsList
+    CatalogsAdd
+    CatalogsDelete
+    CatalogsRefresh
+    CatalogsInstall
+    ExtPanelGet
+    ExtPanelAction
+    ExtPanelCheck
+    ThemeDerive
+}
+
+priv fn PluginCatalogRoute.id(r: PluginCatalogRoute) -> u32 {
+    match r {
+        .CatalogsList => 9880u32
+        .CatalogsAdd => 9881u32
+        .CatalogsDelete => 9882u32
+        .CatalogsRefresh => 9883u32
+        .CatalogsInstall => 9884u32
+        .ExtPanelGet => 9885u32
+        .ExtPanelAction => 9886u32
+        .ExtPanelCheck => 9887u32
+        .ThemeDerive => 9888u32
+    }
+}
+
+priv fn PluginCatalogRoute.from_id(id: u32) -> Option<PluginCatalogRoute> {
+    match id {
+        9880u32 => .Some(.CatalogsList)
+        9881u32 => .Some(.CatalogsAdd)
+        9882u32 => .Some(.CatalogsDelete)
+        9883u32 => .Some(.CatalogsRefresh)
+        9884u32 => .Some(.CatalogsInstall)
+        9885u32 => .Some(.ExtPanelGet)
+        9886u32 => .Some(.ExtPanelAction)
+        9887u32 => .Some(.ExtPanelCheck)
+        9888u32 => .Some(.ThemeDerive)
+        _ => .None
+    }
+}
 
 priv const PLUGIN_CATALOGS_META_KEY: str = "plugin_catalogs_json"
 
@@ -447,15 +479,15 @@ priv fn handle_theme_derive(fx: FalqRuntime, req: http.Request) -> http.Response
 
 /// Registers Plugin & Theme System 2.0 routes on `b` using route IDs `9880u32..9888u32`.
 pub fn add_plugin_catalog_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/plugins/catalogs", ROUTE_PLUGIN_CATALOGS_LIST, policy)?
-    b.add(.Post, "/api/v1/plugins/catalogs", ROUTE_PLUGIN_CATALOGS_ADD, policy)?
-    b.add(.Delete, "/api/v1/plugins/catalogs/{id}", ROUTE_PLUGIN_CATALOGS_DELETE, policy)?
-    b.add(.Post, "/api/v1/plugins/catalogs/refresh", ROUTE_PLUGIN_CATALOGS_REFRESH, policy)?
-    b.add(.Post, "/api/v1/plugins/catalogs/install", ROUTE_PLUGIN_CATALOGS_INSTALL, policy)?
-    b.add(.Get, "/api/v1/extensions/{id}/panel", ROUTE_EXT_PANEL_GET, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/panel/action", ROUTE_EXT_PANEL_ACTION, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/panel/check", ROUTE_EXT_PANEL_CHECK, policy)?
-    b.add(.Post, "/api/v1/theme/derive", ROUTE_THEME_DERIVE, policy)?
+    b.add(.Get, "/api/v1/plugins/catalogs", PluginCatalogRoute.id(.CatalogsList), policy)?
+    b.add(.Post, "/api/v1/plugins/catalogs", PluginCatalogRoute.id(.CatalogsAdd), policy)?
+    b.add(.Delete, "/api/v1/plugins/catalogs/{id}", PluginCatalogRoute.id(.CatalogsDelete), policy)?
+    b.add(.Post, "/api/v1/plugins/catalogs/refresh", PluginCatalogRoute.id(.CatalogsRefresh), policy)?
+    b.add(.Post, "/api/v1/plugins/catalogs/install", PluginCatalogRoute.id(.CatalogsInstall), policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/panel", PluginCatalogRoute.id(.ExtPanelGet), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/panel/action", PluginCatalogRoute.id(.ExtPanelAction), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/panel/check", PluginCatalogRoute.id(.ExtPanelCheck), policy)?
+    b.add(.Post, "/api/v1/theme/derive", PluginCatalogRoute.id(.ThemeDerive), policy)?
 }
 
 /// Dispatches a matched Plugin & Theme System 2.0 route (`9880u32..9888u32`), returning `.Some(response)` when matched.
@@ -464,16 +496,16 @@ pub fn dispatch_plugin_catalog_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
-    match route_id {
-        ROUTE_PLUGIN_CATALOGS_LIST => .Some(handle_catalogs_list(fx))
-        ROUTE_PLUGIN_CATALOGS_ADD => .Some(handle_catalogs_add(fx, req))
-        ROUTE_PLUGIN_CATALOGS_DELETE => .Some(handle_catalogs_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_PLUGIN_CATALOGS_REFRESH => .Some(handle_catalogs_refresh(fx, req))
-        ROUTE_PLUGIN_CATALOGS_INSTALL => .Some(handle_catalogs_install(fx, req))
-        ROUTE_EXT_PANEL_GET => .Some(handle_ext_panel_get(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_EXT_PANEL_ACTION => .Some(handle_ext_panel_action(fx, req, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_EXT_PANEL_CHECK => .Some(handle_ext_panel_check(fx, req, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_THEME_DERIVE => .Some(handle_theme_derive(fx, req))
-        _ => .None
+    match PluginCatalogRoute.from_id(route_id) {
+        .Some(.CatalogsList) => .Some(handle_catalogs_list(fx))
+        .Some(.CatalogsAdd) => .Some(handle_catalogs_add(fx, req))
+        .Some(.CatalogsDelete) => .Some(handle_catalogs_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .Some(.CatalogsRefresh) => .Some(handle_catalogs_refresh(fx, req))
+        .Some(.CatalogsInstall) => .Some(handle_catalogs_install(fx, req))
+        .Some(.ExtPanelGet) => .Some(handle_ext_panel_get(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .Some(.ExtPanelAction) => .Some(handle_ext_panel_action(fx, req, decode_path_segment(req.param(0u64) ?? "")))
+        .Some(.ExtPanelCheck) => .Some(handle_ext_panel_check(fx, req, decode_path_segment(req.param(0u64) ?? "")))
+        .Some(.ThemeDerive) => .Some(handle_theme_derive(fx, req))
+        .None => .None
     }
 }

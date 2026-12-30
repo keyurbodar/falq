@@ -2,11 +2,35 @@
 /// and serves the live SSE streams and the `/ws` upgrade.
 namespace server
 
-priv const ROUTE_THREAD_STREAM: u32 = 9901u32
-priv const ROUTE_METRICS: u32 = 9902u32
-priv const ROUTE_APP_STREAM: u32 = 9903u32
-priv const ROUTE_WS: u32 = 9904u32
-priv const ROUTE_PROMETHEUS: u32 = 9907u32
+@derive(Copy, Eq)
+priv enum MiddlewareRoute {
+    ThreadStream
+    Metrics
+    AppStream
+    Ws
+    Prometheus
+}
+
+priv fn MiddlewareRoute.id(r: MiddlewareRoute) -> u32 {
+    match r {
+        .ThreadStream => 9901u32
+        .Metrics => 9902u32
+        .AppStream => 9903u32
+        .Ws => 9904u32
+        .Prometheus => 9907u32
+    }
+}
+
+priv fn MiddlewareRoute.from_id(id: u32) -> Option<MiddlewareRoute> {
+    match id {
+        9901u32 => .Some(.ThreadStream)
+        9902u32 => .Some(.Metrics)
+        9903u32 => .Some(.AppStream)
+        9904u32 => .Some(.Ws)
+        9907u32 => .Some(.Prometheus)
+        _ => .None
+    }
+}
 
 /// What the server takes of a request, chunked or not, before it reads the body. Only the routes that name a larger
 /// `max_body` themselves, which are the uploads, take more.
@@ -230,7 +254,7 @@ pub fn request_token(req: http.Request) -> str {
     if req.header("X-Falq-Token") is .Some(tok) {
         return tok
     }
-    if req.route_id == ROUTE_WS {
+    if MiddlewareRoute.from_id(req.route_id) == .Some(.Ws) {
         for p in offered_protocols(req) {
             if p.starts_with(WS_BEARER_PROTOCOL) {
                 return p[WS_BEARER_PROTOCOL.len()..p.len()].clone()
@@ -566,11 +590,11 @@ pub layer FalqExchange(
 ): http.Exchange needs { store.FalqDb, http.Exchange, http.SseHub, WsAcceptor, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
-        b.add(.Get, "/api/v1/threads/{id}/stream", ROUTE_THREAD_STREAM)?
-        b.add(.Get, "/api/v1/metrics", ROUTE_METRICS)?
-        b.add(.Get, "/metrics", ROUTE_PROMETHEUS)?
-        b.add(.Get, "/api/v1/events/stream", ROUTE_APP_STREAM)?
-        b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { max_body: .Some(0u64) })?
+        b.add(.Get, "/api/v1/threads/{id}/stream", MiddlewareRoute.id(.ThreadStream))?
+        b.add(.Get, "/api/v1/metrics", MiddlewareRoute.id(.Metrics))?
+        b.add(.Get, "/metrics", MiddlewareRoute.id(.Prometheus))?
+        b.add(.Get, "/api/v1/events/stream", MiddlewareRoute.id(.AppStream))?
+        b.add(.Get, "/ws", MiddlewareRoute.id(.Ws), http.RoutePolicy { max_body: .Some(0u64) })?
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -579,7 +603,7 @@ pub layer FalqExchange(
             return .Proceed
         }
         // `handle` admits `/ws`, because it needs what the token proved. No body is read before it does.
-        if req.route_id != ROUTE_WS && admit(req, access_key, jwt_secret, limiter, m, sessions) is .Err(res) {
+        if MiddlewareRoute.from_id(req.route_id) != .Some(.Ws) && admit(req, access_key, jwt_secret, limiter, m, sessions) is .Err(res) {
             return .Reply(finish_reply(req, res, limiter.readable(req)))
         }
         http.Exchange.check_head(meta, req)
@@ -593,12 +617,12 @@ pub layer FalqExchange(
         if req.match_status != 200u16 && admit(req, access_key, jwt_secret, limiter, m, sessions) is .Err(res) {
             return .Reply(finish_reply(req, res, limiter.readable(req)))
         }
-        let out: http.Outcome = match req.route_id {
-            ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
-            ROUTE_APP_STREAM => live_stream(hub, meta.conn_id, req, agent.APP_EVENTS_TOPIC, false)
-            ROUTE_METRICS => .Reply(http.Response.json(200u16, m.snapshot()))
-            ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
-            ROUTE_WS => match admit(req, access_key, jwt_secret, limiter, m, sessions) {
+        let out: http.Outcome = match MiddlewareRoute.from_id(req.route_id) {
+            .Some(.ThreadStream) => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
+            .Some(.AppStream) => live_stream(hub, meta.conn_id, req, agent.APP_EVENTS_TOPIC, false)
+            .Some(.Metrics) => .Reply(http.Response.json(200u16, m.snapshot()))
+            .Some(.Prometheus) => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
+            .Some(.Ws) => match admit(req, access_key, jwt_secret, limiter, m, sessions) {
                 .Err(res) => .Reply(res)
                 .Ok(auth) => if refuses_page(limiter, req, limiter.cors_origins) {
                     .Reply(cross_origin_refusal())
@@ -612,7 +636,7 @@ pub layer FalqExchange(
                     }
                 }
             }
-            _ => http.Exchange.handle(meta, mut req, body)
+            .None => http.Exchange.handle(meta, mut req, body)
         }
         finish_outcome(req, move out, limiter.readable(req))
     }

@@ -5,9 +5,29 @@ namespace server
 /// The operations that unblock or end what is running; [[is_control_request]] is their routes.
 priv const CONTROL_OPERATIONS: [str; 12] = ["steer_turn", "abort_turn", "force_stop_turn", "resume_queue", "confirm_turn", "answer_question", "answer_secret", "answer_link", "answer_handoff", "cancel_subagent", "promote_queued_message", "delete_btw_topic"]
 
-priv const ROUTE_HEALTH: u32 = 9905u32
-priv const ROUTE_STATS: u32 = 9906u32
-priv const ROUTE_OPENAPI: u32 = 9908u32
+@derive(Copy, Eq)
+priv enum ApiControlRoute {
+    Health
+    Stats
+    OpenApi
+}
+
+priv fn ApiControlRoute.id(r: ApiControlRoute) -> u32 {
+    match r {
+        .Health => 9905u32
+        .Stats => 9906u32
+        .OpenApi => 9908u32
+    }
+}
+
+priv fn ApiControlRoute.from_id(id: u32) -> Option<ApiControlRoute> {
+    match id {
+        9905u32 => .Some(.Health)
+        9906u32 => .Some(.Stats)
+        9908u32 => .Some(.OpenApi)
+        _ => .None
+    }
+}
 
 /// Whether `method path` is the route of one of [[CONTROL_OPERATIONS]].
 priv fn is_control_route(method: http.Method, path: str) -> bool {
@@ -39,19 +59,19 @@ priv fn is_control_request(req: http.Request) -> bool {
 pub layer FalqEdge(environment_id: str): http.App needs { http.App, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        b.add(.Get, "/api/v1/health", ROUTE_HEALTH)?
-        b.add(.Get, "/api/v1/stats", ROUTE_STATS)?
-        b.add(.Get, "/openapi.json", ROUTE_OPENAPI)?
+        b.add(.Get, "/api/v1/health", ApiControlRoute.id(.Health))?
+        b.add(.Get, "/api/v1/stats", ApiControlRoute.id(.Stats))?
+        b.add(.Get, "/openapi.json", ApiControlRoute.id(.OpenApi))?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        match req.route_id {
-            ROUTE_HEALTH => {
+        match ApiControlRoute.from_id(req.route_id) {
+            .Some(.Health) => {
                 http.Response.json(200u16, HealthReply { status: "ok", engine: "falq-blood", version: SERVER_VERSION, environment_id: environment_id.clone(), hostname: machine_hostname() })
             }
-            ROUTE_STATS => http.Response.json(200u16, store.read_sys_stats())
-            ROUTE_OPENAPI => openapi_response()
-            _ => http.App.handle(mut req)
+            .Some(.Stats) => http.Response.json(200u16, store.read_sys_stats())
+            .Some(.OpenApi) => openapi_response()
+            .None => http.App.handle(mut req)
         }
     }
 }

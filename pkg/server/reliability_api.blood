@@ -2,14 +2,44 @@
 /// Hibernation, Stall Watchdog, Cross-Host Session Search, and Host Boundary (`9890u32..9897u32`).
 namespace server
 
-priv const ROUTE_HIBERNATION_POLICY_GET: u32 = 9890u32
-priv const ROUTE_HIBERNATION_POLICY_POST: u32 = 9891u32
-priv const ROUTE_HIBERNATION_SWEEP: u32 = 9892u32
-priv const ROUTE_DIAGNOSTICS_HANGS_GET: u32 = 9893u32
-priv const ROUTE_DIAGNOSTICS_HANGS_RECORD: u32 = 9894u32
-priv const ROUTE_SEARCH_SESSIONS: u32 = 9895u32
-priv const ROUTE_HOSTS_BOUNDARY_GET: u32 = 9896u32
-priv const ROUTE_HOSTS_BOUNDARY_CHECK: u32 = 9897u32
+@derive(Copy, Eq)
+priv enum ReliabilityRoute {
+    HibernationPolicyGet
+    HibernationPolicyPost
+    HibernationSweep
+    DiagnosticsHangsGet
+    DiagnosticsHangsRecord
+    SearchSessions
+    HostsBoundaryGet
+    HostsBoundaryCheck
+}
+
+priv fn ReliabilityRoute.id(r: ReliabilityRoute) -> u32 {
+    match r {
+        .HibernationPolicyGet => 9890u32
+        .HibernationPolicyPost => 9891u32
+        .HibernationSweep => 9892u32
+        .DiagnosticsHangsGet => 9893u32
+        .DiagnosticsHangsRecord => 9894u32
+        .SearchSessions => 9895u32
+        .HostsBoundaryGet => 9896u32
+        .HostsBoundaryCheck => 9897u32
+    }
+}
+
+priv fn ReliabilityRoute.from_id(id: u32) -> Option<ReliabilityRoute> {
+    match id {
+        9890u32 => .Some(.HibernationPolicyGet)
+        9891u32 => .Some(.HibernationPolicyPost)
+        9892u32 => .Some(.HibernationSweep)
+        9893u32 => .Some(.DiagnosticsHangsGet)
+        9894u32 => .Some(.DiagnosticsHangsRecord)
+        9895u32 => .Some(.SearchSessions)
+        9896u32 => .Some(.HostsBoundaryGet)
+        9897u32 => .Some(.HostsBoundaryCheck)
+        _ => .None
+    }
+}
 
 @derive(std.Json)
 priv struct HibernationPolicyReply {
@@ -479,14 +509,14 @@ priv fn handle_hosts_boundary_check(req: http.Request) -> http.Response {
 }
 
 pub fn add_reliability_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/hibernation/policy", ROUTE_HIBERNATION_POLICY_GET, policy)?
-    b.add(.Post, "/api/v1/hibernation/policy", ROUTE_HIBERNATION_POLICY_POST, policy)?
-    b.add(.Post, "/api/v1/hibernation/sweep", ROUTE_HIBERNATION_SWEEP, policy)?
-    b.add(.Get, "/api/v1/diagnostics/hangs", ROUTE_DIAGNOSTICS_HANGS_GET, policy)?
-    b.add(.Post, "/api/v1/diagnostics/hangs/record", ROUTE_DIAGNOSTICS_HANGS_RECORD, policy)?
-    b.add(.Get, "/api/v1/search/sessions", ROUTE_SEARCH_SESSIONS, policy)?
-    b.add(.Get, "/api/v1/hosts/boundary", ROUTE_HOSTS_BOUNDARY_GET, policy)?
-    b.add(.Post, "/api/v1/hosts/boundary/check", ROUTE_HOSTS_BOUNDARY_CHECK, policy)?
+    b.add(.Get, "/api/v1/hibernation/policy", ReliabilityRoute.id(.HibernationPolicyGet), policy)?
+    b.add(.Post, "/api/v1/hibernation/policy", ReliabilityRoute.id(.HibernationPolicyPost), policy)?
+    b.add(.Post, "/api/v1/hibernation/sweep", ReliabilityRoute.id(.HibernationSweep), policy)?
+    b.add(.Get, "/api/v1/diagnostics/hangs", ReliabilityRoute.id(.DiagnosticsHangsGet), policy)?
+    b.add(.Post, "/api/v1/diagnostics/hangs/record", ReliabilityRoute.id(.DiagnosticsHangsRecord), policy)?
+    b.add(.Get, "/api/v1/search/sessions", ReliabilityRoute.id(.SearchSessions), policy)?
+    b.add(.Get, "/api/v1/hosts/boundary", ReliabilityRoute.id(.HostsBoundaryGet), policy)?
+    b.add(.Post, "/api/v1/hosts/boundary/check", ReliabilityRoute.id(.HostsBoundaryCheck), policy)?
 }
 
 pub fn dispatch_reliability_route(
@@ -494,15 +524,15 @@ pub fn dispatch_reliability_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
-    match route_id {
-        ROUTE_HIBERNATION_POLICY_GET => .Some(handle_hibernation_policy_get(fx))
-        ROUTE_HIBERNATION_POLICY_POST => .Some(handle_hibernation_policy_post(fx, req))
-        ROUTE_HIBERNATION_SWEEP => .Some(handle_hibernation_sweep(fx, req))
-        ROUTE_DIAGNOSTICS_HANGS_GET => .Some(handle_diagnostics_hangs_get(fx))
-        ROUTE_DIAGNOSTICS_HANGS_RECORD => .Some(handle_diagnostics_hangs_record(fx, req))
-        ROUTE_SEARCH_SESSIONS => .Some(handle_search_sessions(fx, req))
-        ROUTE_HOSTS_BOUNDARY_GET => .Some(handle_hosts_boundary_get(fx))
-        ROUTE_HOSTS_BOUNDARY_CHECK => .Some(handle_hosts_boundary_check(req))
-        _ => .None
+    match ReliabilityRoute.from_id(route_id) {
+        .Some(.HibernationPolicyGet) => .Some(handle_hibernation_policy_get(fx))
+        .Some(.HibernationPolicyPost) => .Some(handle_hibernation_policy_post(fx, req))
+        .Some(.HibernationSweep) => .Some(handle_hibernation_sweep(fx, req))
+        .Some(.DiagnosticsHangsGet) => .Some(handle_diagnostics_hangs_get(fx))
+        .Some(.DiagnosticsHangsRecord) => .Some(handle_diagnostics_hangs_record(fx, req))
+        .Some(.SearchSessions) => .Some(handle_search_sessions(fx, req))
+        .Some(.HostsBoundaryGet) => .Some(handle_hosts_boundary_get(fx))
+        .Some(.HostsBoundaryCheck) => .Some(handle_hosts_boundary_check(req))
+        .None => .None
     }
 }

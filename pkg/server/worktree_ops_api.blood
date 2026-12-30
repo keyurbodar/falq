@@ -2,16 +2,50 @@
 /// preserved branches, multi-repo scan & task-folders, `/proc` port discovery, and repo config (`9860..9869`).
 namespace server
 
-priv const ROUTE_WT_CHECKPOINTS_GET: u32 = 9860u32
-priv const ROUTE_WT_CHECKPOINTS_POST: u32 = 9861u32
-priv const ROUTE_WT_CLEANUP_PREVIEW: u32 = 9862u32
-priv const ROUTE_WT_CLEANUP_RUN: u32 = 9863u32
-priv const ROUTE_WT_PRESERVED_LIST: u32 = 9864u32
-priv const ROUTE_WT_PRESERVED_RESOLVE: u32 = 9865u32
-priv const ROUTE_MULTI_REPO_SCAN: u32 = 9866u32
-priv const ROUTE_MULTI_REPO_TASK_FOLDER: u32 = 9867u32
-priv const ROUTE_WT_PORTS: u32 = 9868u32
-priv const ROUTE_WT_CONFIG: u32 = 9869u32
+@derive(Copy, Eq)
+priv enum WorktreeOpsRoute {
+    CheckpointsGet
+    CheckpointsPost
+    CleanupPreview
+    CleanupRun
+    PreservedList
+    PreservedResolve
+    MultiRepoScan
+    MultiRepoTaskFolder
+    Ports
+    Config
+}
+
+priv fn WorktreeOpsRoute.id(r: WorktreeOpsRoute) -> u32 {
+    match r {
+        .CheckpointsGet => 9860u32
+        .CheckpointsPost => 9861u32
+        .CleanupPreview => 9862u32
+        .CleanupRun => 9863u32
+        .PreservedList => 9864u32
+        .PreservedResolve => 9865u32
+        .MultiRepoScan => 9866u32
+        .MultiRepoTaskFolder => 9867u32
+        .Ports => 9868u32
+        .Config => 9869u32
+    }
+}
+
+priv fn WorktreeOpsRoute.from_id(id: u32) -> Option<WorktreeOpsRoute> {
+    match id {
+        9860u32 => .Some(.CheckpointsGet)
+        9861u32 => .Some(.CheckpointsPost)
+        9862u32 => .Some(.CleanupPreview)
+        9863u32 => .Some(.CleanupRun)
+        9864u32 => .Some(.PreservedList)
+        9865u32 => .Some(.PreservedResolve)
+        9866u32 => .Some(.MultiRepoScan)
+        9867u32 => .Some(.MultiRepoTaskFolder)
+        9868u32 => .Some(.Ports)
+        9869u32 => .Some(.Config)
+        _ => .None
+    }
+}
 
 priv const WT_CHECKPOINT_EVENT: str = scm.WT_CHECKPOINT_EVENT
 
@@ -529,16 +563,16 @@ pub fn handle_worktree_config_get(fx: FalqRuntime, req: http.Request) -> http.Re
 }
 
 pub fn add_worktree_ops_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/worktrees/checkpoints", ROUTE_WT_CHECKPOINTS_GET, policy)?
-    b.add(.Post, "/api/v1/worktrees/checkpoints", ROUTE_WT_CHECKPOINTS_POST, policy)?
-    b.add(.Post, "/api/v1/worktrees/cleanup/preview", ROUTE_WT_CLEANUP_PREVIEW, policy)?
-    b.add(.Post, "/api/v1/worktrees/cleanup/run", ROUTE_WT_CLEANUP_RUN, policy)?
-    b.add(.Get, "/api/v1/worktrees/preserved-branches", ROUTE_WT_PRESERVED_LIST, policy)?
-    b.add(.Post, "/api/v1/worktrees/preserved-branches/resolve", ROUTE_WT_PRESERVED_RESOLVE, policy)?
-    b.add(.Post, "/api/v1/projects/multi-repo/scan", ROUTE_MULTI_REPO_SCAN, policy)?
-    b.add(.Post, "/api/v1/projects/multi-repo/task-folder", ROUTE_MULTI_REPO_TASK_FOLDER, policy)?
-    b.add(.Get, "/api/v1/worktrees/ports", ROUTE_WT_PORTS, policy)?
-    b.add(.Get, "/api/v1/worktrees/config", ROUTE_WT_CONFIG, policy)?
+    b.add(.Get, "/api/v1/worktrees/checkpoints", WorktreeOpsRoute.id(.CheckpointsGet), policy)?
+    b.add(.Post, "/api/v1/worktrees/checkpoints", WorktreeOpsRoute.id(.CheckpointsPost), policy)?
+    b.add(.Post, "/api/v1/worktrees/cleanup/preview", WorktreeOpsRoute.id(.CleanupPreview), policy)?
+    b.add(.Post, "/api/v1/worktrees/cleanup/run", WorktreeOpsRoute.id(.CleanupRun), policy)?
+    b.add(.Get, "/api/v1/worktrees/preserved-branches", WorktreeOpsRoute.id(.PreservedList), policy)?
+    b.add(.Post, "/api/v1/worktrees/preserved-branches/resolve", WorktreeOpsRoute.id(.PreservedResolve), policy)?
+    b.add(.Post, "/api/v1/projects/multi-repo/scan", WorktreeOpsRoute.id(.MultiRepoScan), policy)?
+    b.add(.Post, "/api/v1/projects/multi-repo/task-folder", WorktreeOpsRoute.id(.MultiRepoTaskFolder), policy)?
+    b.add(.Get, "/api/v1/worktrees/ports", WorktreeOpsRoute.id(.Ports), policy)?
+    b.add(.Get, "/api/v1/worktrees/config", WorktreeOpsRoute.id(.Config), policy)?
 }
 
 pub fn dispatch_worktree_ops_route(
@@ -546,17 +580,17 @@ pub fn dispatch_worktree_ops_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
-    match route_id {
-        ROUTE_WT_CHECKPOINTS_GET => .Some(handle_worktree_checkpoints_get(fx, req))
-        ROUTE_WT_CHECKPOINTS_POST => .Some(handle_worktree_checkpoints_post(fx, req))
-        ROUTE_WT_CLEANUP_PREVIEW => .Some(handle_worktree_cleanup_preview(req))
-        ROUTE_WT_CLEANUP_RUN => .Some(handle_worktree_cleanup_run(fx, req))
-        ROUTE_WT_PRESERVED_LIST => .Some(handle_preserved_branches_list(fx, req))
-        ROUTE_WT_PRESERVED_RESOLVE => .Some(handle_preserved_branches_resolve(fx, req))
-        ROUTE_MULTI_REPO_SCAN => .Some(handle_multi_repo_scan(req))
-        ROUTE_MULTI_REPO_TASK_FOLDER => .Some(handle_multi_repo_task_folder(req))
-        ROUTE_WT_PORTS => .Some(handle_worktree_ports_get(fx, req))
-        ROUTE_WT_CONFIG => .Some(handle_worktree_config_get(fx, req))
-        _ => .None
+    match WorktreeOpsRoute.from_id(route_id) {
+        .Some(.CheckpointsGet) => .Some(handle_worktree_checkpoints_get(fx, req))
+        .Some(.CheckpointsPost) => .Some(handle_worktree_checkpoints_post(fx, req))
+        .Some(.CleanupPreview) => .Some(handle_worktree_cleanup_preview(req))
+        .Some(.CleanupRun) => .Some(handle_worktree_cleanup_run(fx, req))
+        .Some(.PreservedList) => .Some(handle_preserved_branches_list(fx, req))
+        .Some(.PreservedResolve) => .Some(handle_preserved_branches_resolve(fx, req))
+        .Some(.MultiRepoScan) => .Some(handle_multi_repo_scan(req))
+        .Some(.MultiRepoTaskFolder) => .Some(handle_multi_repo_task_folder(req))
+        .Some(.Ports) => .Some(handle_worktree_ports_get(fx, req))
+        .Some(.Config) => .Some(handle_worktree_config_get(fx, req))
+        .None => .None
     }
 }

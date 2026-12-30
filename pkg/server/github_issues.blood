@@ -7,25 +7,77 @@ namespace server
 
 // ---- route IDs (9820..9834, 9870..9873; disjoint from parity 9800..9819, usage_limits 9840..9849, worktree_ops 9860..9869, gateway 9910..9911, ext_api 9950..10004) ----
 
-priv const ROUTE_GH_ISSUES_LIST: u32 = 9820u32
-priv const ROUTE_GH_ISSUES_TEMPLATES: u32 = 9821u32
-priv const ROUTE_GH_ISSUES_GET: u32 = 9822u32
-priv const ROUTE_GH_ISSUES_CREATE: u32 = 9823u32
-priv const ROUTE_GH_ISSUES_UPDATE: u32 = 9824u32
-priv const ROUTE_GH_ISSUES_COMMENT: u32 = 9825u32
-priv const ROUTE_GH_ISSUES_REACTION: u32 = 9826u32
-priv const ROUTE_GH_ISSUES_THREADS: u32 = 9827u32
-priv const ROUTE_GH_PR_GUIDE: u32 = 9828u32
-priv const ROUTE_GH_PR_ARTIFACTS: u32 = 9829u32
-priv const ROUTE_GH_PR_STACK: u32 = 9830u32
-priv const ROUTE_GH_REPOS_LOOKUP: u32 = 9831u32
-priv const ROUTE_GH_REPOS_PUBLISH: u32 = 9832u32
-priv const ROUTE_GH_REPOS_STAR_GET: u32 = 9833u32
-priv const ROUTE_GH_REPOS_STAR_POST: u32 = 9834u32
-priv const ROUTE_GH_ISSUES_CANDIDATES: u32 = 9870u32
-priv const ROUTE_GH_ISSUES_SUMMARIES: u32 = 9871u32
-priv const ROUTE_GH_ISSUES_COMMENTS_GET: u32 = 9872u32
-priv const ROUTE_GH_PR_GUIDE_POST: u32 = 9873u32
+@derive(Copy, Eq)
+priv enum GithubIssuesRoute {
+    IssuesList
+    IssuesTemplates
+    IssuesGet
+    IssuesCreate
+    IssuesUpdate
+    IssuesComment
+    IssuesReaction
+    IssuesThreads
+    PrGuide
+    PrArtifacts
+    PrStack
+    ReposLookup
+    ReposPublish
+    ReposStarGet
+    ReposStarPost
+    IssuesCandidates
+    IssuesSummaries
+    IssuesCommentsGet
+    PrGuidePost
+}
+
+priv fn GithubIssuesRoute.id(r: GithubIssuesRoute) -> u32 {
+    match r {
+        .IssuesList => 9820u32
+        .IssuesTemplates => 9821u32
+        .IssuesGet => 9822u32
+        .IssuesCreate => 9823u32
+        .IssuesUpdate => 9824u32
+        .IssuesComment => 9825u32
+        .IssuesReaction => 9826u32
+        .IssuesThreads => 9827u32
+        .PrGuide => 9828u32
+        .PrArtifacts => 9829u32
+        .PrStack => 9830u32
+        .ReposLookup => 9831u32
+        .ReposPublish => 9832u32
+        .ReposStarGet => 9833u32
+        .ReposStarPost => 9834u32
+        .IssuesCandidates => 9870u32
+        .IssuesSummaries => 9871u32
+        .IssuesCommentsGet => 9872u32
+        .PrGuidePost => 9873u32
+    }
+}
+
+priv fn GithubIssuesRoute.from_id(id: u32) -> Option<GithubIssuesRoute> {
+    match id {
+        9820u32 => .Some(.IssuesList)
+        9821u32 => .Some(.IssuesTemplates)
+        9822u32 => .Some(.IssuesGet)
+        9823u32 => .Some(.IssuesCreate)
+        9824u32 => .Some(.IssuesUpdate)
+        9825u32 => .Some(.IssuesComment)
+        9826u32 => .Some(.IssuesReaction)
+        9827u32 => .Some(.IssuesThreads)
+        9828u32 => .Some(.PrGuide)
+        9829u32 => .Some(.PrArtifacts)
+        9830u32 => .Some(.PrStack)
+        9831u32 => .Some(.ReposLookup)
+        9832u32 => .Some(.ReposPublish)
+        9833u32 => .Some(.ReposStarGet)
+        9834u32 => .Some(.ReposStarPost)
+        9870u32 => .Some(.IssuesCandidates)
+        9871u32 => .Some(.IssuesSummaries)
+        9872u32 => .Some(.IssuesCommentsGet)
+        9873u32 => .Some(.PrGuidePost)
+        _ => .None
+    }
+}
 
 priv const GH_TEMPLATE_MAX_BYTES: u64 = 262_144u64
 priv const GH_TEMPLATE_MAX_COUNT: u64 = 50u64
@@ -38,25 +90,25 @@ priv const GH_ISSUE_SUMMARIES_MAX_COUNT: u64 = 50u64
 
 /// Registers the GitHub Issues, PR Guide/Artifacts/Stack, and Repo REST endpoints on `b`.
 pub fn add_github_ext_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/github/issues", ROUTE_GH_ISSUES_LIST, policy)?
-    b.add(.Get, "/api/v1/github/issues/templates", ROUTE_GH_ISSUES_TEMPLATES, policy)?
-    b.add(.Get, "/api/v1/github/issues/candidates", ROUTE_GH_ISSUES_CANDIDATES, policy)?
-    b.add(.Post, "/api/v1/github/issues/summaries", ROUTE_GH_ISSUES_SUMMARIES, policy)?
-    b.add(.Get, "/api/v1/github/issues/{number}", ROUTE_GH_ISSUES_GET, policy)?
-    b.add(.Post, "/api/v1/github/issues", ROUTE_GH_ISSUES_CREATE, policy)?
-    b.add(.Patch, "/api/v1/github/issues/{number}", ROUTE_GH_ISSUES_UPDATE, policy)?
-    b.add(.Get, "/api/v1/github/issues/{number}/comments", ROUTE_GH_ISSUES_COMMENTS_GET, policy)?
-    b.add(.Post, "/api/v1/github/issues/{number}/comments", ROUTE_GH_ISSUES_COMMENT, policy)?
-    b.add(.Post, "/api/v1/github/issues/{number}/reactions", ROUTE_GH_ISSUES_REACTION, policy)?
-    b.add(.Get, "/api/v1/github/issues/{number}/threads", ROUTE_GH_ISSUES_THREADS, policy)?
-    b.add(.Get, "/api/v1/github/prs/{number}/guide", ROUTE_GH_PR_GUIDE, policy)?
-    b.add(.Post, "/api/v1/github/prs/{number}/guide", ROUTE_GH_PR_GUIDE_POST, policy)?
-    b.add(.Get, "/api/v1/github/prs/{number}/artifacts", ROUTE_GH_PR_ARTIFACTS, policy)?
-    b.add(.Get, "/api/v1/github/prs/{number}/stack", ROUTE_GH_PR_STACK, policy)?
-    b.add(.Get, "/api/v1/github/repos/lookup", ROUTE_GH_REPOS_LOOKUP, policy)?
-    b.add(.Post, "/api/v1/github/repos/publish", ROUTE_GH_REPOS_PUBLISH, policy)?
-    b.add(.Get, "/api/v1/github/repos/star", ROUTE_GH_REPOS_STAR_GET, policy)?
-    b.add(.Post, "/api/v1/github/repos/star", ROUTE_GH_REPOS_STAR_POST, policy)?
+    b.add(.Get, "/api/v1/github/issues", GithubIssuesRoute.id(.IssuesList), policy)?
+    b.add(.Get, "/api/v1/github/issues/templates", GithubIssuesRoute.id(.IssuesTemplates), policy)?
+    b.add(.Get, "/api/v1/github/issues/candidates", GithubIssuesRoute.id(.IssuesCandidates), policy)?
+    b.add(.Post, "/api/v1/github/issues/summaries", GithubIssuesRoute.id(.IssuesSummaries), policy)?
+    b.add(.Get, "/api/v1/github/issues/{number}", GithubIssuesRoute.id(.IssuesGet), policy)?
+    b.add(.Post, "/api/v1/github/issues", GithubIssuesRoute.id(.IssuesCreate), policy)?
+    b.add(.Patch, "/api/v1/github/issues/{number}", GithubIssuesRoute.id(.IssuesUpdate), policy)?
+    b.add(.Get, "/api/v1/github/issues/{number}/comments", GithubIssuesRoute.id(.IssuesCommentsGet), policy)?
+    b.add(.Post, "/api/v1/github/issues/{number}/comments", GithubIssuesRoute.id(.IssuesComment), policy)?
+    b.add(.Post, "/api/v1/github/issues/{number}/reactions", GithubIssuesRoute.id(.IssuesReaction), policy)?
+    b.add(.Get, "/api/v1/github/issues/{number}/threads", GithubIssuesRoute.id(.IssuesThreads), policy)?
+    b.add(.Get, "/api/v1/github/prs/{number}/guide", GithubIssuesRoute.id(.PrGuide), policy)?
+    b.add(.Post, "/api/v1/github/prs/{number}/guide", GithubIssuesRoute.id(.PrGuidePost), policy)?
+    b.add(.Get, "/api/v1/github/prs/{number}/artifacts", GithubIssuesRoute.id(.PrArtifacts), policy)?
+    b.add(.Get, "/api/v1/github/prs/{number}/stack", GithubIssuesRoute.id(.PrStack), policy)?
+    b.add(.Get, "/api/v1/github/repos/lookup", GithubIssuesRoute.id(.ReposLookup), policy)?
+    b.add(.Post, "/api/v1/github/repos/publish", GithubIssuesRoute.id(.ReposPublish), policy)?
+    b.add(.Get, "/api/v1/github/repos/star", GithubIssuesRoute.id(.ReposStarGet), policy)?
+    b.add(.Post, "/api/v1/github/repos/star", GithubIssuesRoute.id(.ReposStarPost), policy)?
 }
 
 /// Dispatches a matched GitHub REST route (`9820u32`..`9834u32`, `9870u32`..`9873u32`), or returns `.None` for other route IDs.
@@ -65,32 +117,30 @@ pub fn dispatch_github_ext_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
-    if (route_id >= 9820u32 && route_id <= 9834u32) || (route_id >= 9870u32 && route_id <= 9873u32) {
-        if !check_builtin_module_enabled(fx, "github") {
-            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'github' is disabled"))
-        }
+    let .Some(route) = GithubIssuesRoute.from_id(route_id) else { return .None }
+    if !check_builtin_module_enabled(fx, "github") {
+        return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'github' is disabled"))
     }
-    match route_id {
-        ROUTE_GH_ISSUES_LIST => .Some(gh_ext_reply(try handle_gh_issues_list(fx, req)))
-        ROUTE_GH_ISSUES_TEMPLATES => .Some(gh_ext_reply(try handle_gh_issues_templates(req)))
-        ROUTE_GH_ISSUES_CANDIDATES => .Some(gh_ext_reply(try handle_gh_issues_candidates(fx, req)))
-        ROUTE_GH_ISSUES_SUMMARIES => .Some(gh_ext_reply(try handle_gh_issues_summaries(fx, req)))
-        ROUTE_GH_ISSUES_GET => .Some(gh_ext_reply(try handle_gh_issues_get(fx, req)))
-        ROUTE_GH_ISSUES_CREATE => .Some(gh_ext_reply(try handle_gh_issues_create(fx, req)))
-        ROUTE_GH_ISSUES_UPDATE => .Some(gh_ext_reply(try handle_gh_issues_update(fx, req)))
-        ROUTE_GH_ISSUES_COMMENTS_GET => .Some(gh_ext_reply(try handle_gh_issues_comments_get(fx, req)))
-        ROUTE_GH_ISSUES_COMMENT => .Some(gh_ext_reply(try handle_gh_issues_comment(fx, req)))
-        ROUTE_GH_ISSUES_REACTION => .Some(gh_ext_reply(try handle_gh_issues_reaction(fx, req)))
-        ROUTE_GH_ISSUES_THREADS => .Some(gh_ext_reply(try handle_gh_issues_threads(fx, req)))
-        ROUTE_GH_PR_GUIDE => .Some(gh_ext_reply(try handle_gh_pr_guide(fx, req)))
-        ROUTE_GH_PR_GUIDE_POST => .Some(gh_ext_reply(try handle_gh_pr_guide_post(fx, req)))
-        ROUTE_GH_PR_ARTIFACTS => .Some(gh_ext_reply(try handle_gh_pr_artifacts(fx, req)))
-        ROUTE_GH_PR_STACK => .Some(gh_ext_reply(try handle_gh_pr_stack(fx, req)))
-        ROUTE_GH_REPOS_LOOKUP => .Some(gh_ext_reply(try handle_gh_repos_lookup(fx, req)))
-        ROUTE_GH_REPOS_PUBLISH => .Some(gh_ext_reply(try handle_gh_repos_publish(fx, req)))
-        ROUTE_GH_REPOS_STAR_GET => .Some(gh_ext_reply(try handle_gh_repos_star_get(fx, req)))
-        ROUTE_GH_REPOS_STAR_POST => .Some(gh_ext_reply(try handle_gh_repos_star_post(fx, req)))
-        _ => .None
+    match route {
+        .IssuesList => .Some(gh_ext_reply(try handle_gh_issues_list(fx, req)))
+        .IssuesTemplates => .Some(gh_ext_reply(try handle_gh_issues_templates(req)))
+        .IssuesCandidates => .Some(gh_ext_reply(try handle_gh_issues_candidates(fx, req)))
+        .IssuesSummaries => .Some(gh_ext_reply(try handle_gh_issues_summaries(fx, req)))
+        .IssuesGet => .Some(gh_ext_reply(try handle_gh_issues_get(fx, req)))
+        .IssuesCreate => .Some(gh_ext_reply(try handle_gh_issues_create(fx, req)))
+        .IssuesUpdate => .Some(gh_ext_reply(try handle_gh_issues_update(fx, req)))
+        .IssuesCommentsGet => .Some(gh_ext_reply(try handle_gh_issues_comments_get(fx, req)))
+        .IssuesComment => .Some(gh_ext_reply(try handle_gh_issues_comment(fx, req)))
+        .IssuesReaction => .Some(gh_ext_reply(try handle_gh_issues_reaction(fx, req)))
+        .IssuesThreads => .Some(gh_ext_reply(try handle_gh_issues_threads(fx, req)))
+        .PrGuide => .Some(gh_ext_reply(try handle_gh_pr_guide(fx, req)))
+        .PrGuidePost => .Some(gh_ext_reply(try handle_gh_pr_guide_post(fx, req)))
+        .PrArtifacts => .Some(gh_ext_reply(try handle_gh_pr_artifacts(fx, req)))
+        .PrStack => .Some(gh_ext_reply(try handle_gh_pr_stack(fx, req)))
+        .ReposLookup => .Some(gh_ext_reply(try handle_gh_repos_lookup(fx, req)))
+        .ReposPublish => .Some(gh_ext_reply(try handle_gh_repos_publish(fx, req)))
+        .ReposStarGet => .Some(gh_ext_reply(try handle_gh_repos_star_get(fx, req)))
+        .ReposStarPost => .Some(gh_ext_reply(try handle_gh_repos_star_post(fx, req)))
     }
 }
 

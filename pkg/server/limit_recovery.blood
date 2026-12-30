@@ -2,9 +2,29 @@
 /// and compaction override/interrupt handling (`10088u32..10090u32`).
 namespace server
 
-pub const ROUTE_LIMIT_RECOVERY_GET: u32 = 10088u32
-pub const ROUTE_LIMIT_RECOVERY_SET: u32 = 10089u32
-pub const ROUTE_COMPACTION_OVERRIDE: u32 = 10090u32
+@derive(Copy, Eq)
+priv enum LimitRecoveryRoute {
+    Get
+    Set
+    CompactionOverride
+}
+
+priv fn LimitRecoveryRoute.id(r: LimitRecoveryRoute) -> u32 {
+    match r {
+        .Get => 10088u32
+        .Set => 10089u32
+        .CompactionOverride => 10090u32
+    }
+}
+
+priv fn LimitRecoveryRoute.from_id(id: u32) -> Option<LimitRecoveryRoute> {
+    match id {
+        10088u32 => .Some(.Get)
+        10089u32 => .Some(.Set)
+        10090u32 => .Some(.CompactionOverride)
+        _ => .None
+    }
+}
 
 pub const LIMIT_RECOVERY_META_PREFIX: str = workflows.LIMIT_RECOVERY_META_PREFIX
 pub const LIMIT_RECOVERY_EVENT_NAME: str = workflows.LIMIT_RECOVERY_EVENT_NAME
@@ -259,9 +279,9 @@ priv fn handle_compaction_override(
 }
 
 pub fn add_limit_recovery_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/threads/{id}/limit-recovery", ROUTE_LIMIT_RECOVERY_GET, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/limit-recovery", ROUTE_LIMIT_RECOVERY_SET, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/compaction/override", ROUTE_COMPACTION_OVERRIDE, policy)?
+    b.add(.Get, "/api/v1/threads/{id}/limit-recovery", LimitRecoveryRoute.id(.Get), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/limit-recovery", LimitRecoveryRoute.id(.Set), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/compaction/override", LimitRecoveryRoute.id(.CompactionOverride), policy)?
 }
 
 pub fn dispatch_limit_recovery_route(
@@ -269,10 +289,10 @@ pub fn dispatch_limit_recovery_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    match route_id {
-        ROUTE_LIMIT_RECOVERY_GET => .Some(handle_limit_recovery_get(fx, req))
-        ROUTE_LIMIT_RECOVERY_SET => .Some(handle_limit_recovery_set(fx, req))
-        ROUTE_COMPACTION_OVERRIDE => .Some(handle_compaction_override(fx, req))
-        _ => .None
+    match LimitRecoveryRoute.from_id(route_id) {
+        .Some(.Get) => .Some(handle_limit_recovery_get(fx, req))
+        .Some(.Set) => .Some(handle_limit_recovery_set(fx, req))
+        .Some(.CompactionOverride) => .Some(handle_compaction_override(fx, req))
+        .None => .None
     }
 }

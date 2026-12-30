@@ -325,7 +325,7 @@ function canManageConnect(
 export async function applyLiveActivityUpdatesPreference(input: {
   readonly enabled: boolean;
   readonly previousEnabled: boolean;
-  readonly clerkToken: string | null;
+  readonly relayToken?: string | null;
 }): Promise<{ readonly someUnsupported: boolean }> {
   const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
   const environments = [...catalog.entries.values()].map((entry) => ({
@@ -337,7 +337,8 @@ export async function applyLiveActivityUpdatesPreference(input: {
     await updateLiveActivityRegistrationPreference(input.enabled);
     let someUnsupported = false;
 
-    if (input.clerkToken) {
+    if (input.relayToken) {
+      const relayToken = input.relayToken;
       const results = await Promise.all(
         environments.map(async (env) => {
           const runUpdate = async (): Promise<
@@ -363,7 +364,6 @@ export async function applyLiveActivityUpdatesPreference(input: {
             if (status === "updated" || status === "disconnected") return status;
             if (
               !input.enabled ||
-              !input.clerkToken ||
               !(
                 canManageConnect(env.environmentId, AuthRelayConfigureScope) &&
                 canManageConnect(env.environmentId, AuthRelayWriteScope)
@@ -374,7 +374,7 @@ export async function applyLiveActivityUpdatesPreference(input: {
             const linkExit = await Effect.runPromiseExit(
               linkLiveActivityEnvironmentCommand.run(appAtomRegistry, {
                 environmentId: env.environmentId,
-                input: { clerkToken: input.clerkToken, liveActivitiesEnabled: input.enabled },
+                input: { clerkToken: relayToken, liveActivitiesEnabled: input.enabled },
               }),
             );
             if (Exit.isFailure(linkExit)) {

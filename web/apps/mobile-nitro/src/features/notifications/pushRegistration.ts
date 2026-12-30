@@ -467,13 +467,7 @@ export async function updateLiveActivityRegistrationPreference(enabled: boolean)
   }
 }
 
-/** Reads a fresh Clerk relay token from the active T3 Connect session, or null when signed out. */
-export async function readPushSessionClerkToken(): Promise<string | null> {
-  if (session === null) return null;
-  return session.readClerkToken().catch(() => null);
-}
-
-/** Follows the T3 Connect session: registers on sign-in, stops on sign-out. */
+/** Follows the active push registration session (self-hosted builds clear state on sign-out). */
 export function setPushRegistrationSession(next: PushRegistrationSession | null): void {
   const sameAccount = next !== null && session !== null && next.accountId === session.accountId;
   session = next;
@@ -526,11 +520,11 @@ export function setPushRegistrationSession(next: PushRegistrationSession | null)
   }, INITIAL_RECONCILE_DELAY_MS);
 }
 
-/** Removes this device from the account before sign-out, so its pushes stop. Best effort. */
-export async function unregisterPushDevice(readClerkToken: () => Promise<string | null>) {
+/** Removes this device's push registration when an explicit relay token reader is supplied. */
+export async function unregisterPushDevice(readToken: () => Promise<string | null>) {
   const deviceId = loadDeviceId();
   if (!deviceId) return;
-  const clerkToken = await readClerkToken().catch(() => null);
+  const clerkToken = await readToken().catch(() => null);
   if (!clerkToken) return;
   await runAtomCommand(appAtomRegistry, unregisterDevice, { clerkToken, deviceId });
 }

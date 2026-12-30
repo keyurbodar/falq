@@ -1,6 +1,5 @@
 import {
   ConnectionBlockedError,
-  ConnectionTransientError,
   Connectivity,
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
@@ -8,7 +7,7 @@ import {
 } from "@falq/client-runtime/connection";
 import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { ClientCapabilities, Persistence, PlatformConnectionSource } from "@falq/client-runtime/platform";
-import { managedRelayAccountChanges, managedRelaySessionAtom } from "@falq/client-runtime/relay";
+import { managedRelayAccountChanges } from "@falq/client-runtime/relay";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -16,12 +15,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { msg } from "gt-i18n";
 import { Platform } from "nitro-ui-core";
 
 import type { NetworkPath } from "app-t3platform";
 
-import { m as mNow } from "../i18n/messages.ts";
 import {
   currentAppState,
   currentNetworkPath,
@@ -39,8 +36,6 @@ const unsupported = (feature: string) =>
     reason: "unsupported",
     detail: `${feature} environments are only available in the desktop app.`,
   });
-
-const CLERK_TOKEN_TIMEOUT = "15 seconds";
 
 const networkStatus = (path: NetworkPath) =>
   path.status === "online" || path.status === "offline" ? path.status : "unknown";
@@ -136,41 +131,14 @@ const layerCapabilities = Layer.succeedContext(
   Context.make(
     ClientCapabilities.CloudSession,
     ClientCapabilities.CloudSession.of({
-      // Authorization compares sessions by reference, so this must return the atom's own object.
-      identity: Effect.sync(() =>
-        Option.fromNullishOr(appAtomRegistry.get(managedRelaySessionAtom)),
+      // Falq mobile connects directly to self-hosted servers via bearer pairing (no cloud relay session).
+      identity: Effect.succeedNone,
+      clerkToken: Effect.fail(
+        new ConnectionBlockedError({
+          reason: "authentication",
+          detail: "Self-hosted Falq uses direct bearer pairing.",
+        }),
       ),
-      clerkToken: Effect.gen(function* () {
-        const session = appAtomRegistry.get(managedRelaySessionAtom);
-        if (session === null) {
-          return yield* new ConnectionBlockedError({
-            reason: "authentication",
-            detail: mNow(msg`Sign in to ${{ product: "Falq" }} to connect this environment.`),
-          });
-        }
-        const token = yield* session.readClerkToken().pipe(
-          Effect.mapError(
-            (error) => new ConnectionTransientError({ reason: "network", detail: error.message }),
-          ),
-          Effect.timeoutOrElse({
-            duration: CLERK_TOKEN_TIMEOUT,
-            orElse: () =>
-              Effect.fail(
-                new ConnectionTransientError({
-                  reason: "timeout",
-                  detail: mNow(msg`The ${{ product: "Falq" }} session is unavailable.`),
-                }),
-              ),
-          }),
-        );
-        if (token === null) {
-          return yield* new ConnectionBlockedError({
-            reason: "authentication",
-            detail: mNow(msg`The ${{ product: "Falq" }} session is unavailable.`),
-          });
-        }
-        return token;
-      }),
     }),
   ).pipe(
     Context.add(

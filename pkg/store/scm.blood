@@ -1617,11 +1617,49 @@ priv fn parse_repo_identity(url: str) -> Option<GitRepoIdentity> {
     })
 }
 
-/// The identity of the repository holding `dir`, read from its `origin` remote without running git.
+priv fn resolve_git_common_dir_pure(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = dir.trim()
+    if cur.is_empty() { return .None }
+    let steps: u64 = 0u64
+    while steps < 64u64 && !cur.is_empty() {
+        steps += 1u64
+        let dotgit = std.path.join(cur, ".git")
+        if (try std.sys.Fs.read_regular_bounded(std.path.join(dotgit, "config"), GIT_MAX_CONFIG_BYTES)) is .Ok(_) {
+            return .Some(dotgit)
+        }
+        if (try std.sys.Fs.read_regular_bounded(dotgit, 4096u64)) is .Ok(raw) {
+            let line = std.text.from_utf8_lossy(raw.view_of()).trim()
+            if line.starts_with("gitdir:") {
+                let target = line[7u64..line.len()].trim()
+                let gitdir = if std.path.is_abs(target) { target } else { std.path.join(cur, target) }
+                if (try std.sys.Fs.read_regular_bounded(std.path.join(gitdir, "commondir"), 4096u64)) is .Ok(cd_raw) {
+                    let cd_rel = std.text.from_utf8_lossy(cd_raw.view_of()).trim()
+                    if !cd_rel.is_empty() {
+                        let common = if std.path.is_abs(cd_rel) { cd_rel } else { std.path.join(gitdir, cd_rel) }
+                        return .Some(common)
+                    }
+                }
+                return .Some(gitdir)
+            }
+        }
+        if (try std.sys.Fs.read_regular_bounded(std.path.join(cur, "config"), GIT_MAX_CONFIG_BYTES)) is .Ok(_)
+            && (try std.sys.Fs.read_regular_bounded(std.path.join(cur, "HEAD"), 512u64)) is .Ok(_) {
+            return .Some(cur)
+        }
+        let .Ok(parent) = try std.path.parent(cur) else { break }
+        if parent == cur { break }
+        cur = parent
+    }
+    .None
+}
+
+/// The identity of the repository holding `dir`, read from its `origin` remote without running git or FFI.
 pub fn git_repo_identity(dir: str) -> Option<GitRepoIdentity> needs { std.sys.Fs } {
-    let opened: Option<git.Repo> = try git.open(dir)
-    let .Some(repo) = opened else { return .None }
-    parse_repo_identity(git_config_get(read_git_config(repo).view_of(), "remote", "origin", "url"))
+    let .Some(common_dir) = resolve_git_common_dir_pure(dir) else { return .None }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(std.path.join(common_dir, "config"), GIT_MAX_CONFIG_BYTES)
+    let .Some(b) = raw else { return .None }
+    let entries = parse_git_config(std.text.from_utf8_lossy(b.view_of()))
+    parse_repo_identity(git_config_get(entries.view_of(), "remote", "origin", "url"))
 }
 
 // ---- status without a subprocess ----

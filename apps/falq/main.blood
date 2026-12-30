@@ -43,7 +43,7 @@ priv fn run_status(ran: Result<bool, str>) -> u8 needs { std.sys.Stdio } {
 }
 
 /// `falq serve [port] [--web-dir <path>] [--cors-origin <origin>,...]`
-priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     let boot = match load_falq_boot_config("${cli_cwd()}/.env") {
         .Ok((b, _)) => b
         .Err(err) => {
@@ -107,7 +107,7 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
         let rest = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
         if args.is_empty() {

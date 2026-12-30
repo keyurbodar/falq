@@ -43,6 +43,106 @@ priv fn bg_task_log_dir(fx: FalqRuntime) -> str {
     }
 }
 
+/// Request sent from tool workers to the root `run_bg_spawner_loop` (which holds `std.sys.Threads`).
+pub struct BgSpawnJob {
+    pub req_id: u64
+    pub thread_id: str
+    pub command: str
+    pub cwd: str
+    pub is_daemon: bool
+    pub wait_ms: u64
+    pub notification_timeout_s: u64
+    pub base_env: Vec<str>
+    pub log_dir: str
+}
+
+/// Spawns an async background `bash` task by dispatching `BgSpawnJob` to the server's root spawner loop.
+pub fn spawn_bg_bash_via_spawner(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    command: str,
+    cwd: str,
+    is_daemon: bool,
+    wait_ms: u64,
+    notification_timeout_s: u64,
+    base_env: Vec<str>,
+) -> str needs { std.sys.Clock } fails { agent.ToolError } {
+    let live = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fx.bg_spawner_live) { a => a.load(std.sync.Ordering.Acquire) }
+    if !live {
+        fail tool_error("bash", "background task spawner is not active in this runtime")
+    }
+    let req_id = std.sync.next_unique_id()
+    let req = BgSpawnJob {
+        req_id: req_id,
+        thread_id: job.thread_id.clone(),
+        command: command.clone(),
+        cwd: cwd.clone(),
+        is_daemon: is_daemon,
+        wait_ms: wait_ms,
+        notification_timeout_s: notification_timeout_s,
+        base_env: base_env.clone(),
+        log_dir: bg_task_log_dir(fx),
+    }
+    let sent = std.sync.Shared.with<std.sync.Channel<BgSpawnJob>, bool>(fx.bg_spawn_jobs) { ch =>
+        ch.try_send(req.clone()).is_ok()
+    }
+    if !sent {
+        fail tool_error("bash", "background task spawner queue is full or closed")
+    }
+    let wait_budget_ms = wait_ms + 30_000u64
+    let waited_ms = 0u64
+    loop {
+        let got = std.sync.Shared.with_mutex<std.SecureMap<u64, Result<str, str>>, Option<Result<str, str>>>(fx.bg_spawn_replies) { mut m =>
+            m.remove(req_id)
+        }
+        if got is .Some(res) {
+            return match res {
+                .Ok(out) => out
+                .Err(why) => fail tool_error("bash", why)
+            }
+        }
+        let still_live = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fx.bg_spawner_live) { a => a.load(std.sync.Ordering.Acquire) }
+        if !still_live {
+            fail tool_error("bash", "background task spawner closed before replying")
+        }
+        if waited_ms >= wait_budget_ms {
+            fail tool_error("bash", "timed out waiting for background task spawner")
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+        waited_ms += 10u64
+    }
+}
+
+/// Root background-task spawner loop forked inside `run_falq` where `std.sys.Threads` is held.
+pub fn run_bg_spawner_loop(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fx.bg_spawner_live) { a => a.store(true, std.sync.Ordering.Release) }
+    defer std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fx.bg_spawner_live) { a => a.store(false, std.sync.Ordering.Release) }
+    loop {
+        let next = std.sync.Shared.with<std.sync.Channel<BgSpawnJob>, Option<BgSpawnJob>>(fx.bg_spawn_jobs) { ch =>
+            (try ch.recv()).ok()
+        }
+        let .Some(job) = next else { break }
+        let res = agent.spawn_bg_task(
+            fx.bg_hub,
+            job.thread_id,
+            job.command,
+            job.cwd,
+            job.is_daemon,
+            job.wait_ms,
+            job.notification_timeout_s,
+            job.base_env,
+            job.log_dir,
+        )
+        std.sync.Shared.with_mutex<std.SecureMap<u64, Result<str, str>>, ()>(fx.bg_spawn_replies) { mut m =>
+            let _ = m.insert(job.req_id, res)
+        }
+    }
+}
+
 /// Runs a `bash` invocation that requested async parking (`wait_ms_before_async` / `is_daemon` / `notification_timeout_seconds`).
 pub fn run_bg_bash_tool(
     fx: FalqRuntime,
@@ -90,41 +190,38 @@ priv fn is_valid_cron_or_interval(expr: str) -> bool {
     }
 }
 
-priv fn handle_manage_task(
+priv fn handle_manage_task_with(
     fx: FalqRuntime,
     job: agent.TurnJob,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, BgTaskService } fails { agent.ToolError } {
+    bg_opt_in: Option<std.sync.Shared<std.sync.Mutex<agent.BgTaskHubState>>>,
+    t_opt_in: Option<std.sync.Shared<std.sync.Mutex<agent.InTurnTimerHub>>>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let action = agent.arg_req_str(a, "action")?.trim()
     match action {
         "list" => {
-            let bg_opt = BgTaskService.bg_hub()
-            let tasks = if bg_opt is .Some(bg) { agent.list_bg_tasks(bg, job.thread_id) } else { [] }
-            release_bg_opt(move bg_opt)
-            let t_opt = BgTaskService.timer_hub()
-            let timers = if t_opt is .Some(th) {
+            let tasks = if bg_opt_in is .Some(bg) { agent.list_bg_tasks(bg, job.thread_id) } else { [] }
+            let timers = if t_opt_in is .Some(th) {
                 std.sync.Shared.with_mutex<agent.InTurnTimerHub, Vec<agent.InTurnTimerRecord>>(th) { mut h =>
                     h.list_timers(job.thread_id)
                 }
             } else {
                 []
             }
-            release_timer_opt(move t_opt)
             "{\"ok\":true,\"tasks\":${std.json.encode(tasks)},\"timers\":${std.json.encode(timers)}}"
         }
         "status" => {
             let task_id = agent.arg_req_str(a, "task_id")?.trim()
             let tail_bytes = agent.arg_u64(a, "tail_bytes", 8192u64)?
-            let bg_opt = BgTaskService.bg_hub()
-            let .Some(bg) = move bg_opt else {
+            if bg_opt_in is .Some(bg) {
+                let .Some(snap) = agent.get_bg_task_status(bg, task_id, tail_bytes) else {
+                    fail tool_error(call.name, "background task '${task_id}' not found")
+                }
+                "{\"ok\":true,\"task\":${std.json.encode(snap)}}"
+            } else {
                 fail tool_error(call.name, "background task service is not configured")
             }
-            defer std.sync.Shared.release_mutex<agent.BgTaskHubState>(move bg)
-            let .Some(snap) = agent.get_bg_task_status(bg, task_id, tail_bytes) else {
-                fail tool_error(call.name, "background task '${task_id}' not found")
-            }
-            "{\"ok\":true,\"task\":${std.json.encode(snap)}}"
         }
         "send_input" => {
             if job.options.interaction_mode == "plan" {
@@ -132,14 +229,13 @@ priv fn handle_manage_task(
             }
             let task_id = agent.arg_req_str(a, "task_id")?.trim()
             let input = agent.arg_req_str(a, "input")?
-            let bg_opt = BgTaskService.bg_hub()
-            let .Some(bg) = move bg_opt else {
+            if bg_opt_in is .Some(bg) {
+                match agent.send_bg_task_input(bg, task_id, input) {
+                    .Ok(sent) => "{\"ok\":true,\"task_id\":${std.json.encode(task_id)},\"sent\":${sent}}"
+                    .Err(why) => fail tool_error(call.name, why)
+                }
+            } else {
                 fail tool_error(call.name, "background task service is not configured")
-            }
-            defer std.sync.Shared.release_mutex<agent.BgTaskHubState>(move bg)
-            match agent.send_bg_task_input(bg, task_id, input) {
-                .Ok(sent) => "{\"ok\":true,\"task_id\":${std.json.encode(task_id)},\"sent\":${sent}}"
-                .Err(why) => fail tool_error(call.name, why)
             }
         }
         "kill" => {
@@ -148,42 +244,53 @@ priv fn handle_manage_task(
             }
             let task_id = agent.arg_req_str(a, "task_id")?.trim()
             if task_id.starts_with("timer-") {
-                let t_opt = BgTaskService.timer_hub()
-                let .Some(th) = move t_opt else {
+                if t_opt_in is .Some(th) {
+                    let ok = std.sync.Shared.with_mutex<agent.InTurnTimerHub, bool>(th) { mut h =>
+                        h.cancel_timer(task_id)
+                    }
+                    if !ok {
+                        fail tool_error(call.name, "timer '${task_id}' not found or already cancelled")
+                    }
+                    return "{\"ok\":true,\"cancelled_timer\":${std.json.encode(task_id)}}"
+                } else {
                     fail tool_error(call.name, "in-turn timer service is not configured")
                 }
-                defer std.sync.Shared.release_mutex<agent.InTurnTimerHub>(move th)
-                let ok = std.sync.Shared.with_mutex<agent.InTurnTimerHub, bool>(th) { mut h =>
-                    h.cancel_timer(task_id)
-                }
-                if !ok {
-                    fail tool_error(call.name, "timer '${task_id}' not found or already cancelled")
-                }
-                return "{\"ok\":true,\"cancelled_timer\":${std.json.encode(task_id)}}"
             }
-            let bg_opt = BgTaskService.bg_hub()
-            let .Some(bg) = move bg_opt else {
+            if bg_opt_in is .Some(bg) {
+                match agent.kill_bg_task(bg, task_id) {
+                    .Ok(snap) => {
+                        let frame = "{\"task_id\":${std.json.encode(snap.task_id)},\"thread_id\":${std.json.encode(snap.thread_id)},\"status\":${std.json.encode(snap.status)}}"
+                        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "bg_task_killed", frame)
+                        "{\"ok\":true,\"task\":${std.json.encode(snap)}}"
+                    }
+                    .Err(why) => fail tool_error(call.name, why)
+                }
+            } else {
                 fail tool_error(call.name, "background task service is not configured")
-            }
-            defer std.sync.Shared.release_mutex<agent.BgTaskHubState>(move bg)
-            match agent.kill_bg_task(bg, task_id) {
-                .Ok(snap) => {
-                    let frame = "{\"task_id\":${std.json.encode(snap.task_id)},\"thread_id\":${std.json.encode(snap.thread_id)},\"status\":${std.json.encode(snap.status)}}"
-                    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "bg_task_killed", frame)
-                    "{\"ok\":true,\"task\":${std.json.encode(snap)}}"
-                }
-                .Err(why) => fail tool_error(call.name, why)
             }
         }
         _ => fail tool_error(call.name, "invalid action '${action}': expected list, status, send_input, or kill")
     }
 }
 
-priv fn handle_schedule_tool(
+priv fn handle_manage_task(
     fx: FalqRuntime,
     job: agent.TurnJob,
     call: agent.ToolCall,
-) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, BgTaskService } fails { agent.ToolError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, BgTaskService } fails { agent.ToolError } {
+    let bg_opt = BgTaskService.bg_hub()
+    defer release_bg_opt(move bg_opt)
+    let t_opt = BgTaskService.timer_hub()
+    defer release_timer_opt(move t_opt)
+    handle_manage_task_with(fx, job, call, bg_opt, t_opt)?
+}
+
+priv fn handle_schedule_tool_with(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    call: agent.ToolCall,
+    t_opt_in: Option<std.sync.Shared<std.sync.Mutex<agent.InTurnTimerHub>>>,
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     if job.options.interaction_mode == "plan" {
         fail tool_error(call.name, "schedule is disabled in plan (read-only) mode")
     }
@@ -240,17 +347,49 @@ priv fn handle_schedule_tool(
     }
 
     let fire_at_ms = now_ms + duration_seconds * 1000i64
-    let t_opt = BgTaskService.timer_hub()
-    let .Some(th) = move t_opt else {
+    if t_opt_in is .Some(th) {
+        let rec = std.sync.Shared.with_mutex<agent.InTurnTimerHub, agent.InTurnTimerRecord>(th) { mut h =>
+            h.schedule_timer(job.thread_id, prompt, fire_at_ms, "", timer_condition, is_daemon, 1i64)
+        }
+        let frame = "{\"kind\":\"timer\",\"timer_id\":${std.json.encode(rec.timer_id)},\"thread_id\":${std.json.encode(rec.thread_id)},\"fire_at_ms\":${rec.fire_at_ms},\"timer_condition\":${std.json.encode(rec.timer_condition)},\"exact_timing\":${exact_timing}}"
+        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "in_turn_timer_scheduled", frame)
+        "{\"ok\":true,\"kind\":\"timer\",\"timer\":${std.json.encode(rec)},\"exact_timing\":${exact_timing}}"
+    } else {
         fail tool_error(call.name, "in-turn timer service is not configured")
     }
-    defer std.sync.Shared.release_mutex<agent.InTurnTimerHub>(move th)
-    let rec = std.sync.Shared.with_mutex<agent.InTurnTimerHub, agent.InTurnTimerRecord>(th) { mut h =>
-        h.schedule_timer(job.thread_id, prompt, fire_at_ms, "", timer_condition, is_daemon, 1i64)
+}
+
+priv fn handle_schedule_tool(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    call: agent.ToolCall,
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, BgTaskService } fails { agent.ToolError } {
+    let t_opt = BgTaskService.timer_hub()
+    defer release_timer_opt(move t_opt)
+    handle_schedule_tool_with(fx, job, call, t_opt)?
+}
+
+/// Dispatches `manage_task` and `schedule` directly using `fx.bg_hub` / `fx.timer_hub`.
+pub fn dispatch_bg_or_schedule_tool_fx(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    call: agent.ToolCall,
+) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    match call.name {
+        "manage_task" => {
+            let bg_opt: Option<std.sync.Shared<std.sync.Mutex<agent.BgTaskHubState>>> = .Some(fx.bg_hub.share())
+            defer release_bg_opt(move bg_opt)
+            let th_opt: Option<std.sync.Shared<std.sync.Mutex<agent.InTurnTimerHub>>> = .Some(fx.timer_hub.share())
+            defer release_timer_opt(move th_opt)
+            .Some(handle_manage_task_with(fx, job, call, bg_opt, th_opt)?)
+        }
+        "schedule" => {
+            let th_opt: Option<std.sync.Shared<std.sync.Mutex<agent.InTurnTimerHub>>> = .Some(fx.timer_hub.share())
+            defer release_timer_opt(move th_opt)
+            .Some(handle_schedule_tool_with(fx, job, call, th_opt)?)
+        }
+        _ => .None
     }
-    let frame = "{\"kind\":\"timer\",\"timer_id\":${std.json.encode(rec.timer_id)},\"thread_id\":${std.json.encode(rec.thread_id)},\"fire_at_ms\":${rec.fire_at_ms},\"timer_condition\":${std.json.encode(rec.timer_condition)},\"exact_timing\":${exact_timing}}"
-    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "in_turn_timer_scheduled", frame)
-    "{\"ok\":true,\"kind\":\"timer\",\"timer\":${std.json.encode(rec)},\"exact_timing\":${exact_timing}}"
 }
 
 /// Dispatches `manage_task` and `schedule` tool calls; returns `.None` for any other tool name.
@@ -266,14 +405,13 @@ pub fn dispatch_bg_or_schedule_tool(
     }
 }
 
-/// Polls due in-turn timers and background-task notification deadlines, broadcasts live events,
-/// and wakes `fx.turns` (via `steer_thread` / `submit_turn`) for each fired timer or notification.
-pub fn poll_in_turn_timers(
+priv fn poll_in_turn_timers_with(
     fx: FalqRuntime,
     now_ms: i64,
-) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, BgTaskService } {
+    move bg_opt: Option<std.sync.Shared<std.sync.Mutex<agent.BgTaskHubState>>>,
+    move t_opt: Option<std.sync.Shared<std.sync.Mutex<agent.InTurnTimerHub>>>,
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let woken: u64 = 0u64
-    let t_opt = BgTaskService.timer_hub()
     let due_timers = if t_opt is .Some(th) {
         std.sync.Shared.with_mutex<agent.InTurnTimerHub, Vec<agent.InTurnTimerRecord>>(th) { mut h =>
             h.claim_due_timers(now_ms)
@@ -299,7 +437,6 @@ pub fn poll_in_turn_timers(
         }
     }
 
-    let bg_opt = BgTaskService.bg_hub()
     let due_notifs = if bg_opt is .Some(bg) { agent.claim_due_bg_notifications(bg, now_ms) } else { [] }
     release_bg_opt(move bg_opt)
 
@@ -319,6 +456,30 @@ pub fn poll_in_turn_timers(
         }
     }
     woken
+}
+
+/// Polls due in-turn timers and background-task notification deadlines directly from `fx.bg_hub` / `fx.timer_hub`.
+pub fn poll_in_turn_timers_fx(
+    fx: FalqRuntime,
+    now_ms: i64,
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    poll_in_turn_timers_with(fx, now_ms, .Some(fx.bg_hub.share()), .Some(fx.timer_hub.share()))
+}
+
+/// Polls due in-turn timers and background-task notification deadlines, broadcasts live events,
+/// and wakes `fx.turns` (via `steer_thread` / `submit_turn`) for each fired timer or notification.
+pub fn poll_in_turn_timers(
+    fx: FalqRuntime,
+    now_ms: i64,
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, BgTaskService } {
+    poll_in_turn_timers_with(fx, now_ms, BgTaskService.bg_hub(), BgTaskService.timer_hub())
+}
+
+/// Cancels conditional in-turn timers on `thread_id` matching `sender_id` directly on `fx.timer_hub`.
+pub fn cancel_matching_in_turn_timers_fx(fx: FalqRuntime, thread_id: str, sender_id: str) -> u64 {
+    std.sync.Shared.with_mutex<agent.InTurnTimerHub, u64>(fx.timer_hub) { mut h =>
+        h.cancel_matching_timers(thread_id, sender_id)
+    }
 }
 
 /// Cancels conditional in-turn timers on `thread_id` matching `sender_id` (or `"any"`).

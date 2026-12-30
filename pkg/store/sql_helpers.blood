@@ -59,19 +59,34 @@ pub fn db_query(q: str, params: [sql.Val] = []) -> sql.Rows needs { FalqDb } fai
     }
 }
 
-/// Runs a parameterized query on `FalqDb` and decodes every row into `T: sql.Row`.
+/// Runs a parameterized query on `FalqDb` and decodes every row into `T: sql.Row` without layer-providing `sql.Db`.
 pub fn db_query_as<T: sql.Row>(q: str, params: [sql.Val] = []) -> Vec<T> needs { FalqDb } fails { sql.Error } {
-    provide { DbViaFalq } { sql.query_as<T>(q, params)? }
+    let rows = db_query(q, params)?
+    if rows.items.is_empty() { return [] }
+    let map = sql.resolve_columns(T.columns().view_of(), rows.columns.view_of())?
+    let out: Vec<T> = Vec.with_capacity(rows.items.len())
+    for r in rows.items {
+        out.push(T.from_indexed(r, map.view_of())?)
+    }
+    out
 }
 
 /// Runs a parameterized query on `FalqDb` and decodes the first row (if any) into `T: sql.Row`.
 pub fn db_query_opt<T: sql.Row>(q: str, params: [sql.Val] = []) -> Option<T> needs { FalqDb } fails { sql.Error } {
-    provide { DbViaFalq } { sql.query_opt<T>(q, params)? }
+    let rows = db_query(q, params)?
+    if rows.items.is_empty() { return .None }
+    if rows.items.len() > 1u64 { fail sql.Error.Decode }
+    let map = sql.resolve_columns(T.columns().view_of(), rows.columns.view_of())?
+    .Some(T.from_indexed(rows.items[0], map.view_of())?)
 }
 
 /// Runs a parameterized query on `FalqDb` and decodes exactly one row into `T: sql.Row`.
 pub fn db_query_one<T: sql.Row>(q: str, params: [sql.Val] = []) -> T needs { FalqDb } fails { sql.Error } {
-    provide { DbViaFalq } { sql.query_one<T>(q, params)? }
+    let rows = db_query(q, params)?
+    if rows.items.is_empty() { fail sql.Error.NotFound }
+    if rows.items.len() > 1u64 { fail sql.Error.Decode }
+    let map = sql.resolve_columns(T.columns().view_of(), rows.columns.view_of())?
+    T.from_indexed(rows.items[0], map.view_of())?
 }
 
 /// Runs a parameterized write/DDL statement on `FalqDb` (auto-batched via Group-Commit on `.Auto`).

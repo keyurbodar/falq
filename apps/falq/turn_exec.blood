@@ -134,6 +134,16 @@ pub linear struct FalqRuntime {
     pub lua_credits: std.sync.Shared<std.sync.Mutex<ext.CreditWindow>>
     /// Supervised persistent Bun TS Plugin Host over direct kernel stdin/stdout pipes (`linear` `agent.StdioRpc`).
     pub bun_host: std.sync.Shared<std.sync.Mutex<BunHostMux>>
+    /// Background shell task hub (`task-N`, `manage_task`, daemon processes).
+    pub bg_hub: std.sync.Shared<std.sync.Mutex<agent.BgTaskHubState>>
+    /// Conditional in-turn timer hub (`schedule` one-shot timers with `TimerCondition`).
+    pub timer_hub: std.sync.Shared<std.sync.Mutex<agent.InTurnTimerHub>>
+    /// Queue of async background `bash` spawn requests serviced by `run_bg_spawner_loop`.
+    pub bg_spawn_jobs: std.sync.Shared<std.sync.Channel<BgSpawnJob>>
+    /// One-shot reply map keyed by `BgSpawnJob.req_id` (`std.SecureMap`).
+    pub bg_spawn_replies: std.sync.Shared<std.sync.Mutex<std.SecureMap<u64, Result<str, str>>>>
+    /// Whether `run_bg_spawner_loop` is currently running for this runtime.
+    pub bg_spawner_live: std.sync.Shared<std.sync.Atomic<bool>>
     /// Names the database for good; see `store.Store.get_or_create_environment_id`.
     pub environment_id: str
     /// Only for the handle [[FalqRuntime.open]] made, whose close ends the runtime and so the children left in `processes`.
@@ -173,6 +183,9 @@ pub fn FalqRuntime.open(
         .None => FalqTelemetry.new()?
     }
     errdefer { FalqTelemetry.close(move telemetry) }
+    let bg_hub_val = agent.BgTaskHubState.new()?
+    let timer_hub_val = agent.InTurnTimerHub.new()?
+    let bg_replies_val: std.SecureMap<u64, Result<str, str>> = std.SecureMap.new()?
     let turns = agent.TurnRuntime.new(workers)?
     let sessions = SessionVerifier.new(db)
     let vc_raw = store.VectorCache.new()
@@ -258,6 +271,11 @@ pub fn FalqRuntime.open(
         bun_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
         lua_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
         bun_host: std.sync.Shared.new_mutex<BunHostMux>(BunHostMux.new()),
+        bg_hub: std.sync.Shared.new_mutex<agent.BgTaskHubState>(move bg_hub_val),
+        timer_hub: std.sync.Shared.new_mutex<agent.InTurnTimerHub>(move timer_hub_val),
+        bg_spawn_jobs: std.sync.Shared.new<std.sync.Channel<BgSpawnJob>>(std.sync.Channel.new<BgSpawnJob>(64u64)),
+        bg_spawn_replies: std.sync.Shared.new_mutex<std.SecureMap<u64, Result<str, str>>>(move bg_replies_val),
+        bg_spawner_live: std.sync.Shared.new_atomic<bool>(false),
         environment_id: store.run_store< str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,
     }
@@ -323,6 +341,11 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         bun_credits: fx.bun_credits.share(),
         lua_credits: fx.lua_credits.share(),
         bun_host: fx.bun_host.share(),
+        bg_hub: fx.bg_hub.share(),
+        timer_hub: fx.timer_hub.share(),
+        bg_spawn_jobs: fx.bg_spawn_jobs.share(),
+        bg_spawn_replies: fx.bg_spawn_replies.share(),
+        bg_spawner_live: fx.bg_spawner_live.share(),
         environment_id: fx.environment_id.clone(),
         is_owner: false,
     }
@@ -563,9 +586,16 @@ priv const CHILD_GRACE_MS: u64 = 200u64
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if fx.is_owner {
         let _ = end_all_children(fx, CHILD_GRACE_MS)
+        std.sync.Shared.with<std.sync.Channel<BgSpawnJob>, ()>(fx.bg_spawn_jobs) { ch => ch.close() }
+        agent.close_bg_task_hub(fx.bg_hub)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, live_hub, hot_kv, builtin_modules, plugin_schemas, bun_credits, lua_credits, bun_host, .. } = move fx
+    let FalqRuntime { db, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, live_hub, hot_kv, builtin_modules, plugin_schemas, bun_credits, lua_credits, bun_host, bg_hub, timer_hub, bg_spawn_jobs, bg_spawn_replies, bg_spawner_live, .. } = move fx
+    std.sync.Shared.release_mutex<agent.BgTaskHubState>(move bg_hub)
+    std.sync.Shared.release_mutex<agent.InTurnTimerHub>(move timer_hub)
+    std.sync.Shared.release_with<std.sync.Channel<BgSpawnJob>>(move bg_spawn_jobs) { move ch => std.sync.Channel.release<BgSpawnJob>(move ch) }
+    std.sync.Shared.release_mutex<std.SecureMap<u64, Result<str, str>>>(move bg_spawn_replies)
+    std.sync.Shared.release_atomic<bool>(move bg_spawner_live)
     std.sync.Shared.release_mutex_with<BunHostMux>(move bun_host) { move mux =>
         BunHostMux.close(move mux)
     }
@@ -1502,6 +1532,9 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { store.FalqDb, s
     // Free the thread before telling anyone, so a waiter can message it again at once.
     let unseen = fx.turns.finish(job.thread_id)
     settle_turn(fx, job, end, ended.completed_at, ended.has_proposed_plan)
+    if !job.options.parent_thread_id.is_empty() {
+        let _ = cancel_matching_in_turn_timers_fx(fx, job.options.parent_thread_id, job.thread_id)
+    }
     let used_telemetry = if result is .Ok(o) { o.usage } else { spent }
     if result.is_ok() || (used_telemetry.input_tokens + used_telemetry.output_tokens) > 0i64 {
         record_turn_usage_telemetry(fx, route.harness, used_telemetry.input_tokens, used_telemetry.output_tokens, "")

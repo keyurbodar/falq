@@ -1858,6 +1858,9 @@ priv fn run_server_tool(
         let a = tool_args(call)?
         let cmd_str = agent.arg_req_str(a, "command")?
         let cwd_str = agent.arg_str(a, "cwd")?
+        let wait_ms_before_async = agent.arg_u64(a, "wait_ms_before_async", 0u64)?
+        let is_daemon = agent.arg_bool(a, "is_daemon", false)?
+        let notification_timeout_s = agent.arg_u64(a, "notification_timeout_seconds", 0u64)?
         let explicit_cache_key = agent.arg_str(a, "cache_key")?
         let effective_key = if explicit_cache_key.trim() == "auto" {
             match compute_shell_action_cache_key(cmd_str, cwd_str, fx.base_child_env.view_of(), []) {
@@ -1867,7 +1870,7 @@ priv fn run_server_tool(
         } else {
             explicit_cache_key.trim()
         }
-        let cacheable = !effective_key.is_empty() && is_cacheable_readonly_command(cmd_str)
+        let cacheable = !is_daemon && wait_ms_before_async == 0u64 && notification_timeout_s == 0u64 && !effective_key.is_empty() && is_cacheable_readonly_command(cmd_str)
         if cacheable {
             if lookup_shell_action_cache(fx, effective_key, wall_ms()) is .Some(hit) {
                 return redact(fx, hit.stdout)
@@ -1889,6 +1892,10 @@ priv fn run_server_tool(
                     }
                 }
             }
+        }
+        if is_daemon || wait_ms_before_async > 0u64 || notification_timeout_s > 0u64 {
+            let bg_out = spawn_bg_bash_via_spawner(fx, job, cmd_str, cwd_str, is_daemon, wait_ms_before_async, notification_timeout_s, bash_env)?
+            return redact(fx, bg_out)
         }
         let out = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber) } {
             provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()), RuntimeProcessTracker(fx.processes, fx.children, job.turn_id) } {
@@ -2052,6 +2059,12 @@ priv fn run_server_tool(
             hide: agent.arg_bool(a, "hide")?,
             delete: agent.arg_bool(a, "delete")?,
         })?
+    }
+    if dispatch_bg_or_schedule_tool_fx(fx, job, call)? is .Some(bg_out) {
+        return redact_json(fx, bg_out)
+    }
+    if dispatch_pr_mcp_tool(fx, job, call)? is .Some(pr_out) {
+        return redact_json(fx, pr_out)
     }
     if run_ext_agent_tool(fx, cwd, call)? is .Some(ext_out) {
         return redact_json(fx, ext_out)

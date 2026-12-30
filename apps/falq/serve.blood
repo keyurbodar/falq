@@ -219,6 +219,8 @@ priv fn run_routine_tick(
 }
 
 /// Polls the clock until `stop`. Watch commands may block for seconds, so this never runs on the HTTP loop.
+priv const PR_WATCH_POLL_MS: u64 = 30_000u64
+
 priv fn routine_loop(
     fx: FalqRuntime,
     stop: std.sync.WaitFlag,
@@ -226,14 +228,21 @@ priv fn routine_loop(
     let last_tick = std.sync.Atomic.new<u64>(0u64)
     let last_prune = std.sync.Atomic.new<u64>(0u64)
     let last_hib = std.sync.Atomic.new<u64>(0u64)
+    let last_pr_poll = std.sync.Atomic.new<u64>(0u64)
     while !stop.wait_timeout(ROUTINE_POLL_NS) {
         let now = wall_ms().to_u64()
+        let _ = poll_in_turn_timers_fx(fx, now.to_i64())
         if check_builtin_module_enabled(fx, "routines") {
             run_routine_tick(fx, last_tick, now)
         }
         if check_builtin_module_enabled(fx, "workflows") {
             run_workflow_clock_tick(fx, now.to_i64())
             maybe_tick_durable_v2_sleepers(fx, now.to_i64())
+        }
+        let prev_pr = last_pr_poll.load(std.sync.Ordering.Relaxed)
+        if prev_pr == 0u64 || now >= prev_pr + PR_WATCH_POLL_MS {
+            last_pr_poll.store(now, std.sync.Ordering.Relaxed)
+            let _ = poll_watched_pull_requests(fx, now.to_i64())
         }
         maybe_hibernation_sweep(fx, last_hib, now)
         maybe_prune_storage(fx, last_prune, now)
@@ -711,7 +720,7 @@ pub fn serve_falq(
     settings: ServeSettings,
     shared: store.Store,
     quic_cfg: Option<QuicTunnelServerConfig> = .None,
-) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let tls_files = tls_paths(std.os.args().view_of())?
     // Held only to block the signals before any thread starts, so that `stop_on_signal` alone sees them.
     let signals = std.sys.Signals.open([.Term, .Int])?
@@ -726,7 +735,7 @@ pub fn ask_falq(
     shared: store.Store,
     secrets_db: store.Store,
     ask: AskRequest,
-) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     run_falq(settings, shared, secrets_db, .Some(ask.clone()), .None, .None)?
 }
 
@@ -774,7 +783,7 @@ priv fn run_falq(
     ask: Option<AskRequest>,
     tls_files: Option<(str, str)>,
     quic_cfg: Option<QuicTunnelServerConfig>,
-) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let secure = tls_files is .Some(_)
     let otlp = OtlpSettings.from_env()
     let inotify_ok = check_linux_inotify_ready()
@@ -927,10 +936,13 @@ priv fn run_falq(
                         connect_mcp_servers(mcp, secrets_db, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
                     }
                     return scope {
+                        let t_bg = fork { run_bg_spawner_loop(cell) }
                         let t_turns = fork { turn_worker_task(cell, turn_workers) }
                         let ok = answer_ask(fx, a)
                         fx.turns.stop()
+                        std.sync.Shared.with<std.sync.Channel<BgSpawnJob>, ()>(fx.bg_spawn_jobs) { ch => ch.close() }
                         std.tasks.Task.join_ok(move t_turns)
+                        std.tasks.Task.join_ok(move t_bg)
                         ok
                     }
                 }
@@ -947,6 +959,7 @@ priv fn run_falq(
                 }
                 scope {
                     let t_pools = fork { worker_pool_tasks(pool, control_pool, agent_pool) }
+                    let t_bg = fork { run_bg_spawner_loop(cell) }
                     let t_turns = fork { turn_worker_task(cell, turn_workers) }
                     let t_memory = fork { memory_worker_task(mem_lane, cell) }
                     let t_routines = fork { routine_task(cell, routine_stop) }
@@ -1015,6 +1028,7 @@ priv fn run_falq(
                         }
                     }
                     fx.turns.stop()
+                    std.sync.Shared.with<std.sync.Channel<BgSpawnJob>, ()>(fx.bg_spawn_jobs) { ch => ch.close() }
                     stop_side_questions(fx)
                     mem_lane.close()
                     routine_stop.notify_all()
@@ -1028,6 +1042,7 @@ priv fn run_falq(
                     agent_pool.close()
                     std.tasks.Task.join_ok(move t_signal)
                     std.tasks.Task.join_ok(move t_pools)
+                    std.tasks.Task.join_ok(move t_bg)
                     std.tasks.Task.join_ok(move t_turns)
                     std.tasks.Task.join_ok(move t_memory)
                     std.tasks.Task.join_ok(move t_routines)

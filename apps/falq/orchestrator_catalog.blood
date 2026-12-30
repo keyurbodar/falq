@@ -318,6 +318,76 @@ priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
             mutating: false,
             top_level_only: false,
             spec: agent.ToolSpec {
+                name: "pull_request_get",
+                description: "Read a GitHub pull request summary, optional diff, and optional activity/reviews.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"cwd\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"},\"include_activity\":{\"type\":\"boolean\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "pull_request_merge",
+                description: "Merge a GitHub pull request (or enable auto-merge) using merge, squash, or rebase.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"merge_method\":{\"type\":\"string\",\"enum\":[\"merge\",\"squash\",\"rebase\"]},\"auto_merge\":{\"type\":\"boolean\"},\"expected_head_sha\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "pull_request_review",
+                description: "Submit a pull request review (comment, approve, or request-changes).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"verdict\":{\"type\":\"string\",\"enum\":[\"comment\",\"approve\",\"request-changes\"]},\"body\":{\"type\":\"string\"},\"expected_head_sha\":{\"type\":\"string\"}},\"required\":[\"verdict\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "pull_request_checks",
+                description: "Read the latest CI status checks for a GitHub pull request.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"cwd\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "watch_pull_request",
+                description: "Start watching a GitHub pull request on this thread so CI check completions and review transitions trigger a reactive wakeup.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"until\":{\"type\":\"string\",\"enum\":[\"checks\",\"merged\"]},\"thread_id\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "unwatch_pull_request",
+                description: "Stop watching a GitHub pull request on this thread.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"thread_id\":{\"type\":\"string\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "ci_rerun",
+                description: "Rerun a GitHub Actions workflow run (by run_id, Actions URL, or failed runs on a PR).",
+                params_json: "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"failed_only\":{\"type\":\"boolean\"}}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "pr",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
                 name: "pr_review_guide",
                 description: "Generate or fetch a structured PR review guide (file breakdown, risk areas, review order) for a pull request URL or repo + number.",
                 params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"}}}",
@@ -683,6 +753,9 @@ priv fn execute_deferred_entry(
         "worktree_checkpoint" => run_deferred_worktree_checkpoint(fx, job, thread_cwd, call)?
         "pull_request_list" => run_deferred_pr_list(fx, job, call)?
         "pull_request_create" => run_deferred_pr_create(fx, job, thread_cwd, call)?
+        "pull_request_get" | "pull_request_merge" | "pull_request_review" | "pull_request_checks" | "watch_pull_request" | "unwatch_pull_request" | "ci_rerun" => {
+            dispatch_pr_mcp_tool(fx, job, call)? ?? fail tool_error(call.name, "PR MCP tool dispatch returned empty")
+        }
         "pr_review_guide" => run_deferred_pr_review_guide(fx, call)?
         "ci_logs" => run_deferred_ci_logs(fx, call)?
         "link_pull_request" => run_deferred_link_pr(fx, job, call)?

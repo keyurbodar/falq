@@ -210,22 +210,61 @@ priv fn handle_pr_create(
     }
     let a = tool_args(call)?
     let cwd = effective_thread_cwd(fx, job, agent.arg_str(a, "cwd")?)
-    if cwd.is_empty() {
-        fail tool_error(call.name, "'cwd' is required when the thread has no working directory")
+    if cwd.is_empty() || !std.path.is_abs(cwd) {
+        fail tool_error(call.name, "'cwd' must be an absolute path")
     }
     let explicit_tid = agent.arg_str(a, "thread_id")?.trim()
     let tid = if explicit_tid.is_empty() { job.thread_id.clone() } else { explicit_tid }
-    let obj = JsonObj {}
-    obj.str("cwd", cwd)
-    obj.text_if_any("title", agent.arg_str(a, "title")?)
-    obj.text_if_any("body", agent.arg_str(a, "body")?)
-    obj.text_if_any("base_ref", agent.arg_str(a, "base_ref")?)
-    obj.flag("draft", agent.arg_bool(a, "draft", false)?)
-    obj.text_if_any("threadId", tid)
-    let body = std.json.Value.parse(obj.end()) ?? .Null
-    create_pr(fx, body) catch {
+    let title = agent.arg_str(a, "title")?.trim()
+    let body_text = agent.arg_str(a, "body")?
+    let base = agent.arg_str(a, "base_ref")?.trim()
+    let draft = agent.arg_bool(a, "draft", false)?
+    let args: Vec<str> = ["pr", "create"]
+    if title.is_empty() {
+        args.push("--fill")
+    } else {
+        args.push("--title")
+        args.push(title)
+        args.push("--body")
+        args.push(body_text)
+    }
+    if !base.is_empty() {
+        args.push("--base")
+        args.push(base)
+    }
+    if draft { args.push("--draft") }
+    let (stdout, stderr, ok) = run_gh(fx, args, cwd) catch {
         e => fail gh_to_tool_err(call.name, e)
     }
+    if !ok {
+        fail gh_to_tool_err(call.name, gh_failure(stdout, stderr))
+    }
+    let url = stdout.trim()
+    let refs = find_pr_refs(url)
+    if !refs.is_empty() {
+        let p = refs[0].clone()
+        let now_ms = wall_ms()
+        let _ = store.run_store<bool>(fx.db) { mut s =>
+            if (s.get_thread(tid) ?? .None) is .Some(row) {
+                let linked = s.link_thread_pr(store.ThreadPrLink {
+                    thread_id: tid.clone(),
+                    host: p.host.clone(),
+                    repository: p.repository.clone(),
+                    number: p.number,
+                    url: p.url(),
+                    repository_web_url: "https://${p.host}/${p.repository}",
+                    source: "agent",
+                    linked_at_ms: now_ms,
+                }, false) ?? false
+                if linked { publish_whole_thread(fx.hub, mut s, row) }
+                linked
+            } else {
+                false
+            }
+        }
+        publish_pr_refreshed(fx, p, "summary")
+    }
+    "{\"ok\":true,\"url\":${std.json.encode(url)},\"thread_id\":${std.json.encode(tid)}}"
 }
 
 priv fn handle_pr_list(
@@ -296,9 +335,10 @@ priv fn handle_pr_merge(
     obj.text_if_any("mergeMethod", method)
     obj.text_if_any("expectedHeadSha", expected_sha)
     let body = std.json.Value.parse(obj.end()) ?? .Null
-    run_pr_op(fx, "action", body) catch {
+    let summary = write_pr(fx, t, "action", body) catch {
         e => fail gh_to_tool_err(call.name, e)
     }
+    ok_with("summary", if summary.is_empty() { "null" } else { summary })
 }
 
 priv fn handle_pr_review(
@@ -320,9 +360,10 @@ priv fn handle_pr_review(
     obj.str("body", review_body)
     obj.text_if_any("expectedHeadSha", expected_sha)
     let body = std.json.Value.parse(obj.end()) ?? .Null
-    run_pr_op(fx, "submit-review", body) catch {
+    let _ = write_pr(fx, t, "submit-review", body) catch {
         e => fail gh_to_tool_err(call.name, e)
     }
+    "{\"ok\":true,\"error\":\"\"}"
 }
 
 priv fn handle_pr_checks(
@@ -332,10 +373,11 @@ priv fn handle_pr_checks(
 ) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let t = resolve_mcp_pr_target(fx, job, a)?
-    let body = std.json.Value.parse(target_json_obj(t).end()) ?? .Null
-    run_pr_op(fx, "checks", body) catch {
+    let json = read_pr(fx, t, "checks") catch {
         e => fail gh_to_tool_err(call.name, e)
     }
+    watch_checks(fx, t)
+    ok_with("checks", json)
 }
 
 /// Dispatches all 9 PR MCP tools (`watch_pull_request`, `unwatch_pull_request`, `ci_rerun`,

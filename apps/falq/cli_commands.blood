@@ -900,7 +900,7 @@ priv fn can_ask(cfg: store.Config, ask: AskRequest) -> bool {
 ///
 /// The turn lives in a database in memory: one on disk would leave a turn that was interrupted for the next
 /// `falq serve` to resume. The vault and the MCP tools come from the usual database when there is one.
-pub fn run_cli_ask(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+pub fn run_cli_ask(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     let .Some(ask) = parse_ask(args) else { return cli_usage(ASK_USAGE) }
     if ask.cwd != "." {
         return ask_in_dir(ask, ask.cwd)

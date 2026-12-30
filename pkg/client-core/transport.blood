@@ -196,7 +196,7 @@ pub fn send_prompt(
 pub fn drain_offline_outbox(
     mut mirror: client_mirror.LocalMirror,
     config: ClientConfig,
-) -> u64 needs { std.sys.Fs, http.Call } fails { bsqlite.Error } {
+) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, http.Call } fails { sql.Error } {
     let pending = mirror.pending_outbox()?
     let drained = 0u64
     for item in pending {

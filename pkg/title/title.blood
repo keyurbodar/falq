@@ -1,630 +1,190 @@
-// Forked from https://github.com/letstri/chat-title 0.7.0 (MIT, Copyright (c) 2026 letstri; see
-// LICENSE): title.blood, sql.blood, weights.blood and title_tests.blood. The model, its weights and
-// tables, the SQL titles and the secret rules are upstream's; falq_title.blood is Falq's own.
+// Forked from https://github.com/letstri/chat-title 0.7.0 (MIT, Copyright (c) 2026 letstri; see LICENSE).
 namespace title
-
-// The title model (SPEC.md; trained by train/title.py): every word of the first message gets a
-// sum of learned vectors for hashes of its spelling and its shape, two scans along the words in
-// both directions give it context, and a score says whether the title keeps it. The title is the
-// best run of kept words, read as written. Case, punctuation and the scripts written without
-// spaces come from Unicode tables stored with the weights (TITLE_TABLES).
-
-/// Width of every vector in the model.
-priv const D: u64 = 64
-priv const LAYERS: u64 = 3
-/// Words of a message the model reads, and words of the text of its images after them.
-priv const MAX_TOKENS: u64 = 96
-priv const MAX_IMAGE_TOKENS: u64 = 64
-/// The most a title costs: a spaced word costs 2, a solo character (Han, kana) 1.
-priv const MAX_COST: u64 = 16
-/// How many words a title may leave out from between its own when it has a max length to fit.
-priv const MAX_SKIP: u64 = 4
-/// Words a title may not leave out: without them it says the opposite.
+priv const D: u64 = 64; priv const LAYERS: u64 = 3; priv const MAX_TOKENS: u64 = 96; priv const MAX_IMAGE_TOKENS: u64 = 64
+priv const MAX_COST: u64 = 16; priv const MAX_SKIP: u64 = 4; priv const ROOMY: u64 = 60; priv const FEATURES: u64 = 14
+priv const ROWS: u64 = 6267; priv const NO_LIMIT: u64 = 18446744073709551615
 priv const NEGATIONS: str = " no not never without cannot nor none не ні без ніколи немає нема нет ни никогда нельзя nie bez nigdy není nikdy nicht kein keine keinen ohne niet geen zonder nooit pas sans jamais ne sin nunca não sem non senza mai nu fără nem nélkül inte utan aldrig ei ilman δεν χωρίς değil olmadan لا لم ليس بدون לא בלי نه नहीं बिना না نہیں không ไม่ tidak tanpa bukan hindi hakuna bila "
-/// From this max length on, a title leaves nothing out and the model is not told of the limit.
-priv const ROOMY: u64 = 60
-priv const FEATURES: u64 = 14
-
-priv const WORD: u64 = 4096
-priv const PRE: u64 = 1024
-priv const SUF: u64 = 1024
-priv const OFF_PRE: u64 = 4096
-priv const OFF_SUF: u64 = 5120
-priv const OFF_SHAPE: u64 = 6144
-priv const OFF_LEN: u64 = 6208
-priv const OFF_POS: u64 = 6215
-priv const OFF_LEAD: u64 = 6225
-priv const OFF_TRAIL: u64 = 6234
-priv const OFF_LINE: u64 = 6243
-priv const OFF_SENT: u64 = 6245
-priv const OFF_GLUE: u64 = 6249
-priv const OFF_SOURCE: u64 = 6251
-priv const OFF_SAYS: u64 = 6253
-priv const OFF_LIMIT: u64 = 6260
-priv const ROWS: u64 = 6267
-/// How keys and tokens start, in small letters.
 priv const KEYS: [str; 19] = ["sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xox", "akia", "asia", "eyj", "aiza", "npm_", "whsec_", "hf_"]
 priv const PASSWORDS: [str; 4] = ["password", "passwd", "pwd", "пароль"]
 priv const SECRETS: [str; 6] = ["secret", "token", "apikey", "api_key", "api-key", "access_key"]
-
-/// One word: its text without the punctuation around it, the marks before and after it, whether
-/// it starts a line, whether it follows the word before with no blank, and where it comes from
-/// (0 the message, k its k-th image).
-pub struct Word {
-    pub core: str,
-    pub lead: str,
-    pub trail: str,
-    pub line: bool,
-    pub glued: bool,
-    pub source: u64,
-}
-
-/// Where each of the four tables starts in TITLE_TABLES, and its length in pairs.
-priv fn table(k: u64) -> (u64, u64) {
-    let at: u64 = 4
-    for i in 0..k { at += title_table_u32(i).to_u64() * 2 }
-    (at, title_table_u32(k).to_u64())
-}
-
-/// The pair whose first word is `c` in table `k` (sorted pairs), as its second word.
+pub struct Word { pub core: str, pub lead: str, pub trail: str, pub line: bool, pub glued: bool, pub source: u64 }
+pub struct Options { pub max_length: Option<u64> = .None, pub min_length: Option<u64> = .None, pub files: Vec<str> = [] }
+priv fn table(k: u64) -> (u64, u64) { let at: u64 = 4; for i in 0..k { at += title_table_u32(i).to_u64() * 2 }; (at, title_table_u32(k).to_u64()) }
 priv fn lookup(k: u64, c: u32) -> Option<u32> {
-    let (at, n) = table(k)
-    let lo: u64 = 0
-    let hi = n
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let key = title_table_u32(at + mid * 2)
-        if key == c { return .Some(title_table_u32(at + mid * 2 + 1)) }
-        if key < c { lo = mid + 1 } else { hi = mid }
-    }
+    let (at, n) = table(k); let lo: u64 = 0; let hi = n
+    while lo < hi { let mid = (lo + hi) / 2; let key = title_table_u32(at + mid * 2); if key == c { return .Some(title_table_u32(at + mid * 2 + 1)) }; if key < c { lo = mid + 1 } else { hi = mid } }
     .None
 }
-
-/// Whether `c` is in table `k`'s sorted inclusive ranges.
 priv fn within(k: u64, c: u32) -> bool {
-    let (at, n) = table(k)
-    let lo: u64 = 0
-    let hi = n
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if c < title_table_u32(at + mid * 2) { hi = mid } else if c > title_table_u32(at + mid * 2 + 1) { lo = mid + 1 } else { return true }
-    }
+    let (at, n) = table(k); let lo: u64 = 0; let hi = n
+    while lo < hi { let mid = (lo + hi) / 2; if c < title_table_u32(at + mid * 2) { hi = mid } else if c > title_table_u32(at + mid * 2 + 1) { lo = mid + 1 } else { return true } }
     false
 }
-
 priv fn fold_char(c: u32) -> u32 { lookup(0, c) ?? c }
-
 priv fn raise_char(c: u32) -> u32 { lookup(1, c) ?? c }
-
 priv fn has_lower(c: u32) -> bool { lookup(0, c).is_some() }
-
 priv fn has_upper(c: u32) -> bool { lookup(1, c).is_some() }
-
 priv fn is_solo(c: u32) -> bool { within(3, c) }
-
-/// Punctuation cut off the ends of a word.
-priv fn stripped(c: u32) -> bool {
-    if c < 128 {
-        let marks = ".,:;!?()[]{}\"'*`<>"
-        for k in 0..marks.len() { if marks.byte(k).to_u32() == c { return true } }
-        return false
-    }
-    c == 0xAB || c == 0xBB || c == 0x201C || c == 0x201D || c == 0x2018 || c == 0x2019 || within(2, c)
+priv fn stripped(c: u32) -> bool { if c < 128 { ".,:;!?()[]{}\"'*`<>".contains(text_of([c], 0, 1)) } else { c == 0xAB || c == 0xBB || c == 0x201C || c == 0x201D || c == 0x2018 || c == 0x2019 || within(2, c) } }
+priv fn blank(c: u32) -> bool { c <= 32 || c == 0x7F || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200F) || (c >= 0x2028 && c <= 0x202F) || c == 0x205F || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x2069) || c == 0x3000 || c == 0xFEFF }
+priv fn first_char(s: str) -> u32 { std.text.decode_char(s, 0).c.to_u64().to_u32() }
+priv fn last_char(s: str) -> u32 { let c: u32 = 0; for x in s.chars() { c = x.to_u64().to_u32() }; c }
+priv fn char_count(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+priv fn lowered(s: str) -> str { let o = ""; for c in s.chars() { std.text.push_char(mut o, std.text.Char(fold_char(c.to_u64().to_u32()))) }; o }
+priv fn ends(s: str, names: [str]) -> bool { for k in 0..names.len() { if s.ends_with(names[k]) { return true } }; false }
+priv fn bucket(x: u64, edges: [u64]) -> u64 { for i in 0..edges.len() { if x < edges[i] { return i } }; edges.len() }
+priv fn fnv(cs: Vec<u32>, a: u64, b: u64, seed: u64) -> u64 { let h: u64 = 2166136261 ^ seed; for k in a..b { h = ((h ^ cs[k].to_u64()) * 16777619) & 0xFFFFFFFF }; h }
+priv fn mark(c: u32) -> u64 {
+    if c == 44 || c == 0xFF0C || c == 0x3001 || c == 0x60C { 1 } else if c == 46 || c == 0x3002 || c == 0x964 || c == 0x6D4 || c == 0xFF61 { 2 }
+    else if c == 58 || c == 0xFF1A { 3 } else if c == 59 || c == 0xFF1B || c == 0x61B { 4 } else if c == 63 || c == 0xFF1F || c == 0x61F { 5 }
+    else if c == 33 || c == 0xFF01 { 6 } else if c == 41 || c == 0xFF09 { 7 } else { 8 }
 }
-
-/// Whitespace, and the control and format characters (zero-width spaces, bidi controls, a
-/// byte-order mark) that must not end up in a title.
-priv fn blank(c: u32) -> bool {
-    c <= 32 || c == 0x7F || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200F) || (c >= 0x2028 && c <= 0x202F) || c == 0x205F || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x2069) || c == 0x3000 || c == 0xFEFF
-}
-
-/// The words the model reads, without the message's SQL: the message's first MAX_TOKENS (source 0), then those of the text
-/// of each image in turn (source 1, 2, ...), up to MAX_IMAGE_TOKENS in all.
-pub fn words(text: str, images: Vec<str>) -> Vec<Word> {
-    let (said, _) = split_sql(text)
-    read(said, images)
-}
-
+priv fn punct(s: str, last: bool) -> u64 { if s.is_empty() { 0 } else { mark(if last { last_char(s) } else { first_char(s) }) } }
+pub fn words(text: str, images: Vec<str>) -> Vec<Word> { let (said, _) = split_sql(text); read(said, images) }
 priv fn read(text: str, images: Vec<str>) -> Vec<Word> {
-    let out = tokens(text, MAX_TOKENS, 0)
-    let room = MAX_IMAGE_TOKENS
-    for k in 0..images.len() {
-        let ws = tokens(images[k], room, k + 1)
-        room -= ws.len()
-        for w in move ws { out.push(move w) }
-    }
+    let out = tokens(text, MAX_TOKENS, 0); let room = MAX_IMAGE_TOKENS
+    for k in 0..images.len() { let ws = tokens(images[k], room, k + 1); room -= ws.len(); for w in move ws { out.push(move w) } }
     out
 }
-
-/// Words of one text. A chunk between blanks loses the punctuation on its ends; a character of a
-/// solo script is a word of its own.
 priv fn tokens(text: str, limit: u64, source: u64) -> Vec<Word> {
-    // Every character and the byte it starts at; the last offset is the end.
-    let cs: Vec<u32> = []
-    let at: Vec<u64> = []
-    let p: u64 = 0
-    while p < text.len() {
-        let d = std.text.decode_char(text, p)
-        cs.push(d.c.to_u64().to_u32())
-        at.push(p)
-        p += d.len
-    }
-    at.push(text.len())
-    let out: Vec<Word> = []
-    let line = true
-    let i: u64 = 0
-    let n = cs.len()
+    let cs: Vec<u32> = []; let at: Vec<u64> = []; let p: u64 = 0
+    while p < text.len() { let d = std.text.decode_char(text, p); cs.push(d.c.to_u64().to_u32()); at.push(p); p += d.len }
+    at.push(text.len()); let out: Vec<Word> = []; let line = true; let i: u64 = 0; let n = cs.len()
     while i < n && out.len() < limit {
-        if blank(cs[i]) {
-            if cs[i] == 10 { line = true }
-            i += 1
-            continue
-        }
-        let j = i
-        while j < n && !blank(cs[j]) { j += 1 }
-        let a = i
-        let z = j
-        while a < z && stripped(cs[a]) { a += 1 }
-        while z > a && stripped(cs[z - 1]) { z -= 1 }
+        if blank(cs[i]) { if cs[i] == 10 { line = true }; i += 1; continue }
+        let j = i; while j < n && !blank(cs[j]) { j += 1 }
+        let a = i; let z = j; while a < z && stripped(cs[a]) { a += 1 }; while z > a && stripped(cs[z - 1]) { z -= 1 }
         if a < z {
-            let first = out.len()
-            let k = a
+            let first = out.len(); let k = a
             while k < z && out.len() < limit {
-                let e = k + 1
-                if !is_solo(cs[k]) { while e < z && !is_solo(cs[e]) { e += 1 } }
-                let pa = k
-                let pz = e
-                while pa < pz && stripped(cs[pa]) { pa += 1 }
-                while pz > pa && stripped(cs[pz - 1]) { pz -= 1 }
-                if pa == pz {
-                    // Only punctuation between solo characters: it trails the word before.
-                    let last = out.len() - 1
-                    out[last].trail.push(text[at[k]..at[e]])
-                } else {
-                    out.push(Word { core: text[at[pa]..at[pz]].clone(), lead: text[at[k]..at[pa]].clone(), trail: text[at[pz]..at[e]].clone(), line: line && out.len() == first, glued: out.len() > first, source })
-                }
+                let e = k + 1; if !is_solo(cs[k]) { while e < z && !is_solo(cs[e]) { e += 1 } }
+                let pa = k; let pz = e; while pa < pz && stripped(cs[pa]) { pa += 1 }; while pz > pa && stripped(cs[pz - 1]) { pz -= 1 }
+                if pa == pz { let last = out.len() - 1; out[last].trail.push(text[at[k]..at[e]]) }
+                else { out.push(Word { core: text[at[pa]..at[pz]].clone(), lead: text[at[k]..at[pa]].clone(), trail: text[at[pz]..at[e]].clone(), line: line && out.len() == first, glued: out.len() > first, source }) }
                 k = e
             }
-            let lead = text[at[i]..at[a]].clone()
-            lead.push(out[first].lead)
-            out[first].lead = lead
-            let last = out.len() - 1
-            out[last].trail.push(text[at[z]..at[j]])
-            line = false
+            let lead = text[at[i]..at[a]].clone(); lead.push(out[first].lead); out[first].lead = lead
+            let last = out.len() - 1; out[last].trail.push(text[at[z]..at[j]]); line = false
         }
         i = j
     }
     out
 }
-
-/// 32-bit FNV-1a over `cs[a..b]`, its basis moved by `seed`.
-priv fn fnv(cs: Vec<u32>, a: u64, b: u64, seed: u64) -> u64 {
-    let h: u64 = 2166136261 ^ seed
-    for k in a..b { h = ((h ^ cs[k].to_u64()) * 16777619) & 0xFFFFFFFF }
-    h
-}
-
-/// Index of the first edge `x` is below, else the count of edges.
-priv fn bucket(x: u64, edges: [u64]) -> u64 {
-    for i in 0..edges.len() { if x < edges[i] { return i } }
-    edges.len()
-}
-
-/// The class of a clause mark in any script: 1 `,` 2 `.` 3 `:` 4 `;` 5 `?` 6 `!` 7 `)`, else 8.
-priv fn mark(c: u32) -> u64 {
-    if c == 44 || c == 0xFF0C || c == 0x3001 || c == 0x60C { return 1 }
-    if c == 46 || c == 0x3002 || c == 0x964 || c == 0x6D4 || c == 0xFF61 { return 2 }
-    if c == 58 || c == 0xFF1A { return 3 }
-    if c == 59 || c == 0xFF1B || c == 0x61B { return 4 }
-    if c == 63 || c == 0xFF1F || c == 0x61F { return 5 }
-    if c == 33 || c == 0xFF01 { return 6 }
-    if c == 41 || c == 0xFF09 { return 7 }
-    8
-}
-
-priv fn first_char(s: str) -> u32 { std.text.decode_char(s, 0).c.to_u64().to_u32() }
-
-priv fn last_char(s: str) -> u32 {
-    let c: u32 = 0
-    for x in s.chars() { c = x.to_u64().to_u32() }
-    c
-}
-
-priv fn punct(s: str, last: bool) -> u64 {
-    if s.is_empty() { return 0 }
-    mark(if last { last_char(s) } else { first_char(s) })
-}
-
-/// Whether a word only stands for an attachment: `Image` or `#3` in "[Image #3]".
 priv fn marker(core: str) -> bool {
     if core == "Image" { return true }
     if core.len() < 2 || core.byte(0) != '#' { return false }
-    for k in 1..core.len() { if core.byte(k) < '0' || core.byte(k) > '9' { return false } }
-    true
+    for k in 1..core.len() { if !digit(core.byte(k)) { return false } }; true
 }
-
-/// How many words the message has that are not attachment markers.
-priv fn says(ws: Vec<Word>) -> u64 {
-    let n: u64 = 0
-    for w in ws { if w.source == 0 && !marker(w.core) { n += 1 } }
-    n
-}
-
-priv fn ends(s: str, names: [str]) -> bool {
-    for k in 0..names.len() { if s.ends_with(names[k]) { return true } }
-    false
-}
-
-priv fn lowered(s: str) -> str {
-    let out = ""
-    for c in s.chars() { std.text.push_char(mut out, std.text.Char(fold_char(c.to_u64().to_u32()))) }
-    out
-}
-
-/// Whether the k-th word looks like a secret, which no title may hold: a URL with a user in it, a
-/// known kind of key, a long random string, or what follows `password:` or `token=`.
+priv fn says(ws: Vec<Word>) -> u64 { let n: u64 = 0; for w in ws { if w.source == 0 && !marker(w.core) { n += 1 } }; n }
 priv fn secret(ws: Vec<Word>, k: u64) -> bool {
-    let low = lowered(ws[k].core)
-    let n = low.len()
-    let digits: u64 = 0
-    let run: u64 = 0
-    let found: u64 = 0
-    let url = false
+    let low = lowered(ws[k].core); let n = low.len(); let digits: u64 = 0; let run: u64 = 0; let found: u64 = 0; let url = false
     for i in 0..n {
-        let c = low.byte(i)
-        let digit = c >= '0' && c <= '9'
-        if digit { digits += 1 }
-        if digit || (c >= 'a' && c <= 'z') {
-            run += 1
-            if digit { found += 1 }
-        } else {
-            run = 0
-            found = 0
-        }
+        let c = low.byte(i); let is_d = digit(c); if is_d { digits += 1 }
+        if is_d || (c >= 'a' && c <= 'z') { run += 1; if is_d { found += 1 } } else { run = 0; found = 0 }
         if run >= 20 && found >= 3 && found < run { return true }
         if i >= 2 && c == '/' && low.byte(i - 1) == '/' && low.byte(i - 2) == ':' { url = true }
         if url && c == '@' { return true }
     }
     if digits > 0 && char_count(low) >= 16 { for i in 0..KEYS.len() { if low.starts_with(KEYS[i]) { return true } } }
     let marks: Vec<u8> = ['=', ':']
-    for mark in marks {
-        let at: u64 = 0
-        while at < n && low.byte(at) != mark { at += 1 }
-        if at > 0 && at + 1 < n {
-            let name = low[0..at].clone()
-            if ends(name, PASSWORDS) || ends(name, SECRETS) { return true }
-        }
+    for sep in marks {
+        let at: u64 = 0; while at < n && low.byte(at) != sep { at += 1 }
+        if at > 0 && at + 1 < n { let nm = low[0..at].clone(); if ends(nm, PASSWORDS) || ends(nm, SECRETS) { return true } }
     }
-    if k == 0 || ws[k - 1].source != ws[k].source { return false }
-    if !ws[k - 1].trail.starts_with(":") && !ws[k - 1].trail.starts_with("=") { return false }
-    let before = lowered(ws[k - 1].core)
-    ends(before, PASSWORDS) || (digits > 0 && ends(before, SECRETS))
+    if k == 0 || ws[k - 1].source != ws[k].source || (!ws[k - 1].trail.starts_with(":") && !ws[k - 1].trail.starts_with("=")) { return false }
+    let before = lowered(ws[k - 1].core); ends(before, PASSWORDS) || (digits > 0 && ends(before, SECRETS))
 }
-
-/// Each word's FEATURES rows of the feature table; position and sentences count afresh in each
-/// source. Every word also knows how much the message says, and how long the title may be.
 priv fn features(ws: Vec<Word>, max_length: u64) -> Vec<u64> {
-    let said = OFF_SAYS + bucket(says(ws), [1, 2, 3, 4, 6, 9])
-    let limit = OFF_LIMIT + bucket(max_length, [16, 21, 26, 32, 40, ROOMY])
-    let out: Vec<u64> = []
-    let sent: u64 = 0
-    let pos: u64 = 0
-    let source: u64 = 0
+    let said = 6253 + bucket(says(ws), [1, 2, 3, 4, 6, 9]); let limit = 6260 + bucket(max_length, [16, 21, 26, 32, 40, ROOMY])
+    let out: Vec<u64> = []; let sent: u64 = 0; let pos: u64 = 0; let source: u64 = 0
     for i in 0..ws.len() {
-        let w = ws[i]
-        if w.source != source {
-            sent = 0
-            pos = 0
-            source = w.source
-        }
-        let cs: Vec<u32> = []
-        for c in w.core.chars() { cs.push(c.to_u64().to_u32()) }
-        let low: Vec<u32> = []
-        for c in cs { low.push(fold_char(c)) }
-        let n = cs.len()
-        let shape: u64 = 0
-        if has_lower(cs[0]) { shape = shape | 1 }
-        let caps = n > 1
-        let any_upper = false
-        let digit = false
-        let wide = false
-        let inner = false
+        let w = ws[i]; if w.source != source { sent = 0; pos = 0; source = w.source }
+        let cs = code_points(w.core); let low: Vec<u32> = []; let n = cs.len(); let shape: u64 = if has_lower(cs[0]) { 1 } else { 0 }
+        let caps = n > 1; let any_u = false; let dig = false; let wide = false; let inner = false
         for c in cs {
-            if has_upper(c) { caps = false }
-            if has_lower(c) { any_upper = true }
-            if c >= 48 && c <= 57 { digit = true }
-            if c > 127 { wide = true }
+            low.push(fold_char(c))
+            if has_upper(c) { caps = false }; if has_lower(c) { any_u = true }; if c >= 48 && c <= 57 { dig = true }; if c > 127 { wide = true }
             if c == 47 || c == 46 || c == 95 || c == 45 || c == 35 || c == 64 { inner = true }
         }
-        if caps && any_upper { shape = shape | 2 }
-        if digit { shape = shape | 4 }
-        if wide { shape = shape | 8 }
-        if inner { shape = shape | 16 }
-        if is_solo(cs[0]) { shape = shape | 32 }
-        out.push(fnv(low, 0, n, 0) % WORD)
-        out.push(OFF_PRE + fnv(low, 0, std.num.min(n, 3), 1) % PRE)
-        out.push(OFF_SUF + fnv(low, if n > 3 { n - 3 } else { 0 }, n, 2) % SUF)
-        out.push(OFF_SHAPE + shape)
-        out.push(OFF_LEN + bucket(n, [2, 3, 4, 6, 9, 13]))
-        out.push(OFF_POS + bucket(pos, [1, 2, 3, 4, 6, 9, 13, 21, 36]))
-        out.push(OFF_LEAD + punct(w.lead, false))
-        out.push(OFF_TRAIL + punct(w.trail, true))
-        out.push(OFF_LINE + (if w.line { 1 } else { 0 }))
-        out.push(OFF_SENT + std.num.min(sent, 3))
-        out.push(OFF_GLUE + (if w.glued { 1 } else { 0 }))
-        out.push(OFF_SOURCE + (if w.source > 0 { 1 } else { 0 }))
-        out.push(said)
-        out.push(limit)
-        if !w.trail.is_empty() {
-            let m = mark(last_char(w.trail))
-            if m == 2 || m == 3 || m == 5 || m == 6 { sent += 1 }
-        }
-        pos += 1
+        if caps && any_u { shape = shape | 2 }; if dig { shape = shape | 4 }; if wide { shape = shape | 8 }; if inner { shape = shape | 16 }; if is_solo(cs[0]) { shape = shape | 32 }
+        out.push(fnv(low, 0, n, 0) % 4096); out.push(4096 + fnv(low, 0, std.num.min(n, 3), 1) % 1024); out.push(5120 + fnv(low, if n > 3 { n - 3 } else { 0 }, n, 2) % 1024)
+        out.push(6144 + shape); out.push(6208 + bucket(n, [2, 3, 4, 6, 9, 13])); out.push(6215 + bucket(pos, [1, 2, 3, 4, 6, 9, 13, 21, 36]))
+        out.push(6225 + punct(w.lead, false)); out.push(6234 + punct(w.trail, true)); out.push(6243 + (if w.line { 1 } else { 0 })); out.push(6245 + std.num.min(sent, 3))
+        out.push(6249 + (if w.glued { 1 } else { 0 })); out.push(6251 + (if w.source > 0 { 1 } else { 0 })); out.push(said); out.push(limit)
+        if !w.trail.is_empty() { let m = mark(last_char(w.trail)); if m == 2 || m == 3 || m == 5 || m == 6 { sent += 1 } }; pos += 1
     }
     out
 }
-
-/// The weights, read in the order train/title.py writes them.
 @derive(Copy)
 priv struct Reader { priv at: u64 = 0, priv tensor: u64 = 0 }
-
-/// The k-th weight of the packed model weights.
-priv fn weight(k: u64) -> i8 {
-    title_weight_i8(k)
-}
-
-/// The next tensor of `n` weights, dequantized.
 priv fn Reader.take(mut r: Reader, n: u64) -> Vec<f32> {
-    let scale = TITLE_SCALES[r.tensor]
-    let out: Vec<f32> = Vec.with_capacity(n)
-    for k in 0..n { out.push(weight(r.at + k).to_f32() * scale) }
-    r.at += n
-    r.tensor += 1
-    out
+    let scale = TITLE_SCALES[r.tensor]; let out: Vec<f32> = Vec.with_capacity(n)
+    for k in 0..n { out.push(title_weight_i8(r.at + k).to_f32() * scale) }; r.at += n; r.tensor += 1; out
 }
-
-/// `w` (rows of `cols`) times `x[at..at + cols]`, plus `bias`, into `out`.
 priv fn affine(w: Vec<f32>, bias: Vec<f32>, x: Vec<f32>, at: u64, cols: u64, mut out: Vec<f32>) {
-    out.clear()
-    for o in 0..bias.len() {
-        let s = bias[o]
-        let row = o * cols
-        for k in 0..cols { s += w[row + k] * x[at + k] }
-        out.push(s)
-    }
+    out.clear(); for o in 0..bias.len() { let s = bias[o]; let row = o * cols; for k in 0..cols { s += w[row + k] * x[at + k] }; out.push(s) }
 }
-
 priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
-
-/// The most characters a title may have when nothing limits them.
-priv const NO_LIMIT: u64 = 18446744073709551615
-
-/// How likely the title keeps each word, as a logit.
-pub fn scores(ws: Vec<Word>) -> Vec<f32> {
-    let both = run_model(ws, NO_LIMIT)
-    let out: Vec<f32> = []
-    for t in 0..ws.len() { out.push(both[t * 2]) }
-    out
-}
-
-/// Two scores a word, one after the other: for keeping it in the title, and for leaving it out from
-/// between two others.
+pub fn scores(ws: Vec<Word>) -> Vec<f32> { let both = run_model(ws, NO_LIMIT); let out: Vec<f32> = []; for t in 0..ws.len() { out.push(both[t * 2]) }; out }
 priv fn run_model(ws: Vec<Word>, max_length: u64) -> Vec<f32> {
-    let n = ws.len()
-    let r = Reader {}
-    let emb_at = r.at
-    r.at += ROWS * D
-    r.tensor += 1
-    let emb_scale = TITLE_SCALES[0]
-    let rows = features(ws, max_length)
-    let x: Vec<f32> = []
-    for t in 0..n {
-        for d in 0..D {
-            let s: f32 = 0.0
-            for f in 0..FEATURES { s += weight(emb_at + rows[t * FEATURES + f] * D + d).to_f32() }
-            x.push(std.f32.tanh(s * emb_scale))
-        }
-    }
-    let u: Vec<f32> = []
-    let cat: Vec<f32> = []
-    let mixed: Vec<f32> = []
+    let n = ws.len(); let r = Reader {}; let emb_at = r.at; r.at += ROWS * D; r.tensor += 1
+    let emb_scale = TITLE_SCALES[0]; let rows = features(ws, max_length); let x: Vec<f32> = []
+    for t in 0..n { for d in 0..D { let s: f32 = 0.0; for f in 0..FEATURES { s += title_weight_i8(emb_at + rows[t * FEATURES + f] * D + d).to_f32() }; x.push(std.f32.tanh(s * emb_scale)) } }
+    let u: Vec<f32> = []; let cat: Vec<f32> = []; let mixed: Vec<f32> = []
     for _ in 0..LAYERS {
-        let inf_w = r.take(D * D)
-        let inf_b = r.take(D)
-        let inb_w = r.take(D * D)
-        let inb_b = r.take(D)
-        let decf = r.take(D)
-        let decb = r.take(D)
-        let mix_w = r.take(3 * D * D)
-        let mix_b = r.take(D)
-        // Forward and backward states for every word.
-        let f: Vec<f32> = Vec.with_capacity(n * D)
-        let b: Vec<f32> = Vec.with_capacity(n * D)
-        for _ in 0..n * D { f.push(0.0); b.push(0.0) }
+        let inf_w = r.take(D * D); let inf_b = r.take(D); let inb_w = r.take(D * D); let inb_b = r.take(D)
+        let decf = r.take(D); let decb = r.take(D); let mix_w = r.take(3 * D * D); let mix_b = r.take(D)
+        let f: Vec<f32> = Vec.with_capacity(n * D); let b: Vec<f32> = Vec.with_capacity(n * D); for _ in 0..n * D { f.push(0.0); b.push(0.0) }
         for d in 0..D {
-            let af = sigmoid(decf[d])
-            let ab = sigmoid(decb[d])
-            let hf: f32 = 0.0
-            for t in 0..n {
-                let v: f32 = inf_b[d]
-                for k in 0..D { v += inf_w[d * D + k] * x[t * D + k] }
-                hf = af * hf + (1.0 - af) * std.f32.tanh(v)
-                f[t * D + d] = hf
-            }
-            let hb: f32 = 0.0
-            for i in 0..n {
-                let t = n - 1 - i
-                let v: f32 = inb_b[d]
-                for k in 0..D { v += inb_w[d * D + k] * x[t * D + k] }
-                hb = ab * hb + (1.0 - ab) * std.f32.tanh(v)
-                b[t * D + d] = hb
-            }
+            let af = sigmoid(decf[d]); let ab = sigmoid(decb[d]); let hf: f32 = 0.0; let hb: f32 = 0.0
+            for t in 0..n { let v: f32 = inf_b[d]; for k in 0..D { v += inf_w[d * D + k] * x[t * D + k] }; hf = af * hf + (1.0 - af) * std.f32.tanh(v); f[t * D + d] = hf }
+            for i in 0..n { let t = n - 1 - i; let v: f32 = inb_b[d]; for k in 0..D { v += inb_w[d * D + k] * x[t * D + k] }; hb = ab * hb + (1.0 - ab) * std.f32.tanh(v); b[t * D + d] = hb }
         }
         let next: Vec<f32> = Vec.with_capacity(n * D)
         for t in 0..n {
-            cat.clear()
-            for k in 0..D { cat.push(x[t * D + k]) }
-            for k in 0..D { cat.push(f[t * D + k]) }
-            for k in 0..D { cat.push(b[t * D + k]) }
-            affine(mix_w, mix_b, cat, 0, 3 * D, mut mixed)
-            for k in 0..D { next.push(x[t * D + k] + std.f32.tanh(mixed[k])) }
+            cat.clear(); for k in 0..D { cat.push(x[t * D + k]) }; for k in 0..D { cat.push(f[t * D + k]) }; for k in 0..D { cat.push(b[t * D + k]) }
+            affine(mix_w, mix_b, cat, 0, 3 * D, mut mixed); for k in 0..D { next.push(x[t * D + k] + std.f32.tanh(mixed[k])) }
         }
         x = next
     }
-    let out_w = r.take(2 * D)
-    let out_b = r.take(2)
-    let out: Vec<f32> = []
-    for t in 0..n {
-        affine(out_w, out_b, x, t * D, D, mut u)
-        out.push(u[0])
-        out.push(u[1])
-    }
-    out
+    let out_w = r.take(2 * D); let out_b = r.take(2); let out: Vec<f32> = []
+    for t in 0..n { affine(out_w, out_b, x, t * D, D, mut u); out.push(u[0]); out.push(u[1]) }; out
 }
-
-/// Settings for a title; `Options {}` is what `of` and `with_images` use.
-pub struct Options {
-    /// The most characters (Unicode code points) the title may have, spaces included; `.None` is
-    /// no limit. The title is the best one that fits, never a cut word, or "" when no word of the
-    /// chat is that short.
-    pub max_length: Option<u64> = .None,
-    /// The fewest characters the title should have; `.None` is no minimum. When no title is that
-    /// long (a short message, or a lower `max_length`), it is the longest one there is.
-    pub min_length: Option<u64> = .None,
-    /// The names of what else came with the message. The first that fits is the title of a message
-    /// with no words and no text in its images.
-    pub files: Vec<str> = [],
-}
-
-/// The search for the best title: words of one source, in order, costing at most MAX_COST, none a
-/// secret, whose scores add up highest. Without a max length they are consecutive. With one, the
-/// title fits it and, below ROOMY, may leave out up to MAX_SKIP words from between its own, but
-/// never a glued one, one of a solo script or one that negates. One at least `least` long wins over
-/// any shorter, and a longer over a shorter below it.
 priv struct Search {
-    priv scores: Vec<f32>,
-    priv costs: Vec<u64>,
-    priv sizes: Vec<u64>,
-    priv glued: Vec<bool>,
-    priv source: Vec<u64>,
-    priv bad: Vec<bool>,
-    priv stays: Vec<bool>,
-    priv most: u64,
-    priv least: u64,
-    priv path: Vec<u64> = [],
-    priv best: Vec<u64> = [],
-    priv reach: u64 = 0,
-    priv top: f32 = 0.0,
+    priv scores: Vec<f32>, priv costs: Vec<u64>, priv sizes: Vec<u64>, priv glued: Vec<bool>, priv source: Vec<u64>,
+    priv bad: Vec<bool>, priv stays: Vec<bool>, priv most: u64, priv least: u64, priv path: Vec<u64> = [], priv best: Vec<u64> = [], priv reach: u64 = 0, priv top: f32 = 0.0,
 }
-
 priv fn Search.go(mut s: Search, spent: u64, length: u64, sum: f32, gone: u64) {
     let reach = std.num.min(length, s.least)
-    if s.best.is_empty() || reach > s.reach || (reach == s.reach && sum > s.top) {
-        s.best = s.path.clone()
-        s.reach = reach
-        s.top = sum
-    }
-    let total = sum
-    let skipped = gone
-    let from = s.path[s.path.len() - 1]
+    if s.best.is_empty() || reach > s.reach || (reach == s.reach && sum > s.top) { s.best = s.path.clone(); s.reach = reach; s.top = sum }
+    let total = sum; let skipped = gone; let from = s.path[s.path.len() - 1]
     for j in from + 1..s.costs.len() {
         if s.bad[j] || s.source[j] != s.source[from] { return }
         if j == from + 1 || !s.glued[j] {
             let size = length + s.sizes[j] + (if s.glued[j] { 0 } else { 1 })
-            if spent + s.costs[j] <= MAX_COST && size <= s.most {
-                let score = total + s.scores[j * 2]
-                let cost = spent + s.costs[j]
-                s.path.push(j)
-                s.go(cost, size, score, skipped)
-                let _ = s.path.pop() ?? 0
-            }
+            if spent + s.costs[j] <= MAX_COST && size <= s.most { s.path.push(j); s.go(spent + s.costs[j], size, total + s.scores[j * 2], skipped); let _ = s.path.pop() ?? 0 }
         }
-        if s.most >= ROOMY || skipped == MAX_SKIP || s.stays[j] { return }
-        total += s.scores[j * 2 + 1]
-        skipped += 1
+        if s.most >= ROOMY || skipped == MAX_SKIP || s.stays[j] { return }; total += s.scores[j * 2 + 1]; skipped += 1
     }
 }
-
-priv fn negates(core: str) -> bool {
-    let low = lowered(core)
-    listed(NEGATIONS, low) || low.ends_with("n't") || low.ends_with("n’t")
-}
-
-priv fn char_count(s: str) -> u64 {
-    let n: u64 = 0
-    for _ in s.chars() { n += 1 }
-    n
-}
-
-/// A title for a chat from its first message, or "" for a message with no words.
+priv fn negates(core: str) -> bool { let low = lowered(core); listed(NEGATIONS, low) || low.ends_with("n't") || low.ends_with("n’t") }
 pub fn of(text: str) -> str { with_options(text, [], Options {}) }
-
-/// A title for a chat from its first message and the text read off its images (by OCR, one
-/// string an image), or "" when there are no words.
 pub fn with_images(text: str, images: Vec<str>) -> str { with_options(text, images, Options {}) }
-
-/// `with_images` with `Options`.
-///
-/// SQL is not read as words: a message that is only SQL is named after what the statement does.
-/// Words that look like secrets are never in a title, but do redact what you must not store.
 pub fn with_options(text: str, images: Vec<str>, options: Options) -> str {
-    let (prose, statement) = split_sql(text)
-    let ws = read(prose, images)
-    let said = says(ws)
-    if !statement.is_empty() && said < 2 {
-        let name = name_sql(statement, options.max_length)
-        if !name.is_empty() { return name }
-    }
+    let (prose, stmt) = split_sql(text); let ws = read(prose, images); let said = says(ws)
+    if !stmt.is_empty() && said < 2 { let nm = name_sql(stmt, options.max_length); if !nm.is_empty() { return nm } }
     let most = options.max_length ?? NO_LIMIT
-    if said == 0 && (ws.is_empty() || ws[ws.len() - 1].source == 0) {
-        for f in options.files { if !f.is_empty() && char_count(f) <= most { return f.clone() } }
-    }
+    if said == 0 && (ws.is_empty() || ws[ws.len() - 1].source == 0) { for f in options.files { if !f.is_empty() && char_count(f) <= most { return f.clone() } } }
     if ws.is_empty() { return "" }
-    let search = Search { scores: run_model(ws, most), costs: [], sizes: [], glued: [], source: [], bad: [], stays: [], most, least: options.min_length ?? 0 }
-    for k in 0..ws.len() {
-        search.costs.push(if is_solo(first_char(ws[k].core)) { 1 } else { 2 })
-        search.sizes.push(char_count(ws[k].core))
-        search.glued.push(ws[k].glued)
-        search.source.push(ws[k].source)
-        search.bad.push(secret(ws, k))
-        search.stays.push(ws[k].glued || is_solo(first_char(ws[k].core)) || negates(ws[k].core))
-    }
-    for a in 0..ws.len() {
-        if search.bad[a] || search.sizes[a] > most { continue }
-        search.path = [a]
-        let cost = search.costs[a]
-        let size = search.sizes[a]
-        let score = search.scores[a * 2]
-        search.go(cost, size, score, 0)
-    }
-    if search.best.is_empty() { return "" }
-    let s = ""
-    for i in 0..search.best.len() {
-        let k = search.best[i]
-        if i > 0 && !ws[k].glued { s.push(" ") }
-        s.push(ws[k].core)
-    }
-    if !raised_first(ws[search.best[0]].core) { return s }
-    let first = std.text.decode_char(s, 0)
-    let out = ""
-    std.text.push_char(mut out, std.text.Char(raise_char(first.c.to_u64().to_u32())))
-    out.push(s[first.len..s.len()])
-    out
+    let s = Search { scores: run_model(ws, most), costs: [], sizes: [], glued: [], source: [], bad: [], stays: [], most, least: options.min_length ?? 0 }
+    for k in 0..ws.len() { let solo = is_solo(first_char(ws[k].core)); s.costs.push(if solo { 1 } else { 2 }); s.sizes.push(char_count(ws[k].core)); s.glued.push(ws[k].glued); s.source.push(ws[k].source); s.bad.push(secret(ws, k)); s.stays.push(ws[k].glued || solo || negates(ws[k].core)) }
+    for a in 0..ws.len() { if !s.bad[a] && s.sizes[a] <= most { s.path = [a]; s.go(s.costs[a], s.sizes[a], s.scores[a * 2], 0) } }
+    if s.best.is_empty() { return "" }
+    let res = ""; for i in 0..s.best.len() { let k = s.best[i]; if i > 0 && !ws[k].glued { res.push(" ") }; res.push(ws[k].core) }
+    if !raised_first(ws[s.best[0]].core) { return res }
+    let first = std.text.decode_char(res, 0); let out = ""; std.text.push_char(mut out, std.text.Char(raise_char(first.c.to_u64().to_u32()))); out.push(res[first.len..res.len()]); out
 }
-
-/// Whether a title starting with `word` gets its first letter raised: only when it has an
-/// uppercase that folds back to it, and the word reads as a word, not a name or a path: no
-/// uppercase letter after the first and none of `/ . _ @ : #` (iPhone, package.json, https://...).
 priv fn raised_first(word: str) -> bool {
-    let c = first_char(word)
-    let up = lookup(1, c) ?? return false
-    if fold_char(up) != c { return false }
-    let k: u64 = 0
-    for x in word.chars() {
-        let v = x.to_u64().to_u32()
-        if k > 0 && has_lower(v) { return false }
-        if v == 47 || v == 46 || v == 95 || v == 64 || v == 58 || v == 35 { return false }
-        k += 1
-    }
-    true
+    let c = first_char(word); let up = lookup(1, c) ?? return false; if fold_char(up) != c { return false }
+    let k: u64 = 0; for x in word.chars() { let v = x.to_u64().to_u32(); if (k > 0 && has_lower(v)) || v == 47 || v == 46 || v == 95 || v == 64 || v == 58 || v == 35 { return false }; k += 1 }; true
 }

@@ -1,5 +1,5 @@
 {
-  "wave": "wave-a",
+  "wave": "wave-b",
   "current_budget": {
     "apps_falq_loc": 76250,
     "apps_falq_files": 106,
@@ -12,8 +12,8 @@
     "peer_curl_calls": 0,
     "pkg_title_loc": 9068,
     "client_runtime_falq_loc": 36362,
-    "web_mobile_plugin_loc": 17929,
-    "uncalled_falqcore_jni": 7,
+    "web_mobile_plugin_loc": 18250,
+    "uncalled_falqcore_jni": 0,
     "web_window_prompt": 0
   },
   "final_targets": {

@@ -1,6 +1,6 @@
 import * as ClientState from "@falq/client-runtime/state/client-state";
 import { Connection, PrimaryConnectionTransport } from "@falq/client-runtime/connection";
-import { makeFalqTransport } from "@falq/client-runtime/falq";
+import { falqEnvironments, makeFalqTransport } from "@falq/client-runtime/falq";
 import { layerRemoteHttpClient } from "@falq/client-runtime/rpc";
 import { PullRequestDiffLoader } from "@falq/client-runtime/state/pull-requests";
 import { ShellSnapshotLoader } from "@falq/client-runtime/state/shell";
@@ -33,6 +33,11 @@ import {
   applySystemPressureEvent,
 } from "../falq/MobileOsBanners.tsx";
 import { applyWorktreeCheckpointEvent } from "../falq/MobileWorkspaceExtras.tsx";
+import {
+  DEFAULT_LOCAL_MIRROR_DB,
+  hydrateLiveViewFromLocalMirror,
+  persistLiveSpliceToLocalMirror,
+} from "../falq/localMirrorHydration.ts";
 import {
   handlePhoneRpcRequest,
   layerPhoneRpcBridge,
@@ -362,7 +367,30 @@ export function dispatchLiveFalqWsEvent(
     }
     case "live_splice": {
       // Primary LiveGrid AtomRegistry delivery runs inside `client-runtime`'s `session.ts`
-      // (`connectLiveGridToStore`), shared identically across Web & Android Nitro.
+      // (`connectLiveGridToStore`); mirror every incoming splice into on-device Blood SQLite
+      // `LocalMirror` (`libfalq_core.so`) so next Android cold start hydrates in 0ms offline.
+      if (isRecordObject(envelope.payload) && typeof envelope.payload.row_id === "string") {
+        const sp = envelope.payload;
+        persistLiveSpliceToLocalMirror(
+          {
+            view_id: typeof sp.view_id === "number" ? sp.view_id : 1,
+            epoch: typeof sp.epoch === "number" ? sp.epoch : 1,
+            seq: typeof sp.seq === "number" ? sp.seq : 0,
+            op:
+              sp.op === "insert" || sp.op === "update" || sp.op === "move" || sp.op === "remove"
+                ? sp.op
+                : "update",
+            row_id: sp.row_id as string,
+            index: typeof sp.index === "number" ? sp.index : 0,
+            old_index: typeof sp.old_index === "number" ? sp.old_index : -1,
+            payload_json: typeof sp.payload_json === "string" ? sp.payload_json : "{}",
+            total_rows: typeof sp.total_rows === "number" ? sp.total_rows : 0,
+          },
+          typeof sp.table === "number" ? sp.table : 1,
+          typeof sp.scope === "string" ? sp.scope : "",
+          DEFAULT_LOCAL_MIRROR_DB,
+        );
+      }
       break;
     }
     case "pull_request_refreshed":
@@ -439,6 +467,11 @@ const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>)
   };
   raw.addEventListener("open", (e) => {
     notifyFalqSocketOpened(httpBaseUrl);
+    for (const env of falqEnvironments.values()) {
+      if (env.liveBridge) {
+        hydrateLiveViewFromLocalMirror(env.liveBridge, 1, 1, "", DEFAULT_LOCAL_MIRROR_DB);
+      }
+    }
     adapter.onopen?.(e as never);
   });
   raw.addEventListener("message", (e) => {

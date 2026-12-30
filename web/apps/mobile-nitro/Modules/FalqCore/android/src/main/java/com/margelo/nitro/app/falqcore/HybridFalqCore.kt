@@ -1,5 +1,7 @@
 package com.margelo.nitro.app.falqcore
 
+import com.margelo.nitro.core.ArrayBuffer
+import java.nio.ByteBuffer
 import sh.falq.core.FalqCoreBridge
 
 /**
@@ -39,4 +41,31 @@ class HybridFalqCore : HybridFalqCoreSpec() {
 
   override fun renderMermaidSvg(source: String): String =
     FalqCoreBridge.nativeRenderMermaidSvg(source) ?: ""
+
+  override fun liveHashScope(scope: String): Double =
+    FalqCoreBridge.nativeLiveHashScope(scope).toDouble()
+
+  override fun livePluginTableId(pluginId: String, tableName: String): Double =
+    FalqCoreBridge.nativeLivePluginTableId(pluginId, tableName).toDouble()
+
+  override fun liveReplicaApply(reqJson: String): String? =
+    FalqCoreBridge.nativeLiveReplicaApply(reqJson)
+
+  override fun livePackSplice(jsonStr: String): ArrayBuffer? {
+    val packed = FalqCoreBridge.nativeLivePackSplice(jsonStr) ?: return null
+    return ArrayBuffer.copy(ByteBuffer.wrap(packed))
+  }
+
+  override fun liveUnpackSplice(packed: ArrayBuffer): String? {
+    val dup = packed.getBuffer(false).duplicate()
+    val bytes = ByteArray(dup.remaining())
+    dup.get(bytes)
+    return FalqCoreBridge.nativeLiveUnpackSplice(bytes)
+  }
+
+  override fun mirrorApplyCommit(dbPath: String, commitJson: String): String? =
+    FalqCoreBridge.nativeMirrorApplyCommit(dbPath, commitJson)
+
+  override fun mirrorListRows(dbPath: String, tableId: Double, scope: String): String? =
+    FalqCoreBridge.nativeMirrorListRows(dbPath, tableId.toInt(), scope)
 }

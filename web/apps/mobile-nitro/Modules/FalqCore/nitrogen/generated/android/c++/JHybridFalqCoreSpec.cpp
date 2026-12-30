@@ -12,6 +12,9 @@
 #include <NitroModules/JSIConverter+JString.hpp>
 #include <NitroModules/JNIConverter+Optional.hpp>
 #include <NitroModules/JSIConverter+JOptional.hpp>
+#include <NitroModules/ArrayBuffer.hpp>
+#include <NitroModules/JNIConverter+ArrayBuffer.hpp>
+#include <NitroModules/JSIConverter+JArrayBuffer.hpp>
 #include <memory>
 #include <NitroModules/JNIConverter+HybridObject.hpp>
 
@@ -38,6 +41,13 @@ namespace margelo::nitro::app::falqcore {
       clazz.registerHybridMethod("diffUnified", &JHybridFalqCoreSpec::diffUnified);
       clazz.registerHybridMethod("mdRenderHtml", &JHybridFalqCoreSpec::mdRenderHtml);
       clazz.registerHybridMethod("renderMermaidSvg", &JHybridFalqCoreSpec::renderMermaidSvg);
+      clazz.registerHybridMethod("liveHashScope", &JHybridFalqCoreSpec::liveHashScope);
+      clazz.registerHybridMethod("livePluginTableId", &JHybridFalqCoreSpec::livePluginTableId);
+      clazz.registerHybridMethod("liveReplicaApply", &JHybridFalqCoreSpec::liveReplicaApply);
+      clazz.registerHybridMethod("livePackSplice", &JHybridFalqCoreSpec::livePackSplice);
+      clazz.registerHybridMethod("liveUnpackSplice", &JHybridFalqCoreSpec::liveUnpackSplice);
+      clazz.registerHybridMethod("mirrorApplyCommit", &JHybridFalqCoreSpec::mirrorApplyCommit);
+      clazz.registerHybridMethod("mirrorListRows", &JHybridFalqCoreSpec::mirrorListRows);
       clazz.registerHybridConstructor(&JHybridFalqCoreSpec::constructor);
     });
     return hybridClass;
@@ -133,6 +143,41 @@ namespace margelo::nitro::app::falqcore {
   jni::local_ref<jni::JString> JHybridFalqCoreSpec::renderMermaidSvg(const jni::local_ref<jni::JString>& source) {
     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<jni::JString>(jni::alias_ref<jni::JString> /* source */)>("renderMermaidSvg");
     auto __result = __method(_javaPart, CxxPart::getClass(), source);
+    return __result;
+  }
+  jdouble JHybridFalqCoreSpec::liveHashScope(const jni::local_ref<jni::JString>& scope) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jdouble(jni::alias_ref<jni::JString> /* scope */)>("liveHashScope");
+    auto __result = __method(_javaPart, CxxPart::getClass(), scope);
+    return __result;
+  }
+  jdouble JHybridFalqCoreSpec::livePluginTableId(const jni::local_ref<jni::JString>& pluginId, const jni::local_ref<jni::JString>& tableName) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jdouble(jni::alias_ref<jni::JString> /* pluginId */, jni::alias_ref<jni::JString> /* tableName */)>("livePluginTableId");
+    auto __result = __method(_javaPart, CxxPart::getClass(), pluginId, tableName);
+    return __result;
+  }
+  jni::local_ref<JOptional<jni::JString>> JHybridFalqCoreSpec::liveReplicaApply(const jni::local_ref<jni::JString>& reqJson) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JOptional<jni::JString>>(jni::alias_ref<jni::JString> /* reqJson */)>("liveReplicaApply");
+    auto __result = __method(_javaPart, CxxPart::getClass(), reqJson);
+    return __result;
+  }
+  jni::local_ref<JOptional<JArrayBuffer::JavaPart>> JHybridFalqCoreSpec::livePackSplice(const jni::local_ref<jni::JString>& jsonStr) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JOptional<JArrayBuffer::JavaPart>>(jni::alias_ref<jni::JString> /* jsonStr */)>("livePackSplice");
+    auto __result = __method(_javaPart, CxxPart::getClass(), jsonStr);
+    return __result;
+  }
+  jni::local_ref<JOptional<jni::JString>> JHybridFalqCoreSpec::liveUnpackSplice(const jni::local_ref<JArrayBuffer::JavaPart>& packed) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JOptional<jni::JString>>(jni::alias_ref<JArrayBuffer::JavaPart> /* packed */)>("liveUnpackSplice");
+    auto __result = __method(_javaPart, CxxPart::getClass(), packed);
+    return __result;
+  }
+  jni::local_ref<JOptional<jni::JString>> JHybridFalqCoreSpec::mirrorApplyCommit(const jni::local_ref<jni::JString>& dbPath, const jni::local_ref<jni::JString>& commitJson) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JOptional<jni::JString>>(jni::alias_ref<jni::JString> /* dbPath */, jni::alias_ref<jni::JString> /* commitJson */)>("mirrorApplyCommit");
+    auto __result = __method(_javaPart, CxxPart::getClass(), dbPath, commitJson);
+    return __result;
+  }
+  jni::local_ref<JOptional<jni::JString>> JHybridFalqCoreSpec::mirrorListRows(const jni::local_ref<jni::JString>& dbPath, jdouble tableId, const jni::local_ref<jni::JString>& scope) {
+    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JOptional<jni::JString>>(jni::alias_ref<jni::JString> /* dbPath */, jdouble /* tableId */, jni::alias_ref<jni::JString> /* scope */)>("mirrorListRows");
+    auto __result = __method(_javaPart, CxxPart::getClass(), dbPath, tableId, scope);
     return __result;
   }
 

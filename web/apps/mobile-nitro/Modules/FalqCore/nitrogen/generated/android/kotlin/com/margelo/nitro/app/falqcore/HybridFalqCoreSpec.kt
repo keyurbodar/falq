@@ -11,6 +11,7 @@ import androidx.annotation.Keep
 import com.facebook.jni.HybridData
 import com.facebook.proguard.annotations.DoNotStrip
 import dalvik.annotation.optimization.FastNative
+import com.margelo.nitro.core.ArrayBuffer
 import com.margelo.nitro.app.falqcore.HybridFalqCore
 import com.margelo.nitro.core.HybridObject
 
@@ -73,6 +74,34 @@ abstract class HybridFalqCoreSpec: HybridObject() {
   @DoNotStrip
   @Keep
   abstract fun renderMermaidSvg(source: String): String
+
+  @DoNotStrip
+  @Keep
+  abstract fun liveHashScope(scope: String): Double
+
+  @DoNotStrip
+  @Keep
+  abstract fun livePluginTableId(pluginId: String, tableName: String): Double
+
+  @DoNotStrip
+  @Keep
+  abstract fun liveReplicaApply(reqJson: String): String?
+
+  @DoNotStrip
+  @Keep
+  abstract fun livePackSplice(jsonStr: String): ArrayBuffer?
+
+  @DoNotStrip
+  @Keep
+  abstract fun liveUnpackSplice(packed: ArrayBuffer): String?
+
+  @DoNotStrip
+  @Keep
+  abstract fun mirrorApplyCommit(dbPath: String, commitJson: String): String?
+
+  @DoNotStrip
+  @Keep
+  abstract fun mirrorListRows(dbPath: String, tableId: Double, scope: String): String?
 
   // Default implementation of `HybridObject.toString()`
   override fun toString(): String {

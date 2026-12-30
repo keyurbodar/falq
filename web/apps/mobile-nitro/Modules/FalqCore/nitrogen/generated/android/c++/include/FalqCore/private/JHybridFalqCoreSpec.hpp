@@ -18,6 +18,9 @@
 #include <NitroModules/JSIConverter+JString.hpp>
 #include <NitroModules/JNIConverter+Optional.hpp>
 #include <NitroModules/JSIConverter+JOptional.hpp>
+#include <NitroModules/ArrayBuffer.hpp>
+#include <NitroModules/JNIConverter+ArrayBuffer.hpp>
+#include <NitroModules/JSIConverter+JArrayBuffer.hpp>
 #include <FalqCore/private/JHybridFalqCoreSpec.hpp>
 #include <memory>
 #include <NitroModules/JNIConverter+HybridObject.hpp>
@@ -83,6 +86,13 @@ namespace margelo::nitro::app::falqcore {
     jni::local_ref<jni::JString> diffUnified(const jni::local_ref<jni::JString>& oldText, const jni::local_ref<jni::JString>& newText, jdouble contextLines);
     jni::local_ref<jni::JString> mdRenderHtml(const jni::local_ref<jni::JString>& markdown);
     jni::local_ref<jni::JString> renderMermaidSvg(const jni::local_ref<jni::JString>& source);
+    jdouble liveHashScope(const jni::local_ref<jni::JString>& scope);
+    jdouble livePluginTableId(const jni::local_ref<jni::JString>& pluginId, const jni::local_ref<jni::JString>& tableName);
+    jni::local_ref<JOptional<jni::JString>> liveReplicaApply(const jni::local_ref<jni::JString>& reqJson);
+    jni::local_ref<JOptional<JArrayBuffer::JavaPart>> livePackSplice(const jni::local_ref<jni::JString>& jsonStr);
+    jni::local_ref<JOptional<jni::JString>> liveUnpackSplice(const jni::local_ref<JArrayBuffer::JavaPart>& packed);
+    jni::local_ref<JOptional<jni::JString>> mirrorApplyCommit(const jni::local_ref<jni::JString>& dbPath, const jni::local_ref<jni::JString>& commitJson);
+    jni::local_ref<JOptional<jni::JString>> mirrorListRows(const jni::local_ref<jni::JString>& dbPath, jdouble tableId, const jni::local_ref<jni::JString>& scope);
 
   public:
     // Constructor and static members

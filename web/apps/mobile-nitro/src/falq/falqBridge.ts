@@ -2,12 +2,31 @@ import {
   diffWithBlood,
   getFalqCoreNative,
   highlightWithBlood,
+  liveHashScopeWithBlood,
+  livePackSpliceWithBlood,
+  livePluginTableIdWithBlood,
+  liveReplicaApplyWithBlood,
+  liveUnpackSpliceWithBlood,
+  mirrorApplyCommitWithBlood,
+  mirrorListRowsWithBlood,
   renderVtWithBlood,
 } from "app-falqcore";
 
 import { platformFetch } from "../platform/globals.ts";
 
-export { diffWithBlood, getFalqCoreNative, highlightWithBlood, renderVtWithBlood };
+export {
+  diffWithBlood,
+  getFalqCoreNative,
+  highlightWithBlood,
+  liveHashScopeWithBlood,
+  livePackSpliceWithBlood,
+  livePluginTableIdWithBlood,
+  liveReplicaApplyWithBlood,
+  liveUnpackSpliceWithBlood,
+  mirrorApplyCommitWithBlood,
+  mirrorListRowsWithBlood,
+  renderVtWithBlood,
+};
 
 export interface ParsedPairLink {
   readonly server_url: string;

@@ -75,7 +75,7 @@ echo "==> [Stage 2] Falq TypeScript package typechecks"
 echo "==> [Stage 3] Unit tests (client-runtime, mobile-preview-shim, mobile-nitro, web plugins) + apps/web build"
 (cd "$ROOT_DIR/web" && bun run --cwd packages/client-runtime test src/falq/ src/state/liveHolds.test.ts)
 (cd "$ROOT_DIR/web" && bun test packages/mobile-preview-shim/src/audit.test.ts)
-(cd "$ROOT_DIR/web/apps/mobile-nitro" && bunx vp test run src/falq/mobileExtensions.test.ts src/navigation/appLinks.test.ts)
+(cd "$ROOT_DIR/web/apps/mobile-nitro" && bunx vp test run src/falq/mobileExtensions.test.ts src/falq/localMirrorHydration.test.ts src/navigation/appLinks.test.ts)
 (cd "$ROOT_DIR/web" && bun run --cwd apps/web test src/plugins/registry.test.ts)
 (cd "$ROOT_DIR/web" && bun run --cwd apps/web build)
 

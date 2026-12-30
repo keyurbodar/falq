@@ -1,0 +1,47 @@
+[package]
+name = "falq-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+falq-types = { workspace = true }
+falq-store = { workspace = true }
+falq-realtime = { path = "../falq-realtime" }
+
+tokio = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+rusqlite = { workspace = true }
+moka = { workspace = true }
+
+# Crypto & Auth
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+hmac = "0.12"
+subtle = "2"
+base64 = "0.22"
+sha2 = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+
+# Host Telemetry
+sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
+
+# Serialization, Contracts & Errors
+serde = { workspace = true }
+serde_json = { workspace = true }
+sonic-rs = { workspace = true }
+ts-rs = { workspace = true }
+utoipa = { workspace = true }
+thiserror = { workspace = true }
+strum = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }

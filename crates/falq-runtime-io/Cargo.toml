@@ -1,0 +1,49 @@
+[package]
+name = "falq-runtime-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+falq-types = { workspace = true }
+falq-store = { workspace = true }
+falq-realtime = { path = "../falq-realtime" }
+
+# Async & Concurrency
+tokio = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+
+# PTY & VT ANSI/VT state machine (zero-alloc vte, NOT alacritty_terminal)
+portable-pty = "0.9"
+vte = "0.15"
+
+# Pure-Rust Document Rendering & HTML Sanitization
+comrak = "0.39"
+ammonia = "4"
+
+# Crypto, Encoding & URL Parsing
+sha2 = { workspace = true }
+hmac = "0.12"
+hex = { workspace = true }
+base64 = "0.22"
+url = "2"
+
+# Persistence & Serialization
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sonic-rs = { workspace = true }
+ts-rs = { workspace = true }
+utoipa = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+strum = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

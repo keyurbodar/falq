@@ -1,0 +1,44 @@
+[package]
+name = "falq-workflows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Internal Layer-0/1 crates only (zero sibling Layer-2 imports)
+falq-durable = { path = "../falq-durable" }
+falq-realtime = { path = "../falq-realtime" }
+falq-store.workspace = true
+falq-types.workspace = true
+
+# Workspace dependencies
+bytes.workspace = true
+hex.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+
+# Stage 2A workflow, scheduling, and webhook crates
+base64 = "0.22"
+cel = "0.11"
+croner = "3"
+hmac = "0.12"
+jiff = "1"
+subtle = "2.6"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile.workspace = true

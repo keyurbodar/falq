@@ -1,0 +1,42 @@
+[package]
+name = "falq-scm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+falq-types = { workspace = true }
+falq-store = { workspace = true }
+falq-realtime = { path = "../falq-realtime" }
+
+tokio = { workspace = true }
+bytes = { workspace = true }
+cap-std = { workspace = true }
+rusqlite = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ts-rs = { workspace = true }
+utoipa = { workspace = true }
+thiserror = { workspace = true }
+strum = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+# Stage 2A native Rust diff, ripgrep search, fuzzy finder & forge HTTP client
+imara-diff = "0.1"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+ignore = "0.4"
+nucleo-matcher = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }

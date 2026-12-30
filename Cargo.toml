@@ -5,6 +5,12 @@ members = [
     "crates/falq-store",
     "crates/falq-durable",
     "crates/falq-realtime",
+    "crates/falq-harnesses",
+    "crates/falq-orchestration",
+    "crates/falq-scm",
+    "crates/falq-workflows",
+    "crates/falq-runtime-io",
+    "crates/falq-ops",
 ]
 
 [workspace.package]

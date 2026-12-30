@@ -1,0 +1,156 @@
+/// Unit tests for `pkg/ext/core_seams.blood`.
+namespace ext
+
+priv layer StubProviderBridge: ProviderBridge {
+    fn provider_id() -> str { "stub-bridge" }
+    fn emit_delta(delta: ThreadDelta) -> Result<(), str> {
+        validate_thread_delta(delta)
+    }
+}
+
+priv layer StubEnvProvider: EnvironmentProvider {
+    fn probe(kind: EnvKind) -> EnvAvailability {
+        EnvAvailability { kind: kind, available: true, reason: "ok" }
+    }
+    fn create(spec: EnvCreateSpec) -> Result<EnvLocation, str> {
+        .Ok(EnvLocation {
+            kind: spec.kind,
+            id: spec.env_id.clone(),
+            root_path: "/tmp/env/${spec.env_id}",
+            host: if spec.remote_host.is_empty() { "local" } else { spec.remote_host.clone() },
+        })
+    }
+    fn validate(loc: EnvLocation) -> EnvValidation {
+        EnvValidation { ok: !loc.root_path.is_empty(), env_id: loc.id.clone() }
+    }
+    fn destroy(_loc: EnvLocation) -> Result<(), str> {
+        .Ok(())
+    }
+}
+
+test "core_seams: ProviderBridge validates DeclarativePresentation on custom items and approvals" {
+    provide { StubProviderBridge } {
+        assert ProviderBridge.provider_id() == "stub-bridge"
+        assert ProviderBridge.emit_delta(.TurnOpen { turn_id: "t1", thread_id: "th1" }) is .Ok(())
+        assert ProviderBridge.emit_delta(.ItemOpen { item_id: "i1", kind: "tool", is_custom: false }) is .Ok(())
+
+        // Custom item without presentation MUST be rejected.
+        assert ProviderBridge.emit_delta(.ItemOpen { item_id: "i2", kind: "custom", is_custom: true }) is .Err(_)
+
+        // Custom item with complete presentation passes.
+        let pres = DeclarativePresentation {
+            label: "Deploy Check",
+            icon_glyph: "rocket",
+            tint: "#22c55e",
+            detail: "Checking cluster health",
+        }
+        assert ProviderBridge.emit_delta(.ItemOpen {
+            item_id: "i2",
+            kind: "custom",
+            is_custom: true,
+            presentation: .Some(pres.clone()),
+        }) is .Ok(())
+
+        // Custom approval without presentation MUST be rejected; with presentation passes.
+        assert ProviderBridge.emit_delta(.ApprovalRequest {
+            request_id: "r1",
+            tool_name: "deploy",
+            summary: "Push to prod",
+            is_custom: true,
+        }) is .Err(_)
+        assert ProviderBridge.emit_delta(.ApprovalRequest {
+            request_id: "r1",
+            tool_name: "deploy",
+            summary: "Push to prod",
+            is_custom: true,
+            presentation: .Some(pres),
+        }) is .Ok(())
+
+        // ContextWindow guard.
+        assert ProviderBridge.emit_delta(.ContextWindow { used_tokens: 100u64, max_tokens: 0u64 }) is .Err(_)
+        assert ProviderBridge.emit_delta(.ContextWindow { used_tokens: 100u64, max_tokens: 200_000u64 }) is .Ok(())
+    }
+}
+
+test "core_seams: EnvironmentProvider unifies CoW, git worktree, remote node, and sandbox" {
+    provide { StubEnvProvider } {
+        for kind in [EnvKind.CowWorktree, EnvKind.GitWorktree, EnvKind.RemoteNode, EnvKind.Sandbox] {
+            let av = EnvironmentProvider.probe(kind)
+            assert av.available
+            let loc = match EnvironmentProvider.create(EnvCreateSpec {
+                env_id: "e1",
+                kind: kind,
+                base_ref: "main",
+                remote_host: if kind == .RemoteNode { "node-a" } else { "" },
+            }) {
+                .Ok(l) => l
+                .Err(_) => {
+                    assert false
+                    EnvLocation { kind: kind, id: "", root_path: "" }
+                }
+            }
+            let val = EnvironmentProvider.validate(loc)
+            assert val.ok
+            assert EnvironmentProvider.destroy(loc) is .Ok(())
+        }
+    }
+}
+
+test "core_seams: 1-manifest -> 4-surface deterministic SchemaProjection" {
+    let manifest = PluginManifestV2 {
+        schema: PluginSchemaDecl {
+            plugin_id: "deploys",
+            title: "Deploys",
+            target: "server",
+            retryable: true,
+            contracts_provided: ["deploy.runner"],
+            hook_flags: HOOK_ON_TURN_SETTLED,
+        },
+        catalog: PluginCatalogDecl {
+            plugin_id: "deploys",
+            version: "1.0.0",
+            queries: [
+                PluginOpSpec {
+                    name: "list_releases",
+                    description: "List releases",
+                    input_schema_json: "{\"type\":\"object\"}",
+                    output_schema_json: "{\"type\":\"array\"}",
+                    retryable: true,
+                },
+            ],
+            mutations: [
+                PluginOpSpec {
+                    name: "trigger_deploy",
+                    description: "Trigger deploy",
+                    input_schema_json: "{\"type\":\"object\",\"required\":[\"env\"]}",
+                    retryable: false,
+                },
+            ],
+            topics: [
+                PluginTopicSpec { name: "release_events", payload_schema_json: "{\"type\":\"object\"}" },
+            ],
+            raw_routes: [
+                PluginRawRouteSpec { method: "GET", path: "/plugins/deploys/health" },
+            ],
+        },
+    }
+
+    let proj = project_manifest(manifest)
+    assert proj.plugin_id == "deploys"
+    assert proj.http_routes.len() == 4u64
+    assert proj.mcp_tools.len() == 2u64
+    assert proj.cli_commands.len() == 2u64
+    assert proj.client_methods.len() == 3u64
+
+    assert proj.http_routes[0u64].method == "GET"
+    assert proj.http_routes[0u64].path == "/api/plugins/deploys/query/list_releases"
+    assert proj.http_routes[1u64].method == "POST"
+    assert proj.http_routes[2u64].method == "WS"
+    assert proj.http_routes[3u64].kind == "raw_route"
+
+    assert proj.mcp_tools[0u64].name == "deploys.list_releases"
+    assert proj.cli_commands[1u64].command == "falq call deploys.trigger_deploy"
+    assert proj.client_methods[0u64].ts_name == "listReleases"
+    assert proj.client_methods[0u64].kotlin_name == "listReleases"
+    assert proj.client_methods[2u64].ts_name == "subscribeReleaseEvents"
+}

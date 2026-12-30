@@ -1,0 +1,366 @@
+/// Core integration seams (`pkg/ext/core_seams.blood`):
+/// 1. `ProviderBridge` semantic `ThreadDelta` stream with mandatory `DeclarativePresentation`
+///    on custom items/approvals so Android Nitro renders 100% natively with zero JS.
+/// 2. `EnvironmentProvider` contract unifying CoW worktrees, plain git worktrees, remote
+///    `falq-node` machines, and sandboxes.
+/// 3. `SchemaProjection`: deterministic 1-manifest -> 4-surface projection (HTTP/WS routes,
+///    MCP tool schemas, CLI `falq call <plugin>.<op>`, and typed TS/Kotlin client descriptors).
+namespace ext
+
+// ---------------------------------------------------------------------------
+// 1. ProviderBridge & semantic ThreadDelta
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct DeclarativePresentation {
+    pub label: str
+    pub icon_glyph: str = ""
+    pub tint: str = ""
+    pub detail: str = ""
+}
+
+pub fn DeclarativePresentation.validate(p: DeclarativePresentation) -> Result<(), str> {
+    if p.label.trim().is_empty() {
+        return .Err("DeclarativePresentation.label is required")
+    }
+    if p.icon_glyph.trim().is_empty() {
+        return .Err("DeclarativePresentation.icon_glyph is required")
+    }
+    .Ok(())
+}
+
+@derive(std.Json, Eq, Show)
+pub enum ThreadDelta {
+    TurnOpen { turn_id: str, thread_id: str }
+    ItemOpen {
+        item_id: str
+        kind: str
+        is_custom: bool = false
+        presentation: Option<DeclarativePresentation> = .None
+    }
+    ItemClose { item_id: str, status: str = "completed" }
+    ItemTextDelta { item_id: str, text: str }
+    Usage { input_tokens: u64, output_tokens: u64, cached_tokens: u64 = 0u64 }
+    ContextWindow { used_tokens: u64, max_tokens: u64 }
+    ApprovalRequest {
+        request_id: str
+        tool_name: str
+        summary: str
+        is_custom: bool = false
+        presentation: Option<DeclarativePresentation> = .None
+    }
+    TurnComplete { turn_id: str, reason: str = "stop" }
+}
+
+pub fn validate_thread_delta(delta: ThreadDelta) -> Result<(), str> {
+    match delta {
+        .ItemOpen { item_id, is_custom, presentation, .. } => {
+            if item_id.trim().is_empty() {
+                return .Err("ItemOpen.item_id is required")
+            }
+            if is_custom {
+                let .Some(p) = presentation else {
+                    return .Err("custom ItemOpen '${item_id}' requires DeclarativePresentation")
+                }
+                return p.validate()
+            }
+            .Ok(())
+        }
+        .ApprovalRequest { request_id, is_custom, presentation, .. } => {
+            if request_id.trim().is_empty() {
+                return .Err("ApprovalRequest.request_id is required")
+            }
+            if is_custom {
+                let .Some(p) = presentation else {
+                    return .Err("custom ApprovalRequest '${request_id}' requires DeclarativePresentation")
+                }
+                return p.validate()
+            }
+            .Ok(())
+        }
+        .ContextWindow { used_tokens, max_tokens } => {
+            if max_tokens == 0u64 && used_tokens > 0u64 {
+                return .Err("ContextWindow.max_tokens cannot be 0 when used_tokens > 0")
+            }
+            .Ok(())
+        }
+        _ => .Ok(())
+    }
+}
+
+pub service ProviderBridge {
+    fn provider_id() -> str
+    fn emit_delta(delta: ThreadDelta) -> Result<(), str>
+}
+
+// ---------------------------------------------------------------------------
+// 2. EnvironmentProvider contract
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Copy, Eq, Hash, Show)
+pub enum EnvKind {
+    CowWorktree
+    GitWorktree
+    RemoteNode
+    Sandbox
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvAvailability {
+    pub kind: EnvKind
+    pub available: bool
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvLocation {
+    pub kind: EnvKind
+    pub id: str
+    pub root_path: str
+    pub host: str = "local"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvCreateSpec {
+    pub env_id: str
+    pub kind: EnvKind
+    pub base_ref: str = ""
+    pub repo_root: str = ""
+    pub remote_host: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvValidation {
+    pub ok: bool
+    pub env_id: str = ""
+    pub issues: Vec<str> = []
+}
+
+pub service EnvironmentProvider {
+    fn probe(kind: EnvKind) -> EnvAvailability
+    fn create(spec: EnvCreateSpec) -> Result<EnvLocation, str>
+    fn validate(loc: EnvLocation) -> EnvValidation
+    fn destroy(loc: EnvLocation) -> Result<(), str>
+}
+
+// ---------------------------------------------------------------------------
+// 3. SchemaProjection (1-manifest -> 4-surface deterministic projection)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct PluginOpSpec {
+    pub name: str
+    pub description: str = ""
+    pub input_schema_json: str = "{}"
+    pub output_schema_json: str = "{}"
+    pub target: str = "server"
+    pub retryable: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginTopicSpec {
+    pub name: str
+    pub description: str = ""
+    pub payload_schema_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginRawRouteSpec {
+    pub method: str = "GET"
+    pub path: str
+    pub description: str = ""
+    pub auth_required: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginCatalogDecl {
+    pub plugin_id: str
+    pub version: str = "1.0.0"
+    pub queries: Vec<PluginOpSpec> = []
+    pub mutations: Vec<PluginOpSpec> = []
+    pub topics: Vec<PluginTopicSpec> = []
+    pub raw_routes: Vec<PluginRawRouteSpec> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginManifestV2 {
+    pub schema: PluginSchemaDecl
+    pub catalog: PluginCatalogDecl
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HttpRouteDesc {
+    pub method: str
+    pub path: str
+    pub kind: str
+    pub plugin_id: str
+    pub op_name: str
+    pub retryable: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolDesc {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+    pub plugin_id: str
+    pub kind: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CliCommandDesc {
+    pub command: str
+    pub plugin_id: str
+    pub op_name: str
+    pub kind: str
+    pub description: str
+    pub retryable: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClientMethodDesc {
+    pub plugin_id: str
+    pub ts_name: str
+    pub kotlin_name: str
+    pub kind: str
+    pub http_method: str
+    pub path: str
+    pub input_schema_json: str
+    pub output_schema_json: str
+    pub retryable: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectedSurfaces {
+    pub plugin_id: str
+    pub http_routes: Vec<HttpRouteDesc>
+    pub mcp_tools: Vec<McpToolDesc>
+    pub cli_commands: Vec<CliCommandDesc>
+    pub client_methods: Vec<ClientMethodDesc>
+}
+
+priv fn to_camel_case(raw: str) -> str {
+    let out: Vec<u8> = []
+    let cap_next = false
+    for b in std.bytes.of_str(raw) {
+        if b == '_' || b == '-' || b == '.' {
+            cap_next = !out.is_empty()
+        } else if cap_next && b >= 'a' && b <= 'z' {
+            out.push(b - 32u8)
+            cap_next = false
+        } else {
+            out.push(b)
+            cap_next = false
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn project_op(
+    plugin_id: str,
+    op: PluginOpSpec,
+    kind: str,
+    method: str,
+    mut routes: Vec<HttpRouteDesc>,
+    mut tools: Vec<McpToolDesc>,
+    mut cli: Vec<CliCommandDesc>,
+    mut clients: Vec<ClientMethodDesc>,
+) {
+    let path = "/api/plugins/${plugin_id}/${kind}/${op.name}"
+    let camel = to_camel_case(op.name)
+    routes.push(HttpRouteDesc {
+        method: method.clone(),
+        path: path.clone(),
+        kind: kind.clone(),
+        plugin_id: plugin_id.clone(),
+        op_name: op.name.clone(),
+        retryable: op.retryable,
+    })
+    tools.push(McpToolDesc {
+        name: "${plugin_id}.${op.name}",
+        description: op.description.clone(),
+        input_schema_json: op.input_schema_json.clone(),
+        plugin_id: plugin_id.clone(),
+        kind: kind.clone(),
+    })
+    cli.push(CliCommandDesc {
+        command: "falq call ${plugin_id}.${op.name}",
+        plugin_id: plugin_id.clone(),
+        op_name: op.name.clone(),
+        kind: kind.clone(),
+        description: op.description.clone(),
+        retryable: op.retryable,
+    })
+    clients.push(ClientMethodDesc {
+        plugin_id: plugin_id.clone(),
+        ts_name: camel.clone(),
+        kotlin_name: camel,
+        kind: kind.clone(),
+        http_method: method.clone(),
+        path: path,
+        input_schema_json: op.input_schema_json.clone(),
+        output_schema_json: op.output_schema_json.clone(),
+        retryable: op.retryable,
+    })
+}
+
+/// Deterministically projects a `PluginCatalogDecl` onto all 4 surfaces:
+/// (1) HTTP/WS routes, (2) MCP tool schemas, (3) CLI `falq call`, (4) TS/Kotlin client methods.
+pub fn project_catalog(catalog: PluginCatalogDecl) -> ProjectedSurfaces {
+    let routes: Vec<HttpRouteDesc> = []
+    let tools: Vec<McpToolDesc> = []
+    let cli: Vec<CliCommandDesc> = []
+    let clients: Vec<ClientMethodDesc> = []
+
+    for q in catalog.queries {
+        project_op(catalog.plugin_id, q, "query", "GET", mut routes, mut tools, mut cli, mut clients)
+    }
+    for m in catalog.mutations {
+        project_op(catalog.plugin_id, m, "mutation", "POST", mut routes, mut tools, mut cli, mut clients)
+    }
+    for t in catalog.topics {
+        let path = "/ws/plugins/${catalog.plugin_id}/topics/${t.name}"
+        let camel = to_camel_case("subscribe_${t.name}")
+        routes.push(HttpRouteDesc {
+            method: "WS",
+            path: path.clone(),
+            kind: "topic",
+            plugin_id: catalog.plugin_id.clone(),
+            op_name: t.name.clone(),
+            retryable: true,
+        })
+        clients.push(ClientMethodDesc {
+            plugin_id: catalog.plugin_id.clone(),
+            ts_name: camel.clone(),
+            kotlin_name: camel,
+            kind: "topic",
+            http_method: "WS",
+            path: path,
+            input_schema_json: "{}",
+            output_schema_json: t.payload_schema_json.clone(),
+            retryable: true,
+        })
+    }
+    for r in catalog.raw_routes {
+        routes.push(HttpRouteDesc {
+            method: r.method.clone(),
+            path: r.path.clone(),
+            kind: "raw_route",
+            plugin_id: catalog.plugin_id.clone(),
+            op_name: r.path.clone(),
+            retryable: r.method == "GET",
+        })
+    }
+
+    ProjectedSurfaces {
+        plugin_id: catalog.plugin_id.clone(),
+        http_routes: routes,
+        mcp_tools: tools,
+        cli_commands: cli,
+        client_methods: clients,
+    }
+}
+
+pub fn project_manifest(manifest: PluginManifestV2) -> ProjectedSurfaces {
+    project_catalog(manifest.catalog)
+}

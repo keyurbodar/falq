@@ -28,6 +28,9 @@ pub struct PluginActionDef {
     pub name: str
     pub description: str = ""
     pub mutates_tables: Vec<str> = []
+    /// Execution target: `"server"` or `"host"`.
+    pub target: str = "server"
+    pub retryable: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -42,6 +45,12 @@ pub struct PluginSchemaDecl {
     pub preferences: Vec<PluginPrefDef> = []
     pub actions: Vec<PluginActionDef> = []
     pub docs_paths: Vec<str> = []
+    /// Execution target: `"server"` or `"host"`.
+    pub target: str = "server"
+    pub retryable: bool = false
+    pub contracts_provided: Vec<str> = []
+    pub contracts_consumed: Vec<str> = []
+    pub hook_flags: u64 = 0u64
 }
 
 /// Host plugin API version (`1.0.0`) negotiated via Blood's official `pkg/semver` (SemVer 2.0.0).

@@ -886,10 +886,10 @@ test "native branches, log and diff agree with the git CLI, and cases it cannot 
 
 /// The pre-FTS recall: fetch the newest 500 rows and lowercase each one.
 fn scan_search(terms: [str]) -> u64 needs { FalqDb } fails { sql.Error } {
-    let rs = db_query("SELECT id, tags, content, created_at FROM archival_memory ORDER BY created_at DESC LIMIT 500")?
+    let rows = db_query_as<ArchivalMemorySqlRow>("SELECT id, tags, content, created_at FROM archival_memory ORDER BY created_at DESC LIMIT 500")?
     let hits: u64 = 0u64
-    for r in rs.items {
-        if lexical_score(terms, decode_archival_row(r.vals.view_of())) > 0.0 {
+    for r in rows {
+        if lexical_score(terms, archival_sql_to_row(r)) > 0.0 {
             hits += 1u64
         }
     }

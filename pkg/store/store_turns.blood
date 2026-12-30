@@ -291,33 +291,24 @@ priv const GET_TURN_SQL: str = "SELECT id, thread_id, op_id, phase, prompt, pend
 
 pub fn Store.get_durable_turn(mut s: Store, id: str) -> Option<DurableTurnRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(id)]
-    let rs = db_query(GET_TURN_SQL, params.view_of())?
-    if rs.items.len() == 0u64 {
-        return .None
-    }
-    .Some(decode_durable_turn(rs.items[0].vals.view_of()))
+    db_query_opt<DurableTurnRow>(GET_TURN_SQL, params.view_of())?
 }
 
 /// The latest turn with this `op_id` in any thread. Threads may share one, so prefer [[Store.get_turn_by_thread_op_id]].
 pub fn Store.get_turn_by_op_id(mut s: Store, op_id: str) -> Option<DurableTurnRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(op_id)]
-    let rs = db_query(
+    db_query_opt<DurableTurnRow>(
         "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns WHERE op_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.len() == 0u64 {
-        return .None
-    }
-    .Some(decode_durable_turn(rs.items[0].vals.view_of()))
 }
 
 pub fn Store.get_turn_by_thread_op_id(mut s: Store, thread_id: str, op_id: str) -> Option<DurableTurnRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id), sql_text(op_id)]
-    let rs = db_query(
+    db_query_opt<DurableTurnRow>(
         "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns WHERE thread_id = ? AND op_id = ?",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_durable_turn(rs.items[0].vals.view_of())) }
 }
 
 /// `bsqlite` uses a partial index only when the query names it and repeats its predicate word for word.
@@ -334,8 +325,7 @@ pub fn Store.list_incomplete_turns(mut s: Store) -> Vec<DurableTurnRow> needs { 
 /// `thread_id` narrows it to one thread.
 priv fn db_list_incomplete_turns(thread_id: str = "") -> Vec<DurableTurnRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = if thread_id.is_empty() { [] } else { [sql_text(thread_id)] }
-    let rs = db_query(incomplete_turns_sql(thread_id), params.view_of())?
-    [decode_durable_turn(r.vals.view_of()) for r in rs.items]
+    db_query_as<DurableTurnRow>(incomplete_turns_sql(thread_id), params.view_of())?
 }
 
 pub fn Store.update_thread_active_turn_phase(mut s: Store, thread_id: str, new_phase: str, now_ms: i64) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
@@ -437,19 +427,19 @@ pub fn Store.save_checkpoint(mut s: Store, cp: CheckpointRow) needs { FalqDb, st
 /// The files `turn_id` changed, each as it was before, oldest first.
 pub fn Store.list_checkpoints(mut s: Store, turn_id: str) -> Vec<CheckpointRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(turn_id)]
-    decode_checkpoints(db_query(
+    db_query_as<CheckpointRow>(
         "SELECT id, thread_id, turn_id, path, before_content, created_at FROM file_checkpoints WHERE turn_id = ? ORDER BY created_at ASC, rowid ASC",
         params.view_of(),
-    )?)
+    )?
 }
 
 /// The files every turn of `thread_id` changed, each as it was before that turn, oldest first.
 pub fn Store.list_checkpoints_for_thread(mut s: Store, thread_id: str) -> Vec<CheckpointRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id)]
-    decode_checkpoints(db_query(
+    db_query_as<CheckpointRow>(
         "SELECT id, thread_id, turn_id, path, before_content, created_at FROM file_checkpoints WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC",
         params.view_of(),
-    )?)
+    )?
 }
 
 /// What the file of checkpoint `cp` held when a later turn, of any thread, was about to change it: what the turn of `cp`
@@ -461,22 +451,6 @@ pub fn Store.content_after_checkpoint(mut s: Store, cp: CheckpointRow) -> Option
         params.view_of(),
     )?
     if rs.items.is_empty() { .None } else { .Some(val_text(rs.items[0].vals[0])) }
-}
-
-priv fn decode_checkpoints(rs: sql.Rows) -> Vec<CheckpointRow> {
-    let out: Vec<CheckpointRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        let vals = r.vals.view_of()
-        out.push(CheckpointRow {
-            id: val_text(vals[0]),
-            thread_id: val_text(vals[1]),
-            turn_id: val_text(vals[2]),
-            path: val_text(vals[3]),
-            before_content: val_text(vals[4]),
-            created_at: val_int(vals[5]),
-        })
-    }
-    out
 }
 
 pub fn Store.save_durable_step(
@@ -512,22 +486,4 @@ pub fn Store.get_durable_step(mut s: Store, workflow_id: str, step_id: i64) -> O
         return .None
     }
     .Some(val_text(rs.items[0].vals.view_of()[0]))
-}
-
-priv fn decode_durable_turn(vals: [sql.Val]) -> DurableTurnRow {
-    DurableTurnRow {
-        id: val_text(vals[0]),
-        thread_id: val_text(vals[1]),
-        op_id: val_text(vals[2]),
-        phase: val_text(vals[3]),
-        prompt: val_text(vals[4]),
-        pending_call_id: val_text(vals[5]),
-        attempts: val_int(vals[6]),
-        max_attempts: val_int(vals[7]),
-        result_text: val_text(vals[8]),
-        error_msg: val_text(vals[9]),
-        created_at: val_int(vals[10]),
-        updated_at: val_int(vals[11]),
-        options_json: val_text(vals[12]),
-    }
 }

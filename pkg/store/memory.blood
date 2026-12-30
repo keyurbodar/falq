@@ -357,12 +357,20 @@ priv fn lexical_score(terms: [str], row: ArchivalMemoryRow) -> f64 {
     score
 }
 
-priv fn decode_archival_row(vals: [sql.Val]) -> ArchivalMemoryRow {
+@derive(sql.Row)
+priv struct ArchivalMemorySqlRow {
+    pub id: str
+    pub tags: str
+    pub content: str
+    pub created_at: i64
+}
+
+priv fn archival_sql_to_row(r: ArchivalMemorySqlRow) -> ArchivalMemoryRow {
     ArchivalMemoryRow {
-        id: val_text(vals[0]),
-        tags: val_text(vals[1]),
-        content: val_text(vals[2]),
-        created_at: val_int(vals[3]),
+        id: r.id.clone(),
+        tags: r.tags.clone(),
+        content: r.content.clone(),
+        created_at: r.created_at,
     }
 }
 
@@ -377,9 +385,12 @@ priv fn db_search_archival_lexical(query: str, limit: i64) -> Vec<ArchivalMemory
     let from_index = !rows.is_empty()
     if !from_index {
         let params: Vec<sql.Val> = [.Int(SCAN_ROWS)]
-        let rs = db_query("SELECT id, tags, content, created_at FROM archival_memory INDEXED BY idx_archival_created ORDER BY created_at DESC LIMIT ?", params.view_of())?
-        for r in rs.items {
-            rows.push(decode_archival_row(r.vals.view_of()))
+        let scanned = db_query_as<ArchivalMemorySqlRow>(
+            "SELECT id, tags, content, created_at FROM archival_memory INDEXED BY idx_archival_created ORDER BY created_at DESC LIMIT ?",
+            params.view_of(),
+        )?
+        for r in scanned {
+            rows.push(archival_sql_to_row(r))
         }
     }
     // Newest first, then a stable sort by score.
@@ -442,9 +453,9 @@ priv fn db_fts_candidates(terms: [str], lim: u64) -> Vec<ArchivalMemoryRow> need
             break
         }
         let params: Vec<sql.Val> = [.Int(rowids[o.idx])]
-        let rs = db_query("SELECT id, tags, content, created_at FROM archival_memory WHERE rowid = ?", params.view_of())?
-        for r in rs.items {
-            out.push(decode_archival_row(r.vals.view_of()))
+        let found = db_query_as<ArchivalMemorySqlRow>("SELECT id, tags, content, created_at FROM archival_memory WHERE rowid = ?", params.view_of())?
+        for r in found {
+            out.push(archival_sql_to_row(r))
         }
     }
     out

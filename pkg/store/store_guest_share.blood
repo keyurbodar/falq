@@ -9,7 +9,7 @@ pub fn converge_guest_share_schema() needs { FalqDb, std.sys.Fs } fails { sql.Er
     let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_guest_messages_thread ON guest_messages(thread_id, created_at_ms)")?
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct GuestShareRow {
     pub token_hash: str
     pub share_id: str
@@ -21,7 +21,7 @@ pub struct GuestShareRow {
     pub revoked: bool = false
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct GuestMessageRow {
     pub id: str
     pub share_id: str
@@ -34,31 +34,6 @@ pub struct GuestMessageRow {
 
 priv const GUEST_SHARE_COLUMNS: str = "token_hash, share_id, thread_id, label, allow_comments, created_at_ms, expires_at_ms, revoked"
 priv const GUEST_MESSAGE_COLUMNS: str = "id, share_id, thread_id, author_name, content, status, created_at_ms"
-
-priv fn decode_guest_share(vals: [sql.Val]) -> GuestShareRow {
-    GuestShareRow {
-        token_hash: val_text(vals[0]),
-        share_id: val_text(vals[1]),
-        thread_id: val_text(vals[2]),
-        label: val_text(vals[3]),
-        allow_comments: val_int(vals[4]) != 0i64,
-        created_at_ms: val_int(vals[5]),
-        expires_at_ms: val_int(vals[6]),
-        revoked: val_int(vals[7]) != 0i64,
-    }
-}
-
-priv fn decode_guest_message(vals: [sql.Val]) -> GuestMessageRow {
-    GuestMessageRow {
-        id: val_text(vals[0]),
-        share_id: val_text(vals[1]),
-        thread_id: val_text(vals[2]),
-        author_name: val_text(vals[3]),
-        content: val_text(vals[4]),
-        status: val_text(vals[5]),
-        created_at_ms: val_int(vals[6]),
-    }
-}
 
 /// Inserts a new guest share link record.
 pub fn Store.create_guest_share(mut s: Store, row: GuestShareRow) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
@@ -81,37 +56,34 @@ pub fn Store.create_guest_share(mut s: Store, row: GuestShareRow) needs { FalqDb
 /// Looks up a guest share link by its hashed bearer token.
 pub fn Store.get_guest_share_by_token_hash(mut s: Store, token_hash: str) -> Option<GuestShareRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(token_hash)]
-    let rs = db_query(
+    db_query_opt<GuestShareRow>(
         "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares WHERE token_hash = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_guest_share(rs.items[0].vals.view_of())) }
 }
 
 /// Lists guest share links for `thread_id`, or all links when `thread_id` is empty, newest first.
 pub fn Store.list_guest_shares(mut s: Store, thread_id: str = "") -> Vec<GuestShareRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = if thread_id.is_empty() {
-        db_query(
+    if thread_id.is_empty() {
+        db_query_as<GuestShareRow>(
             "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares ORDER BY created_at_ms DESC",
             [],
         )?
     } else {
         let params: Vec<sql.Val> = [sql_text(thread_id)]
-        db_query(
+        db_query_as<GuestShareRow>(
             "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares WHERE thread_id = ? ORDER BY created_at_ms DESC",
             params.view_of(),
         )?
     }
-    [decode_guest_share(r.vals.view_of()) for r in rs.items]
 }
 
 /// Lists all active (non-revoked) guest share links across all threads, newest first.
 pub fn Store.list_all_guest_shares(mut s: Store) -> Vec<GuestShareRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = db_query(
+    db_query_as<GuestShareRow>(
         "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares WHERE revoked = 0 ORDER BY created_at_ms DESC",
         [],
     )?
-    [decode_guest_share(r.vals.view_of()) for r in rs.items]
 }
 
 /// Marks a guest share link revoked by its `share_id`; returns false when unknown or already revoked.
@@ -148,20 +120,19 @@ pub fn Store.add_guest_message(mut s: Store, msg: GuestMessageRow) needs { FalqD
 
 /// Lists guest messages for `thread_id`, optionally filtered by `status`, oldest first.
 pub fn Store.list_guest_messages(mut s: Store, thread_id: str, status: str = "") -> Vec<GuestMessageRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = if status.is_empty() {
+    if status.is_empty() {
         let params: Vec<sql.Val> = [sql_text(thread_id)]
-        db_query(
+        db_query_as<GuestMessageRow>(
             "SELECT ${GUEST_MESSAGE_COLUMNS} FROM guest_messages WHERE thread_id = ? ORDER BY created_at_ms ASC",
             params.view_of(),
         )?
     } else {
         let params: Vec<sql.Val> = [sql_text(thread_id), sql_text(status)]
-        db_query(
+        db_query_as<GuestMessageRow>(
             "SELECT ${GUEST_MESSAGE_COLUMNS} FROM guest_messages WHERE thread_id = ? AND status = ? ORDER BY created_at_ms ASC",
             params.view_of(),
         )?
     }
-    [decode_guest_message(r.vals.view_of()) for r in rs.items]
 }
 
 /// Updates the moderation status of a guest message (`"pending"`, `"approved"`, `"rejected"`, etc.).

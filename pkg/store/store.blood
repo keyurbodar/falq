@@ -215,18 +215,14 @@ pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { Falq
     db_get_thread(id)?
 }
 
-priv const THREAD_SELECT_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json, last_read_seq"
+priv const THREAD_SELECT_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, COALESCE(NULLIF(model_options_json, ''), '{}') AS model_options_json, goal_json, last_read_seq"
 
 priv fn db_get_thread(id: str) -> Option<ThreadRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(id)]
-    let rs = db_query(
+    db_query_opt<ThreadRow>(
         "SELECT ${THREAD_SELECT_COLUMNS} FROM threads WHERE id = ?",
         params.view_of(),
     )?
-    if rs.items.is_empty() {
-        return .None
-    }
-    .Some(decode_thread_row(rs.items[0].vals.view_of()))
 }
 
 pub fn Store.list_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
@@ -234,17 +230,12 @@ pub fn Store.list_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { Fa
 }
 
 /// Without the hint `bsqlite` scans and sorts the whole table, because the query has no `WHERE`.
-priv const LIST_THREADS_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json, last_read_seq FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
+priv const LIST_THREADS_SQL: str = "SELECT ${THREAD_SELECT_COLUMNS} FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
 
 priv fn db_list_threads(limit: i64) -> Vec<ThreadRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 50i64 } else { limit }
     let params: Vec<sql.Val> = [.Int(lim)]
-    let rs = db_query(LIST_THREADS_SQL, params.view_of())?
-    let out: Vec<ThreadRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_thread_row(r.vals.view_of()))
-    }
-    out
+    db_query_as<ThreadRow>(LIST_THREADS_SQL, params.view_of())?
 }
 
 /// Sets the fields `patch` holds, leaves the others alone, and moves `updated_at` forward, in one statement.
@@ -415,7 +406,7 @@ pub fn Store.prune_mcp_tools_not_in(mut s: Store, active_servers: [str]) -> u64 
     removed
 }
 
-/// The columns [[decode_project_row]] reads, in its order.
+/// The columns of `projects` matching [[ProjectRow]].
 priv const PROJECT_COLUMNS: str = "id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness, ui_meta_json"
 
 /// Saves a project. One whose `ui_meta_json` is the default `{}` keeps what is stored; [[Store.update_project]] can
@@ -444,39 +435,18 @@ pub fn Store.list_projects(mut s: Store) -> Vec<ProjectRow> needs { FalqDb, std.
 }
 
 priv fn db_list_projects() -> Vec<ProjectRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = db_query(
+    db_query_as<ProjectRow>(
         "SELECT ${PROJECT_COLUMNS} FROM projects ORDER BY updated_at DESC",
         [],
     )?
-    let out: Vec<ProjectRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_project_row(r.vals.view_of()))
-    }
-    out
-}
-
-priv fn decode_project_row(vals: [sql.Val]) -> ProjectRow {
-    ProjectRow {
-        id: val_text(vals[0]),
-        name: val_text(vals[1]),
-        cwd: val_text(vals[2]),
-        machine_id: val_text(vals[3]),
-        setup_script: val_text(vals[4]),
-        created_at: val_int(vals[5]),
-        updated_at: val_int(vals[6]),
-        default_model: val_text(vals[7]),
-        default_harness: val_text(vals[8]),
-        ui_meta_json: val_text(vals[9]),
-    }
 }
 
 pub fn Store.get_project(mut s: Store, id: str) -> Option<ProjectRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(id)]
-    let rs = db_query(
-        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness, ui_meta_json FROM projects WHERE id = ? LIMIT 1",
+    db_query_opt<ProjectRow>(
+        "SELECT ${PROJECT_COLUMNS} FROM projects WHERE id = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_project_row(rs.items[0].vals.view_of())) }
 }
 
 /// Sets the given fields of a project, `root_path` being its `cwd`, and moves `updated_at` forward. Answers the
@@ -516,13 +486,30 @@ pub fn Store.record_usage(mut s: Store, rec: UsageRecord) needs { FalqDb, std.sy
     db_insert_usage(rec)?
 }
 
+@derive(sql.Row)
+priv struct UsageAggRow {
+    pub input_tokens: i64
+    pub output_tokens: i64
+    pub cache_read_tokens: i64
+    pub cost_micro_usd: i64
+}
+
+priv fn UsageAggRow.to_summary(a: UsageAggRow) -> UsageSummary {
+    UsageSummary {
+        input_tokens: a.input_tokens,
+        output_tokens: a.output_tokens,
+        cache_read_tokens: a.cache_read_tokens,
+        cost_usd: format_micro_usd(a.cost_micro_usd),
+    }
+}
+
 pub fn Store.usage_summary(mut s: Store, thread_id: str) -> UsageSummary needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id)]
-    let rs = db_query(
-        "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cost_micro_usd), 0) FROM usage_events WHERE thread_id = ?",
+    let agg = db_query_opt<UsageAggRow>(
+        "SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(cost_micro_usd), 0) AS cost_micro_usd FROM usage_events WHERE thread_id = ?",
         params.view_of(),
     )?
-    decode_usage_summary(rs)
+    if agg is .Some(a) { a.to_summary() } else { UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" } }
 }
 
 /// Millionths of a dollar as dollars with six decimals, as every API and CLI reply spells a cost.
@@ -531,19 +518,6 @@ pub fn format_micro_usd(micro: i64) -> str {
         std.text.show(decimal.Decimal.from_i64_scale(micro, 6u8)?)
     } catch {
         decimal.InvalidScale { .. } => "0.000000"
-    }
-}
-
-priv fn decode_usage_summary(rs: sql.Rows) -> UsageSummary {
-    if rs.items.len() == 0u64 {
-        return UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" }
-    }
-    let vals = rs.items[0].vals.view_of()
-    UsageSummary {
-        input_tokens: val_int(vals[0]),
-        output_tokens: val_int(vals[1]),
-        cache_read_tokens: val_int(vals[2]),
-        cost_usd: format_micro_usd(val_int(vals[3])),
     }
 }
 
@@ -658,11 +632,11 @@ priv fn db_fork_turn_items(req: ForkThreadInput) needs { FalqDb, std.sys.Fs } fa
 }
 
 pub fn Store.total_usage_summary(mut s: Store) -> UsageSummary needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = db_query(
-        "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cost_micro_usd), 0) FROM usage_events",
+    let agg = db_query_opt<UsageAggRow>(
+        "SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(cost_micro_usd), 0) AS cost_micro_usd FROM usage_events",
         [],
     )?
-    decode_usage_summary(rs)
+    if agg is .Some(a) { a.to_summary() } else { UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" } }
 }
 
 pub fn Store.upsert_machine(mut s: Store, m: MachineRow) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
@@ -685,26 +659,10 @@ pub fn Store.list_machines(mut s: Store) -> Vec<MachineRow> needs { FalqDb, std.
 }
 
 priv fn db_list_machines() -> Vec<MachineRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = db_query(
+    db_query_as<MachineRow>(
         "SELECT id, name, endpoint, status, enabled, updated_at FROM machines ORDER BY updated_at DESC",
         [],
     )?
-    let out: Vec<MachineRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_machine_row(r.vals.view_of()))
-    }
-    out
-}
-
-priv fn decode_machine_row(vals: [sql.Val]) -> MachineRow {
-    MachineRow {
-        id: val_text(vals[0]),
-        name: val_text(vals[1]),
-        endpoint: val_text(vals[2]),
-        status: val_text(vals[3]),
-        enabled: val_int(vals[4]) != 0i64,
-        updated_at: val_int(vals[5]),
-    }
 }
 
 /// Endpoint of an enabled machine; `.None` when it is unknown, disabled or has no endpoint.
@@ -855,40 +813,6 @@ pub fn Store.plugin_kv_list(
     out
 }
 
-priv fn decode_thread_row(vals: [sql.Val]) -> ThreadRow {
-    ThreadRow {
-        id: val_text(vals[0]),
-        title: val_text(vals[1]),
-        cwd: val_text(vals[2]),
-        model: val_text(vals[3]),
-        harness: val_text(vals[4]),
-        machine_id: val_text(vals[5]),
-        interaction_mode: val_text(vals[6]),
-        runtime_mode: val_text(vals[7]),
-        status: val_text(vals[8]),
-        brief: val_text(vals[9]),
-        provider_session_ids_json: val_text(vals[10]),
-        created_at: val_int(vals[11]),
-        updated_at: val_int(vals[12]),
-        pinned: val_int(vals[13]) != 0i64,
-        archived: val_int(vals[14]) != 0i64,
-        settled: val_int(vals[15]) != 0i64,
-        snoozed_until_ms: val_int(vals[16]),
-        unread: val_int(vals[17]) != 0i64,
-        tags_json: val_text(vals[18]),
-        last_visited_at_ms: if vals.len() > 19u64 { val_int(vals[19]) } else { 0i64 },
-        last_run_id: if vals.len() > 20u64 { val_text(vals[20]) } else { "" },
-        last_run_status: if vals.len() > 21u64 { val_text(vals[21]) } else { "" },
-        last_run_requested_at_ms: if vals.len() > 22u64 { val_int(vals[22]) } else { 0i64 },
-        last_run_completed_at_ms: if vals.len() > 23u64 { val_int(vals[23]) } else { 0i64 },
-        last_run_error: if vals.len() > 24u64 { val_text(vals[24]) } else { "" },
-        has_proposed_plan: if vals.len() > 25u64 { val_int(vals[25]) != 0i64 } else { false },
-        model_options_json: if vals.len() > 26u64 { let m = val_text(vals[26]); if m.is_empty() { "{}" } else { m } } else { "{}" },
-        goal_json: if vals.len() > 27u64 { val_text(vals[27]) } else { "" },
-        last_read_seq: if vals.len() > 28u64 { val_int(vals[28]) } else { 0i64 },
-    }
-}
-
 // ---- content-addressed blobs ----
 
 priv fn blob_root_dir(db_path: str) -> Option<str> {
@@ -926,8 +850,17 @@ priv fn write_blob_to_disk(db_path: str, final_path: str, id: str, data: [u8]) -
     let written: Result<(), std.sys.IoError> = try {
         std.sys.Fs.make_dir_all(tmp_dir)?
         std.sys.Fs.make_dir_all(final_parent)?
-        std.sys.Fs.write(tmp_path, data.to_vec())?
+        let fd = std.sys.Fs.open(tmp_path, .ReadWriteCreateTrunc)?
+        let wr = try std.sys.Fs.write_all(fd, data)
+        let sr: Result<(), std.sys.IoError> = if wr is .Ok(_) { try std.sys.Fs.sync(fd, .Stable) } else { .Ok(()) }
+        std.sys.Fs.close(move fd)?
+        if wr is .Err(e) { fail e }
+        if sr is .Err(e) { fail e }
         std.sys.Fs.rename(tmp_path, final_path)?
+        if (try std.sys.Fs.open(final_parent, .Read)) is .Ok(dfd) {
+            let _ = (try std.sys.Fs.sync(dfd, .Stable)).is_ok()
+            std.sys.Fs.close_quiet(move dfd)
+        }
     }
     if written.is_ok() {
         true
@@ -1094,36 +1027,21 @@ pub fn Store.record_webhook_delivery(mut s: Store, row: WebhookDeliveryRow, max_
     )?
 }
 
-priv fn decode_webhook_delivery(vals: [sql.Val]) -> WebhookDeliveryRow {
-    WebhookDeliveryRow {
-        id: val_text(vals[0]),
-        webhook_id: val_text(vals[1]),
-        event_id: val_text(vals[2]),
-        status: val_text(vals[3]),
-        http_status: val_int(vals[4]),
-        created_at: val_int(vals[5]),
-        error: val_text(vals[6]),
-        payload_preview: val_text(vals[7]),
-    }
-}
-
 pub fn Store.list_webhook_deliveries(mut s: Store, webhook_id: str, limit: i64 = 50i64) -> Vec<WebhookDeliveryRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim = if limit < 1i64 { 1i64 } else if limit > 200i64 { 200i64 } else { limit }
     let params: Vec<sql.Val> = [sql_text(webhook_id), .Int(lim)]
-    let rs = db_query(
+    db_query_as<WebhookDeliveryRow>(
         "SELECT id, webhook_id, event_id, status, http_status, created_at, error, payload_preview FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
         params.view_of(),
     )?
-    [decode_webhook_delivery(r.vals.view_of()) for r in rs.items]
 }
 
 pub fn Store.get_webhook_delivery(mut s: Store, delivery_id: str) -> Option<WebhookDeliveryRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(delivery_id)]
-    let rs = db_query(
+    db_query_opt<WebhookDeliveryRow>(
         "SELECT id, webhook_id, event_id, status, http_status, created_at, error, payload_preview FROM webhook_deliveries WHERE id = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_webhook_delivery(rs.items[0].vals.view_of())) }
 }
 
 // ---- per-thread todos ----
@@ -1156,26 +1074,10 @@ pub fn Store.list_todos(mut s: Store, thread_id: str) -> Vec<TodoRow> needs { Fa
 
 priv fn db_list_todos(thread_id: str) -> Vec<TodoRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id)]
-    let rs = db_query(
+    db_query_as<TodoRow>(
         "SELECT thread_id, id, content, status, priority, updated_at FROM thread_todos WHERE thread_id = ? ORDER BY rowid ASC",
         params.view_of(),
     )?
-    let out: Vec<TodoRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_todo_row(r.vals.view_of()))
-    }
-    out
-}
-
-priv fn decode_todo_row(vals: [sql.Val]) -> TodoRow {
-    TodoRow {
-        thread_id: val_text(vals[0]),
-        id: val_text(vals[1]),
-        content: val_text(vals[2]),
-        status: val_text(vals[3]),
-        priority: val_text(vals[4]),
-        updated_at: val_int(vals[5]),
-    }
 }
 
 // ---- versioned documents & artifacts ----
@@ -1227,14 +1129,10 @@ pub fn Store.upsert_document(mut s: Store, doc: DocumentRow, now_ms: i64) -> Doc
 
 pub fn Store.get_document(mut s: Store, id: str) -> Option<DocumentRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(id)]
-    let rs = db_query(
+    db_query_opt<DocumentRow>(
         "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents WHERE id = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() {
-        return .None
-    }
-    .Some(decode_document_row(rs.items[0].vals.view_of()))
 }
 
 pub fn Store.list_documents(mut s: Store, project_id: str, limit: i64) -> Vec<DocumentRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
@@ -1243,24 +1141,19 @@ pub fn Store.list_documents(mut s: Store, project_id: str, limit: i64) -> Vec<Do
 
 priv fn db_list_documents(project_id: str, limit: i64) -> Vec<DocumentRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
-    let rs = if project_id.is_empty() {
+    if project_id.is_empty() {
         let params: Vec<sql.Val> = [.Int(lim)]
-        db_query(
+        db_query_as<DocumentRow>(
             "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents ORDER BY updated_at DESC LIMIT ?",
             params.view_of(),
         )?
     } else {
         let params: Vec<sql.Val> = [sql_text(project_id), .Int(lim)]
-        db_query(
+        db_query_as<DocumentRow>(
             "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?",
             params.view_of(),
         )?
     }
-    let out: Vec<DocumentRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_document_row(r.vals.view_of()))
-    }
-    out
 }
 
 pub fn Store.list_document_revisions(mut s: Store, doc_id: str, limit: i64) -> Vec<DocumentRevisionRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
@@ -1319,25 +1212,10 @@ priv fn db_search_documents(query: str, limit: i64) -> Vec<DocumentRow> needs { 
 }
 
 priv fn db_documents_where(filter: str, params: [sql.Val]) -> Vec<DocumentRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = db_query(
+    db_query_as<DocumentRow>(
         "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents WHERE ${filter} ORDER BY updated_at DESC LIMIT ?",
         params,
     )?
-    [decode_document_row(r.vals.view_of()) for r in rs.items]
-}
-
-priv fn decode_document_row(vals: [sql.Val]) -> DocumentRow {
-    DocumentRow {
-        id: val_text(vals[0]),
-        project_id: val_text(vals[1]),
-        thread_id: val_text(vals[2]),
-        title: val_text(vals[3]),
-        content: val_text(vals[4]),
-        kind: val_text(vals[5]),
-        version: val_int(vals[6]),
-        created_at: val_int(vals[7]),
-        updated_at: val_int(vals[8]),
-    }
 }
 
 // ---- persisted telemetry trace spans ----
@@ -1364,30 +1242,12 @@ pub fn Store.list_trace_spans(mut s: Store, limit: i64) -> Vec<TraceSpanRow> nee
 }
 
 /// Hinted for the same reason as [[LIST_THREADS_SQL]].
-priv const LIST_TRACE_SPANS_SQL: str = "SELECT span_id, trace_id, name, thread_id, status, start_ns, duration_ns, error FROM trace_spans INDEXED BY idx_trace_spans_start ORDER BY start_ns DESC LIMIT ?"
+priv const LIST_TRACE_SPANS_SQL: str = "SELECT span_id, trace_id, name, thread_id, status, start_ns, MAX(duration_ns, 0) AS duration_ns, error FROM trace_spans INDEXED BY idx_trace_spans_start ORDER BY start_ns DESC LIMIT ?"
 
 priv fn db_list_trace_spans(limit: i64) -> Vec<TraceSpanRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 100i64 } else { limit }
     let params: Vec<sql.Val> = [.Int(lim)]
-    let rs = db_query(LIST_TRACE_SPANS_SQL, params.view_of())?
-    let out: Vec<TraceSpanRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_trace_span_row(r.vals.view_of()))
-    }
-    out
-}
-
-priv fn decode_trace_span_row(vals: [sql.Val]) -> TraceSpanRow {
-    TraceSpanRow {
-        span_id: val_text(vals[0]),
-        trace_id: val_text(vals[1]),
-        name: val_text(vals[2]),
-        thread_id: val_text(vals[3]),
-        status: val_text(vals[4]),
-        start_ns: val_int(vals[5]),
-        duration_ns: std.num.max(val_int(vals[6]), 0i64).to_u64(),
-        error: val_text(vals[7]),
-    }
+    db_query_as<TraceSpanRow>(LIST_TRACE_SPANS_SQL, params.view_of())?
 }
 
 // ---- thread search ----
@@ -1423,15 +1283,14 @@ priv fn db_search_threads(query: str, limit: i64) -> Vec<ThreadRow> needs { Falq
 
 /// Threads whose title or brief is `LIKE` the first two of `params`, or whose events pass `event_test`.
 priv fn db_threads_where(event_test: str, params: [sql.Val]) -> Vec<ThreadRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = db_query(
+    db_query_as<ThreadRow>(
         "SELECT ${THREAD_SELECT_COLUMNS} FROM threads WHERE title LIKE ? OR brief LIKE ? OR ${event_test} ORDER BY updated_at DESC LIMIT ?",
         params,
     )?
-    [decode_thread_row(r.vals.view_of()) for r in rs.items]
 }
 
 /// The worktree before and after one turn, as refs of [[capture_vcs_checkpoint]].
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct VcsCheckpointRow {
     pub thread_id: str
     pub turn_id: str
@@ -1470,15 +1329,13 @@ pub fn Store.insert_vcs_checkpoint(mut s: Store, row: VcsCheckpointRow) needs { 
 
 pub fn Store.get_vcs_checkpoint_by_turn(mut s: Store, turn_id: str) -> Option<VcsCheckpointRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(turn_id)]
-    let rs = db_query("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE turn_id = ?", params.view_of())?
-    if rs.items.is_empty() { .None } else { .Some(decode_vcs_checkpoint(rs.items[0].vals.view_of())) }
+    db_query_opt<VcsCheckpointRow>("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE turn_id = ?", params.view_of())?
 }
 
 /// The checkpoints of a thread, first turn first.
 pub fn Store.list_vcs_checkpoints(mut s: Store, thread_id: str) -> Vec<VcsCheckpointRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id)]
-    let rs = db_query("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE thread_id = ? ORDER BY ordinal", params.view_of())?
-    [decode_vcs_checkpoint(r.vals.view_of()) for r in rs.items]
+    db_query_as<VcsCheckpointRow>("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE thread_id = ? ORDER BY ordinal", params.view_of())?
 }
 
 /// The checkpoint of each of `turn_ids` that has one, by turn.
@@ -1496,9 +1353,8 @@ priv fn db_list_vcs_checkpoints_for_turns(turn_ids: [str]) -> Map<str, VcsCheckp
         let end = std.num.min(at + TURNS_PER_QUERY, turn_ids.len())
         let params: Vec<sql.Val> = [sql_text(id) for id in turn_ids[at..end]]
         let marks = std.text.join(["?" for _ in at..end], ", ")
-        for r in db_query("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE turn_id IN (${marks})", params.view_of())?.items {
-            let row = decode_vcs_checkpoint(r.vals.view_of())
-            out.insert(row.turn_id.clone(), row)
+        for row in db_query_as<VcsCheckpointRow>("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE turn_id IN (${marks})", params.view_of())? {
+            out.insert(row.turn_id.clone(), row.clone())
         }
         at = end
     }
@@ -1509,19 +1365,6 @@ priv fn db_list_vcs_checkpoints_for_turns(turn_ids: [str]) -> Map<str, VcsCheckp
 pub fn Store.delete_vcs_checkpoints_after_ordinal(mut s: Store, thread_id: str, keep_through: i64) -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id), .Int(keep_through)]
     db_exec("DELETE FROM vcs_checkpoints WHERE thread_id = ? AND ordinal > ?", params.view_of())?
-}
-
-priv fn decode_vcs_checkpoint(vals: [sql.Val]) -> VcsCheckpointRow {
-    VcsCheckpointRow {
-        thread_id: val_text(vals[0]),
-        turn_id: val_text(vals[1]),
-        ordinal: val_int(vals[2]),
-        scope_id: val_text(vals[3]),
-        baseline_ref: val_text(vals[4]),
-        post_ref: val_text(vals[5]),
-        cwd: val_text(vals[6]),
-        created_at_ms: val_int(vals[7]),
-    }
 }
 
 /// What a harness said about itself when it was last probed.

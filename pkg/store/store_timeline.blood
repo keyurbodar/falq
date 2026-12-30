@@ -14,7 +14,7 @@ pub fn converge_timeline_schema() needs { FalqDb, std.sys.Fs } fails { sql.Error
 }
 
 /// One thing that happened in a turn, as the transcript shows it.
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct TurnItemRow {
     /// Order within the store, given by [[Store.append_turn_item]].
     pub seq: i64 = 0i64
@@ -115,10 +115,10 @@ pub fn Store.list_turn_items(
 ) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: i64 = if limit <= 0i64 { 500i64 } else { limit }
     let params: Vec<sql.Val> = [sql_text(thread_id), .Int(after_seq), .Int(lim)]
-    decode_turn_items(db_query(
+    db_query_as<TurnItemRow>(
         "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
         params.view_of(),
-    )?)
+    )?
 }
 
 /// Tail-first page of a thread's timeline: fetches the newest `limit` items (or items strictly before `before_seq`),
@@ -131,52 +131,26 @@ pub fn Store.list_turn_items_tail(
 ) -> TurnItemsPage needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: i64 = if limit <= 0i64 { 80i64 } else { limit }
     let probe: i64 = lim + 1i64
-    let rs = if before_seq > 0i64 {
+    let items = if before_seq > 0i64 {
         let params: Vec<sql.Val> = [sql_text(thread_id), .Int(before_seq), .Int(probe)]
-        db_query(
+        db_query_as<TurnItemRow>(
             "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
             params.view_of(),
         )?
     } else {
         let params: Vec<sql.Val> = [sql_text(thread_id), .Int(probe)]
-        db_query(
+        db_query_as<TurnItemRow>(
             "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? ORDER BY seq DESC LIMIT ?",
             params.view_of(),
         )?
     }
-    let has_more = rs.items.len().to_i64() > lim
-    let take_n: u64 = if has_more { lim.to_u64() } else { rs.items.len() }
-    let items: Vec<TurnItemRow> = Vec.with_capacity(take_n)
-    for i in 0u64..take_n {
-        items.push(decode_turn_item(rs.items[i].vals.view_of()))
+    let has_more = items.len().to_i64() > lim
+    if has_more {
+        let _ = (try items.pop()).is_ok()
     }
     items.reverse()
     let oldest_seq = if items.is_empty() { 0i64 } else { items[0].seq }
     TurnItemsPage { items: items, has_more: has_more, oldest_seq: oldest_seq }
-}
-
-priv fn decode_turn_item(vals: [sql.Val]) -> TurnItemRow {
-    TurnItemRow {
-        seq: val_int(vals[0]),
-        id: val_text(vals[1]),
-        thread_id: val_text(vals[2]),
-        turn_id: val_text(vals[3]),
-        kind: val_text(vals[4]),
-        call_id: val_text(vals[5]),
-        name: val_text(vals[6]),
-        content: val_text(vals[7]),
-        meta_json: val_text(vals[8]),
-        attachment_ids_json: val_text(vals[9]),
-        created_at: val_int(vals[10]),
-    }
-}
-
-priv fn decode_turn_items(rs: sql.Rows) -> Vec<TurnItemRow> {
-    let out: Vec<TurnItemRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_turn_item(r.vals.view_of()))
-    }
-    out
 }
 
 // ---- pages of whole turns ----
@@ -457,10 +431,10 @@ priv fn db_window_page(thread_id: str, run: TurnRun, whole: [i64], defer_work: b
 priv fn db_turn_rows(thread_id: str, head: TurnHead, filter: str) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let (column, key): (str, sql.Val) = if head.turn_id.is_empty() { ("seq", .Int(head.first_seq)) } else { ("turn_id", sql_text(head.turn_id)) }
     let params: Vec<sql.Val> = [key, sql_text(thread_id)]
-    decode_turn_items(db_query(
+    db_query_as<TurnItemRow>(
         "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE ${column} = ? AND +thread_id = ? ${filter} ORDER BY seq ASC",
         params.view_of(),
-    )?)
+    )?
 }
 
 priv fn db_list_turn_work_items(thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {

@@ -46,7 +46,7 @@ priv fn turn_op_key_is_per_thread() -> bool needs { FalqDb, std.sys.Fs } fails {
     has_rows("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'durable_turns' AND sql LIKE '%UNIQUE(thread_id, op_id)%'")?
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct ThreadLineage {
     pub thread_id: str
     pub parent_thread_id: str = ""
@@ -63,7 +63,7 @@ pub struct ThreadLineage {
     pub worktree_branch: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct SubagentRow {
     /// Also the id of the thread the subagent works in.
     pub task_id: str
@@ -150,39 +150,35 @@ priv fn db_get_thread_lineage(thread_id: str) -> Option<ThreadLineage> needs { F
     if db_get_family_node(thread_id)? is .Some(node) { .Some(node.lineage) } else { .None }
 }
 
-/// The columns [[decode_thread_row]] reads, then those of [[decode_family_node]].
-priv const FAMILY_NODE_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json, parent_thread_id, root_thread_id, relationship, is_side_chat, forked_from_turn_id, cohort_id, workspace_strategy, worktree_path, worktree_branch"
+/// The columns for [[ThreadRow]] and [[ThreadLineage]] decoded via [[sql.Row]] into [[ThreadFamilyNode]].
+priv const FAMILY_NODE_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, COALESCE(NULLIF(model_options_json, ''), '{}') AS model_options_json, goal_json, last_read_seq, id AS thread_id, parent_thread_id, root_thread_id, relationship, is_side_chat, forked_from_turn_id, cohort_id, workspace_strategy, worktree_path, worktree_branch"
 
-priv fn decode_family_node(vals: [sql.Val]) -> ThreadFamilyNode {
-    ThreadFamilyNode {
-        thread: decode_thread_row(vals),
-        lineage: ThreadLineage {
-            thread_id: val_text(vals[0]),
-            parent_thread_id: val_text(vals[28]),
-            root_thread_id: val_text(vals[29]),
-            relationship: val_text(vals[30]),
-            is_side_chat: val_int(vals[31]) != 0i64,
-            forked_from_turn_id: val_text(vals[32]),
-            cohort_id: val_text(vals[33]),
-            workspace_strategy: val_text(vals[34]),
-            worktree_path: val_text(vals[35]),
-            worktree_branch: val_text(vals[36]),
-        },
+impl sql.Row for ThreadFamilyNode {
+    fn columns() -> Vec<str> {
+        let cols = ThreadRow.columns()
+        cols.append_move(ThreadLineage.columns())
+        cols
+    }
+
+    fn from_indexed(r: sql.Record, map: [u32]) -> ThreadFamilyNode fails { sql.Error } {
+        let n = ThreadRow.columns().len()
+        ThreadFamilyNode {
+            thread: ThreadRow.from_indexed(r, map[0u64..n])?,
+            lineage: ThreadLineage.from_indexed(r, map[n..map.len()])?,
+        }
     }
 }
 
 priv fn db_get_family_node(thread_id: str) -> Option<ThreadFamilyNode> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id)]
-    let rs = db_query("SELECT ${FAMILY_NODE_COLUMNS} FROM threads WHERE id = ?", params.view_of())?
-    if rs.items.is_empty() { .None } else { .Some(decode_family_node(rs.items[0].vals.view_of())) }
+    db_query_opt<ThreadFamilyNode>("SELECT ${FAMILY_NODE_COLUMNS} FROM threads WHERE id = ?", params.view_of())?
 }
 
 /// The direct children of a thread, side chats included, oldest first.
 pub fn Store.list_child_threads(mut s: Store, parent_thread_id: str, limit: i64 = 500i64, latest: bool = false) -> Vec<ThreadFamilyNode> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let out: Vec<ThreadFamilyNode> = []
     // Every root has an empty parent; those are nobody's children.
     if parent_thread_id.is_empty() {
-        return out
+        return []
     }
     let lim: i64 = if limit <= 0i64 { 500i64 } else { limit }
     let params: Vec<sql.Val> = [sql_text(parent_thread_id), .Int(lim)]
@@ -191,11 +187,7 @@ pub fn Store.list_child_threads(mut s: Store, parent_thread_id: str, limit: i64 
     } else {
         "SELECT ${FAMILY_NODE_COLUMNS} FROM threads WHERE parent_thread_id = ? ORDER BY created_at ASC, id ASC LIMIT ?"
     }
-    let rs = db_query(sql, params.view_of())?
-    for r in rs.items {
-        out.push(decode_family_node(r.vals.view_of()))
-    }
-    out
+    db_query_as<ThreadFamilyNode>(sql, params.view_of())?
 }
 
 priv const THREAD_CHILDREN_SQL: str = "SELECT id FROM threads WHERE parent_thread_id = ?"
@@ -268,18 +260,13 @@ priv fn db_get_thread_family(thread_id: str) -> Vec<ThreadFamilyNode> needs { Fa
 }
 
 /// Hinted for the same reason as [[LIST_THREADS_SQL]].
-priv const LIST_TOP_LEVEL_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, model_options_json, goal_json FROM threads INDEXED BY idx_threads_updated WHERE relationship != 'subagent' AND is_side_chat = 0 ORDER BY updated_at DESC LIMIT ?"
+priv const LIST_TOP_LEVEL_SQL: str = "SELECT ${THREAD_SELECT_COLUMNS} FROM threads INDEXED BY idx_threads_updated WHERE relationship != 'subagent' AND is_side_chat = 0 ORDER BY updated_at DESC LIMIT ?"
 
 /// The threads a thread list shows, latest first: all but subagents and side chats.
 pub fn Store.list_top_level_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 50i64 } else { limit }
     let params: Vec<sql.Val> = [.Int(lim)]
-    let rs = db_query(LIST_TOP_LEVEL_SQL, params.view_of())?
-    let out: Vec<ThreadRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_thread_row(r.vals.view_of()))
-    }
-    out
+    db_query_as<ThreadRow>(LIST_TOP_LEVEL_SQL, params.view_of())?
 }
 
 /// The latest `limit` threads a thread list shows, or with `include_children` the latest subagents and side chats
@@ -292,13 +279,8 @@ pub fn Store.list_threads_with_lineage(mut s: Store, include_children: bool, lim
 priv fn db_list_threads_with_lineage(include_children: bool, limit: i64) -> Vec<(ThreadRow, Option<ThreadLineage>)> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let which = if include_children { "(relationship = 'subagent' OR is_side_chat = 1)" } else { "relationship != 'subagent' AND is_side_chat = 0" }
     let params: Vec<sql.Val> = [.Int(limit)]
-    let rs = db_query("SELECT ${FAMILY_NODE_COLUMNS} FROM threads INDEXED BY idx_threads_updated WHERE ${which} ORDER BY updated_at DESC LIMIT ?", params.view_of())?
-    let out: Vec<(ThreadRow, Option<ThreadLineage>)> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        let node = decode_family_node(r.vals.view_of())
-        out.push((node.thread, .Some(node.lineage)))
-    }
-    out
+    let nodes = db_query_as<ThreadFamilyNode>("SELECT ${FAMILY_NODE_COLUMNS} FROM threads INDEXED BY idx_threads_updated WHERE ${which} ORDER BY updated_at DESC LIMIT ?", params.view_of())?
+    [(node.thread.clone(), .Some(node.lineage.clone())) for node in nodes]
 }
 
 /// Gives the fork `new_id` the source's compactions up to `through`, so its context starts from the same summary.
@@ -363,38 +345,9 @@ pub fn Store.upsert_subagent(mut s: Store, row: SubagentRow) needs { FalqDb, std
     )?
 }
 
-priv fn decode_subagents(rs: sql.Rows) -> Vec<SubagentRow> {
-    let out: Vec<SubagentRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        let vals = r.vals.view_of()
-        out.push(SubagentRow {
-            task_id: val_text(vals[0]),
-            parent_thread_id: val_text(vals[1]),
-            root_thread_id: val_text(vals[2]),
-            cohort_id: val_text(vals[3]),
-            completion_wake: val_text(vals[4]),
-            delivery_state: val_text(vals[5]),
-            status: val_text(vals[6]),
-            machine_id: val_text(vals[7]),
-            harness: val_text(vals[8]),
-            model: val_text(vals[9]),
-            executed_model: val_text(vals[10]),
-            prompt: val_text(vals[11]),
-            summary: val_text(vals[12]),
-            error_msg: val_text(vals[13]),
-            worktree_path: val_text(vals[14]),
-            worktree_branch: val_text(vals[15]),
-            created_at: val_int(vals[16]),
-            updated_at: val_int(vals[17]),
-        })
-    }
-    out
-}
-
 pub fn Store.get_subagent(mut s: Store, task_id: str) -> Option<SubagentRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(task_id)]
-    let rows = decode_subagents(db_query("SELECT ${SUBAGENT_COLUMNS} FROM subagents WHERE task_id = ?", params.view_of())?)
-    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+    db_query_opt<SubagentRow>("SELECT ${SUBAGENT_COLUMNS} FROM subagents WHERE task_id = ?", params.view_of())?
 }
 
 /// The subagents `parent_thread_id` started, or all of them when it is empty, newest first.
@@ -403,16 +356,16 @@ pub fn Store.list_subagents(mut s: Store, parent_thread_id: str = "") -> Vec<Sub
         return db_list_subagents(i64.MAX)?
     }
     let params: Vec<sql.Val> = [sql_text(parent_thread_id)]
-    decode_subagents(db_query(
+    db_query_as<SubagentRow>(
         "SELECT ${SUBAGENT_COLUMNS} FROM subagents WHERE parent_thread_id = ? ORDER BY created_at DESC, task_id ASC",
         params.view_of(),
-    )?)
+    )?
 }
 
 /// The newest `limit` subagents of all threads.
 priv fn db_list_subagents(limit: i64) -> Vec<SubagentRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [.Int(limit)]
-    decode_subagents(db_query("SELECT ${SUBAGENT_COLUMNS} FROM subagents ORDER BY created_at DESC, task_id ASC LIMIT ?", params.view_of())?)
+    db_query_as<SubagentRow>("SELECT ${SUBAGENT_COLUMNS} FROM subagents ORDER BY created_at DESC, task_id ASC LIMIT ?", params.view_of())?
 }
 
 /// Records how a subagent ended; false, with nothing written, when it has ended already or there is none. So the
@@ -443,10 +396,10 @@ pub fn Store.update_subagent_delivery(mut s: Store, task_id: str, delivery_state
 /// One still running has nothing to deliver and is left out.
 pub fn Store.list_pending_cohort_subagents(mut s: Store, parent_thread_id: str, cohort_id: str) -> Vec<SubagentRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(parent_thread_id), sql_text(cohort_id)]
-    decode_subagents(db_query(
+    db_query_as<SubagentRow>(
         "SELECT ${SUBAGENT_COLUMNS} FROM subagents WHERE parent_thread_id = ? AND cohort_id = ? AND delivery_state = 'pending' ORDER BY created_at ASC, task_id ASC",
         params.view_of(),
-    )?)
+    )?
 }
 
 /// The running subagents at any depth below a thread, also those below one that has already ended.

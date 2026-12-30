@@ -7,7 +7,7 @@ namespace store
 pub const WF_LIST_MAX_LIMIT: i64 = 500i64
 
 /// Persistent row in `wf_runs`.
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct WfRunRow {
     pub run_id: str
     pub workflow: str
@@ -33,7 +33,7 @@ pub struct WfRunRow {
 }
 
 /// Persistent row in `wf_steps`.
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct WfStepRow {
     pub run_id: str
     pub step_name: str
@@ -53,7 +53,7 @@ pub struct WfStepRow {
 }
 
 /// Persistent row in `wf_deferreds`.
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct WfDeferredRow {
     pub run_id: str
     pub deferred_name: str
@@ -69,7 +69,7 @@ pub struct WfDeferredRow {
 }
 
 /// Persistent row in `wf_clocks`.
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct WfClockRow {
     pub run_id: str
     pub clock_name: str
@@ -80,7 +80,7 @@ pub struct WfClockRow {
 }
 
 /// Persistent row in `wf_compensations`.
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct WfCompensationRow {
     pub id: i64 = 0i64
     pub run_id: str
@@ -103,7 +103,7 @@ pub struct WfRunCounts {
 }
 
 /// Persistent row in `routine_schedule_ext`.
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct RoutineScheduleExtRow {
     pub routine_id: str
     pub schedule_kind: str = "cron"
@@ -140,121 +140,6 @@ priv const WF_CLOCK_COLUMNS: str = "run_id, clock_name, deferred_name, wake_at_m
 priv const WF_COMPENSATION_COLUMNS: str = "id, run_id, seq, step_name, action_kind, action_json, status, error_msg, created_at_ms, executed_at_ms"
 
 priv const ROUTINE_SCHEDULE_EXT_COLUMNS: str = "routine_id, schedule_kind, interval_ms, time_of_day, weekdays_json, run_at_ms, missed_policy, session_mode, guard_command, max_failures, consecutive_failures, breaker_open, next_run_at_ms, last_run_at_ms, webhook_filters_json, replay_key_tpl, coalesce_key_tpl, coalesce_window_sec, max_delivery_age_min, sig_header, sig_encoding, sig_prefix"
-
-priv fn decode_wf_run(vals: [sql.Val]) -> WfRunRow {
-    WfRunRow {
-        run_id: val_text(vals[0]),
-        workflow: val_text(vals[1]),
-        version: val_int(vals[2]),
-        idempotency_key: val_text(vals[3]),
-        title: val_text(vals[4]),
-        status: val_text(vals[5]),
-        detail: val_text(vals[6]),
-        payload_json: val_text(vals[7]),
-        result_json: val_text(vals[8]),
-        pauses: val_int(vals[9]),
-        retired: val_int(vals[10]) != 0i64,
-        resumes_at_ms: val_int(vals[11]),
-        parent_run_id: val_text(vals[12]),
-        parent_step: val_text(vals[13]),
-        detached: val_int(vals[14]) != 0i64,
-        tags_json: val_text(vals[15]),
-        subject_json: val_text(vals[16]),
-        definition_json: val_text(vals[17]),
-        started_at_ms: val_int(vals[18]),
-        updated_at_ms: val_int(vals[19]),
-        ended_at_ms: val_int(vals[20]),
-    }
-}
-
-priv fn decode_wf_step(vals: [sql.Val]) -> WfStepRow {
-    WfStepRow {
-        run_id: val_text(vals[0]),
-        step_name: val_text(vals[1]),
-        step_order: val_int(vals[2]),
-        kind: val_text(vals[3]),
-        status: val_text(vals[4]),
-        attempts: val_int(vals[5]),
-        max_attempts: val_int(vals[6]),
-        detail: val_text(vals[7]),
-        thread_id: val_text(vals[8]),
-        environment_id: val_text(vals[9]),
-        result_json: val_text(vals[10]),
-        said: val_text(vals[11]),
-        error_msg: val_text(vals[12]),
-        started_at_ms: val_int(vals[13]),
-        ended_at_ms: val_int(vals[14]),
-    }
-}
-
-priv fn decode_wf_deferred(vals: [sql.Val]) -> WfDeferredRow {
-    WfDeferredRow {
-        run_id: val_text(vals[0]),
-        deferred_name: val_text(vals[1]),
-        token: val_text(vals[2]),
-        kind: val_text(vals[3]),
-        request_json: val_text(vals[4]),
-        exit_status: val_text(vals[5]),
-        exit_json: val_text(vals[6]),
-        thread_id: val_text(vals[7]),
-        environment_id: val_text(vals[8]),
-        asked_at_ms: val_int(vals[9]),
-        resolved_at_ms: val_int(vals[10]),
-    }
-}
-
-priv fn decode_wf_clock(vals: [sql.Val]) -> WfClockRow {
-    WfClockRow {
-        run_id: val_text(vals[0]),
-        clock_name: val_text(vals[1]),
-        deferred_name: val_text(vals[2]),
-        wake_at_ms: val_int(vals[3]),
-        fired: val_int(vals[4]) != 0i64,
-        created_at_ms: val_int(vals[5]),
-    }
-}
-
-priv fn decode_wf_compensation(vals: [sql.Val]) -> WfCompensationRow {
-    WfCompensationRow {
-        id: val_int(vals[0]),
-        run_id: val_text(vals[1]),
-        seq: val_int(vals[2]),
-        step_name: val_text(vals[3]),
-        action_kind: val_text(vals[4]),
-        action_json: val_text(vals[5]),
-        status: val_text(vals[6]),
-        error_msg: val_text(vals[7]),
-        created_at_ms: val_int(vals[8]),
-        executed_at_ms: val_int(vals[9]),
-    }
-}
-
-priv fn decode_routine_schedule_ext(vals: [sql.Val]) -> RoutineScheduleExtRow {
-    RoutineScheduleExtRow {
-        routine_id: val_text(vals[0]),
-        schedule_kind: val_text(vals[1]),
-        interval_ms: val_int(vals[2]),
-        time_of_day: val_text(vals[3]),
-        weekdays_json: val_text(vals[4]),
-        run_at_ms: val_int(vals[5]),
-        missed_policy: val_text(vals[6]),
-        session_mode: val_text(vals[7]),
-        guard_command: val_text(vals[8]),
-        max_failures: val_int(vals[9]),
-        consecutive_failures: val_int(vals[10]),
-        breaker_open: val_int(vals[11]) != 0i64,
-        next_run_at_ms: val_int(vals[12]),
-        last_run_at_ms: val_int(vals[13]),
-        webhook_filters_json: val_text(vals[14]),
-        replay_key_tpl: val_text(vals[15]),
-        coalesce_key_tpl: val_text(vals[16]),
-        coalesce_window_sec: val_int(vals[17]),
-        max_delivery_age_min: val_int(vals[18]),
-        sig_header: val_text(vals[19]),
-        sig_encoding: val_text(vals[20]),
-        sig_prefix: val_text(vals[21]),
-    }
-}
 
 priv fn clamp_wf_limit(limit: i64, default_limit: i64) -> i64 {
     if limit <= 0i64 {
@@ -333,11 +218,10 @@ pub fn Store.wf_upsert_run(mut s: Store, row: WfRunRow) needs { FalqDb, std.sys.
 pub fn Store.wf_get_run(mut s: Store, run_id: str) -> Option<WfRunRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let params: Vec<sql.Val> = [sql_text(run_id)]
-    let rs = db_query(
+    db_query_opt<WfRunRow>(
         "SELECT ${WF_RUN_COLUMNS} FROM wf_runs WHERE run_id = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_wf_run(rs.items[0].vals.view_of())) }
 }
 
 /// Finds an existing workflow run matching `(workflow, version, idempotency_key)`.
@@ -353,11 +237,10 @@ pub fn Store.wf_find_run_by_idempotency(
         return .None
     }
     let params: Vec<sql.Val> = [sql_text(workflow), .Int(version), sql_text(idempotency_key)]
-    let rs = db_query(
+    db_query_opt<WfRunRow>(
         "SELECT ${WF_RUN_COLUMNS} FROM wf_runs WHERE workflow = ? AND version = ? AND idempotency_key = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_wf_run(rs.items[0].vals.view_of())) }
 }
 
 /// Lists workflow runs newest first, optionally including runs with `status = 'skipped'`.
@@ -374,19 +257,17 @@ pub fn Store.wf_list_runs(
     } else {
         "SELECT ${WF_RUN_COLUMNS} FROM wf_runs WHERE status != 'skipped' ORDER BY updated_at_ms DESC, started_at_ms DESC LIMIT ?"
     }
-    let rs = db_query(sql, params.view_of())?
-    [decode_wf_run(r.vals.view_of()) for r in rs.items]
+    db_query_as<WfRunRow>(sql, params.view_of())?
 }
 
 /// Lists child workflow runs spawned by `parent_run_id` in start order.
 pub fn Store.wf_list_child_runs(mut s: Store, parent_run_id: str) -> Vec<WfRunRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let params: Vec<sql.Val> = [sql_text(parent_run_id)]
-    let rs = db_query(
+    db_query_as<WfRunRow>(
         "SELECT ${WF_RUN_COLUMNS} FROM wf_runs WHERE parent_run_id = ? ORDER BY started_at_ms ASC, run_id ASC",
         params.view_of(),
     )?
-    [decode_wf_run(r.vals.view_of()) for r in rs.items]
 }
 
 /// Computes `needs_you`, `active`, and `total` workflow run counts.
@@ -453,22 +334,20 @@ pub fn Store.wf_upsert_step(mut s: Store, row: WfStepRow) needs { FalqDb, std.sy
 pub fn Store.wf_get_step(mut s: Store, run_id: str, step_name: str) -> Option<WfStepRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let params: Vec<sql.Val> = [sql_text(run_id), sql_text(step_name)]
-    let rs = db_query(
+    db_query_opt<WfStepRow>(
         "SELECT ${WF_STEP_COLUMNS} FROM wf_steps WHERE run_id = ? AND step_name = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_wf_step(rs.items[0].vals.view_of())) }
 }
 
 /// Lists all steps for `run_id` ordered by `step_order`, then `started_at_ms`.
 pub fn Store.wf_list_steps(mut s: Store, run_id: str) -> Vec<WfStepRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let params: Vec<sql.Val> = [sql_text(run_id)]
-    let rs = db_query(
+    db_query_as<WfStepRow>(
         "SELECT ${WF_STEP_COLUMNS} FROM wf_steps WHERE run_id = ? ORDER BY step_order ASC, started_at_ms ASC, step_name ASC",
         params.view_of(),
     )?
-    [decode_wf_step(r.vals.view_of()) for r in rs.items]
 }
 
 // ---- Durable deferreds ----
@@ -504,22 +383,20 @@ pub fn Store.wf_get_deferred(
 ) -> Option<WfDeferredRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let params: Vec<sql.Val> = [sql_text(run_id), sql_text(deferred_name)]
-    let rs = db_query(
+    db_query_opt<WfDeferredRow>(
         "SELECT ${WF_DEFERRED_COLUMNS} FROM wf_deferreds WHERE run_id = ? AND deferred_name = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_wf_deferred(rs.items[0].vals.view_of())) }
 }
 
 /// Loads a durable deferred by its unique resolution `token`.
 pub fn Store.wf_get_deferred_by_token(mut s: Store, token: str) -> Option<WfDeferredRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let params: Vec<sql.Val> = [sql_text(token)]
-    let rs = db_query(
+    db_query_opt<WfDeferredRow>(
         "SELECT ${WF_DEFERRED_COLUMNS} FROM wf_deferreds WHERE token = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_wf_deferred(rs.items[0].vals.view_of())) }
 }
 
 /// Resolution payload for [[Store.wf_resolve_deferred]].
@@ -561,11 +438,10 @@ pub fn Store.wf_list_open_questions(mut s: Store, limit: i64 = 100i64) -> Vec<Wf
     s.ensure_workflow_engine_schema()?
     let lim = clamp_wf_limit(limit, 100i64)
     let params: Vec<sql.Val> = [.Int(lim)]
-    let rs = db_query(
+    db_query_as<WfDeferredRow>(
         "SELECT ${WF_DEFERRED_COLUMNS} FROM wf_deferreds WHERE exit_status = 'pending' ORDER BY asked_at_ms ASC, run_id ASC, deferred_name ASC LIMIT ?",
         params.view_of(),
     )?
-    [decode_wf_deferred(r.vals.view_of()) for r in rs.items]
 }
 
 // ---- Durable clocks ----
@@ -598,19 +474,18 @@ pub fn Store.wf_claim_due_clocks(
     let lim = clamp_wf_limit(limit, 100i64)
     let select_params: Vec<sql.Val> = [.Int(now_ms), .Int(lim)]
     db_tx { _ =>
-        let rs = db_query(
+        let rows = db_query_as<WfClockRow>(
             "SELECT ${WF_CLOCK_COLUMNS} FROM wf_clocks WHERE fired = 0 AND wake_at_ms <= ? ORDER BY wake_at_ms ASC, run_id ASC, clock_name ASC LIMIT ?",
             select_params.view_of(),
         )?
-        let claimed: Vec<WfClockRow> = Vec.with_capacity(rs.items.len())
-        for r in rs.items {
-            let row = decode_wf_clock(r.vals.view_of())
+        let claimed: Vec<WfClockRow> = Vec.with_capacity(rows.len())
+        for row in rows {
             let upd: Vec<sql.Val> = [sql_text(row.run_id), sql_text(row.clock_name)]
             if db_exec(
                 "UPDATE wf_clocks SET fired = 1 WHERE run_id = ? AND clock_name = ? AND fired = 0",
                 upd.view_of(),
             )? > 0i64 {
-                claimed.push(WfClockRow { fired: true, ..row })
+                claimed.push(WfClockRow { fired: true, ..row.clone() })
             }
         }
         claimed
@@ -842,11 +717,10 @@ pub fn Store.wf_list_pending_compensations_lifo(
 ) -> Vec<WfCompensationRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let params: Vec<sql.Val> = [sql_text(run_id)]
-    let rs = db_query(
+    db_query_as<WfCompensationRow>(
         "SELECT ${WF_COMPENSATION_COLUMNS} FROM wf_compensations WHERE run_id = ? AND status = 'pending' ORDER BY seq DESC, id DESC",
         params.view_of(),
     )?
-    [decode_wf_compensation(r.vals.view_of()) for r in rs.items]
 }
 
 /// Updates the execution status, error message, and timestamp of a compensation row.
@@ -907,18 +781,16 @@ pub fn Store.get_routine_schedule_ext(
 ) -> Option<RoutineScheduleExtRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let params: Vec<sql.Val> = [sql_text(routine_id)]
-    let rs = db_query(
+    db_query_opt<RoutineScheduleExtRow>(
         "SELECT ${ROUTINE_SCHEDULE_EXT_COLUMNS} FROM routine_schedule_ext WHERE routine_id = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_routine_schedule_ext(rs.items[0].vals.view_of())) }
 }
 
 /// Lists all extended routine schedule rows ordered by `routine_id`.
 pub fn Store.list_routine_schedule_exts(mut s: Store) -> Vec<RoutineScheduleExtRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
-    let rs = db_query("SELECT ${ROUTINE_SCHEDULE_EXT_COLUMNS} FROM routine_schedule_ext ORDER BY routine_id ASC")?
-    [decode_routine_schedule_ext(r.vals.view_of()) for r in rs.items]
+    db_query_as<RoutineScheduleExtRow>("SELECT ${ROUTINE_SCHEDULE_EXT_COLUMNS} FROM routine_schedule_ext ORDER BY routine_id ASC")?
 }
 
 /// Atomically checks and records a webhook replay or coalescing dedupe key.

@@ -212,7 +212,7 @@ priv fn run_paging_act(mut st: Store, model: PagingModel, s: PagingState, act: O
             if !(st.rewind_thread_after_turn(PAGED_THREAD, "t1")? is .Ok) { next.fault = "rewind_refused" }
         }
     }
-    next.rows = decode_turn_items(db_query("SELECT ${TURN_ITEM_COLUMNS} FROM turn_items ORDER BY seq")?)
+    next.rows = db_query_as<TurnItemRow>("SELECT ${TURN_ITEM_COLUMNS} FROM turn_items ORDER BY seq")?
     for r in next.rows { next.last_seq = std.num.max(next.last_seq, r.seq) }
     // At the end of the thread, the client was given each turn there was when it opened it and that is still there.
     if next.client.done && next.fault.is_empty() {

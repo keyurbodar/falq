@@ -59,6 +59,21 @@ pub fn db_query(q: str, params: [sql.Val] = []) -> sql.Rows needs { FalqDb } fai
     }
 }
 
+/// Runs a parameterized query on `FalqDb` and decodes every row into `T: sql.Row`.
+pub fn db_query_as<T: sql.Row>(q: str, params: [sql.Val] = []) -> Vec<T> needs { FalqDb } fails { sql.Error } {
+    provide { DbViaFalq } { sql.query_as<T>(q, params)? }
+}
+
+/// Runs a parameterized query on `FalqDb` and decodes the first row (if any) into `T: sql.Row`.
+pub fn db_query_opt<T: sql.Row>(q: str, params: [sql.Val] = []) -> Option<T> needs { FalqDb } fails { sql.Error } {
+    provide { DbViaFalq } { sql.query_opt<T>(q, params)? }
+}
+
+/// Runs a parameterized query on `FalqDb` and decodes exactly one row into `T: sql.Row`.
+pub fn db_query_one<T: sql.Row>(q: str, params: [sql.Val] = []) -> T needs { FalqDb } fails { sql.Error } {
+    provide { DbViaFalq } { sql.query_one<T>(q, params)? }
+}
+
 /// Runs a parameterized write/DDL statement on `FalqDb` (auto-batched via Group-Commit on `.Auto`).
 pub fn db_exec(q: str, params: [sql.Val] = []) -> i64 needs { FalqDb } fails { sql.Error } {
     match FalqDb.run(.Auto, .Exec, q, params, 0u64)? {

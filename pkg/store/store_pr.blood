@@ -1,7 +1,7 @@
 /// Persistent pull-request links per thread, stale-while-revalidate PR API cache, and viewed-file state.
 namespace store
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct ThreadPrLink {
     pub thread_id: str
     pub host: str
@@ -19,7 +19,7 @@ pub struct ThreadPrLink {
     pub ended_watch_json: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct PrCacheEntry {
     pub host: str
     pub repository: str
@@ -55,35 +55,16 @@ pub fn converge_pr_schema() needs { FalqDb, std.sys.Fs } fails { sql.Error } {
 
 priv const PR_LINK_COLUMNS: str = "thread_id, host, repository, number, url, repository_web_url, source, review_target, linked_at_ms, snapshot_json, stack_json, watch_json, ended_watch_json"
 
-priv fn decode_pr_link(vals: [sql.Val]) -> ThreadPrLink {
-    ThreadPrLink {
-        thread_id: val_text(vals[0]),
-        host: val_text(vals[1]),
-        repository: val_text(vals[2]),
-        number: val_int(vals[3]),
-        url: val_text(vals[4]),
-        repository_web_url: val_text(vals[5]),
-        source: val_text(vals[6]),
-        review_target: val_int(vals[7]) != 0i64,
-        linked_at_ms: val_int(vals[8]),
-        snapshot_json: val_text(vals[9]),
-        stack_json: val_text(vals[10]),
-        watch_json: val_text(vals[11]),
-        ended_watch_json: val_text(vals[12]),
-    }
-}
-
 /// Links or updates a PR on `link.thread_id`. If `respect_dismissed` is true and the existing row is
 /// marked `"stack-dismissed"`, automatic agent/stack detection leaves the dismissal intact.
 pub fn Store.link_thread_pr(mut s: Store, link: ThreadPrLink, respect_dismissed: bool = false) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let check: Vec<sql.Val> = [sql_text(link.thread_id), sql_text(link.host), sql_text(link.repository), .Int(link.number)]
-    let existing = db_query(
+    let existing = db_query_opt<ThreadPrLink>(
         "SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests WHERE thread_id = ? AND host = ? AND repository = ? AND number = ? LIMIT 1",
         check.view_of(),
     )?
     let merged = link.clone()
-    if !existing.items.is_empty() {
-        let prev = decode_pr_link(existing.items[0].vals.view_of())
+    if existing is .Some(prev) {
         if respect_dismissed && prev.source == "stack-dismissed" {
             return false
         }
@@ -162,8 +143,7 @@ pub fn Store.set_thread_pr_watch(mut s: Store, thread_id: str, host: str, reposi
 /// Lists all PR links for a single thread, oldest first.
 pub fn Store.list_thread_prs(mut s: Store, thread_id: str) -> Vec<ThreadPrLink> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id)]
-    let rs = db_query("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests WHERE thread_id = ? ORDER BY linked_at_ms ASC, number ASC", params.view_of())?
-    [decode_pr_link(r.vals.view_of()) for r in rs.items]
+    db_query_as<ThreadPrLink>("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests WHERE thread_id = ? ORDER BY linked_at_ms ASC, number ASC", params.view_of())?
 }
 
 /// Lists all PR links across all threads (used by enriched `/api/v1/bootstrap`).
@@ -172,8 +152,7 @@ pub fn Store.list_all_thread_prs(mut s: Store) -> Vec<ThreadPrLink> needs { Falq
 }
 
 priv fn db_list_all_thread_prs() -> Vec<ThreadPrLink> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = db_query("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests ORDER BY linked_at_ms ASC, number ASC")?
-    [decode_pr_link(r.vals.view_of()) for r in rs.items]
+    db_query_as<ThreadPrLink>("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests ORDER BY linked_at_ms ASC, number ASC")?
 }
 
 /// Lists every thread ID currently linked (and not dismissed) to a given PR.
@@ -196,29 +175,16 @@ pub fn Store.delete_thread_prs(mut s: Store, thread_id: str) needs { FalqDb, std
 
 priv const PR_CACHE_COLUMNS: str = "host, repository, number, kind, etag, payload_json, updated_at_ms"
 
-priv fn decode_pr_cache(vals: [sql.Val]) -> PrCacheEntry {
-    PrCacheEntry {
-        host: val_text(vals[0]),
-        repository: val_text(vals[1]),
-        number: val_int(vals[2]),
-        kind: val_text(vals[3]),
-        etag: val_text(vals[4]),
-        payload_json: val_text(vals[5]),
-        updated_at_ms: val_int(vals[6]),
-    }
-}
-
 pub fn Store.get_pr_cache(mut s: Store, host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     db_get_pr_cache(host, repository, number, kind)?
 }
 
 priv fn db_get_pr_cache(host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(host), sql_text(repository), .Int(number), sql_text(kind)]
-    let rs = db_query(
+    db_query_opt<PrCacheEntry>(
         "SELECT ${PR_CACHE_COLUMNS} FROM pr_cache WHERE host = ? AND repository = ? AND number = ? AND kind = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_pr_cache(rs.items[0].vals.view_of())) }
 }
 
 /// The cached pull request of every branch, whose `kind` is `branch:<ref>`.
@@ -227,8 +193,7 @@ pub fn Store.list_branch_pr_cache(mut s: Store) -> Vec<PrCacheEntry> needs { Fal
 }
 
 priv fn db_list_branch_pr_cache() -> Vec<PrCacheEntry> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let rs = db_query("SELECT ${PR_CACHE_COLUMNS} FROM pr_cache WHERE number = 0 AND kind LIKE 'branch:%'")?
-    [decode_pr_cache(r.vals.view_of()) for r in rs.items]
+    db_query_as<PrCacheEntry>("SELECT ${PR_CACHE_COLUMNS} FROM pr_cache WHERE number = 0 AND kind LIKE 'branch:%'")?
 }
 
 pub fn Store.put_pr_cache(mut s: Store, entry: PrCacheEntry) needs { FalqDb, std.sys.Fs } fails { sql.Error } {

@@ -34,7 +34,7 @@ pub struct SideChatLink {
     pub updated_at: i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct QueuedMessageRow {
     pub id: str
     pub thread_id: str
@@ -196,24 +196,18 @@ pub fn Store.list_queued_messages(mut s: Store, thread_id: str) -> Vec<QueuedMes
 
 priv fn db_list_queued_messages(thread_id: str) -> Vec<QueuedMessageRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id)]
-    let rs = db_query(
+    db_query_as<QueuedMessageRow>(
         "SELECT id, thread_id, position, content, attachments_json, model, harness, interaction_mode, runtime_mode, created_at, updated_at FROM queued_messages WHERE thread_id = ? ORDER BY position ASC, created_at ASC, id ASC",
         params.view_of(),
     )?
-    let out: Vec<QueuedMessageRow> = Vec.with_capacity(rs.items.len())
-    for r in rs.items {
-        out.push(decode_queued_message_row(r.vals.view_of()))
-    }
-    out
 }
 
 priv fn db_get_queued_message(thread_id: str, queue_id: str) -> Option<QueuedMessageRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let params: Vec<sql.Val> = [sql_text(thread_id), sql_text(queue_id)]
-    let rs = db_query(
+    db_query_opt<QueuedMessageRow>(
         "SELECT id, thread_id, position, content, attachments_json, model, harness, interaction_mode, runtime_mode, created_at, updated_at FROM queued_messages WHERE thread_id = ? AND id = ?",
         params.view_of(),
     )?
-    if rs.items.is_empty() { .None } else { .Some(decode_queued_message_row(rs.items[0].vals.view_of())) }
 }
 
 priv fn db_delete_queued_message(thread_id: str, queue_id: str) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
@@ -225,16 +219,15 @@ priv fn db_delete_queued_message(thread_id: str, queue_id: str) -> bool needs { 
 pub fn Store.pop_next_queued_message(mut s: Store, thread_id: str) -> Option<QueuedMessageRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     db_tx { _ =>
         let find: Vec<sql.Val> = [sql_text(thread_id)]
-        let rs = db_query(
+        let found = db_query_opt<QueuedMessageRow>(
             "SELECT id, thread_id, position, content, attachments_json, model, harness, interaction_mode, runtime_mode, created_at, updated_at FROM queued_messages WHERE thread_id = ? ORDER BY position ASC, created_at ASC, id ASC LIMIT 1",
             find.view_of(),
         )?
-        if rs.items.is_empty() {
-            Option<QueuedMessageRow>.None
-        } else {
-            let row = decode_queued_message_row(rs.items[0].vals.view_of())
+        if found is .Some(row) {
             let _ = db_delete_queued_message(thread_id, row.id)?
             Option<QueuedMessageRow>.Some(row)
+        } else {
+            Option<QueuedMessageRow>.None
         }
     }?
 }
@@ -333,22 +326,6 @@ priv fn moved_before(ids: [str], id: str, before: Option<str>) -> Vec<str> {
 /// Drops a waiting follow-up; false when the thread has no such one.
 pub fn Store.delete_queued_message(mut s: Store, thread_id: str, queue_id: str) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     db_delete_queued_message(thread_id, queue_id)?
-}
-
-priv fn decode_queued_message_row(vals: [sql.Val]) -> QueuedMessageRow {
-    QueuedMessageRow {
-        id: val_text(vals[0]),
-        thread_id: val_text(vals[1]),
-        position: val_int(vals[2]),
-        content: val_text(vals[3]),
-        attachments_json: val_text(vals[4]),
-        model: val_text(vals[5]),
-        harness: val_text(vals[6]),
-        interaction_mode: val_text(vals[7]),
-        runtime_mode: val_text(vals[8]),
-        created_at: val_int(vals[9]),
-        updated_at: val_int(vals[10]),
-    }
 }
 
 // ---- /btw side-chat history ----

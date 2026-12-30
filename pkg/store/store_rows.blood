@@ -45,7 +45,7 @@ pub fn RuntimeMode.parse(s: str) -> Option<RuntimeMode> {
     .None
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct ThreadRow {
     pub id: str
     pub title: str
@@ -115,7 +115,7 @@ pub struct EventRow {
     pub created_at: i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct ProjectRow {
     pub id: str
     pub name: str
@@ -156,7 +156,7 @@ pub struct UsageSummary {
     pub cost_usd: str
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct DurableTurnRow {
     pub id: str
     pub thread_id: str
@@ -183,7 +183,7 @@ pub struct MailRow {
     pub created_at: i64 = 0i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct MachineRow {
     pub id: str
     pub name: str
@@ -255,7 +255,7 @@ pub struct WebhookRow {
     pub updated_at: i64 = 0i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct WebhookDeliveryRow {
     pub id: str
     pub webhook_id: str
@@ -267,7 +267,7 @@ pub struct WebhookDeliveryRow {
     pub payload_preview: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct TodoRow {
     pub thread_id: str
     pub id: str
@@ -277,7 +277,7 @@ pub struct TodoRow {
     pub updated_at: i64 = 0i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct DocumentRow {
     pub id: str
     pub project_id: str = ""
@@ -299,7 +299,7 @@ pub struct DocumentRevisionRow {
     pub created_at: i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct TraceSpanRow {
     pub trace_id: str
     pub span_id: str
@@ -311,7 +311,7 @@ pub struct TraceSpanRow {
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 pub struct CheckpointRow {
     pub id: str
     pub thread_id: str

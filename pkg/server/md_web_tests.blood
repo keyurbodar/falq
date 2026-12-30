@@ -1,0 +1,520 @@
+/// Tests for [[md_split_chunks_native]] and its kin, the pages of shared threads, and styled output of the CLI.
+namespace server
+
+priv const MD_DOC: str = "---\ntitle: x\n# not a heading\n---\n# Plan *for* `falq` &amp; co\n\nIntro with a [link][a] and **bold**.\n\n[a]: https://a.test/one\n\n```md\n# in a fence\n[b]: /not-a-definition\n```\n\nSetext\n======\n\n<!-- # in a comment -->\n\n- one\n- two\n\n  still two\n\n> [c]: /quoted\n> quote [c]\n\n## Plan for falq & co\n\n| h |\n| - |\n| [a] |\n\nlast [a] [c]\n"
+
+/// The document `src` rendered whole.
+priv fn whole_html(src: str) -> str { md.to_html_with(src, md.Options.gfm()) }
+
+/// The document cut to `target` and rendered chunk by chunk.
+priv fn chunked_html(reply: MarkdownChunksReply) -> str {
+    let out = ""
+    for c in reply.chunks { out.push(whole_html("${reply.definitions}\n${c.text}")) }
+    out
+}
+
+/// Asserts that the chunks of `src` are all of it, and say where they are.
+priv fn assert_covers(src: str, reply: MarkdownChunksReply) needs { std.r#test.Asserts } {
+    let joined = reply.frontmatter.clone()
+    for c in reply.chunks {
+        assert c.byte_start == joined.len() && src[c.byte_start..c.byte_end] == c.text
+        assert c.start_line == std.bytes.count_byte(std.bytes.of_str(joined).view_of(), 10u8) + 1u64
+        joined.push(c.text)
+        assert c.byte_end == joined.len() && c.end_line == count_lines(std.bytes.of_str(joined).view_of())
+    }
+    assert joined == src && reply.total_bytes == src.len()
+}
+
+test "a title is the decoded text of the first heading, past frontmatter, fences and comments" {
+    assert extract_md_title(MD_DOC) == "Plan for falq & co"
+    assert extract_md_title("---\r\n# yaml\r\n---\r\nSet *me*\r\n===\r\n") == "Set me"
+    assert extract_md_title("\u{feff}---\na: 1\n...\n\n## \u{1f600} ok ##\n") == "\u{1f600} ok"
+    assert extract_md_title("```\n# no\n```\n<!--\n# no\n-->\n\n#\n\n# yes [x](http://y)\n") == "yes x"
+    assert extract_md_title("no heading\n") == "" && extract_md_title("") == "" && extract_md_title("---") == ""
+    // Frontmatter that never ends is a rule and text.
+    assert extract_md_title("---\n\n# real\n") == "real"
+    let long = extract_md_title("# ${std.text.repeat("\u{65e5}", 400u64)}")
+    assert long.len() <= 256u64 && long.ends_with("…")
+}
+
+test "an excerpt is prose on one line, cut between words" {
+    assert md_plain_excerpt("---\na: 1\n---\n# Hi\n\nSome **bold**\ntext, `code` &lt;b&gt;.\n\n```\nskipped\n```\n<div>gone</div>\n\n- item\n", 200u64) == "Hi Some bold text, code <b>. item"
+    assert md_plain_excerpt("one two three four", 14u64) == "one two…"
+    assert md_plain_excerpt("\u{65e5}\u{65e5}\u{65e5}\u{65e5}", 10u64) == "\u{65e5}\u{65e5}…"
+    assert md_plain_excerpt("", 10u64) == "" && md_plain_excerpt("long text", 2u64) == ""
+}
+
+test "an outline has unique slugs, full section bounds, and matches chunks headings" {
+    let heads = outline_reply("doc.md", MD_DOC).headings
+    assert [h.text.clone() for h in heads] == ["Plan for falq & co", "Setext", "Plan for falq & co"]
+    assert [h.slug.clone() for h in heads] == ["plan-for-falq-co", "setext", "plan-for-falq-co-1"]
+    assert [h.level for h in heads] == [1u64, 1u64, 2u64]
+    assert MD_DOC[heads[0].byte_start..heads[0].byte_end].starts_with("# Plan *for* `falq` &amp; co")
+    assert MD_DOC[heads[0].byte_start..heads[0].byte_end].ends_with("```\n\n") && heads[0].start_line == 5u64 && heads[0].end_line == 15u64
+    assert MD_DOC[heads[1].byte_start..heads[1].byte_end].starts_with("Setext\n======") && heads[1].byte_end == MD_DOC.len()
+    let chunk_heads = md_split_chunks_native(MD_DOC, 4096u64).headings
+    assert chunk_heads.len() == heads.len()
+    for i in 0u64..heads.len() {
+        assert chunk_heads[i].level == heads[i].level && chunk_heads[i].slug == heads[i].slug && chunk_heads[i].text == heads[i].text
+        assert chunk_heads[i].start_line == heads[i].start_line && chunk_heads[i].end_line == heads[i].end_line
+        assert chunk_heads[i].byte_start == heads[i].byte_start && chunk_heads[i].byte_end == heads[i].byte_end
+    }
+
+    let crlf = "---\r\na: 1\r\n---\r\n\r\n# A\r\n\r\ntext\r\n\r\n> ## B\r\n\r\nC\r\n---"
+    let at = outline_reply("crlf.md", crlf).headings
+    assert crlf[at[0].byte_start..at[0].byte_end].starts_with("# A\r\n") && crlf[at[0].byte_start..at[0].byte_end].ends_with("C\r\n---")
+    assert crlf[at[1].byte_start..at[1].byte_end].starts_with("## B\r\n") && !crlf[at[1].byte_start..at[1].byte_end].contains("C\r\n---")
+    assert crlf[at[2].byte_start..at[2].byte_end] == "C\r\n---"
+    assert [(h.start_line, h.end_line) for h in at] == [(5u64, 12u64), (9u64, 10u64), (11u64, 12u64)]
+    // A heading that reads like the slug of another.
+    assert [h.slug.clone() for h in outline_reply("slugs.md", "# a\n# a-1\n# a\n# a\n# \u{65e5}\n# !\n").headings] == ["a", "a-1", "a-2", "a-3", "\u{65e5}", "section"]
+}
+
+test "chunks cover the document and render as it does" {
+    for target in [1u64, 60u64, 4096u64] {
+        let cut = md_split_chunks_native(MD_DOC, target)
+        assert_covers(MD_DOC, cut)
+        assert cut.frontmatter == "---\ntitle: x\n# not a heading\n---\n" && cut.title == "Plan for falq & co" && cut.headings.len() == 3u64
+        assert cut.definitions.contains("[a]: https://a.test/one") && cut.definitions.contains("[c]: /quoted") && !cut.definitions.contains("[b]")
+        assert chunked_html(cut) == whole_html(MD_DOC[cut.frontmatter.len()..MD_DOC.len()].clone())
+    }
+    assert md_split_chunks_native(MD_DOC, 4096u64).chunks.len() == 1u64 && md_split_chunks_native(MD_DOC, 1u64).chunks.len() > 8u64
+    let crlf = MD_DOC.replace("\n", "\r\n")
+    let cut = md_split_chunks_native(crlf, 1u64)
+    assert_covers(crlf, cut)
+    assert cut.chunks.len() == md_split_chunks_native(MD_DOC, 1u64).chunks.len() && chunked_html(cut) == whole_html(crlf[cut.frontmatter.len()..crlf.len()].clone())
+    for src in ["", "\n\n", "[only]: /a\n", "a\n\nb"] { assert_covers(src, md_split_chunks_native(src, 1u64)) }
+    // Characters, not bytes.
+    assert md_split_chunks_native("\u{65e5}\u{65e5}\u{65e5}\n\n\u{65e5}\u{65e5}\u{65e5}\n", 9u64).chunks.len() == 1u64
+}
+
+test "the first of two definitions wins in every chunk, and one that spans lines or is in a list is found" {
+    let src = "[x]: /first\n\none [x]\n\n[x]: /second\n\ntwo [x] [y] [z]\n\n- item\n\n  [y]: /in-list\n\n[z]:\n  /next-line\n  'title'\n"
+    let cut = md_split_chunks_native(src, 1u64)
+    assert_covers(src, cut)
+    assert chunked_html(cut) == whole_html(src) && !chunked_html(cut).contains("/second") && chunked_html(cut).contains("/in-list")
+}
+
+test "math, details and tables with blank lines in them stay whole, and what never closes holds nothing" {
+    let math = "before\n\n$$$$\na\n\nb\n$$$$\n\nafter\n"
+    assert [c.text.clone() for c in md_split_chunks_native(math, 1u64).chunks] == ["before\n\n", "$$$$\na\n\nb\n$$$$\n\n", "after\n"]
+    let html = "<details>\n<summary>s</summary>\n\n# in\n\n<details>\n\ndeep\n\n</details>\n\nmore\n\n</details>\n\nafter\n\n<table>\n\n<tr>\n\n</table>\n\nend\n"
+    let parts = [c.text.clone() for c in md_split_chunks_native(html, 1u64).chunks]
+    assert parts.len() == 4u64 && parts[0].starts_with("<details>") && parts[0].trim().ends_with("</details>") && parts[2].starts_with("<table>")
+    for open in ["$$$$\n\na\n\nb\n", "<details>\n\na\n\nb\n", "<!-- <details> -->\n\na\n\n</details>\n"] {
+        assert md_split_chunks_native(open, 1u64).chunks.len() == 3u64
+    }
+    let many = outline_reply("a.md", std.text.repeat("# a\n", MAX_MD_HEADINGS + 5u64))
+    assert many.headings_truncated && many.headings.len() == MAX_MD_HEADINGS && many.total_lines == MAX_MD_HEADINGS + 5u64
+    // What is on one line, or in a fence, opens nothing.
+    assert md_split_chunks_native("$$$$x$$$$\n\na\n\n$$$$y$$$$\n", 1u64).chunks.len() == 3u64
+    assert md_split_chunks_native("```sh\necho $$$$\n$$$$\n```\n\na\n\n```\n$$$$\n```\n", 1u64).chunks.len() == 3u64
+}
+
+test "a document of half a megabyte is parsed in linear time" {
+    let part = "## Part\n\nSome *text* with a [link][a] and `code`.\n\n```rs\nlet x = 1\n```\n\n- a\n- b\n\n[a]: /a\n\n<div>\n\n$$$$\nx\n$$$$\n\n</div>\n\n"
+    let src = std.text.repeat(part, 5_000u64)
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
+        let began = std.sys.Clock.now()
+        let cut = md_split_chunks_native(src, 4096u64)
+        assert_covers(src, cut)
+        assert cut.headings.len() == 5_000u64 && cut.headings[4_999].slug == "part-4999"
+        // Far above what it takes, and far below what anything quadratic would.
+        assert std.sys.Clock.now() - began < 20_000_000_000
+    }
+}
+
+test "a page runs no script and escapes what it is given" {
+    let evil = "\"><script>alert(1)</script>'&"
+    let page = render_guest_html_page(evil, evil, [
+        GuestMessageHtml { author: evil.clone(), text: "<script>alert(2)</script> <img src=x onerror=alert(3)>\n\n[x](javascript:alert(4)) ![y](javascript:alert(5))\n\n<iframe src=//evil></iframe>\n", is_user: true },
+        GuestMessageHtml { author: "Assistant", text: "**fine**" },
+    ])
+    assert !page.contains("<script") && !page.contains("<iframe") && !page.contains("<img src=x") && !page.contains("javascript:")
+    let safe = "&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&#39;&amp;"
+    assert page.contains("<title>${safe}</title>") && page.contains("<meta property=\"og:title\" content=\"${safe}\">") && page.contains("<meta property=\"og:description\" content=\"${safe}\">")
+    assert page.contains("<header>${safe}</header>") && page.contains("<strong>fine</strong>") && page.contains("prefers-color-scheme:dark")
+    assert page.contains("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:\">")
+    assert render_guest_html_page(" ", "", []).contains("<title>Shared thread</title>")
+}
+
+/// `page` as text, without its tags and with its character references decoded.
+priv fn text_of_html(page: str) -> str {
+    let out = ""
+    for part in page.split("<") {
+        let end = part.find(">") ?? { out.push(part); continue }
+        out.push(part[end + 1u64..part.len()].clone())
+    }
+    html.decode_entities(out)
+}
+
+/// `src` rendered with its code highlighted.
+priv fn highlighted(src: str) -> str {
+    let made = try render_markdown(MarkdownRenderRequest { markdown: src.clone() })
+    if made is .Ok(reply) { reply.html.clone() } else { "refused" }
+}
+
+test "code in a fence of a known language is highlighted and still reads the same" {
+    for (lang, code, token) in [
+        ("ts", "const n: number = 1 // é\n\nfoo(`a $${n}`)", "<span class=\"tok-keyword\">const</span>"),
+        ("rust", "/* a\nb */\nfn main() { let s = \"x\"; }", "<span class=\"tok-keyword\">fn</span>"),
+        ("blood", "pub fn a() -> u64 { 1u64 }", "<span class=\"tok-keyword\">pub</span>"),
+        ("Kotlin", "fun main() { val x = 1 }", "<span class=\"tok-keyword\">fun</span>"),
+        ("c++", "int a = 1;", "<span class=\"tok-number\">1</span>"),
+        ("diff", "+added\n-gone", "<span class=\"tok-addition\">"),
+        ("json", "{\"a\": [1, true]}", "<span class=\"tok-number\">1</span>"),
+    ] {
+        let src = "# T\n\n```${lang}\n${code}\n```\n\n- item\n\n  > ```${lang} title=x\n  > ${code.replace("\n", "\n  > ")}\n  > ```\n"
+        let page = render_guest_html_page("t", "", [GuestMessageHtml { author: "A", text: src.clone() }])
+        assert page.split(token).len() == 3u64 && page.contains("<pre><code class=\"language-${lang}\">")
+        // Only spans are added.
+        assert text_of_html(highlighted(src)) == text_of_html(whole_html(src))
+        assert text_of_html(highlighted("```${lang}\n${code}\n```")).trim() == code
+    }
+    // Two messages, and a block comment that never ends in the first.
+    let two = render_guest_html_page("t", "", [GuestMessageHtml { author: "A", text: "```c\n/* open\n```" }, GuestMessageHtml { author: "B", text: "```c\nint a;\n```" }])
+    assert two.contains("<span class=\"tok-comment\">/* open</span>\n</code>") && !two.contains("tok-comment\">int")
+    for src in ["```\nlet x = 1\n```", "```nonsense\nlet x = 1\n```", "```text\nlet x\n```", "```ts\n```", "    let x = 1", "`const x`", "```ts"] { assert highlighted(src) == whole_html(src) }
+    assert render_markdown(MarkdownRenderRequest { markdown: "```ts\nlet x\n```", highlight: false })?.html == whole_html("```ts\nlet x\n```")
+}
+
+test "every kind of token that is styled has a color on the page" {
+    for kind in tone_names() {
+        assert GUEST_PAGE_CSS.contains(".tok-${kind}{") || GUEST_PAGE_CSS.contains(".tok-${kind},") || kind == "plain" || kind == "space"
+    }
+}
+
+test "hostile code in a fence stays text in every language" {
+    let evil = "<script>alert(1)</script>\n\"><img src=x onerror=alert(2)>\n</code></pre><iframe src=//evil>\n&lt;b&gt; &amp;lt; ' \u{0}<pre><code class=\"language-ts\">\n// <script>\n\"<script>\" '<script>' /* <script>\n"
+    for lang in ["blood", "rust", "swift", "kotlin", "ts", "tsx", "js", "jsx", "python", "sh", "json", "c", "cpp", "objc", "sql", "yaml", "toml", "diff", "generic", "nonsense", "\"><script>", "ts\"onload=x", "&quot;&gt;&lt;script&gt;"] {
+        let src = "~~~${lang}\n${evil}~~~\n\n<pre><code class=\"language-ts\">let x</code></pre>\n\n<script>alert(3)</script>\n"
+        let page = render_guest_html_page("t", "", [GuestMessageHtml { author: "A", text: src.clone() }])
+        for bad in ["<script", "<img", "<iframe", "\"onload"] { assert !page.contains(bad) }
+        assert page.split("<pre>").len() == 2u64 && page.split("</code></pre>").len() == 2u64
+        assert text_of_html(highlighted(src)) == text_of_html(whole_html(src))
+        // Nothing but spans of known kinds is added.
+        let bare = highlighted(src).replace("</span>", "")
+        for kind in tone_names() { bare = bare.replace("<span class=\"tok-${kind}\">", "") }
+        assert !bare.contains("<span")
+    }
+}
+
+test "a page highlights a bounded amount of code, and the rest stays plain" {
+    let most = "```json\n${std.text.repeat("1,", HIGHLIGHT_MAX_BYTES / 2u64 - 1u64)}\n```\n"
+    let small = "```json\n2\n```\n"
+    let page = render_guest_html_page("t", "", [GuestMessageHtml { author: "A", text: most }, GuestMessageHtml { author: "B", text: small.clone() }])
+    assert page.contains("tok-number\">1<") && !page.contains("tok-number\">2<") && page.contains("language-json\">2\n</code>")
+    // One too long leaves room for the next.
+    let over = highlighted("```json\n${std.text.repeat("1,", HIGHLIGHT_MAX_BYTES / 2u64)}1\n```\n${small}")
+    assert !over.contains("tok-number\">1<") && over.contains("tok-number\">2<")
+}
+
+test "a long link definition that is used over and over is refused, or shown as source, and ordinary links are not" {
+    let uses = std.text.repeat("[a] ", 20_000u64)
+    let url = std.text.repeat("u", 100_000u64)
+    for src in ["[a]: /${url}\n\n${uses}", "[a]: /u '${url}'\n\n> - ${uses}", "# ${uses}\n\n[a]: /${url}", "|h|\n|-|\n${std.text.repeat("|![a] [a]|\n", 8_000u64)}\n[a]: /${url}"] {
+        assert repeats_links(src)
+        let page = render_guest_html_page("t", "", [GuestMessageHtml { author: "A", text: src.clone() }])
+        assert page.len() < 1_000_000u64 && page.contains("<pre>") && !page.contains("<a href")
+    }
+    for src in ["[a]: /${url}\n\n[a] [a]", "[a]: /short\n\n${uses}", uses.clone(), "[a]: /u\n\n```\n${uses}\n```\n${url}"] { assert !repeats_links(src) }
+    let kept = KeptReplies.new<str>(1u64, 1_000u64)
+    defer { KeptReplies.release<str>(move kept) }
+    let refused = try render_markdown_cached(kept, MarkdownRenderRequest { markdown: "[a]: /${url}\n\n${uses}" })
+    assert refused is .Err(e) && e.answer.status == 413u16
+}
+
+test "rendered Markdown is kept by its text and whether it is highlighted" {
+    let kept = KeptReplies.new<str>(MARKDOWN_KEPT, MARKDOWN_KEPT_BYTES)
+    defer { KeptReplies.release<str>(move kept) }
+    let ask = MarkdownRenderRequest { markdown: "```ts\nlet x\n```" }
+    let first = render_markdown_cached(kept, ask)?
+    assert first.contains("tok-keyword") && !render_markdown_cached(kept, MarkdownRenderRequest { highlight: false, ..ask.clone() })?.contains("tok-")
+    // What is kept answers, and not a new rendering.
+    std.sync.Shared.with<KeptReplies<str>, ()>(kept) { c => c.keep(render_key(ask), "kept", 4u64) }
+    assert render_markdown_cached(kept, ask)? == "kept"
+}
+
+/// The machine's standard streams, but `stdout` is a terminal.
+priv layer TerminalStdio: std.sys.Stdio needs { std.sys.Stdio } {
+    fn is_tty(fd: i32) -> bool { fd == 1i32 }
+
+    ..
+}
+
+test "styled output needs a terminal, no --raw and no NO_COLOR, and wraps at COLUMNS" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
+        for (vars, raw, styled, width) in [
+            ([("HOME", "/"), ("PWD", "/")], false, true, 100u64),
+            ([("NO_COLOR", ""), ("COLUMNS", "72")], false, true, 72u64),
+            ([("NO_COLOR", "1"), ("COLUMNS", "9")], false, false, 40u64),
+            ([("HOME", "/"), ("COLUMNS", "900")], true, false, 160u64),
+            ([("HOME", "/"), ("COLUMNS", "wide")], false, true, 100u64),
+        ] {
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {
+                provide { TerminalStdio } { assert cli_wants_ansi(raw) == styled }
+                provide { std.sys.Stdio.Capture } { assert !cli_wants_ansi(raw) }
+                assert cli_term_width() == width
+            }
+        }
+    }
+    assert parse_ask(["hi", "--raw"]) is .Some(a) && a.raw && a.prompt == "hi" && a.ansi_width == 0u64
+    assert parse_ask(["--", "--raw"]) is .Some(b) && !b.raw
+}
+
+/// What a terminal `width` columns wide gets of the parts of a turn; "|" ends a step.
+priv fn shown_text(width: u64, parts: [str]) -> str needs { std.sys.Stdio.CaptureControl, std.sys.Stdio } {
+    let text = AskText.new(width)
+    for p in parts {
+        if p == "|" { text.flush() } else { text.push(p) }
+    }
+    text.flush()
+    std.sys.Stdio.CaptureControl.stdout_text() ?? "unreadable"
+}
+
+test "a turn is styled as it comes, a step ends what was held back, and escapes of the model are gone" {
+    provide { std.sys.Stdio.Capture } {
+        let out = shown_text(80u64, ["# Ti", "tle\n\nsome **bo", "ld** [later]", "|", "|", "next \x1b[2J\x1b]0;owned\x07step"])
+        assert out.contains("\x1b[") && out.contains("Title") && !out.contains("# ") && !out.contains("**")
+        assert !out.contains("\x1b[2J") && !out.contains("owned") && out.contains("[later]\n\nnext") && out.ends_with("step\n")
+    }
+    provide { std.sys.Stdio.Capture } { assert shown_text(0u64, ["# Ti", "|", "tle **x**"]) == "# Title **x**" }
+    provide { std.sys.Stdio.Capture } {
+        let out = shown_text(80u64, ["   \n", "|", "first"])
+        assert !out.starts_with("\n") && out.contains("first")
+    }
+    // Shown before the turn goes on, though a definition for it could still come.
+    provide { std.sys.Stdio.Capture } {
+        let text = AskText.new(80u64)
+        text.push("see [ref] and\n\nmore")
+        text.flush()
+        assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "").contains("more")
+    }
+}
+
+test "falq ask styles an answer only for a terminal" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let ask = AskRequest { prompt: "hi", model: "main/kimi" }
+        let (_, plain) = ask_output(ask)?
+        assert plain.starts_with("all\ndone\nusage: ")
+        let (ok, styled) = ask_output(AskRequest { ansi_width: 80u64, ..ask.clone() })?
+        assert ok && styled.contains("done\n\nusage: ")
+        let (_, json) = ask_output(AskRequest { ansi_width: 80u64, as_json: true, ..ask.clone() })?
+        assert json.starts_with("{\"ok\":true,") && json.lines().len() == 1u64
+    }
+}
+
+test "falq skills read styles the body for a terminal, unless it is told not to" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
+        let td = std.r#test.TempDir.with_prefix("falq-md-skill")?
+        defer { let _ = try td.close() }
+        std.sys.Fs.make_dir_all("${td.path()}/.falq/skills/demo")?
+        std.sys.write_text("${td.path()}/.falq/skills/demo/SKILL.md", "---\nname: demo\ndescription: A demo\n---\nSome **bold** text\n")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", td.path()), ("PWD", td.path())])?) } {
+            for (flag, styled) in [("--", true), ("--raw", false)] {
+                provide { std.sys.Stdio.Capture } {
+                    provide { TerminalStdio } { assert run_cli_skills(["read", "demo", flag.clone()]) == 0u8 }
+                    let out = std.sys.Stdio.CaptureControl.stdout_text()?
+                    assert out.contains("\x1b[1mbold") == styled && out.contains("Some **bold** text") != styled
+                }
+            }
+        }
+    }
+}
+
+test "a stored plan carries its title, without the secrets in it" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        store.run_store< Result<(), sql.Error>>(fx.db) { mut s => try s.upsert_durable_turn(store.DurableTurnRow { id: "u", thread_id: "t", op_id: "u", phase: "running", prompt: "p", created_at: 1i64 }) }?
+        store_items(fx.db, fx.telemetry.logs, fx.scrubber, "t", [
+            store.TurnItemRow { kind: "proposed_plan", ..bare_item("u", "plan1", "Intro\n\n# Use *the* \"key\" ${TEST_API_KEY}\n\nbody") },
+            store.TurnItemRow { kind: "proposed_plan", ..bare_item("u", "plan2", "no heading") },
+            bare_item("u", "text", "# not a plan"),
+        ])
+        let rows = store.run_store< Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items("t") ?? [] }
+        assert rows.len() == 3u64 && !rows[0].meta_json.contains(TEST_API_KEY)
+        assert std.json.Value.parse(rows[0].meta_json)?.get("title")?.as_str() is .Some(title) && title.starts_with("Use the \"key\" ")
+        assert rows[1].meta_json == "{}" && rows[2].meta_json == "{}"
+    }
+        }
+    }
+}
+
+test "shared pages, exports and Markdown files are served to who may have them, and nothing else" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo", "A <b>title</b>")?
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
+                try {
+                    for (kind, content) in [("user", "hello **guest** ${TEST_API_KEY}"), ("thinking", "HIDDEN_a"), ("tool_call", "HIDDEN_b"), ("tool_result", "HIDDEN_c"), ("approval", "HIDDEN_d"), ("question", "HIDDEN_e"), ("secret", "HIDDEN_f"), ("error", "HIDDEN_g"), ("compaction", "HIDDEN_h"), ("later", "HIDDEN_i"), ("assistant", "the reply <script>x</script>"), ("assistant", "# The plan"), ("proposed_plan", "# The plan")] {
+                        let _ = s.append_turn_item(store.TurnItemRow { id: "${kind}:${content}", thread_id: "t", turn_id: "t1", kind: kind.clone(), name: "HIDDEN_name", content: content.clone(), meta_json: "{\"x\":\"HIDDEN_meta\"}", created_at: 10i64 })?
+                    }
+                    .Ok(())
+                } catch { e => .Err(e) }
+            }?
+            let share = srv.call(ask_post("/api/v1/threads/t/guest-share", "{}")).json<GuestShareCreateReply>()?
+            let link = "/api/v1/guest/${share.token}"
+            assert srv.call(http.TestReq.post("${link}/messages").body_json("{\"author_name\":\"Eve\",\"content\":\"HIDDEN_comment\"}")).status == 200u16
+
+            let page = srv.get("${link}/html")
+            assert page.status == 200u16 && page.header("Content-Type") == .Some("text/html; charset=utf-8") && page.header("Cache-Control") == .Some("no-store")
+            assert page.header("X-Content-Type-Options") == .Some("nosniff") && page.header("Referrer-Policy") == .Some("no-referrer")
+            assert page.header("Content-Security-Policy") == .Some("default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; frame-ancestors 'none'")
+            let html = page.body_text()?
+            assert html.contains("hello <strong>guest</strong>") && html.contains("og:title\" content=\"A &lt;b&gt;title&lt;/b&gt;\"") && html.contains("og:description\" content=\"the reply")
+            assert !html.contains("HIDDEN") && !html.contains("<script") && !html.contains(TEST_API_KEY) && !html.contains(share.token)
+
+            // Nothing but the page itself is open to everyone, and only while it is shared.
+            for path in ["/api/v1/guest/${share.token}/html/x", "/api/v1/guest//html", "/api/v1/threads/t/export", "/api/v1/projects/p/workspace/markdown-outline?path=a.md", "/api/v1/projects/p/workspace/markdown-chunks?path=a.md"] {
+                assert srv.get(path).status == 401u16
+            }
+            assert srv.get("/api/v1/guest/00000000000000000000000000000000/html").status == 404u16
+
+            for format in ["", "?format=html", "?format=md"] {
+                let file = srv.call(http.TestReq.get("/api/v1/threads/t/export${format}").bearer(EDGE_KEY))
+                let text = file.body_text()?
+                assert file.status == 200u16 && !text.contains("HIDDEN") && !text.contains(TEST_API_KEY) && text.contains("the reply")
+                assert file.header("Content-Type") == .Some(if format == "?format=md" { "text/markdown; charset=utf-8" } else { "text/html; charset=utf-8" })
+                assert file.header("Content-Security-Policy") is .Some(csp) && csp.starts_with("default-src 'none'")
+                assert text.split("The plan").len() == 2u64
+                if format == "?format=md" { assert text.starts_with("# A <b>title</b>\n\n## User\n\nhello **guest** ") && text.contains("\n## Assistant\n\n") }
+            }
+            assert srv.call(http.TestReq.get("/api/v1/threads/t/export?format=pdf").bearer(EDGE_KEY)).status == 400u16
+            assert srv.call(http.TestReq.get("/api/v1/threads/none/export").bearer(EDGE_KEY)).status == 404u16
+            assert srv.call(http.TestReq.delete("/api/v1/threads/t/guest-share").bearer(EDGE_KEY)).status == 200u16
+            assert srv.get("${link}/html").status == 410u16
+
+            let render = "/api/v1/markdown/render"
+            let ask = MarkdownRenderRequest { markdown: "# A <b>plan</b>\n\nSome *prose* <script>x</script> [l](javascript:alert(1)).\n\n```ts\nconst a = \"<script>\"\n```\n" }
+            assert srv.call(http.TestReq.post(render).json(ask)).status == 401u16
+            assert srv.call(http.TestReq.post(render).json(ask).bearer("wrong")).status == 401u16
+            for _ in 0u64..2u64 {
+                let made = srv.call(http.TestReq.post(render).json(ask).bearer(EDGE_KEY))
+                assert made.status == 200u16 && made.header("Content-Type") == .Some("application/json; charset=utf-8")
+                let reply = made.json<MarkdownRenderReply>()?
+                assert reply.ok && reply == render_markdown(ask)? && reply.title == "A plan" && reply.excerpt.starts_with("A plan Some prose")
+                assert reply.html.contains("<span class=\"tok-keyword\">const</span>") && reply.html.contains("&lt;script&gt;")
+                assert !reply.html.contains("<script") && !reply.html.contains("javascript:") && !reply.html.contains("<b>")
+            }
+            let plain = srv.call(http.TestReq.post(render).body_json("{\"markdown\":\"```ts\\nlet x\\n```\",\"highlight\":false}").bearer(EDGE_KEY)).json<MarkdownRenderReply>()?
+            assert !plain.html.contains("tok-") && plain.title == "" && plain.excerpt == ""
+            let most = MarkdownRenderRequest { markdown: std.text.repeat("a", MARKDOWN_RENDER_MAX_BYTES) }
+            assert srv.call(http.TestReq.post(render).json(most).bearer(EDGE_KEY)).status == 200u16
+            most.markdown.push("a")
+            let refused = srv.call(http.TestReq.post(render).json(most).bearer(EDGE_KEY))
+            assert refused.status == 413u16 && refused.body_text()?.contains("too_large")
+
+            let td = std.r#test.TempDir.with_prefix("falq-md-web")?
+            defer { let _ = try td.close() }
+            let root = "${td.path()}/repo"
+            std.sys.Fs.make_dir_all(root)?
+            save_project(f.db, "p", root)?
+            std.sys.write_text("${root}/a.md", MD_DOC)?
+            std.sys.write_text("${root}/bin.md", "a\x00b")?
+            std.sys.write_text("${td.path()}/out.md", "# out")?
+            std.sys.Fs.symlink("${td.path()}/out.md", "${root}/link.md")?
+            let base = "/api/v1/projects/p/workspace/markdown"
+            let outline = srv.call(http.TestReq.get("${base}-outline?path=a.md").bearer(EDGE_KEY)).json<MarkdownOutlineReply>()?
+            assert outline.path == "a.md" && outline.title == "Plan for falq & co" && outline.headings.len() == 3u64 && outline.total_bytes == MD_DOC.len() && !outline.headings_truncated
+            let cut = srv.call(http.TestReq.get("${base}-chunks?path=a.md&target_chars=1").bearer(EDGE_KEY)).json<MarkdownChunksReply>()?
+            assert_covers(MD_DOC, cut)
+            assert cut.path == "a.md" && cut.total_lines == outline.total_lines && cut.chunks.len() == 2u64
+            for route in ["outline", "chunks"] {
+                for (path, status) in [("link.md", 403u16), ("../out.md", 400u16), ("${td.path()}/out.md", 403u16), ("none.md", 404u16), ("bin.md", 415u16), ("", 400u16)] {
+                    assert srv.call(http.TestReq.get("${base}-${route}?path=${path}").bearer(EDGE_KEY)).status == status
+                }
+            }
+        }
+    }
+        }
+    }
+}
+
+test "secrets in headings are hidden in the text and the slug, for outlines and chunks alike" {
+    let key: Vec<u8> = [7u8, 7u8]
+    let src = "# Setup\n\n# Key ${TEST_API_KEY}\n\ntext\n\n# Setup\n"
+    let heads = outline_reply("a.md", src, key).headings
+    assert heads.len() == 3u64 && heads[1].text.starts_with("Key [REDACTED:") && !heads[1].slug.is_empty()
+    assert !std.json.encode(outline_reply("a.md", src, key)).contains("abcdefghijklmnopqrstuvwxyz")
+    // The others keep the slugs they had, and all stay unique.
+    assert heads[0].slug == "setup" && heads[2].slug == "setup-1" && heads[1].slug != "setup"
+    assert [h.slug.clone() for h in md_split_chunks_native(src, 4096u64, key).headings] == [h.slug.clone() for h in heads]
+}
+
+/// Writes `text` to `path` as if a long time ago.
+priv fn write_long_ago(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    let _ = std.sys.Process.run_status(std.sys.Command { program: "touch", args: ["-d", "@1000000000", path.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
+}
+
+test "an outline is read once for each version of a file, and at once after that" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
+        let td = std.r#test.TempDir.with_prefix("falq-outline")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let at = ProjectPath { root: root.clone(), real: "${root}/a.md" }
+        let kept = KeptReplies.new<str>(OUTLINES_KEPT, OUTLINES_KEPT_BYTES)
+        defer { KeptReplies.release<str>(move kept) }
+        let text = std.text.repeat("# Heading\n\ntext and more text\n\n", 2000u64)
+        write_long_ago(at.real, text)?
+        let first = outline_json_cached(kept, at, [])?
+        assert first.contains("Heading")
+        // The same time and size is the same file, which is not read again.
+        write_long_ago(at.real, text.replace("Heading", "Changed"))?
+        let best = 1_000_000_000u64
+        for _ in 0u64..20u64 {
+            let started = std.sys.Clock.now()
+            assert outline_json_cached(kept, at, [])? == first
+            best = std.num.min(best, std.sys.Clock.now() - started)
+        }
+        assert best < 500_000u64
+
+        // A file written just now may change again within the same time, so it is read every time.
+        for word in ["One", "Two"] {
+            std.sys.write_text(at.real, "# ${word}\n")?
+            assert outline_json_cached(kept, at, [])?.contains(word)
+        }
+        std.sys.Fs.remove(at.real)?
+        assert (try outline_json_cached(kept, at, [])) is .Err(_)
+    }
+}
+
+test "a shared page stops rendering once it is too large to be served" {
+    // Every quote is six bytes on the page, so the first message is over the limit by itself.
+    let quotes = GuestMessageHtml { author: "A", text: std.text.repeat("\"", MAX_RAW_REPLY_BYTES / 6u64 + 1u64) }
+    let page = render_guest_html_page("t", "", [quotes, GuestMessageHtml { author: "B", text: "never rendered" }])
+    assert page.len() > MAX_RAW_REPLY_BYTES && !page.contains("never rendered")
+    assert (try thread_text_response(page, "text/html")) is .Err(e) && e.answer.status == 413u16
+}

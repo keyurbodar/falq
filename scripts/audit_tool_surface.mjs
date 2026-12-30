@@ -35,6 +35,8 @@ function walk(dir, pred, out = []) {
 function scanTools() {
   const files = [
     "pkg/agent/tool_specs.blood",
+    "pkg/server/orchestrator_catalog.blood",
+    "pkg/server/card_tools.blood",
     "apps/falq/orchestrator_catalog.blood",
     "apps/falq/card_tools.blood",
   ];
@@ -63,7 +65,10 @@ function scanTools() {
 }
 
 function scanRoutes() {
-  const bloodFiles = walk(path.join(ROOT, "apps/falq"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood"));
+  const bloodFiles = [
+    ...walk(path.join(ROOT, "pkg/server"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
+    ...walk(path.join(ROOT, "apps/falq"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
+  ];
   const declared = new Set();
   for (const f of bloodFiles) {
     const text = fs.readFileSync(f, "utf8");
@@ -104,7 +109,10 @@ function scanRoutes() {
 }
 
 function scanAppEvents() {
-  const bloodFiles = walk(path.join(ROOT, "apps/falq"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood"));
+  const bloodFiles = [
+    ...walk(path.join(ROOT, "pkg/server"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
+    ...walk(path.join(ROOT, "apps/falq"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
+  ];
   const emitted = new Map();
   for (const f of bloodFiles) {
     const rel = path.relative(ROOT, f);

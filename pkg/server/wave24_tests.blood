@@ -1,0 +1,512 @@
+/// Caches that let go of the cold alone, both sides of a diff, pull requests in one answer, and where in a thread or a file a
+/// text is.
+namespace server
+
+test "a full cache lets go of what is asked for least, and never of everything" {
+    let warm: WarmCache<u64> = WarmCache.new<u64>(100u64)
+    for i in 0u64..10u64 { warm.put("hot${i}", i) }
+    for _ in 0u64..5u64 {
+        for i in 0u64..10u64 { let _ = warm.look("hot${i}") { mut v => .Some(v) } }
+    }
+    // Ten times what fits, each asked for once; the least that was ever held shows whether it was emptied.
+    let least = std.u64.MAX
+    for i in 0u64..1_000u64 {
+        warm.put("cold${i}", i)
+        if i >= 100u64 { least = std.num.min(least, warm.held[0].len()) }
+        if i % 50u64 == 0u64 {
+            for k in 0u64..10u64 { let _ = warm.look("hot${k}") { mut v => .Some(v) } }
+        }
+    }
+    assert least >= 99u64 && warm.held[0].len() <= 100u64
+    for i in 0u64..10u64 { assert warm.look("hot${i}") { mut v => .Some(v) } == .Some(i) }
+    warm.forget_all()
+    assert warm.held[0].len() == 0u64
+    let nothing: WarmCache<u64> = WarmCache.new<u64>(0u64)
+    nothing.put("a", 1u64)
+    assert nothing.held.is_empty() && nothing.look("a") { mut v => .Some(v) } is .None
+}
+
+test "kept replies are bounded by entries and bytes over all their shards" {
+    assert shards_for(2u64, 1_000_000u64) == 1u64 && shards_for(128u64, 8_388_608u64) == 4u64 && shards_for(512u64, 67_108_864u64) == 8u64
+    let kept = KeptReplies.new<str>(128u64, 8_388_608u64)
+    defer { KeptReplies.release<str>(move kept) }
+    std.sync.Shared.with<KeptReplies<str>, ()>(kept) { k =>
+        for i in 0u64..4u64 { k.keep("hot${i}", "v${i}", 2u64) }
+        for i in 0u64..2_000u64 {
+            for h in 0u64..4u64 { let _ = k.find("hot${h}") }
+            k.keep("cold${i}", "x", 1u64)
+        }
+        for i in 0u64..4u64 { assert k.find("hot${i}") == .Some("v${i}") }
+        let held = 0u64
+        for i in 0u64..2_000u64 { if k.find("cold${i}") is .Some(_) { held += 1u64 } }
+        assert held > 60u64 && held <= 124u64
+        k.keep("huge", "x", 4_194_304u64)
+        assert k.find("huge") is .None
+    }
+}
+
+/// The generations of `dirs`, in their order.
+priv fn generations(cache: std.sync.Shared<PromptDiscoveryCache>, dirs: Vec<str>) -> Vec<u64> {
+    std.sync.Shared.with<PromptDiscoveryCache, Vec<u64>>(cache) { c => [c.tree_state(d).0 for d in dirs] }
+}
+
+test "one tree too many costs the generation of the coldest alone" {
+    let cache = PromptDiscoveryCache.new()
+    defer { PromptDiscoveryCache.release(move cache) }
+    std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c =>
+        c.cover("/r0")
+        for i in 1u64..MAX_TREES { c.invalidate_tree("/r${i}") }
+        c.invalidate_tree("/r7/x")
+    }
+    let dirs: Vec<str> = ["/r0", "/r1", "/r7", "/r500"]
+    let before = generations(cache, dirs)
+    std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate_tree("/more") }
+    let after = generations(cache, dirs)
+    // A watched one stays while others can go, and what was dropped never looks older than it was.
+    assert after == before && generations(cache, ["/none"]) == [before[1]]
+    std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate_tree("/r1") }
+    let last = generations(cache, dirs)
+    assert last[1] > before[3] && last[0] == before[0] && last[2] == before[2] && last[3] == before[3]
+}
+
+test "a patch tells which files it changes and how much" {
+    let patch = "diff --git a/a b.txt b/a b.txt\nindex 1..2 100644\n--- a/a b.txt\t\n+++ b/a b.txt\t\n@@ -1,2 +1,2 @@\n x\n--- old\n+++ new\n@@ -9 +9,2 @@ diff --git\n-diff --git a/z b/z\n+1\n+2\n\\ No newline at end of file\n"
+        .concat("diff --git \"a/q\\\"\\303\\244\" \"b/q\\\"\\303\\244\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/q\\\"\\303\\244\"\n@@ -0,0 +1 @@\n+n\n")
+        .concat("diff --git a/old b/new\nsimilarity index 90%\nrename from old\nrename to new\n--- a/old\n+++ b/new\n@@ -1 +1 @@\n-a\n+b\n")
+        .concat("diff --git a/bin b/bin\nindex 1..2 100644\nBinary files a/bin and b/bin differ\ndiff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n")
+        .concat("diff --cc both\nindex 1,2..0\n--- a/both\n+++ b/both\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< HEAD\n +ours\n- gone\n  same\n")
+    assert parse_patch_stats(patch) == [
+        store.GitFileStat { path: "a b.txt", additions: 3u64, deletions: 2u64 },
+        store.GitFileStat { path: "q\"ä", additions: 1u64 },
+        store.GitFileStat { path: "new", old_path: "old", additions: 1u64, deletions: 1u64 },
+        store.GitFileStat { path: "bin", binary: true },
+        store.GitFileStat { path: "run.sh" },
+        store.GitFileStat { path: "both", additions: 2u64, deletions: 1u64 },
+    ]
+    assert parse_patch_stats("").is_empty() && parse_patch_stats("@@ -1 +1 @@\n+x\n").is_empty()
+}
+
+/// Both sides of `path` in `repo`, asked for with `more`.
+priv fn sides(srv: http.TestServer, repo: str, path: str, more: str = "") -> GitDiffFileContentsReply needs { http.Exchange } {
+    srv.call(ask_post("/api/v1/git/diff-file-contents", "{\"cwd\":${std.json.encode(repo)},\"path\":${std.json.encode(path)}${more}}")).json<GitDiffFileContentsReply>() ?? GitDiffFileContentsReply { ok: false, path: "", error: "no answer" }
+}
+
+priv fn stats_of(srv: http.TestServer, body: GitDirRequest) -> Vec<str> needs { http.Exchange } {
+    let reply = srv.call(http.TestReq.post("/api/v1/git/diff").json(body).bearer(EDGE_KEY)).json<GitDiffReply>() ?? GitDiffReply { ok: false }
+    [(if s.binary { "${s.path} binary" } else { "${s.path} +${s.additions} -${s.deletions}" }) for s in reply.files]
+}
+
+test "a diff of uncommitted changes names its files, and both sides of each can be read" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave24")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let repo = "${root}/repo"
+        small_repo(repo)?
+        std.sys.write_text("${root}/outside", "secret")?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            assert stats_of(srv, GitDirRequest { dir: repo.clone() }).is_empty()
+            std.sys.write_text("${repo}/a.txt", "one\ntwo\n")?
+            let _ = git_in(repo, ["add", "a.txt"])?
+            std.sys.write_text("${repo}/a.txt", "one\ntwo\nthree\n")?
+            std.sys.write_text("${repo}/new file.txt", "fresh\n")?
+            assert stats_of(srv, GitDirRequest { dir: repo.clone() }) == ["a.txt +1 -0", "new file.txt +1 -0"]
+            assert stats_of(srv, GitDirRequest { dir: repo.clone(), staged: true }) == ["a.txt +1 -0"]
+            assert stats_of(srv, GitDirRequest { dir: repo.clone(), ignore_whitespace: true }) == ["a.txt +1 -0", "new file.txt +1 -0"]
+
+            let loose = sides(srv, repo, "a.txt")
+            assert loose.ok && !loose.binary && loose.old_contents == .Some("one\ntwo\n") && loose.new_contents == .Some("one\ntwo\nthree\n")
+            let staged = sides(srv, repo, "a.txt", ",\"staged\":true")
+            assert staged.old_contents == .Some("one\n") && staged.new_contents == .Some("one\ntwo\n")
+            let fresh = sides(srv, repo, "new file.txt")
+            assert fresh.ok && fresh.old_contents is .None && fresh.new_contents == .Some("fresh\n")
+
+            let _ = git_in(repo, ["checkout", "-q", "-b", "side"])?
+            let _ = git_in(repo, ["add", "-A"])?
+            let _ = git_in(repo, ["commit", "-q", "-m", "second"])?
+            let first = git_in(repo, ["rev-parse", "main"])?
+            // The branch left before this one.
+            let _ = git_in(repo, ["checkout", "-q", "main"])?
+            std.sys.write_text("${repo}/a.txt", "main moved\n")?
+            let _ = git_in(repo, ["commit", "-q", "-a", "-m", "third"])?
+            let of_commit = sides(srv, repo, "a.txt", ",\"commit\":\"side\"")
+            assert of_commit.old_contents == .Some("one\n") && of_commit.new_contents == .Some("one\ntwo\nthree\n")
+            let of_first = sides(srv, repo, "a.txt", ",\"commit\":\"${first}\"")
+            assert of_first.ok && of_first.old_contents is .None && of_first.new_contents == .Some("one\n")
+            let of_branch = sides(srv, repo, "a.txt", ",\"base_ref\":\"main\",\"head_ref\":\"side\"")
+            assert of_branch.old_contents == .Some("one\n") && of_branch.new_contents == .Some("one\ntwo\nthree\n")
+            let to_head = sides(srv, repo, "a.txt", ",\"base_ref\":\"side\"")
+            assert to_head.old_contents == .Some("one\n") && to_head.new_contents == .Some("main moved\n")
+
+            std.sys.Fs.remove("${repo}/a.txt")?
+            let gone = sides(srv, repo, "a.txt")
+            assert gone.ok && gone.old_contents == .Some("main moved\n") && gone.new_contents is .None
+            write_bytes("${repo}/bin", [0u8, 1u8, 2u8])?
+            let bin = sides(srv, repo, "bin")
+            assert bin.ok && bin.binary && bin.old_contents is .None && bin.new_contents is .None
+            std.sys.write_text("${repo}/large", std.text.repeat("0123456789abcdef", 262_145u64))?
+            assert sides(srv, repo, "large").error.contains("larger than")
+
+            std.sys.Fs.symlink("${root}/outside", "${repo}/leak")?
+            std.sys.Fs.symlink(root, "${repo}/up")?
+            std.sys.Fs.symlink(".gitignore", "${repo}/inner")?
+            for path in ["../outside", "x/../../outside", "${root}/outside", "leak", "up/outside", ".git/config", ".GIT/config", "", "a\u{0}b", "no/such", "a.txt/"] {
+                let no = sides(srv, repo, path)
+                assert !no.ok && !no.error.is_empty() && no.old_contents is .None && no.new_contents is .None
+            }
+            // What git keeps of a link is where it leads.
+            assert sides(srv, repo, "inner").new_contents == .Some(".gitignore")
+            for more in [",\"commit\":\"nope\"", ",\"base_ref\":\"--output=x\"", ",\"head_ref\":\"side\""] { assert !sides(srv, repo, "a.txt", more).ok }
+            assert !sides(srv, root, "outside").ok
+            assert srv.call(http.TestReq.post("/api/v1/git/diff-file-contents").body_json("{}")).status == 401u16
+        }
+    }
+        }
+    }
+}
+
+test "a file comes with its tokens when asked, and in windows with the lines that hold a text" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave24")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let dir = "${root}/p"
+        std.sys.Fs.make_dir_all("${dir}/.git")?
+        save_project(f.db, "p", dir)?
+        std.sys.write_text("${root}/outside.txt", "secret")?
+        std.sys.write_text("${dir}/a.ts", "const a = 1\n/* x\ny */\n")?
+        std.sys.write_text("${dir}/a.txt", "plain\n")?
+        let many = ""
+        for i in 1u64..=1_000u64 { many.push(if i % 250u64 == 0u64 { "Zebra zebra ${i}\r\n" } else { "line ${i}\n" }) }
+        many.push("last ÄPFEL")
+        std.sys.write_text("${dir}/many.txt", many)?
+        write_bytes("${dir}/bin", [1u8, 0u8, 2u8])?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let read = "/api/v1/projects/p/workspace/file?path="
+            for url in ["${read}a.ts&syntax=1", "/api/v1/workspace/file?project_id=p&path=a.ts&syntax=true"] {
+                let file = srv.call(http.TestReq.get(url).bearer(EDGE_KEY)).json<WorkspaceFileReply>()?
+                assert file.ok && file.content.starts_with("const a")
+                let s = file.syntax ?? SyntaxReply { lang: "", supported: false }
+                assert s.supported && s.lang == "typescript" && words_of(s, file.content, "keyword") == ["const"]
+                assert srv.call(http.TestReq.post("/api/v1/projects/p/workspace/syntax").json(SyntaxRequest { path: "a.ts", code: file.content.clone() }).bearer(EDGE_KEY)).json<SyntaxReply>()? == s
+            }
+            let bare = srv.call(http.TestReq.get("${read}a.ts").bearer(EDGE_KEY))
+            assert bare.status == 200u16 && !bare.body_text()?.contains("\"syntax\"")
+            assert srv.call(http.TestReq.get("${read}a.txt&syntax=1").bearer(EDGE_KEY)).json<WorkspaceFileReply>()?.syntax is .Some(plain) && !plain.supported
+            // A part of a file may begin inside a comment.
+            assert srv.call(http.TestReq.get("${read}a.ts&syntax=1&start_line=3").bearer(EDGE_KEY)).json<WorkspaceFileReply>()?.syntax is .None
+            std.sys.write_text("${dir}/big.ts", std.text.repeat("let x = 1\n", 60_000u64))?
+            let big = srv.call(http.TestReq.get("${read}big.ts&syntax=1").bearer(EDGE_KEY)).json<WorkspaceFileReply>()?
+            assert big.content.len() == 600_000u64 && big.syntax is .None
+
+            let ask = "/api/v1/projects/p/workspace/file-lines?path="
+            let start = srv.call(http.TestReq.get("${ask}many.txt").bearer(EDGE_KEY)).json<WorkspaceFileLinesReply>()?
+            assert start.path == "many.txt" && start.total_lines == 1_001u64 && start.start_line == 1u64 && start.lines.len() == 200u64 && start.has_more && start.query_matches.is_empty()
+            assert start.lines[0] == "line 1" && start.lines[199] == "line 200"
+            let mid = srv.call(http.TestReq.get("${ask}many.txt&start_line=249&limit=3&query=zebra").bearer(EDGE_KEY)).json<WorkspaceFileLinesReply>()?
+            assert mid.lines == ["line 249", "Zebra zebra 250", "line 251"] && mid.has_more && mid.query_matches == [250u64, 500u64, 750u64, 1_000u64]
+            let end = srv.call(http.TestReq.get("${ask}many.txt&start_line=1000&limit=50&query=%C3%A4pfel").bearer(EDGE_KEY)).json<WorkspaceFileLinesReply>()?
+            assert end.lines == ["Zebra zebra 1000", "last ÄPFEL"] && !end.has_more && end.query_matches == [1_001u64]
+            let past = srv.call(http.TestReq.get("${ask}many.txt&start_line=5000").bearer(EDGE_KEY)).json<WorkspaceFileLinesReply>()?
+            assert past.lines.is_empty() && !past.has_more && past.total_lines == 1_001u64
+            // Larger than what is read at a time, with a match across the border and one in a line without an end.
+            std.sys.write_text("${dir}/wide.txt", "${std.text.repeat("x", 262_142u64)}needle\nno\n${std.text.repeat("y", 2_900_000u64)}NEEDLE")?
+            let wide = srv.call(http.TestReq.get("${ask}wide.txt&start_line=2&limit=1&query=needle").bearer(EDGE_KEY)).json<WorkspaceFileLinesReply>()?
+            assert wide.lines == ["no"] && wide.total_lines == 3u64 && wide.query_matches == [1u64, 3u64]
+            std.sys.write_text("${dir}/empty", "")?
+            let none = srv.call(http.TestReq.get("${ask}empty&query=x").bearer(EDGE_KEY)).json<WorkspaceFileLinesReply>()?
+            assert none.lines.is_empty() && none.total_lines == 0u64 && !none.has_more
+
+            std.sys.Fs.symlink("${root}/outside.txt", "${dir}/leak")?
+            for (path, status) in [("../outside.txt", 400u16), ("%2e%2e/outside.txt", 400u16), ("${root}/outside.txt", 403u16), ("leak", 403u16), ("nope", 404u16), ("bin", 415u16), (".", 400u16)] {
+                assert srv.call(http.TestReq.get("${ask}${path}").bearer(EDGE_KEY)).status == status
+                if path != "bin" { assert srv.call(http.TestReq.get("${read}${path}").bearer(EDGE_KEY)).status == status }
+            }
+            assert srv.call(http.TestReq.get("${ask}many.txt")).status == 401u16
+            assert srv.call(http.TestReq.get("/api/v1/projects/nope/workspace/file-lines?path=a.txt").bearer(EDGE_KEY)).status == 404u16
+        }
+    }
+        }
+    }
+}
+
+test "a search in a thread tells the item, the turn, and every place in it" {
+    assert query_places("Foo foo FOObar", "foo") == [0u64, 4u64, 8u64] && query_places("aaaa", "aa") == [0u64, 2u64]
+    assert query_places("the red and the blue", "blue red") == [4u64, 16u64] && query_places("x", " ").is_empty()
+    assert query_places("ÄÖ äö", "äö") == [0u64, 5u64]
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo")?
+            save_thread(f.db, "other", "/repo")?
+            let kept = store.run_store< Result<(), sql.Error>>(f.db) { mut s => try {
+                s.append_event(store.EventRow { id: "one:u", thread_id: "t", author: "user", text: "Find the walrus, any walrus", created_at: 10i64 })?
+                s.append_event(store.EventRow { id: "one:a", thread_id: "t", author: "assistant", text: "A **Walrus** it is", created_at: 40i64 })?
+                s.append_event(store.EventRow { id: "loose", thread_id: "t", author: "user", text: "walrus again", created_at: 50i64 })?
+                s.append_event(store.EventRow { id: "two:u", thread_id: "other", author: "user", text: "walrus elsewhere", created_at: 60i64 })?
+                for (id, kind, text, at) in [("user", "user", "Find the walrus, any walrus", 10i64), ("thinking:step1", "thinking", "where is a walrus", 20i64), ("result:c", "tool_result", "walrus_100%.txt\nWALRUS\nwalrus", 30i64), ("end", "assistant", "A **Walrus** it is", 40i64)] {
+                    let _ = s.append_turn_item(store.TurnItemRow { id: "one:${id}", thread_id: "t", turn_id: "one", kind: kind.clone(), content: text.clone(), created_at: at })?
+                }
+            } }
+            assert kept.is_ok()
+            let found = srv.call(ask_post("/api/v1/threads/t/search", "{\"query\":\"walrus\"}")).json<ThreadEventSearchReply>()?.matches
+            assert [m.item_id.clone() for m in found] == ["one:user", "one:thinking:step1", "one:result:c", "one:end", "loose:item"]
+            assert [m.event_id.clone() for m in found] == ["one:u", "one:thinking:step1", "one:result:c", "one:a", "loose"]
+            assert [m.turn_id.clone() for m in found] == ["one", "one", "one", "one", ""]
+            assert [m.kind.clone() for m in found] == ["user", "thinking", "tool_result", "assistant", "user"]
+            assert [m.occurrence_count for m in found] == [2u64, 1u64, 3u64, 1u64, 1u64]
+            assert found[0].offsets == [9u64, 21u64] && found[2].offsets == [0u64, 16u64, 23u64] && found[3].offsets == [4u64]
+            assert found[2].role == "tool" && found[2].snippet.contains("WALRUS")
+            // Signs that mean something to the database are only text here.
+            let exact = srv.call(ask_post("/api/v1/threads/t/search", "{\"query\":\"s_100%\"}")).json<ThreadEventSearchReply>()?.matches
+            assert exact.any({ m => m.item_id == "one:result:c" && m.offsets == [5u64] })
+            let newest = srv.call(ask_post("/api/v1/threads/t/search", "{\"query\":\"walrus\",\"limit\":2}")).json<ThreadEventSearchReply>()?.matches
+            assert [m.item_id.clone() for m in newest] == ["one:end", "loose:item"]
+            // Both words, though not side by side.
+            let apart = srv.call(ask_post("/api/v1/threads/t/search", "{\"query\":\"walrus find\"}")).json<ThreadEventSearchReply>()?.matches
+            assert apart.len() == 1u64 && apart[0].occurrence_count == 3u64 && apart[0].offsets == [0u64, 9u64, 21u64]
+            assert srv.call(ask_post("/api/v1/threads/t/search", "{\"query\":\"  \"}")).json<ThreadEventSearchReply>()?.matches.is_empty()
+        }
+    }
+        }
+    }
+}
+
+test "one request answers all that a page about a pull request shows" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-gh-view")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let repo = "${root}/repo"
+        small_repo(repo)?
+        let _ = git_in(repo, ["remote", "add", "origin", "https://github.com/acme/app.git"])?
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let gh = "${root}/gh"
+        use_fake_gh(fx, gh)?
+        let first = pr_view(fx, PullRequestViewRequest { cwd: repo.clone(), number: 7i64 })?
+        let v = std.json.Value.parse(first)?
+        assert dig_bool(v, "ok") && dig_int(v, "detail.number") == 7i64 && dig_str(v, "checks.state") == "open"
+        assert dig_each(v, "checks.checks", { c => dig_str(c, "name") }) == ["build", "test"]
+        assert dig_each(v, "activity.comments", { c => dig_raw(c, "body") }) == ["  indented"]
+        assert dig(v, "thread_comments") is .Some(threads) && threads.is_array() && dig(v, "linked_threads") is .Some(linked) && linked.is_array() && linked.len() == 0u64
+        assert dig_each(v, "files_viewed", { c => "${dig_str(c, "path")} ${dig_str(c, "state")}" }) == ["src/a.ts VIEWED", "src/a.test.ts UNVIEWED", "README.md DISMISSED"]
+        let ids = dig_each(v, "activity.comments", { c => if dig_raw(c, "body").is_empty() { "" } else { dig_str(c, "id") } })
+        assert ids.len() == 1u64 && dig(v, "rendered_comments_html") is .Some(pages) && pages.get_view(ids[0]) is .Some(page) && (page.as_str() ?? "").contains("indented") && (page.as_str() ?? "").starts_with("<p>")
+        assert dig(v, "diff") is .None
+        // Once for the pull request and once for the files; then nothing, until they are old.
+        assert asked_gh(gh)?.len() == 2u64
+        assert pr_view(fx, PullRequestViewRequest { cwd: repo.clone(), number: 7i64 })?.contains("\"ok\":true") && asked_gh(gh)?.is_empty()
+        let with_diff = std.json.Value.parse(pr_view(fx, PullRequestViewRequest { cwd: repo.clone(), number: 7i64, include_diff: true })?)?
+        assert dig_raw(with_diff, "diff.patch") == FAKE_PATCH && asked_gh(gh)?.len() == 1u64
+        assert pr_op(fx, "set-files-viewed", "\"files\":[{\"path\":\"README.md\",\"viewed\":true}]").contains("true")
+        let _ = asked_gh(gh)?
+        assert pr_view(fx, PullRequestViewRequest { cwd: repo.clone(), number: 7i64 })?.contains("\"ok\":true") && asked_gh(gh)?.len() == 1u64
+
+        let bad: Result<str, GhError> = try pr_view(fx, PullRequestViewRequest { cwd: repo.clone(), number: 0i64 })
+        assert bad is .Err(e) && e.reason == "invalid"
+        let nowhere: Result<str, GhError> = try pr_view(fx, PullRequestViewRequest { cwd: root.clone(), number: 7i64 })
+        assert nowhere is .Err(n) && n.reason == "invalid"
+        // A host that nobody trusts is not asked.
+        let _ = git_in(repo, ["remote", "set-url", "origin", "https://evil.example/acme/app.git"])?
+        let untrusted: Result<str, GhError> = try pr_view(fx, PullRequestViewRequest { cwd: repo.clone(), number: 7i64 })
+        assert untrusted is .Err(_) && asked_gh(gh)?.is_empty()
+    }
+        }
+    }
+}
+
+test "the view of a pull request has a route of its own beside the operations" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave24")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let no = srv.call(ask_post("/api/v1/pull-requests/view", "{\"cwd\":${std.json.encode(root)},\"number\":7}"))
+            assert no.status == 200u16 && no.body_text()?.contains("has no remote repository") && no.body_text()?.contains("\"reason\":\"invalid\"")
+            assert srv.call(ask_post("/api/v1/pull-requests/nope", "{}")).status == 404u16
+            assert srv.call(http.TestReq.post("/api/v1/pull-requests/view").body_json("{}")).status == 401u16
+        }
+    }
+        }
+    }
+}
+
+/// The pull requests whose checks are watched, as `number calm`.
+priv fn watched_prs(fx: FalqRuntime) -> Vec<str> { std.sync.Shared.with_mutex<ScmState, Vec<str>>(fx.scm) { mut st => ["${w.number} ${w.calm}" for w in st.watched] } }
+
+/// As if the next look at the checks were due, and the last by a client `idle_ms` ago.
+priv fn make_due(fx: FalqRuntime, idle_ms: i64 = 0i64) needs { std.sys.Clock } {
+    let now_ms = wall_ms()
+    std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st =>
+        for w in mut st.watched {
+            w.next_ms = now_ms
+            w.seen_ms = now_ms - idle_ms
+        }
+    }
+}
+
+test "the checks of a pull request somebody looks at are read again, and clients hear when they change" {
+    let pending = "{\"state\":\"open\",\"checks\":[{\"name\":\"a\",\"status\":\"pending\"}]}"
+    let settled = "{\"state\":\"open\",\"checks\":[]}"
+    for word in [0u64, 7u64, 123_456_789_012u64, std.u64.MAX] {
+        let quick = checks_delay_ms(pending, 9u64, word)
+        assert quick >= 18_000i64 && quick <= 20_000i64
+        let once = checks_delay_ms(settled, 0u64, word)
+        assert once >= 20_000i64 && once <= 40_000i64
+        let long = checks_delay_ms(settled, 500u64, word)
+        assert long >= 150_000i64 && long <= 300_000i64
+    }
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-gh-poll")?
+        defer { let _ = try td.close() }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let gh = td.path()
+        use_fake_gh(fx, gh)?
+        poll_checks(fx)
+        assert !refresh_next_pr(fx) && watched_prs(fx).is_empty()
+        assert pr_op(fx, "checks").contains("\"ok\":true") && watched_prs(fx) == ["7 0"] && asked_gh(gh)?.len() == 1u64
+        // Not yet.
+        poll_checks(fx)
+        assert !refresh_next_pr(fx)
+        make_due(fx)
+        poll_checks(fx)
+        assert refresh_next_pr(fx) && !refresh_next_pr(fx) && watched_prs(fx) == ["7 1"] && asked_gh(gh)?.len() == 1u64
+        assert !app_events(fx.hub, 0u64).any({ e => e.event == "pr_checks_updated" })
+
+        std.sys.write_text("${gh}/pr.json", FAKE_PR.replace("\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-01-01T00:02:00Z\"", "\"conclusion\":\"FAILURE\",\"startedAt\":\"2026-01-01T00:02:00Z\""))?
+        make_due(fx)
+        poll_checks(fx)
+        assert refresh_next_pr(fx) && watched_prs(fx) == ["7 0"]
+        let told = [e.data.clone() for e in app_events(fx.hub, 0u64) if e.event == "pr_checks_updated"]
+        assert told.len() == 1u64
+        let news = std.json.Value.parse(told[0])?
+        assert dig_str(news, "host") == "github.com" && dig_str(news, "repository") == "acme/app" && dig_int(news, "number") == 7i64 && dig_str(news, "state") == "open"
+        assert dig_each(news, "checks", { c => "${dig_str(c, "name")} ${dig_str(c, "status")}" }) == ["test failure", "build success"] && dig(news, "thread_ids") is .Some(ids) && ids.is_array()
+
+        // Nobody has looked for half an hour.
+        make_due(fx, PR_WATCH_IDLE_MS)
+        poll_checks(fx)
+        assert watched_prs(fx).is_empty() && !refresh_next_pr(fx)
+        // One that is done is not watched, whether a client or the server finds out.
+        assert pr_op(fx, "summary").contains("true") && watched_prs(fx).len() == 1u64
+        std.sys.write_text("${gh}/pr.json", FAKE_PR.replace("\"state\":\"OPEN\"", "\"state\":\"MERGED\""))?
+        make_due(fx)
+        poll_checks(fx)
+        assert refresh_next_pr(fx) && watched_prs(fx).is_empty()
+        assert pr_op(fx, "summary").contains("merged") && watched_prs(fx).is_empty()
+
+        // No more than sixteen; the one looked at longest ago makes room.
+        std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st =>
+            for i in 0u64..MAX_PR_WATCHES { st.watched.push(PrWatch { host: "github.com", repository: "acme/app", number: 100i64 + i.to_i64(), seen_ms: 1_000i64 - i.to_i64(), next_ms: std.i64.MAX, checks: settled.clone() }) }
+        }
+        std.sys.write_text("${gh}/pr.json", FAKE_PR)?
+        assert pr_op(fx, "invalidate").contains("true") && pr_op(fx, "checks").contains("true")
+        let all = watched_prs(fx)
+        assert all.len() == MAX_PR_WATCHES && all.contains("7 0") && !all.contains("115 0") && all.contains("100 0")
+    }
+        }
+    }
+}

@@ -1,0 +1,278 @@
+/// Thin `apps/falq` HTTP adapter over `pkg/workflows` (`workflows.*`) for usage-limit recovery
+/// and compaction override/interrupt handling (`10088u32..10090u32`).
+namespace server
+
+pub const ROUTE_LIMIT_RECOVERY_GET: u32 = 10088u32
+pub const ROUTE_LIMIT_RECOVERY_SET: u32 = 10089u32
+pub const ROUTE_COMPACTION_OVERRIDE: u32 = 10090u32
+
+pub const LIMIT_RECOVERY_META_PREFIX: str = workflows.LIMIT_RECOVERY_META_PREFIX
+pub const LIMIT_RECOVERY_EVENT_NAME: str = workflows.LIMIT_RECOVERY_EVENT_NAME
+pub const LIMIT_RESUME_ROUTINE_PREFIX: str = workflows.LIMIT_RESUME_ROUTINE_PREFIX
+pub const LIMIT_RESUME_PROMPT: str = workflows.LIMIT_RESUME_PROMPT
+
+@derive(std.Json, Eq, Show)
+pub struct ParsedUsageLimitError {
+    pub is_usage_limit: bool = false
+    pub error_code: str = ""
+    pub reset_at_iso: str = ""
+    pub reset_at_ms: i64 = 0i64
+    pub summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadLimitRecovery {
+    pub thread_id: str
+    pub run_id: str
+    pub reset_at: str
+    pub reset_at_ms: i64 = 0i64
+    pub auto_resume: bool = false
+    pub snooze: bool = false
+    pub scheduled_routine_id: str = ""
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LimitRecoveryReply {
+    pub ok: bool = true
+    pub thread_id: str
+    pub limit_recovery: Option<ThreadLimitRecovery> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LimitRecoveryEventWire {
+    pub thread_id: str
+    pub limit_recovery: Option<ThreadLimitRecovery> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CompactionOverrideReply {
+    pub ok: bool = true
+    pub thread_id: str
+    pub overridden: bool = true
+    pub status: str = "interrupted"
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CompactionInterruptedEventWire {
+    pub ok: bool = true
+    pub thread_id: str
+    pub turn_id: str = ""
+    pub compacted: bool = false
+    pub overridden: bool = true
+    pub status: str = "interrupted"
+    pub through_seq: i64 = 0i64
+    pub summary: str = ""
+}
+
+priv fn from_pkg_recovery(r: workflows.ThreadLimitRecovery) -> ThreadLimitRecovery {
+    ThreadLimitRecovery {
+        thread_id: r.thread_id.clone(),
+        run_id: r.run_id.clone(),
+        reset_at: r.reset_at.clone(),
+        reset_at_ms: r.reset_at_ms,
+        auto_resume: r.auto_resume,
+        snooze: r.snooze,
+        scheduled_routine_id: r.scheduled_routine_id.clone(),
+        updated_at_ms: r.updated_at_ms,
+    }
+}
+
+priv fn to_pkg_recovery(r: ThreadLimitRecovery) -> workflows.ThreadLimitRecovery {
+    workflows.ThreadLimitRecovery {
+        thread_id: r.thread_id.clone(),
+        run_id: r.run_id.clone(),
+        reset_at: r.reset_at.clone(),
+        reset_at_ms: r.reset_at_ms,
+        auto_resume: r.auto_resume,
+        snooze: r.snooze,
+        scheduled_routine_id: r.scheduled_routine_id.clone(),
+        updated_at_ms: r.updated_at_ms,
+    }
+}
+
+pub fn parse_usage_limit_error(message: str, now_ms: i64) -> ParsedUsageLimitError {
+    let r = workflows.parse_usage_limit_error(message, now_ms)
+    ParsedUsageLimitError {
+        is_usage_limit: r.is_usage_limit,
+        error_code: r.error_code,
+        reset_at_iso: r.reset_at_iso,
+        reset_at_ms: r.reset_at_ms,
+        summary: r.summary,
+    }
+}
+
+priv fn compaction_override_meta_key(thread_id: str) -> str {
+    "compaction_override:${thread_id}"
+}
+
+pub fn load_thread_limit_recovery(db_ref: store.Store, thread_id: str) -> Option<ThreadLimitRecovery> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<ThreadLimitRecovery>>(db_ref) { mut s => load_limit_recovery_locked(mut s, thread_id) }
+}
+
+pub fn is_compaction_overridden_since(db_ref: store.Store, thread_id: str, started_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let raw = store.run_store< Option<str>>(db_ref) { mut s => s.get_meta(compaction_override_meta_key(thread_id)) ?? .None }
+    let .Some(text) = raw else { return false }
+    let parsed = (try std.text.parse_i64(text.trim())).ok() ?? 0i64
+    parsed >= started_ms
+}
+
+priv fn load_limit_recovery_locked(mut s: store.Store, thread_id: str) -> Option<ThreadLimitRecovery> needs { store.FalqDb, std.sys.Fs } {
+    let raw = s.get_meta(workflows.limit_recovery_meta_key(thread_id)) ?? .None
+    if workflows.decode_limit_recovery(raw) is .Some(r) { .Some(from_pkg_recovery(r)) } else { .None }
+}
+
+priv fn publish_limit_recovery_event(
+    fx: FalqRuntime,
+    thread_id: str,
+    recovery: Option<ThreadLimitRecovery>,
+) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let frame = std.json.encode(LimitRecoveryEventWire { thread_id: thread_id.clone(), limit_recovery: recovery.clone() })
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, LIMIT_RECOVERY_EVENT_NAME, frame)
+}
+
+priv fn handle_limit_recovery_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let thread_id = (req.param(0u64) ?? "").trim()
+    if thread_id.is_empty() { return http.Response.error_json(400u16, "missing_thread_id", "thread id is required") }
+    let found = store.run_store< Option<Option<ThreadLimitRecovery>>>(fx.db) { mut s =>
+        if (s.get_thread(thread_id) ?? .None).is_none() { return .None }
+        .Some(load_limit_recovery_locked(mut s, thread_id))
+    }
+    match found {
+        .None => http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'")
+        .Some(recovery) => http.Response.json(200u16, LimitRecoveryReply { ok: true, thread_id: thread_id, limit_recovery: recovery })
+    }
+}
+
+priv fn handle_limit_recovery_set(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let thread_id = (req.param(0u64) ?? "").trim()
+    if thread_id.is_empty() { return http.Response.error_json(400u16, "missing_thread_id", "thread id is required") }
+    let input = match workflows.parse_limit_recovery_set_input(req.body_bytes()) {
+        .Ok(v) => v
+        .Err((code, msg)) => return http.Response.error_json(400u16, code, msg)
+    }
+    let now_ms = wall_ms()
+    let routine_id = workflows.limit_resume_routine_id(thread_id)
+    let meta_key = workflows.limit_recovery_meta_key(thread_id)
+
+    if input.is_clear {
+        let cleared = store.run_store< Result<bool, http.Response>>(fx.db) { mut s =>
+            let .Some(_) = (s.get_thread(thread_id) ?? .None) else {
+                return .Err(http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'"))
+            }
+            if !(s.list_pending_requests(thread_id) ?? []).is_empty() {
+                return .Err(http.Response.error_json(409u16, "pending_request", "cannot update limit recovery while a request is pending"))
+            }
+            let prev = load_limit_recovery_locked(mut s, thread_id)
+            s.set_meta(meta_key, "") catch { _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to clear limit recovery")) }
+            let _ = s.delete_routine(routine_id) catch { _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to delete auto-resume routine")) }
+            if prev is .Some(p) && p.snooze {
+                if (try s.update_thread_meta(thread_id, store.ThreadPatch { snoozed_until_ms: .Some(0i64) })) is .Ok(.Some(row)) {
+                    publish_whole_thread(fx.hub, mut s, row)
+                }
+            }
+            .Ok(true)
+        }
+        return match cleared {
+            .Err(resp) => resp
+            .Ok(_) => {
+                publish_limit_recovery_event(fx, thread_id, .None)
+                http.Response.json(200u16, LimitRecoveryReply { ok: true, thread_id: thread_id, limit_recovery: .None })
+            }
+        }
+    }
+
+    let result = store.run_store< Result<ThreadLimitRecovery, http.Response>>(fx.db) { mut s =>
+        let .Some(thread_row) = (s.get_thread(thread_id) ?? .None) else {
+            return .Err(http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'"))
+        }
+        if !(s.list_pending_requests(thread_id) ?? []).is_empty() {
+            return .Err(http.Response.error_json(409u16, "pending_request", "cannot update limit recovery while a request is pending"))
+        }
+        let prev_pkg: Option<workflows.ThreadLimitRecovery> = if load_limit_recovery_locked(mut s, thread_id) is .Some(p) { .Some(to_pkg_recovery(p)) } else { .None }
+        let trans = match workflows.compute_limit_recovery_transition(thread_id, prev_pkg, input, now_ms) {
+            .Ok(t) => t
+            .Err((code, msg)) => return .Err(http.Response.error_json(400u16, code, msg))
+        }
+        if trans.schedule_routine {
+            s.upsert_routine(store.RoutineRow {
+                id: routine_id.clone(),
+                name: "Resume thread ${thread_id} at usage limit reset",
+                schedule: trans.routine_schedule,
+                machine_id: thread_row.machine_id.clone(),
+                prompt: LIMIT_RESUME_PROMPT,
+                enabled: true,
+                updated_at: now_ms,
+                thread_id: thread_id.clone(),
+            }) catch { _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to schedule auto-resume routine")) }
+        } else {
+            let _ = s.delete_routine(routine_id) catch { _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to delete auto-resume routine")) }
+        }
+        if trans.update_snooze is .Some(next_snooze_ms) {
+            if (try s.update_thread_meta(thread_id, store.ThreadPatch { snoozed_until_ms: .Some(next_snooze_ms) })) is .Ok(.Some(row)) {
+                publish_whole_thread(fx.hub, mut s, row)
+            }
+        }
+        let recovery = from_pkg_recovery(trans.recovery)
+        s.set_meta(meta_key, std.json.encode(recovery)) catch { _ => return .Err(http.Response.error_json(500u16, "storage_error", "failed to persist limit recovery")) }
+        .Ok(recovery)
+    }
+
+    match result {
+        .Err(resp) => resp
+        .Ok(recovery) => {
+            publish_limit_recovery_event(fx, thread_id, .Some(recovery.clone()))
+            http.Response.json(200u16, LimitRecoveryReply { ok: true, thread_id: thread_id, limit_recovery: .Some(recovery) })
+        }
+    }
+}
+
+priv fn handle_compaction_override(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let thread_id = (req.param(0u64) ?? "").trim()
+    if thread_id.is_empty() { return http.Response.error_json(400u16, "missing_thread_id", "thread id is required") }
+    let meta = store.run_store< Option<i64>>(fx.db) { mut s =>
+        if (s.get_thread(thread_id) ?? .None).is_none() { return .None }
+        let latest = s.latest_compaction(thread_id) ?? .None
+        .Some(if latest is .Some(c) { c.through_seq } else { 0i64 })
+    }
+    let .Some(through_seq) = meta else {
+        return http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'")
+    }
+    let override_ms = wall_ms()
+    let _ = store.run_store< bool>(fx.db) { mut s =>
+        (try s.set_meta(compaction_override_meta_key(thread_id), "${override_ms}")).is_ok()
+    }
+    let active_turn_id = fx.turns.running_turn(thread_id) ?? ""
+    let _ = fx.turns.cancel_thread(thread_id)
+    publish_thread_event(fx, thread_id, "compaction_completed", std.json.encode(CompactionInterruptedEventWire {
+        thread_id: thread_id.clone(),
+        turn_id: active_turn_id,
+        through_seq: through_seq,
+    }))
+    http.Response.json(200u16, CompactionOverrideReply { ok: true, thread_id: thread_id })
+}
+
+pub fn add_limit_recovery_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/threads/{id}/limit-recovery", ROUTE_LIMIT_RECOVERY_GET, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/limit-recovery", ROUTE_LIMIT_RECOVERY_SET, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/compaction/override", ROUTE_COMPACTION_OVERRIDE, policy)?
+}
+
+pub fn dispatch_limit_recovery_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    match route_id {
+        ROUTE_LIMIT_RECOVERY_GET => .Some(handle_limit_recovery_get(fx, req))
+        ROUTE_LIMIT_RECOVERY_SET => .Some(handle_limit_recovery_set(fx, req))
+        ROUTE_COMPACTION_OVERRIDE => .Some(handle_compaction_override(fx, req))
+        _ => .None
+    }
+}

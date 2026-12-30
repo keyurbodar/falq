@@ -1,0 +1,37 @@
+/// Thin agent-tool and HTTP wrapper around `pkg/ext/docs_types.blood` (`ext_docs`).
+namespace server
+
+pub const EXT_DOCS_TOOL: str = ext.EXT_DOCS_TOOL
+/// In reading order.
+pub const EXT_DOCS_TOPICS: [str; 10] = ext.EXT_DOCS_TOPICS
+
+priv fn ext_docs_spec() -> agent.ToolSpec {
+    agent.ToolSpec {
+        name: ext.EXT_DOCS_TOOL,
+        description: ext.EXT_DOCS_DESCRIPTION,
+        params_json: ext.EXT_DOCS_PARAMS_JSON,
+    }
+}
+
+/// The page about `topic`, which is `overview` when empty; `.None` when there is none.
+pub fn ext_docs_page(topic: str) -> Option<str> {
+    ext.ext_docs_page(topic)
+}
+
+/// Answers `ext_docs`, as Markdown.
+priv fn run_ext_docs(call: agent.ToolCall) -> str fails { agent.ToolError } {
+    let topic = agent.arg_str(tool_args(call)?, "topic")?
+    let .Some(page) = ext_docs_page(topic) else {
+        fail tool_error(call.name, "no topic '${topic}'; there are ${std.text.join(ext.EXT_DOCS_TOPICS.to_vec(), ", ")}")
+    }
+    page
+}
+
+/// `GET /api/v1/extensions/docs?topic=`.
+priv fn handle_ext_docs(req: http.Request) -> http.Response {
+    let topic = query_value(req, "topic")
+    let .Some(reply) = ext.ext_docs_reply(topic) else {
+        return http.Response.error_json(404u16, "unknown_topic", "no topic '${topic}'")
+    }
+    json_raw_response(200u16, std.json.encode(reply))
+}

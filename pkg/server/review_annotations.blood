@@ -1,0 +1,602 @@
+/// Thin `apps/falq` HTTP adapter over `pkg/scm` (`scm.*`) for line-anchored batched diff annotations
+/// and AI vs. human line attribution (`9850u32..9857u32`).
+namespace server
+
+priv const ROUTE_REVIEW_ANNOTATIONS_LIST: u32 = 9850u32
+priv const ROUTE_REVIEW_ANNOTATIONS_CREATE: u32 = 9851u32
+priv const ROUTE_REVIEW_ANNOTATIONS_PATCH: u32 = 9852u32
+priv const ROUTE_REVIEW_ANNOTATIONS_DELETE: u32 = 9853u32
+priv const ROUTE_REVIEW_ANNOTATIONS_REANCHOR: u32 = 9854u32
+priv const ROUTE_REVIEW_ANNOTATIONS_SEND_BATCH: u32 = 9855u32
+priv const ROUTE_REVIEW_ATTRIBUTION_GET: u32 = 9856u32
+priv const ROUTE_REVIEW_ATTRIBUTION_POST: u32 = 9857u32
+
+priv const REVIEW_ANNOTATIONS_META_KEY: str = scm.REVIEW_ANNOTATIONS_META_KEY
+priv const REVIEW_ATTRIBUTION_META_KEY: str = scm.REVIEW_ATTRIBUTION_META_KEY
+priv const REVIEW_ANNOTATIONS_EVENT: str = scm.REVIEW_ANNOTATIONS_EVENT
+priv const REVIEW_ATTRIBUTION_EVENT: str = scm.REVIEW_ATTRIBUTION_EVENT
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewAnnotationReply {
+    pub id: str
+    pub author: str = "human"
+    pub body: str
+    pub created_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewAnnotation {
+    pub id: str
+    pub thread_id: str = ""
+    pub worktree_path: str = ""
+    pub file_path: str
+    pub start_line: i64
+    pub end_line: i64
+    pub side: str = "new"
+    pub line_snippet: str = ""
+    pub body: str
+    pub author: str = "human"
+    pub status: str = "open"
+    pub replies: Vec<ReviewAnnotationReply> = []
+    pub created_at_ms: i64 = 0i64
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewAnnotationsListReply {
+    pub ok: bool = true
+    pub annotations: Vec<ReviewAnnotation> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewAnnotationReplyPayload {
+    pub ok: bool = true
+    pub annotation: ReviewAnnotation
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewAnnotationDeleteReply {
+    pub ok: bool = true
+    pub deleted: bool = false
+    pub id: str = ""
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct DiffHunkRange {
+    pub old_start: i64
+    pub old_count: i64
+    pub new_start: i64
+    pub new_count: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewAnnotationReanchorReply {
+    pub ok: bool = true
+    pub file_path: str
+    pub updated_count: u64 = 0u64
+    pub annotations: Vec<ReviewAnnotation> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewAnnotationSendBatchReply {
+    pub ok: bool = true
+    pub count: u64 = 0u64
+    pub annotation_ids: Vec<str> = []
+    pub prompt: str = ""
+    pub dispatched: bool = false
+    pub turn_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineAttributionRange {
+    pub start_line: i64
+    pub end_line: i64
+    pub origin: str
+    pub turn_id: str = ""
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FileAttributionRecord {
+    pub file_path: str
+    pub worktree_path: str = ""
+    pub ranges: Vec<LineAttributionRange> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineAttributionReply {
+    pub ok: bool = true
+    pub file_path: str
+    pub worktree_path: str = ""
+    pub ranges: Vec<LineAttributionRange> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ReviewAnnotationCreateReq {
+    pub thread_id: str = ""
+    pub worktree_path: str = ""
+    pub file_path: str = ""
+    pub start_line: i64 = 0i64
+    pub end_line: i64 = 0i64
+    pub side: str = "new"
+    pub line_snippet: str = ""
+    pub body: str = ""
+    pub author: str = "human"
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ReviewReplyInput {
+    pub author: str = "human"
+    pub body: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ReviewAnnotationPatchReq {
+    pub body: Option<str> = .None
+    pub status: Option<str> = .None
+    pub start_line: Option<i64> = .None
+    pub end_line: Option<i64> = .None
+    pub reply: Option<ReviewReplyInput> = .None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ReviewAnnotationReanchorReq {
+    pub file_path: str = ""
+    pub worktree: str = ""
+    pub worktree_path: str = ""
+    pub hunks: Vec<DiffHunkRange> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ReviewAnnotationSendBatchReq {
+    pub thread_id: str = ""
+    pub annotation_ids: Vec<str> = []
+    pub resolve_after: bool = true
+    pub dispatch: bool = false
+    pub submit: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LineAttributionPostReq {
+    pub file_path: str = ""
+    pub worktree_path: str = ""
+    pub thread_id: str = ""
+    pub start_line: i64 = 0i64
+    pub end_line: i64 = 0i64
+    pub origin: str = ""
+    pub turn_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ReviewAnnotationsLiveEvent {
+    pub action: str
+    pub thread_id: str = ""
+    pub file_path: str = ""
+    pub count: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ReviewAttributionLiveEvent {
+    pub file_path: str
+    pub worktree_path: str = ""
+    pub ranges: Vec<LineAttributionRange> = []
+}
+
+// ---- Wire converters ----
+
+priv fn from_pkg_ann(a: scm.ReviewAnnotation) -> ReviewAnnotation {
+    ReviewAnnotation {
+        id: a.id.clone(), thread_id: a.thread_id.clone(), worktree_path: a.worktree_path.clone(), file_path: a.file_path.clone(),
+        start_line: a.start_line, end_line: a.end_line, side: a.side.clone(), line_snippet: a.line_snippet.clone(),
+        body: a.body.clone(), author: a.author.clone(), status: a.status.clone(),
+        replies: [ReviewAnnotationReply { id: r.id.clone(), author: r.author.clone(), body: r.body.clone(), created_at_ms: r.created_at_ms } for r in a.replies],
+        created_at_ms: a.created_at_ms, updated_at_ms: a.updated_at_ms,
+    }
+}
+
+priv fn to_pkg_ann(a: ReviewAnnotation) -> scm.ReviewAnnotation {
+    scm.ReviewAnnotation {
+        id: a.id.clone(), thread_id: a.thread_id.clone(), worktree_path: a.worktree_path.clone(), file_path: a.file_path.clone(),
+        start_line: a.start_line, end_line: a.end_line, side: a.side.clone(), line_snippet: a.line_snippet.clone(),
+        body: a.body.clone(), author: a.author.clone(), status: a.status.clone(),
+        replies: [scm.ReviewAnnotationReply { id: r.id.clone(), author: r.author.clone(), body: r.body.clone(), created_at_ms: r.created_at_ms } for r in a.replies],
+        created_at_ms: a.created_at_ms, updated_at_ms: a.updated_at_ms,
+    }
+}
+
+priv fn to_pkg_hunk(h: DiffHunkRange) -> scm.DiffHunkRange {
+    scm.DiffHunkRange { old_start: h.old_start, old_count: h.old_count, new_start: h.new_start, new_count: h.new_count }
+}
+
+priv fn from_pkg_hunk(h: scm.DiffHunkRange) -> DiffHunkRange {
+    DiffHunkRange { old_start: h.old_start, old_count: h.old_count, new_start: h.new_start, new_count: h.new_count }
+}
+
+priv fn from_pkg_attr(r: scm.LineAttributionRange) -> LineAttributionRange {
+    LineAttributionRange { start_line: r.start_line, end_line: r.end_line, origin: r.origin.clone(), turn_id: r.turn_id.clone(), updated_at_ms: r.updated_at_ms }
+}
+
+priv fn to_pkg_attr(r: LineAttributionRange) -> scm.LineAttributionRange {
+    scm.LineAttributionRange { start_line: r.start_line, end_line: r.end_line, origin: r.origin.clone(), turn_id: r.turn_id.clone(), updated_at_ms: r.updated_at_ms }
+}
+
+// ---- Exported pure wrappers ----
+
+pub fn parse_unified_diff_hunks(diff_text: str) -> Vec<DiffHunkRange> {
+    [from_pkg_hunk(h) for h in scm.parse_unified_diff_hunks(diff_text)]
+}
+
+pub fn reanchor_line_for_hunks(line: i64, hunks: [DiffHunkRange]) -> i64 {
+    let mapped: Vec<scm.DiffHunkRange> = [to_pkg_hunk(h) for h in hunks]
+    scm.reanchor_line_for_hunks(line, mapped.view_of())
+}
+
+pub fn apply_line_attribution(
+    existing: [LineAttributionRange],
+    start_line: i64,
+    end_line: i64,
+    origin: str,
+    turn_id: str,
+    updated_at_ms: i64,
+) -> Vec<LineAttributionRange> {
+    let mapped: Vec<scm.LineAttributionRange> = [to_pkg_attr(r) for r in existing]
+    [from_pkg_attr(r) for r in scm.apply_line_attribution(mapped.view_of(), start_line, end_line, origin, turn_id, updated_at_ms)]
+}
+
+pub fn build_batched_annotations_prompt(annotations: [ReviewAnnotation]) -> str {
+    let mapped: Vec<scm.ReviewAnnotation> = [to_pkg_ann(a) for a in annotations]
+    scm.build_batched_annotations_prompt(mapped.view_of())
+}
+
+priv fn publish_annotations_event(
+    fx: FalqRuntime,
+    action: str,
+    thread_id: str,
+    file_path: str,
+    count: u64,
+) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(
+        fx.hub,
+        agent.APP_EVENTS_TOPIC,
+        scm.REVIEW_ANNOTATIONS_EVENT,
+        std.json.encode(ReviewAnnotationsLiveEvent { action: action.clone(), thread_id: thread_id.clone(), file_path: file_path.clone(), count: count }),
+    )
+}
+
+priv fn publish_attribution_event(
+    fx: FalqRuntime,
+    file_path: str,
+    worktree_path: str,
+    ranges: Vec<LineAttributionRange>,
+) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(
+        fx.hub,
+        agent.APP_EVENTS_TOPIC,
+        scm.REVIEW_ATTRIBUTION_EVENT,
+        std.json.encode(ReviewAttributionLiveEvent { file_path: file_path.clone(), worktree_path: worktree_path.clone(), ranges: ranges.clone() }),
+    )
+}
+
+priv fn load_review_annotations(mut _s: store.Store) -> Vec<ReviewAnnotation> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    provide { store.DbViaFalq } {
+        [from_pkg_ann(a) for a in scm.query_review_annotations("", "", "all")?]
+    }
+}
+
+priv fn save_review_annotations(mut _s: store.Store, list: Vec<ReviewAnnotation>) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    provide { store.DbViaFalq } {
+        let mapped: Vec<scm.ReviewAnnotation> = [to_pkg_ann(a) for a in list]
+        scm.save_all_review_annotations(mapped.view_of())?
+    }
+}
+
+// ---- HTTP handlers ----
+
+pub fn handle_review_annotations_list(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let thread_filter = query_value(req, "thread_id").trim().clone()
+    let file_filter = query_value(req, "file").trim().clone()
+    let status_raw = query_value(req, "status").trim().lower()
+    let status_filter = if status_raw.is_empty() { "all" } else { status_raw }
+    if status_filter != "all" && !scm.is_valid_annotation_status(status_filter) {
+        return http.Response.error_json(400u16, "bad_request", "'status' must be open, resolved, or all")
+    }
+    let res: Result<Vec<ReviewAnnotation>, sql.Error> = store.run_store< Result<Vec<ReviewAnnotation>, sql.Error>>(fx.db) { mut _s =>
+        provide { store.DbViaFalq } {
+            try { [from_pkg_ann(a) for a in scm.query_review_annotations(thread_filter, file_filter, status_filter)?] }
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(filtered) => http.Response.json(200u16, ReviewAnnotationsListReply { ok: true, annotations: filtered })
+    }
+}
+
+pub fn handle_review_annotations_create(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = std.json.decode_bytes<ReviewAnnotationCreateReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let file_path = body.file_path.trim().clone()
+    let text = body.body.trim().clone()
+    if file_path.is_empty() { return http.Response.error_json(400u16, "bad_request", "'file_path' is required") }
+    if text.is_empty() { return http.Response.error_json(400u16, "bad_request", "'body' is required") }
+    if body.start_line < 1i64 { return http.Response.error_json(400u16, "bad_request", "'start_line' must be >= 1") }
+    let end_line = if body.end_line == 0i64 { body.start_line } else { body.end_line }
+    if end_line < body.start_line { return http.Response.error_json(400u16, "bad_request", "'end_line' must be >= 'start_line'") }
+    let side = if body.side.trim().is_empty() { "new" } else { body.side.trim().lower() }
+    if !scm.is_valid_annotation_side(side) { return http.Response.error_json(400u16, "bad_request", "'side' must be 'new' or 'old'") }
+    let author = if body.author.trim().is_empty() { "human" } else { body.author.trim().lower() }
+    if !scm.is_valid_annotation_author(author) { return http.Response.error_json(400u16, "bad_request", "'author' must be 'human' or 'agent'") }
+
+    let now = wall_ms()
+    let ann = ReviewAnnotation {
+        id: "ann-${now}-${std.sync.next_unique_id()}",
+        thread_id: body.thread_id.trim().clone(),
+        worktree_path: body.worktree_path.trim().clone(),
+        file_path: file_path.clone(),
+        start_line: body.start_line,
+        end_line: end_line,
+        side: side,
+        line_snippet: body.line_snippet.clone(),
+        body: text,
+        author: author,
+        status: "open",
+        replies: [],
+        created_at_ms: now,
+        updated_at_ms: now,
+    }
+    let saved: Result<u64, sql.Error> = store.run_store< Result<u64, sql.Error>>(fx.db) { mut _s =>
+        provide { store.DbViaFalq } {
+            try {
+                scm.ensure_review_annotations_schema()?
+                scm.upsert_review_annotation_row(to_pkg_ann(ann))?
+                scm.count_review_annotations()?
+            }
+        }
+    }
+    match saved {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(count) => {
+            publish_annotations_event(fx, "created", ann.thread_id, ann.file_path, count)
+            http.Response.json(200u16, ReviewAnnotationReplyPayload { ok: true, annotation: ann })
+        }
+    }
+}
+
+pub fn handle_review_annotations_patch(
+    fx: FalqRuntime,
+    id: str,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let clean_id = id.trim().clone()
+    if clean_id.is_empty() { return http.Response.error_json(400u16, "bad_request", "annotation id is required") }
+    let patch = std.json.decode_bytes<ReviewAnnotationPatchReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    if patch.status is .Some(st) && !scm.is_valid_annotation_status(st.trim().lower()) {
+        return http.Response.error_json(400u16, "bad_request", "'status' must be 'open' or 'resolved'")
+    }
+    if patch.reply is .Some(rp) {
+        if rp.body.trim().is_empty() { return http.Response.error_json(400u16, "bad_request", "'reply.body' is required") }
+        let rauthor = if rp.author.trim().is_empty() { "human" } else { rp.author.trim().lower() }
+        if !scm.is_valid_annotation_author(rauthor) { return http.Response.error_json(400u16, "bad_request", "'reply.author' must be 'human' or 'agent'") }
+    }
+    let now = wall_ms()
+    let updated_res: Result<Option<(ReviewAnnotation, u64)>, str> = store.run_store< Result<Option<(ReviewAnnotation, u64)>, str>>(fx.db) { mut _s =>
+        provide { store.DbViaFalq } {
+            let existing_opt = scm.get_review_annotation_by_id(clean_id) catch { e => return .Err(std.text.show(e)) }
+            let .Some(pkg_item) = existing_opt else { return .Ok(.None) }
+            let item = from_pkg_ann(pkg_item)
+            if patch.body is .Some(b) {
+                let trimmed = b.trim().clone()
+                if trimmed.is_empty() { return .Err("invalid:'body' cannot be empty") }
+                item.body = trimmed
+            }
+            if patch.status is .Some(st) { item.status = st.trim().lower() }
+            let next_start = patch.start_line ?? item.start_line
+            let next_end = patch.end_line ?? item.end_line
+            if next_start < 1i64 || next_end < next_start { return .Err("invalid:invalid line range") }
+            item.start_line = next_start
+            item.end_line = next_end
+            if patch.reply is .Some(rp) {
+                let rauthor = if rp.author.trim().is_empty() { "human" } else { rp.author.trim().lower() }
+                item.replies.push(ReviewAnnotationReply {
+                    id: "rep-${now}-${std.sync.next_unique_id()}",
+                    author: rauthor,
+                    body: rp.body.trim().clone(),
+                    created_at_ms: now,
+                })
+            }
+            item.updated_at_ms = now
+            scm.upsert_review_annotation_row(to_pkg_ann(item)) catch { e => return .Err(std.text.show(e)) }
+            let count = scm.count_review_annotations() catch { e => return .Err(std.text.show(e)) }
+            .Ok(.Some((item, count)))
+        }
+    }
+    match updated_res {
+        .Err(msg) => if msg.starts_with("invalid:") { http.Response.error_json(400u16, "bad_request", msg[8u64..msg.len()]) } else { http.Response.error_json(500u16, "db_error", msg) }
+        .Ok(.None) => http.Response.error_json(404u16, "not_found", "annotation '${clean_id}' not found")
+        .Ok(.Some((ann, count))) => {
+            publish_annotations_event(fx, "updated", ann.thread_id, ann.file_path, count)
+            http.Response.json(200u16, ReviewAnnotationReplyPayload { ok: true, annotation: ann })
+        }
+    }
+}
+
+pub fn handle_review_annotations_delete(
+    fx: FalqRuntime,
+    id: str,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let clean_id = id.trim().clone()
+    if clean_id.is_empty() { return http.Response.error_json(400u16, "bad_request", "annotation id is required") }
+    let res: Result<Option<(str, str, u64)>, sql.Error> = store.run_store< Result<Option<(str, str, u64)>, sql.Error>>(fx.db) { mut _s =>
+        provide { store.DbViaFalq } { try scm.delete_review_annotation_by_id(clean_id) }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(.None) => http.Response.error_json(404u16, "not_found", "annotation '${clean_id}' not found")
+        .Ok(.Some((tid, fp, count))) => {
+            publish_annotations_event(fx, "deleted", tid, fp, count)
+            http.Response.json(200u16, ReviewAnnotationDeleteReply { ok: true, deleted: true, id: clean_id })
+        }
+    }
+}
+
+pub fn handle_review_annotations_reanchor(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let body = std.json.decode_bytes<ReviewAnnotationReanchorReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let file_path = body.file_path.trim().clone()
+    if file_path.is_empty() { return http.Response.error_json(400u16, "bad_request", "'file_path' is required") }
+    let worktree = if !body.worktree.trim().is_empty() { body.worktree.trim().clone() } else { body.worktree_path.trim().clone() }
+    let pkg_hunks: Vec<scm.DiffHunkRange> = if body.hunks.is_empty() && !worktree.is_empty() {
+        scm.compute_git_diff_hunks(worktree, file_path)
+    } else {
+        [to_pkg_hunk(h) for h in body.hunks]
+    }
+    let now = wall_ms()
+    let res: Result<(u64, Vec<ReviewAnnotation>, u64), sql.Error> = store.run_store< Result<(u64, Vec<ReviewAnnotation>, u64), sql.Error>>(fx.db) { mut _s =>
+        provide { store.DbViaFalq } {
+            try {
+                let (upd, anns, total) = scm.reanchor_open_annotations_in_db(worktree, file_path, pkg_hunks.view_of(), now)?
+                (upd, [from_pkg_ann(a) for a in anns], total)
+            }
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok((updated_count, file_anns, total)) => {
+            if updated_count > 0u64 { publish_annotations_event(fx, "reanchored", "", file_path, total) }
+            http.Response.json(200u16, ReviewAnnotationReanchorReply { ok: true, file_path: file_path, updated_count: updated_count, annotations: file_anns })
+        }
+    }
+}
+
+pub fn handle_review_annotations_send_batch(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = std.json.decode_bytes<ReviewAnnotationSendBatchReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let thread_id = body.thread_id.trim().clone()
+    let should_dispatch = body.dispatch || body.submit
+    let now = wall_ms()
+    let res: Result<(Vec<ReviewAnnotation>, u64), sql.Error> = store.run_store< Result<(Vec<ReviewAnnotation>, u64), sql.Error>>(fx.db) { mut _s =>
+        provide { store.DbViaFalq } {
+            try {
+                let (sel, total) = scm.select_batch_annotations_in_db(thread_id, body.annotation_ids.view_of(), body.resolve_after, now)?
+                ([from_pkg_ann(a) for a in sel], total)
+            }
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok((selected, total)) => {
+            let prompt = build_batched_annotations_prompt(selected.view_of())
+            let ids: Vec<str> = [a.id.clone() for a in selected]
+            if body.resolve_after && !ids.is_empty() { publish_annotations_event(fx, "batch_resolved", thread_id, "", total) }
+            let dispatched = false
+            let turn_id = ""
+            if should_dispatch && !thread_id.is_empty() && !prompt.is_empty() {
+                let op_id = "review-batch:${now}-${std.sync.next_unique_id()}"
+                let candidate_turn_id = "turn:${thread_id}:${op_id}"
+                match submit_turn(fx, agent.TurnJob { turn_id: candidate_turn_id.clone(), thread_id: thread_id.clone(), op_id: op_id, prompt: prompt.clone() }) {
+                    .Queued => { dispatched = true; turn_id = candidate_turn_id }
+                    .Duplicate { row } => { dispatched = true; turn_id = row.id }
+                    .Rejected { error } => return http.Response.error_json(500u16, "turn_dispatch_failed", error)
+                }
+            }
+            http.Response.json(200u16, ReviewAnnotationSendBatchReply { ok: true, count: ids.len(), annotation_ids: ids, prompt: prompt, dispatched: dispatched, turn_id: turn_id })
+        }
+    }
+}
+
+pub fn handle_review_attribution_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let file_path = query_value(req, "file").trim().clone()
+    let worktree_path = query_value(req, "worktree").trim().clone()
+    if file_path.is_empty() { return http.Response.error_json(400u16, "bad_request", "'file' query parameter is required") }
+    let res: Result<Vec<LineAttributionRange>, sql.Error> = store.run_store< Result<Vec<LineAttributionRange>, sql.Error>>(fx.db) { mut _s =>
+        provide { store.DbViaFalq } { try { [from_pkg_attr(r) for r in scm.load_file_attributions(worktree_path, file_path)?] } }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(ranges) => http.Response.json(200u16, LineAttributionReply { ok: true, file_path: file_path, worktree_path: worktree_path, ranges: ranges })
+    }
+}
+
+pub fn handle_review_attribution_post(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = std.json.decode_bytes<LineAttributionPostReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let file_path = body.file_path.trim().clone()
+    let worktree_path = body.worktree_path.trim().clone()
+    let thread_id = body.thread_id.trim().clone()
+    let origin = body.origin.trim().lower()
+    if file_path.is_empty() { return http.Response.error_json(400u16, "bad_request", "'file_path' is required") }
+    if origin != "ai" && origin != "human" { return http.Response.error_json(400u16, "bad_request", "'origin' must be 'ai' or 'human'") }
+    if body.start_line < 1i64 { return http.Response.error_json(400u16, "bad_request", "'start_line' must be >= 1") }
+    let end_line = if body.end_line == 0i64 { body.start_line } else { body.end_line }
+    if end_line < body.start_line { return http.Response.error_json(400u16, "bad_request", "'end_line' must be >= 'start_line'") }
+
+    let now = wall_ms()
+    let res: Result<Vec<LineAttributionRange>, sql.Error> = store.run_store< Result<Vec<LineAttributionRange>, sql.Error>>(fx.db) { mut _s =>
+        provide { store.DbViaFalq } {
+            try {
+                let existing = scm.load_file_attributions(worktree_path, file_path)?
+                let next_pkg = scm.apply_line_attribution(existing.view_of(), body.start_line, end_line, origin, body.turn_id.trim().clone(), now)
+                scm.replace_file_attributions(worktree_path, file_path, thread_id, next_pkg.view_of())?
+                [from_pkg_attr(r) for r in next_pkg]
+            }
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(ranges) => {
+            publish_attribution_event(fx, file_path, worktree_path, ranges.clone())
+            http.Response.json(200u16, LineAttributionReply { ok: true, file_path: file_path, worktree_path: worktree_path, ranges: ranges })
+        }
+    }
+}
+
+pub fn add_review_annotation_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/review/annotations", ROUTE_REVIEW_ANNOTATIONS_LIST, policy)?
+    b.add(.Post, "/api/v1/review/annotations", ROUTE_REVIEW_ANNOTATIONS_CREATE, policy)?
+    b.add(.Post, "/api/v1/review/annotations/reanchor", ROUTE_REVIEW_ANNOTATIONS_REANCHOR, policy)?
+    b.add(.Post, "/api/v1/review/annotations/send-batch", ROUTE_REVIEW_ANNOTATIONS_SEND_BATCH, policy)?
+    b.add(.Patch, "/api/v1/review/annotations/{id}", ROUTE_REVIEW_ANNOTATIONS_PATCH, policy)?
+    b.add(.Delete, "/api/v1/review/annotations/{id}", ROUTE_REVIEW_ANNOTATIONS_DELETE, policy)?
+    b.add(.Get, "/api/v1/review/attribution", ROUTE_REVIEW_ATTRIBUTION_GET, policy)?
+    b.add(.Post, "/api/v1/review/attribution", ROUTE_REVIEW_ATTRIBUTION_POST, policy)?
+}
+
+pub fn dispatch_review_annotation_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    if route_id >= ROUTE_REVIEW_ANNOTATIONS_LIST && route_id <= ROUTE_REVIEW_ATTRIBUTION_POST {
+        if !check_builtin_module_enabled(fx, "review") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'review' is disabled"))
+        }
+    }
+    match route_id {
+        ROUTE_REVIEW_ANNOTATIONS_LIST => .Some(handle_review_annotations_list(fx, req))
+        ROUTE_REVIEW_ANNOTATIONS_CREATE => .Some(handle_review_annotations_create(fx, req))
+        ROUTE_REVIEW_ANNOTATIONS_PATCH => .Some(handle_review_annotations_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_REVIEW_ANNOTATIONS_DELETE => .Some(handle_review_annotations_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_REVIEW_ANNOTATIONS_REANCHOR => .Some(handle_review_annotations_reanchor(fx, req))
+        ROUTE_REVIEW_ANNOTATIONS_SEND_BATCH => .Some(handle_review_annotations_send_batch(fx, req))
+        ROUTE_REVIEW_ATTRIBUTION_GET => .Some(handle_review_attribution_get(fx, req))
+        ROUTE_REVIEW_ATTRIBUTION_POST => .Some(handle_review_attribution_post(fx, req))
+        _ => .None
+    }
+}

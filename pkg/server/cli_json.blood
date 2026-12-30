@@ -1,0 +1,1241 @@
+/// First-class scriptable JSON CLI subcommands for Falq (`worktree`, `thread`, `review`, `plugin`,
+/// `theme`, `schedule`, `search`, `hibernation`). Every command talks to the live Falq daemon over
+/// `curl` using `FALQ_URL` (default `http://127.0.0.1:4243`) and optional `FALQ_ACCESS_KEY`, except
+/// `falq plugin check` and `falq theme derive` which run 100% locally offline.
+namespace server
+
+priv fn cj_daemon_url() -> str needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("FALQ_URL") ?? "").trim()
+    let base = if raw.is_empty() { "http://127.0.0.1:4243" } else { raw }
+    if base.ends_with("/") && base.len() > 1u64 {
+        base[0u64..(base.len() - 1u64)].clone()
+    } else {
+        base
+    }
+}
+
+priv fn cj_print(text: str) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())).is_ok()
+}
+
+priv fn cj_pretty_json(raw: str) -> str {
+    std.json.format_pretty(raw) ?? raw
+}
+
+priv fn cj_json_error(code: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.finish()
+}
+
+priv fn cj_emit_error(as_json: bool, code: str, message: str, exit_code: i32) -> i32 needs { std.sys.Stdio } {
+    if as_json {
+        let _ = cj_print("${cj_pretty_json(cj_json_error(code, message))}\n")
+    } else {
+        std.sys.Stdio.eprintln("falq: ${message}")
+    }
+    exit_code
+}
+
+priv fn cj_emit_usage(as_json: bool, usage: str) -> i32 needs { std.sys.Stdio } {
+    if as_json {
+        let _ = cj_print("${cj_pretty_json(cj_json_error("usage", usage))}\n")
+    } else {
+        std.sys.Stdio.eprintln(usage)
+    }
+    2i32
+}
+
+priv fn cj_url_encode(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for b in bytes {
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_safe = is_alpha || is_digit || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if is_safe {
+            let one: Vec<u8> = [b]
+            out.push((try std.text.from_utf8(one)).ok() ?? "")
+        } else {
+            let hi = (b / 16u8).to_u64()
+            let lo = (b % 16u8).to_u64()
+            out.push("%")
+            out.push(hex[hi..(hi + 1u64)].clone())
+            out.push(hex[lo..(lo + 1u64)].clone())
+        }
+    }
+    out
+}
+
+/// Calls the live Falq daemon HTTP API over `curl`, respecting `FALQ_URL` and `FALQ_ACCESS_KEY`.
+pub fn cli_http_json(
+    method: str,
+    path: str,
+    body: str = "",
+) -> Result<(u16, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = std.sys.Fs.exists(".") ?? false
+    let url = "${cj_daemon_url()}${path}"
+    let args: Vec<str> = [
+        "-sS",
+        "--max-time",
+        "10",
+        "-X",
+        method.clone(),
+        "-H",
+        "Accept: application/json",
+    ]
+    let key = (std.sys.Env.var("FALQ_ACCESS_KEY") ?? "").trim()
+    if !key.is_empty() {
+        let clean_key = key.replace("\r", "").replace("\n", "")
+        args.push("-H")
+        args.push("Authorization: Bearer ${clean_key}")
+    }
+    if !body.is_empty() {
+        args.push("-H")
+        args.push("Content-Type: application/json")
+        args.push("-d")
+        args.push(body.clone())
+    }
+    args.push("-w")
+    args.push("\n%{http_code}")
+    args.push(url)
+
+    let ran = std.sys.Process.run_status(std.sys.Command {
+        program: "curl",
+        args: move args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 12_000_000_000u64,
+    }) catch {
+        std.sys.IoError { .. } => return .Err("failed to execute curl")
+    }
+    if ran.timed_out {
+        return .Err("request to ${cj_daemon_url()} timed out")
+    }
+    let out = ran.stdout
+    let nl = (try out.rfind("\n")).ok()
+    let (resp_body, code_str) = match nl {
+        .Some(idx) => (out[0u64..idx].clone(), out[(idx + 1u64)..out.len()].trim())
+        .None => ("", out.trim())
+    }
+    let status_u64 = (try std.num.parse_u64(code_str)).ok() ?? 0u64
+    if status_u64 == 0u64 || status_u64 > 599u64 {
+        let err_detail = ran.stderr.trim()
+        let msg = if err_detail.is_empty() { "daemon unreachable at ${cj_daemon_url()}" } else { err_detail }
+        return .Err(msg)
+    }
+    .Ok((status_u64.to_u16(), resp_body))
+}
+
+priv fn cj_emit_http_result(
+    res: Result<(u16, str), str>,
+    as_json: bool,
+) -> i32 needs { std.sys.Stdio } {
+    match res {
+        .Err(msg) => cj_emit_error(as_json, "daemon_error", msg, 1i32)
+        .Ok((status, body)) => {
+            let ok = status >= 200u16 && status < 300u16
+            let trimmed = body.trim()
+            if as_json {
+                let payload = if trimmed.is_empty() {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_bool("ok", ok)
+                    w.field_i64("status", status.to_i64())
+                    w.end_object()
+                    w.finish()
+                } else {
+                    cj_pretty_json(trimmed)
+                }
+                let _ = cj_print("${payload}\n")
+            } else if !trimmed.is_empty() {
+                let _ = cj_print("${cj_pretty_json(trimmed)}\n")
+            } else if ok {
+                let _ = cj_print("ok (HTTP ${status})\n")
+            } else {
+                std.sys.Stdio.eprintln("falq: HTTP ${status}")
+            }
+            if ok { 0i32 } else { 1i32 }
+        }
+    }
+}
+
+priv fn cj_take_flag_val(args: [str], i: u64, flag: str) -> Result<(str, u64), str> {
+    let a = args[i]
+    let eq_prefix = "${flag}="
+    if a == flag {
+        if i + 1u64 >= args.len() {
+            return .Err("missing value for ${flag}")
+        }
+        .Ok((args[i + 1u64].clone(), i + 2u64))
+    } else if a.starts_with(eq_prefix) {
+        let v = a[eq_prefix.len()..a.len()].clone()
+        if v.is_empty() {
+            return .Err("missing value for ${flag}")
+        }
+        .Ok((v, i + 1u64))
+    } else {
+        .Err("unexpected flag ${a}")
+    }
+}
+
+priv fn cj_has_json_flag(args: [str]) -> bool {
+    for a in args {
+        if a == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 1. falq worktree
+// ============================================================================
+
+priv const WORKTREE_USAGE: str = "usage: falq worktree list|checkpoint|cleanup-preview|cleanup-run|preserved|ports [--worktree <path>] [--comment <text>] [--status todo|in-progress|in-review|completed] [--json]"
+
+@derive(Eq, Show)
+pub struct WorktreeCliArgs {
+    pub action: str = "list"
+    pub worktree: str = ""
+    pub comment: str = ""
+    pub status: str = ""
+    pub json: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_worktree_cli_args(args: [str]) -> Result<WorktreeCliArgs, str> {
+    let out = WorktreeCliArgs {}
+    let saw_action = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--worktree" || a.starts_with("--worktree=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--worktree")?
+            out.worktree = v
+            i = next_i
+        } else if a == "--comment" || a.starts_with("--comment=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--comment")?
+            out.comment = v
+            i = next_i
+        } else if a == "--status" || a.starts_with("--status=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--status")?
+            let norm = v.trim().lower()
+            if norm != "todo" && norm != "in-progress" && norm != "in-review" && norm != "completed" {
+                return .Err("invalid --status '${v}' (expected todo|in-progress|in-review|completed)")
+            }
+            out.status = norm
+            i = next_i
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}'")
+        } else if !saw_action {
+            out.action = a.trim().lower()
+            saw_action = true
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    if !out.help {
+        if out.action != "list" && out.action != "checkpoint" && out.action != "cleanup-preview"
+            && out.action != "cleanup-run" && out.action != "preserved" && out.action != "ports" {
+            return .Err("unknown worktree subcommand '${out.action}'")
+        }
+    }
+    .Ok(out)
+}
+
+@derive(Eq, Show)
+pub struct CliHttpRequestSpec {
+    pub method: str
+    pub path: str
+    pub body: str = ""
+}
+
+pub fn cli_worktree_request(parsed: WorktreeCliArgs) -> Option<CliHttpRequestSpec> {
+    match parsed.action {
+        "list" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/worktrees" })
+        "checkpoint" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.worktree.is_empty() { w.field_str("worktree", parsed.worktree) }
+            if !parsed.comment.is_empty() { w.field_str("comment", parsed.comment) }
+            if !parsed.status.is_empty() { w.field_str("status", parsed.status) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/worktrees/checkpoints", body: w.finish() })
+        }
+        "cleanup-preview" => {
+            let path = if parsed.worktree.is_empty() {
+                "/api/v1/worktrees/cleanup/preview"
+            } else {
+                "/api/v1/worktrees/cleanup/preview?worktree=${cj_url_encode(parsed.worktree)}"
+            }
+            .Some(CliHttpRequestSpec { method: "GET", path: path })
+        }
+        "cleanup-run" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.worktree.is_empty() { w.field_str("worktree", parsed.worktree) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/worktrees/cleanup/run", body: w.finish() })
+        }
+        "preserved" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/worktrees/preserved-branches" })
+        "ports" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/worktrees/ports" })
+        _ => .None
+    }
+}
+
+pub fn run_cli_worktree(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_worktree_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${WORKTREE_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${WORKTREE_USAGE}\n")
+        return 0i32
+    }
+    match cli_worktree_request(parsed) {
+        .Some(spec) => cj_emit_http_result(cli_http_json(spec.method, spec.path, spec.body), parsed.json)
+        .None => cj_emit_usage(parsed.json, WORKTREE_USAGE)
+    }
+}
+
+// ============================================================================
+// 2. falq thread
+// ============================================================================
+
+priv const THREAD_USAGE: str = "usage: falq thread list|get|search|send [--id <id>] [--query <q>] [--prompt <text>] [--json]"
+
+@derive(Eq, Show)
+pub struct ThreadCliArgs {
+    pub action: str = "list"
+    pub id: str = ""
+    pub query: str = ""
+    pub prompt: str = ""
+    pub json: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_thread_cli_args(args: [str]) -> Result<ThreadCliArgs, str> {
+    let out = ThreadCliArgs {}
+    let saw_action = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--id" || a.starts_with("--id=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--id")?
+            out.id = v
+            i = next_i
+        } else if a == "--query" || a.starts_with("--query=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--query")?
+            out.query = v
+            i = next_i
+        } else if a == "--prompt" || a.starts_with("--prompt=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--prompt")?
+            out.prompt = v
+            i = next_i
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}'")
+        } else if !saw_action {
+            out.action = a.trim().lower()
+            saw_action = true
+            i += 1u64
+        } else if out.action == "get" && out.id.is_empty() {
+            out.id = a.clone()
+            i += 1u64
+        } else if out.action == "search" && out.query.is_empty() {
+            out.query = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    if !out.help {
+        if out.action != "list" && out.action != "get" && out.action != "search" && out.action != "send" {
+            return .Err("unknown thread subcommand '${out.action}'")
+        }
+        if (out.action == "get" || out.action == "send") && out.id.is_empty() {
+            return .Err("thread ${out.action} requires --id <id>")
+        }
+        if out.action == "search" && out.query.is_empty() {
+            return .Err("thread search requires --query <q>")
+        }
+        if out.action == "send" && out.prompt.is_empty() {
+            return .Err("thread send requires --prompt <text>")
+        }
+    }
+    .Ok(out)
+}
+
+pub fn run_cli_thread(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_thread_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${THREAD_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${THREAD_USAGE}\n")
+        return 0i32
+    }
+    match parsed.action {
+        "list" => cj_emit_http_result(cli_http_json("GET", "/api/v1/threads"), parsed.json)
+        "get" => cj_emit_http_result(cli_http_json("GET", "/api/v1/threads/${cj_url_encode(parsed.id)}"), parsed.json)
+        "search" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("query", parsed.query)
+            w.end_object()
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/threads/search", w.finish()), parsed.json)
+        }
+        "send" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("prompt", parsed.prompt)
+            w.end_object()
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/threads/${cj_url_encode(parsed.id)}/send", w.finish()), parsed.json)
+        }
+        _ => cj_emit_usage(parsed.json, THREAD_USAGE)
+    }
+}
+
+// ============================================================================
+// 3. falq review
+// ============================================================================
+
+priv const REVIEW_USAGE: str = "usage: falq review annotations|annotate|resolve|send-batch|attribution [--thread <id>] [--file <path>] [--start <n>] [--end <n>] [--body <text>] [--id <id>] [--json]"
+
+@derive(Eq, Show)
+pub struct ReviewCliArgs {
+    pub action: str = "annotations"
+    pub thread: str = ""
+    pub file: str = ""
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub body: str = ""
+    pub id: str = ""
+    pub json: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_review_cli_args(args: [str]) -> Result<ReviewCliArgs, str> {
+    let out = ReviewCliArgs {}
+    let saw_action = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--thread" || a.starts_with("--thread=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--thread")?
+            out.thread = v
+            i = next_i
+        } else if a == "--file" || a.starts_with("--file=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--file")?
+            out.file = v
+            i = next_i
+        } else if a == "--start" || a.starts_with("--start=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--start")?
+            let .Some(n) = (try std.num.parse_u64(v.trim())).ok() else { return .Err("invalid --start '${v}'") }
+            out.start = n
+            i = next_i
+        } else if a == "--end" || a.starts_with("--end=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--end")?
+            let .Some(n) = (try std.num.parse_u64(v.trim())).ok() else { return .Err("invalid --end '${v}'") }
+            out.end = n
+            i = next_i
+        } else if a == "--body" || a.starts_with("--body=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--body")?
+            out.body = v
+            i = next_i
+        } else if a == "--id" || a.starts_with("--id=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--id")?
+            out.id = v
+            i = next_i
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}'")
+        } else if !saw_action {
+            out.action = a.trim().lower()
+            saw_action = true
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    if !out.help {
+        if out.action != "annotations" && out.action != "annotate" && out.action != "resolve"
+            && out.action != "send-batch" && out.action != "attribution" {
+            return .Err("unknown review subcommand '${out.action}'")
+        }
+        if out.action == "annotate" && (out.file.is_empty() || out.body.is_empty()) {
+            return .Err("review annotate requires --file <path> and --body <text>")
+        }
+        if out.action == "resolve" && out.id.is_empty() {
+            return .Err("review resolve requires --id <id>")
+        }
+    }
+    .Ok(out)
+}
+
+pub fn cli_review_request(parsed: ReviewCliArgs) -> Option<CliHttpRequestSpec> {
+    match parsed.action {
+        "annotations" => {
+            let path = if parsed.thread.is_empty() {
+                "/api/v1/review/annotations"
+            } else {
+                "/api/v1/review/annotations?thread=${cj_url_encode(parsed.thread)}"
+            }
+            .Some(CliHttpRequestSpec { method: "GET", path: path })
+        }
+        "annotate" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.thread.is_empty() { w.field_str("thread_id", parsed.thread) }
+            w.field_str("file", parsed.file)
+            if parsed.start > 0u64 { w.field_u64("start_line", parsed.start) }
+            if parsed.end > 0u64 { w.field_u64("end_line", parsed.end) }
+            w.field_str("body", parsed.body)
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/review/annotations", body: w.finish() })
+        }
+        "resolve" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("status", "resolved")
+            if !parsed.thread.is_empty() { w.field_str("thread_id", parsed.thread) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "PATCH", path: "/api/v1/review/annotations/${cj_url_encode(parsed.id)}", body: w.finish() })
+        }
+        "send-batch" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.thread.is_empty() { w.field_str("thread_id", parsed.thread) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/review/annotations/send-batch", body: w.finish() })
+        }
+        "attribution" => {
+            let q: Vec<str> = []
+            if !parsed.thread.is_empty() { q.push("thread=${cj_url_encode(parsed.thread)}") }
+            if !parsed.file.is_empty() { q.push("file=${cj_url_encode(parsed.file)}") }
+            let path = if q.is_empty() {
+                "/api/v1/review/attribution"
+            } else {
+                "/api/v1/review/attribution?${std.text.join(q, "&")}"
+            }
+            .Some(CliHttpRequestSpec { method: "GET", path: path })
+        }
+        _ => .None
+    }
+}
+
+pub fn run_cli_review(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_review_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${REVIEW_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${REVIEW_USAGE}\n")
+        return 0i32
+    }
+    match cli_review_request(parsed) {
+        .Some(spec) => cj_emit_http_result(cli_http_json(spec.method, spec.path, spec.body), parsed.json)
+        .None => cj_emit_usage(parsed.json, REVIEW_USAGE)
+    }
+}
+
+// ============================================================================
+// 4. falq plugin
+// ============================================================================
+
+priv const PLUGIN_USAGE: str = "usage: falq plugin list|new|use|check|catalog-list|catalog-add|catalog-refresh|catalog-remove|install [<id_or_path>] [<provider_plugin>] [--url <git_url>] [--ref <ref>] [--catalog <id>] [--json]"
+
+@derive(Eq, Show)
+pub struct PluginCliArgs {
+    pub action: str = "list"
+    pub target: str = ""
+    pub second: str = ""
+    pub url: str = ""
+    pub git_ref: str = ""
+    pub catalog: str = ""
+    pub json: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_plugin_cli_args(args: [str]) -> Result<PluginCliArgs, str> {
+    let out = PluginCliArgs {}
+    let saw_action = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--url" || a.starts_with("--url=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--url")?
+            out.url = v
+            i = next_i
+        } else if a == "--ref" || a.starts_with("--ref=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--ref")?
+            out.git_ref = v
+            i = next_i
+        } else if a == "--catalog" || a.starts_with("--catalog=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--catalog")?
+            out.catalog = v
+            i = next_i
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}'")
+        } else if !saw_action {
+            out.action = a.trim().lower()
+            saw_action = true
+            i += 1u64
+        } else if out.target.is_empty() {
+            out.target = a.clone()
+            i += 1u64
+        } else if out.second.is_empty() {
+            out.second = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    if !out.help {
+        if out.action != "list" && out.action != "new" && out.action != "use" && out.action != "check"
+            && out.action != "catalog-list" && out.action != "catalog-add" && out.action != "catalog-refresh"
+            && out.action != "catalog-remove" && out.action != "install" {
+            return .Err("unknown plugin subcommand '${out.action}'")
+        }
+        if out.action == "new" && out.target.is_empty() {
+            return .Err("plugin new requires <plugin_id>")
+        }
+        if out.action == "use" && (out.target.is_empty() || out.second.is_empty()) {
+            return .Err("plugin use requires <contract_id> <plugin_id>")
+        }
+        if out.action == "check" && out.target.is_empty() {
+            return .Err("plugin check requires <path/to/panel.json or plugin_dir>")
+        }
+        if out.action == "catalog-add" && out.url.is_empty() {
+            return .Err("plugin catalog-add requires --url <git_url>")
+        }
+        if out.action == "catalog-remove" && out.target.is_empty() && out.catalog.is_empty() {
+            return .Err("plugin catalog-remove requires <id> or --catalog <id>")
+        }
+        if out.action == "install" && out.target.is_empty() && out.url.is_empty() {
+            return .Err("plugin install requires <id> or --url <git_url>")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn cj_render_panel_check(path: str, res: agent.PanelCheckResult) -> str {
+    let status = if res.ok { "ok" } else { "failed" }
+    let out = "panel check ${path}: ${status} (nodes=${res.node_count}, max_depth=${res.max_depth}, interactive=${res.interactive_count}, web_ready=${res.web_ready}, mobile_ready=${res.mobile_ready})\n"
+    for d in res.diagnostics {
+        out.push("  [${d.severity}] ${d.path} (${d.code}): ${d.message}\n")
+    }
+    out
+}
+
+pub fn run_cli_plugin(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_plugin_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${PLUGIN_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${PLUGIN_USAGE}\n")
+        return 0i32
+    }
+    match parsed.action {
+        "new" => {
+            let pid = parsed.target.trim()
+            if !ext.is_valid_ident(pid) {
+                return cj_emit_error(parsed.json, "invalid_id", "plugin id '${pid}' must match [a-zA-Z0-9._-]+", 2i32)
+            }
+            let dir = if parsed.second.is_empty() { pid.clone() } else { parsed.second.clone() }
+            let ui_dir = std.path.join(dir, "ui")
+            if (try std.sys.Fs.make_dir_all(ui_dir)).is_err() {
+                return cj_emit_error(parsed.json, "io_error", "cannot create directory '${dir}'", 1i32)
+            }
+            let manifest_json = "{\n  \"id\": ${std.json.encode(pid)},\n  \"version\": \"0.1.0\",\n  \"api_range\": \"^1.0.0\",\n  \"name\": ${std.json.encode(pid)},\n  \"docs_paths\": [\"README.md\"]\n}\n"
+            let ui_tsx = "import { definePlugin, Tokens } from \"@falq/sdk\";\n\nexport default definePlugin({\n  id: ${std.json.encode(pid)},\n  version: \"0.1.0\",\n  apiRange: \"^1.0.0\",\n  ui: {\n    tokens: [[Tokens.RunHead, ({ BuiltIn }) => <BuiltIn />]],\n  },\n});\n"
+            let readme = "# ${pid}\n\nFalq plugin scaffolded with `falq plugin new ${pid}`.\n"
+            let _ = (try std.sys.write_text(std.path.join(dir, "manifest.json"), manifest_json)).is_ok()
+            let _ = (try std.sys.write_text(std.path.join(ui_dir, "index.tsx"), ui_tsx)).is_ok()
+            let _ = (try std.sys.write_text(std.path.join(dir, "README.md"), readme)).is_ok()
+            let _ = cj_print("{\"ok\":true,\"plugin_id\":${std.json.encode(pid)},\"dir\":${std.json.encode(dir)}}\n")
+            0i32
+        }
+        "use" => {
+            let body = "{\"contract_id\":${std.json.encode(parsed.target)},\"plugin_id\":${std.json.encode(parsed.second)}}"
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/extensions/services/use", body), parsed.json)
+        }
+        "check" => {
+            let manifest_candidate = std.path.join(parsed.target, "manifest.json")
+            if std.sys.Fs.exists(manifest_candidate) ?? false {
+                let raw_m = (try std.sys.Fs.read_text(manifest_candidate)).ok() ?? ""
+                let has_readme = std.sys.Fs.exists(std.path.join(parsed.target, "README.md")) ?? false
+                let ok_json = (try std.json.Value.parse(raw_m)).is_ok()
+                let _ = cj_print("{\"ok\":${ok_json},\"kind\":\"plugin_dir\",\"dir\":${std.json.encode(parsed.target)},\"has_readme\":${has_readme}}\n")
+                return if ok_json { 0i32 } else { 1i32 }
+            }
+            let raw = try {
+                std.sys.Fs.read_text(parsed.target)?
+            } catch {
+                std.sys.IoError { .. } => return cj_emit_error(parsed.json, "io_error", "cannot read panel file: ${parsed.target}", 1i32)
+                std.Malformed { .. } => return cj_emit_error(parsed.json, "malformed_utf8", "panel file is not valid utf-8: ${parsed.target}", 1i32)
+            }
+            let res = agent.validate_declarative_panel(raw)
+            if parsed.json {
+                let _ = cj_print("${cj_pretty_json(std.json.encode(res))}\n")
+            } else {
+                let _ = cj_print(cj_render_panel_check(parsed.target, res))
+            }
+            if res.ok { 0i32 } else { 1i32 }
+        }
+        "list" => cj_emit_http_result(cli_http_json("GET", "/api/v1/plugins"), parsed.json)
+        "catalog-list" => cj_emit_http_result(cli_http_json("GET", "/api/v1/plugins/catalogs"), parsed.json)
+        "catalog-add" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.target.is_empty() { w.field_str("id", parsed.target) }
+            else if !parsed.catalog.is_empty() { w.field_str("id", parsed.catalog) }
+            w.field_str("url", parsed.url)
+            if !parsed.git_ref.is_empty() { w.field_str("ref", parsed.git_ref) }
+            w.end_object()
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/plugins/catalogs", w.finish()), parsed.json)
+        }
+        "catalog-refresh" => {
+            let cat_id = if !parsed.target.is_empty() { parsed.target.clone() } else { parsed.catalog.clone() }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !cat_id.is_empty() { w.field_str("id", cat_id) }
+            w.end_object()
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/plugins/catalogs/refresh", w.finish()), parsed.json)
+        }
+        "catalog-remove" => {
+            let cat_id = if !parsed.target.is_empty() { parsed.target.clone() } else { parsed.catalog.clone() }
+            cj_emit_http_result(cli_http_json("DELETE", "/api/v1/plugins/catalogs/${cj_url_encode(cat_id)}"), parsed.json)
+        }
+        "install" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.target.is_empty() { w.field_str("id", parsed.target) }
+            if !parsed.url.is_empty() { w.field_str("url", parsed.url) }
+            if !parsed.git_ref.is_empty() { w.field_str("ref", parsed.git_ref) }
+            if !parsed.catalog.is_empty() { w.field_str("catalog", parsed.catalog) }
+            w.end_object()
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/plugins/catalogs/install", w.finish()), parsed.json)
+        }
+        _ => cj_emit_usage(parsed.json, PLUGIN_USAGE)
+    }
+}
+
+/// `falq call <plugin>.<op> [json_payload] [--json]`: invokes a 1-manifest projected plugin action.
+pub fn run_cli_call(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let as_json = cj_has_json_flag(args)
+    let pos: Vec<str> = []
+    for a in args {
+        if a == "--help" || a == "-h" {
+            let _ = cj_print("usage: falq call <plugin>.<op> [json_body] [--json]\n")
+            return 0i32
+        }
+        if a != "--json" { pos.push(a.clone()) }
+    }
+    if pos.is_empty() || !pos[0u64].contains(".") {
+        return cj_emit_error(as_json, "invalid_args", "usage: falq call <plugin>.<op> [json_body] [--json]", 2i32)
+    }
+    let parts = pos[0u64].split(".")
+    if parts.len() < 2u64 || parts[0u64].is_empty() || parts[1u64].is_empty() {
+        return cj_emit_error(as_json, "invalid_args", "target must be <plugin>.<op>", 2i32)
+    }
+    let plugin_id = parts[0u64].clone()
+    let op = parts[1u64].clone()
+    let body = if pos.len() >= 2u64 { pos[1u64].clone() } else { "{}" }
+    cj_emit_http_result(cli_http_json("POST", "/api/v1/extensions/${cj_url_encode(plugin_id)}/call/${cj_url_encode(op)}", body), as_json)
+}
+
+// ============================================================================
+// 5. falq theme
+// ============================================================================
+
+priv const THEME_USAGE: str = "usage: falq theme list|set|derive [<theme_id>] [--surface <hex>] [--accent <hex>] [--mode dark|light] [--radius <px>] [--density compact|comfortable|spacious] [--save <id>] [--apply] [--json]"
+
+@derive(Eq, Show)
+pub struct ThemeCliArgs {
+    pub action: str = "list"
+    pub theme_id: str = ""
+    pub surface: str = ""
+    pub accent: str = ""
+    pub mode: str = ""
+    pub radius: str = ""
+    pub density: str = ""
+    pub save: str = ""
+    pub apply: bool = false
+    pub json: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_theme_cli_args(args: [str]) -> Result<ThemeCliArgs, str> {
+    let out = ThemeCliArgs {}
+    let saw_action = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--apply" {
+            out.apply = true
+            i += 1u64
+        } else if a == "--surface" || a.starts_with("--surface=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--surface")?
+            out.surface = v
+            i = next_i
+        } else if a == "--accent" || a.starts_with("--accent=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--accent")?
+            out.accent = v
+            i = next_i
+        } else if a == "--mode" || a.starts_with("--mode=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--mode")?
+            let norm = v.trim().lower()
+            if norm != "dark" && norm != "light" {
+                return .Err("invalid --mode '${v}' (expected dark|light)")
+            }
+            out.mode = norm
+            i = next_i
+        } else if a == "--radius" || a.starts_with("--radius=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--radius")?
+            out.radius = v
+            i = next_i
+        } else if a == "--density" || a.starts_with("--density=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--density")?
+            let norm = v.trim().lower()
+            if norm != "compact" && norm != "comfortable" && norm != "spacious" {
+                return .Err("invalid --density '${v}' (expected compact|comfortable|spacious)")
+            }
+            out.density = norm
+            i = next_i
+        } else if a == "--save" || a.starts_with("--save=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--save")?
+            out.save = v
+            i = next_i
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}'")
+        } else if !saw_action {
+            out.action = a.trim().lower()
+            saw_action = true
+            i += 1u64
+        } else if out.theme_id.is_empty() {
+            out.theme_id = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    if !out.help {
+        if out.action != "list" && out.action != "set" && out.action != "derive" {
+            return .Err("unknown theme subcommand '${out.action}'")
+        }
+        if out.action == "set" && out.theme_id.is_empty() {
+            return .Err("theme set requires <theme_id>")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn cj_build_theme_seed_json(parsed: ThemeCliArgs) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let id = if !parsed.save.is_empty() {
+        parsed.save.clone()
+    } else if !parsed.theme_id.is_empty() {
+        parsed.theme_id.clone()
+    } else {
+        "custom"
+    }
+    w.field_str("id", id)
+    if !parsed.surface.is_empty() { w.field_str("surface", parsed.surface) }
+    if !parsed.accent.is_empty() { w.field_str("accent", parsed.accent) }
+    if !parsed.mode.is_empty() { w.field_str("mode", parsed.mode) }
+    if !parsed.radius.is_empty() { w.field_str("radius", parsed.radius) }
+    if !parsed.density.is_empty() { w.field_str("density", parsed.density) }
+    if !parsed.save.is_empty() { w.field_str("save", parsed.save) }
+    if parsed.apply { w.field_bool("apply", true) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn cli_theme_request(parsed: ThemeCliArgs) -> Option<CliHttpRequestSpec> {
+    match parsed.action {
+        "list" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/theme" })
+        "set" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("theme", parsed.theme_id)
+            if !parsed.mode.is_empty() { w.field_str("appearance", parsed.mode) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/theme", body: w.finish() })
+        }
+        _ => .None
+    }
+}
+
+pub fn run_cli_theme(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_theme_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${THEME_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${THEME_USAGE}\n")
+        return 0i32
+    }
+    match parsed.action {
+        "list" | "set" => {
+            if cli_theme_request(parsed) is .Some(spec) {
+                cj_emit_http_result(cli_http_json(spec.method, spec.path, spec.body), parsed.json)
+            } else {
+                cj_emit_usage(parsed.json, THEME_USAGE)
+            }
+        }
+        "derive" => {
+            let seed_text = cj_build_theme_seed_json(parsed)
+            if !parsed.save.is_empty() || parsed.apply {
+                return cj_emit_http_result(cli_http_json("POST", "/api/v1/theme/derive", seed_text), parsed.json)
+            }
+            let seed_val = (try std.json.Value.parse(seed_text)).ok() ?? .Null
+            let derived = match agent.derive_theme_from_seed_json(seed_val) {
+                .Ok(v) => v
+                .Err(msg) => return cj_emit_error(parsed.json, "theme_derive_error", msg, 1i32)
+            }
+            let encoded = cj_pretty_json(std.json.encode(derived))
+            if parsed.json {
+                let _ = cj_print("${encoded}\n")
+            } else {
+                let id_str = if derived.get_view("id") is .Some(v) { v.as_str() ?? "custom" } else { "custom" }
+                let mode_str = if derived.get_view("mode") is .Some(v) { v.as_str() ?? "dark" } else { "dark" }
+                let _ = cj_print("derived theme '${id_str}' (mode=${mode_str})\n${encoded}\n")
+            }
+            0i32
+        }
+        _ => cj_emit_usage(parsed.json, THEME_USAGE)
+    }
+}
+
+// ============================================================================
+// 6. falq schedule
+// ============================================================================
+
+priv const SCHEDULE_USAGE: str = "usage: falq schedule list|create|update|delete|run [--id <id>] [--name <name>] [--schedule <cron>] [--prompt <text>] [--enabled true|false] [--json]"
+
+@derive(Eq, Show)
+pub struct ScheduleCliArgs {
+    pub action: str = "list"
+    pub id: str = ""
+    pub name: str = ""
+    pub schedule: str = ""
+    pub prompt: str = ""
+    pub has_enabled: bool = false
+    pub enabled: bool = true
+    pub json: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_schedule_cli_args(args: [str]) -> Result<ScheduleCliArgs, str> {
+    let out = ScheduleCliArgs {}
+    let saw_action = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--id" || a.starts_with("--id=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--id")?
+            out.id = v
+            i = next_i
+        } else if a == "--name" || a.starts_with("--name=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--name")?
+            out.name = v
+            i = next_i
+        } else if a == "--schedule" || a.starts_with("--schedule=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--schedule")?
+            out.schedule = v
+            i = next_i
+        } else if a == "--prompt" || a.starts_with("--prompt=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--prompt")?
+            out.prompt = v
+            i = next_i
+        } else if a == "--enabled" || a.starts_with("--enabled=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--enabled")?
+            let norm = v.trim().lower()
+            if norm == "true" {
+                out.has_enabled = true
+                out.enabled = true
+            } else if norm == "false" {
+                out.has_enabled = true
+                out.enabled = false
+            } else {
+                return .Err("invalid --enabled '${v}' (expected true|false)")
+            }
+            i = next_i
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}'")
+        } else if !saw_action {
+            out.action = a.trim().lower()
+            saw_action = true
+            i += 1u64
+        } else if (out.action == "delete" || out.action == "run" || out.action == "update") && out.id.is_empty() {
+            out.id = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    if !out.help {
+        if out.action != "list" && out.action != "create" && out.action != "update"
+            && out.action != "delete" && out.action != "run" {
+            return .Err("unknown schedule subcommand '${out.action}'")
+        }
+        if out.action == "create" && (out.name.is_empty() || out.schedule.is_empty() || out.prompt.is_empty()) {
+            return .Err("schedule create requires --name, --schedule, and --prompt")
+        }
+        if (out.action == "update" || out.action == "delete" || out.action == "run") && out.id.is_empty() {
+            return .Err("schedule ${out.action} requires --id <id>")
+        }
+    }
+    .Ok(out)
+}
+
+pub fn run_cli_schedule(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_schedule_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${SCHEDULE_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${SCHEDULE_USAGE}\n")
+        return 0i32
+    }
+    match parsed.action {
+        "list" => cj_emit_http_result(cli_http_json("GET", "/api/v1/routines"), parsed.json)
+        "create" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.id.is_empty() { w.field_str("id", parsed.id) }
+            w.field_str("name", parsed.name)
+            w.field_str("schedule", parsed.schedule)
+            w.field_str("prompt", parsed.prompt)
+            if parsed.has_enabled { w.field_bool("enabled", parsed.enabled) }
+            w.end_object()
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/routines", w.finish()), parsed.json)
+        }
+        "update" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !parsed.id.is_empty() { w.field_str("id", parsed.id) }
+            if !parsed.name.is_empty() { w.field_str("name", parsed.name) }
+            if !parsed.schedule.is_empty() { w.field_str("schedule", parsed.schedule) }
+            if !parsed.prompt.is_empty() { w.field_str("prompt", parsed.prompt) }
+            if parsed.has_enabled { w.field_bool("enabled", parsed.enabled) }
+            w.end_object()
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/routines", w.finish()), parsed.json)
+        }
+        "delete" => cj_emit_http_result(cli_http_json("DELETE", "/api/v1/routines/${cj_url_encode(parsed.id)}"), parsed.json)
+        "run" => cj_emit_http_result(cli_http_json("POST", "/api/v1/routines/${cj_url_encode(parsed.id)}/run", "{}"), parsed.json)
+        _ => cj_emit_usage(parsed.json, SCHEDULE_USAGE)
+    }
+}
+
+// ============================================================================
+// 7. falq search
+// ============================================================================
+
+priv const SEARCH_USAGE: str = "usage: falq search <query> [--project <p>] [--harness <h>] [--branch <b>] [--limit <n>] [--json]"
+
+@derive(Eq, Show)
+pub struct SearchCliArgs {
+    pub query: str = ""
+    pub project: str = ""
+    pub harness: str = ""
+    pub branch: str = ""
+    pub limit: u64 = 0u64
+    pub json: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_search_cli_args(args: [str]) -> Result<SearchCliArgs, str> {
+    let out = SearchCliArgs {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--project" || a.starts_with("--project=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--project")?
+            out.project = v
+            i = next_i
+        } else if a == "--harness" || a.starts_with("--harness=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--harness")?
+            out.harness = v
+            i = next_i
+        } else if a == "--branch" || a.starts_with("--branch=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--branch")?
+            out.branch = v
+            i = next_i
+        } else if a == "--limit" || a.starts_with("--limit=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--limit")?
+            let .Some(n) = (try std.num.parse_u64(v.trim())).ok() else { return .Err("invalid --limit '${v}'") }
+            out.limit = n
+            i = next_i
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}'")
+        } else if out.query.is_empty() {
+            out.query = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    if !out.help && out.query.is_empty() {
+        return .Err("search requires <query>")
+    }
+    .Ok(out)
+}
+
+pub fn run_cli_search(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_search_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${SEARCH_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${SEARCH_USAGE}\n")
+        return 0i32
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("query", parsed.query)
+    if !parsed.project.is_empty() { w.field_str("project", parsed.project) }
+    if !parsed.harness.is_empty() { w.field_str("harness", parsed.harness) }
+    if !parsed.branch.is_empty() { w.field_str("branch", parsed.branch) }
+    if parsed.limit > 0u64 { w.field_u64("limit", parsed.limit) }
+    w.end_object()
+    cj_emit_http_result(cli_http_json("POST", "/api/v1/threads/search", w.finish()), parsed.json)
+}
+
+// ============================================================================
+// 8. falq hibernation
+// ============================================================================
+
+priv const HIBERNATION_USAGE: str = "usage: falq hibernation status|enable|disable|sweep [--idle-minutes <n>] [--json]"
+
+@derive(Eq, Show)
+pub struct HibernationCliArgs {
+    pub action: str = "status"
+    pub idle_minutes: u64 = 0u64
+    pub json: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_hibernation_cli_args(args: [str]) -> Result<HibernationCliArgs, str> {
+    let out = HibernationCliArgs {}
+    let saw_action = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            out.help = true
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+            i += 1u64
+        } else if a == "--idle-minutes" || a.starts_with("--idle-minutes=") {
+            let (v, next_i) = cj_take_flag_val(args, i, "--idle-minutes")?
+            let .Some(n) = (try std.num.parse_u64(v.trim())).ok() else { return .Err("invalid --idle-minutes '${v}'") }
+            out.idle_minutes = n
+            i = next_i
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}'")
+        } else if !saw_action {
+            out.action = a.trim().lower()
+            saw_action = true
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '${a}'")
+        }
+    }
+    if !out.help {
+        if out.action != "status" && out.action != "enable" && out.action != "disable" && out.action != "sweep" {
+            return .Err("unknown hibernation subcommand '${out.action}'")
+        }
+    }
+    .Ok(out)
+}
+
+pub fn cli_hibernation_request(parsed: HibernationCliArgs) -> Option<CliHttpRequestSpec> {
+    match parsed.action {
+        "status" => .Some(CliHttpRequestSpec { method: "GET", path: "/api/v1/hibernation/policy" })
+        "enable" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("enabled", true)
+            if parsed.idle_minutes > 0u64 { w.field_u64("idle_minutes", parsed.idle_minutes) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/hibernation/policy", body: w.finish() })
+        }
+        "disable" => .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/hibernation/policy", body: "{\"enabled\":false}" })
+        "sweep" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if parsed.idle_minutes > 0u64 { w.field_u64("idle_minutes", parsed.idle_minutes) }
+            w.end_object()
+            .Some(CliHttpRequestSpec { method: "POST", path: "/api/v1/hibernation/sweep", body: w.finish() })
+        }
+        _ => .None
+    }
+}
+
+pub fn run_cli_hibernation(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = match parse_hibernation_cli_args(args) {
+        .Ok(p) => p
+        .Err(why) => return cj_emit_error(cj_has_json_flag(args), "invalid_args", "${why}\n${HIBERNATION_USAGE}", 2i32)
+    }
+    if parsed.help {
+        let _ = cj_print("${HIBERNATION_USAGE}\n")
+        return 0i32
+    }
+    match cli_hibernation_request(parsed) {
+        .Some(spec) => cj_emit_http_result(cli_http_json(spec.method, spec.path, spec.body), parsed.json)
+        .None => cj_emit_usage(parsed.json, HIBERNATION_USAGE)
+    }
+}

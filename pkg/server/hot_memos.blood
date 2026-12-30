@@ -1,0 +1,228 @@
+/// What requests that come all the time worked out last, for as long as nothing it was worked out from changes.
+namespace server
+
+pub struct HotMemos {
+    pub harnesses: HarnessLook = HarnessLook {}
+    /// The worktrees that were proved to belong to a project, by its directory and theirs.
+    pub worktrees: WarmCache<ProvedWorktree> = WarmCache.new<ProvedWorktree>(MAX_MEMOS)
+    /// How full the context window of a thread is, by its id.
+    pub context: WarmCache<ContextFill> = WarmCache.new<ContextFill>(MAX_MEMOS)
+    /// Cached `df -kP` disk headroom samples (15s TTL) to avoid forking `df` on every pressure/diagnostics request.
+    pub disk_space: WarmCache<DiskSpaceMemo> = WarmCache.new<DiskSpaceMemo>(64u64)
+}
+
+pub struct DiskSpaceMemo {
+    pub sampled_ns: u64
+    pub total_bytes: u64
+    pub avail_bytes: u64
+    pub mount_path: str
+}
+
+priv const DISK_MEMO_TTL_NS: u64 = 15_000_000_000u64
+
+/// Returns cached disk space headroom for `path` (15s TTL) via `HotMemos`, avoiding repeated `df` forks.
+pub fn sample_disk_space_cached(fx: FalqRuntime, path: str) -> Option<(u64, u64, str)> needs { std.sys.Clock, std.sys.Process } {
+    let key = if path.trim().is_empty() { "/" } else { path.trim().clone() }
+    let now_ns = std.sys.Clock.now()
+    let hit = lock_state<HotMemos, Option<(u64, u64, str)>>(fx.memos) { mut m =>
+        m.disk_space.look(key) { mut entry =>
+            if now_ns >= entry.sampled_ns && (now_ns - entry.sampled_ns) < DISK_MEMO_TTL_NS {
+                .Some((entry.total_bytes, entry.avail_bytes, entry.mount_path.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    if hit.is_some() {
+        return hit
+    }
+    let fresh = sample_disk_space(key)
+    if fresh is .Some((total, avail, mount)) {
+        lock_state<HotMemos, ()>(fx.memos) { mut m =>
+            m.disk_space.put(key, DiskSpaceMemo {
+                sampled_ns: now_ns,
+                total_bytes: total,
+                avail_bytes: avail,
+                mount_path: mount.clone(),
+            })
+        }
+        return .Some((total, avail, mount))
+    }
+    .None
+}
+
+/// The harnesses found on the `PATH`, and the configuration they were looked for with.
+pub struct HarnessLook {
+    pub configured: str = ""
+    pub looked_ns: u64 = 0u64
+    pub found: Vec<agent.HarnessProbeResult> = []
+}
+
+pub struct ProvedWorktree {
+    pub real: str
+    /// Its entry among the worktrees of the repository, which goes when git forgets it; the shared git directory for the
+    /// main worktree.
+    pub git_dir: str
+    /// Names the `.git` it was proved by.
+    pub stamp: str
+}
+
+pub struct ContextFill {
+    /// Names what the count was made from.
+    pub stamp: str
+    pub counted_ns: u64
+    pub tokens: i64
+}
+
+/// Entries of each kind kept at once.
+priv const MAX_MEMOS: u64 = 1024u64
+/// What nobody announces, such as a program installed by hand, may be noticed this much later.
+priv const MEMO_MAX_AGE_NS: u64 = 30_000_000_000u64
+
+/// [[look_for_harnesses]], from memory when the configuration is the same and the last look was not long ago.
+priv fn installed_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    let configured = harness_setup(fx)
+    let now = std.sys.Clock.now()
+    let known = lock_state<HotMemos, Option<Vec<agent.HarnessProbeResult>>>(fx.memos) { mut m =>
+        let look = m.harnesses
+        if !look.found.is_empty() && look.configured == configured && now.saturating_sub(look.looked_ns) < MEMO_MAX_AGE_NS { .Some(look.found.clone()) } else { .None }
+    }
+    known ?? look_for_harnesses(fx)
+}
+
+/// What decides which harnesses are found.
+priv fn harness_setup(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
+    let out = ""
+    for (id, h) in fx.current_config().effective_harnesses() { out.push("${id}\n${h.driver}\n${h.command}\n") }
+    let custom_raw = store.run_store< str>(fx.db) { mut s =>
+        (s.get_meta("custom_harnesses_json") ?? .None) ?? ""
+    }
+    if !custom_raw.is_empty() {
+        out.push("custom:\n${custom_raw}\n")
+    }
+    out
+}
+
+/// The built-in agent, then every configured harness. Looks for their programs in the `PATH` they are started with, and
+/// runs none of them.
+priv fn look_for_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<agent.HarnessProbeResult> = [
+        agent.HarnessProbeResult { id: "adk", driver: "adk-blood", binary: "falq", installed: true, path: "builtin" },
+    ]
+    let configured = harness_setup(fx)
+    let looked_ns = std.sys.Clock.now()
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert("adk")
+    let env = std.sys.EnvMap.from([("PATH", child_path(agent.merge_child_env(fx.base_child_env.view_of(), [])))]) ?? return out
+    provide { std.sys.Env.Fixed(move env) } {
+        for (id, h) in fx.current_config().effective_harnesses() {
+            let _ = seen.insert(id.clone())
+            out.push(agent.probe_harness_on_path(id, if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }, h.command))
+        }
+        let (custom_raw, acp_state_raw) = store.run_store< (str, str)>(fx.db) { mut s =>
+            ((s.get_meta("custom_harnesses_json") ?? .None) ?? "", (s.get_meta("acp_registry_state_json") ?? .None) ?? "")
+        }
+        for meta_raw in [custom_raw, acp_state_raw] {
+            if meta_raw.trim().is_empty() { continue }
+            if (try std.json.Value.parse(meta_raw)) is .Ok(.Object { keys, values }) {
+                for i in 0u64..keys.len() {
+                    let cid_str = keys[i].clone()
+                    let cv = values[i]
+                    if seen.contains(cid_str) { continue }
+                    let enabled = match cv.get_view("enabled") {
+                        .Some(.Bool(b)) => b
+                        _ => true
+                    }
+                    if !enabled { continue }
+                    let cmd = match cv.get_view("command") {
+                        .Some(s) => s.as_str() ?? ""
+                        _ => ""
+                    }
+                    let transport = match cv.get_view("transport") {
+                        .Some(s) => s.as_str() ?? "acp"
+                        _ => "acp"
+                    }
+                    let drv = if transport == "acp" { "acp-jsonrpc" } else { transport }
+                    if !cid_str.is_empty() && !cmd.is_empty() {
+                        let _ = seen.insert(cid_str.clone())
+                        out.push(agent.probe_harness_on_path(cid_str, drv, cmd))
+                    }
+                }
+            }
+        }
+    }
+    lock_state<HotMemos, ()>(fx.memos) { mut m => m.harnesses = HarnessLook { configured: configured.clone(), looked_ns: looked_ns, found: out.clone() } }
+    out
+}
+
+/// The `PATH` among the `NAME=value` entries of `env`.
+priv fn child_path(env: Vec<str>) -> str {
+    for entry in env {
+        if entry.starts_with("PATH=") { return entry[5u64..entry.len()].clone() }
+    }
+    ""
+}
+
+/// Names the `.git` at `path`; "" when there is none. The time of a directory says nothing: git changes it all the time.
+priv fn git_link_stamp(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return ""
+    match st.kind {
+        .Dir => "${st.dev}|${st.inode}"
+        .File => "${st.dev}|${st.inode}|${st.len}|${st.modified.ns}|${st.changed.ns}"
+        _ => ""
+    }
+}
+
+/// `cwd` when it is `root` or a git worktree of the repository there. What is in the repository could name any directory, so
+/// the two must name each other.
+priv fn worktree_of(fx: FalqRuntime, root: str, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let raw: [u8] = cwd
+    if !std.path.is_abs(cwd) || has_nul(raw) { return .None }
+    let real = std.sys.Fs.resolve(cwd) ?? return .None
+    let real_root = std.sys.Fs.resolve(root) ?? return .None
+    if real == real_root { return .Some(real) }
+    let key = "${real_root}\n${real}"
+    let stamp = git_link_stamp(std.path.join(real, ".git"))
+    if stamp.is_empty() { return .None }
+    let known = lock_state<HotMemos, Option<ProvedWorktree>>(fx.memos) { mut m => m.worktrees.look(key) { mut w => .Some(w.clone()) } }
+    if known is .Some(w) && w.stamp == stamp && is_directory(w.git_dir) { return .Some(w.real) }
+    let git_dir = worktree_git_dir(real_root, real) ?? return .None
+    lock_state<HotMemos, ()>(fx.memos) { mut m =>
+        m.worktrees.put(key, ProvedWorktree { real: real.clone(), git_dir: git_dir.clone(), stamp: stamp.clone() })
+    }
+    .Some(real)
+}
+
+/// The git directory of the worktree at `real` when it is one of the repository at `root`, both without symlinks.
+priv fn worktree_git_dir(root: str, real: str) -> Option<str> needs { std.sys.Fs } {
+    let common = std.sys.Fs.resolve(store.git_common_dir(root)?) ?? return .None
+    let dot_git = std.path.join(real, ".git")
+    // The main worktree has the directory itself.
+    if (std.sys.Fs.resolve(dot_git) ?? "") == common { return .Some(common) }
+    let link = read_small_text(dot_git, 4096u64) ?? return .None
+    if !link.starts_with("gitdir: ") { return .None }
+    let target = link[8u64..link.len()].trim()
+    let at = std.sys.Fs.resolve(if std.path.is_abs(target) { target } else { std.path.join(real, target) }) ?? return .None
+    if !is_in_root(at, "${common}/worktrees") { return .None }
+    // Where the repository says this worktree is.
+    let back = (read_small_text(std.path.join(at, "gitdir"), 4096u64) ?? return .None).trim()
+    let named = if std.path.is_abs(back) { back.clone() } else { std.path.join(at, back) }
+    if (std.sys.Fs.resolve(named) ?? "") == dot_git { .Some(at) } else { .None }
+}
+
+/// How many tokens of its context window `t` fills, counted again only when the thread or what its prompt is made from
+/// changed.
+priv fn context_tokens_of(fx: FalqRuntime, t: store.ThreadRow) -> i64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, agent.McpTools } {
+    let (_, last_seq) = store.run_store< (Vec<store.EventRow>, i64)>(fx.db) { mut s => s.list_events_after_seq(t.id, 0i64, 1i64) ?? ([], 0i64) }
+    let model = if t.model.is_empty() { fx.current_config().agent.default_model } else { t.model.clone() }
+    let found = std.sync.Shared.with<PromptDiscoveryCache, u64>(fx.discovery_cache) { c => c.generation.load(std.sync.Ordering.Acquire) }
+    let stamp = "${last_seq}|${t.updated_at}|${model}|${t.harness}|${t.cwd}|${found}"
+    let now = std.sys.Clock.now()
+    let known = lock_state<HotMemos, Option<ContextFill>>(fx.memos) { mut m => m.context.look(t.id) { mut c => .Some(c.clone()) } }
+    if known is .Some(c) && c.stamp == stamp && now.saturating_sub(c.counted_ns) < MEMO_MAX_AGE_NS { return c.tokens }
+    let tokens = inspect_thread(fx, t).total_tokens.to_i64()
+    lock_state<HotMemos, ()>(fx.memos) { mut m =>
+        m.context.put(t.id, ContextFill { stamp: stamp.clone(), counted_ns: now, tokens: tokens })
+    }
+    tokens
+}

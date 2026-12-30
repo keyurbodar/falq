@@ -1,0 +1,91 @@
+/// Which harness and model a turn runs on, what ran before it, and the divider the timeline shows where that changed.
+namespace server
+
+/// Kept as the `meta_json` of a turn's `user` item.
+@derive(std.Json, Eq, Show)
+priv struct TurnMeta {
+    pub harness: str
+    pub model: str
+    pub reasoning_effort: str
+}
+
+/// The `meta_json` of a `handoff` item, and what `context_handoff` carries.
+@derive(std.Json, Eq, Show)
+pub struct ContextHandoff {
+    pub from_harness: str
+    pub from_model: str
+    pub to_harness: str
+    pub to_model: str
+    pub status: str = "completed"
+}
+
+/// How a turn runs. Decided once, before the turn is recorded.
+priv struct TurnRoute {
+    /// As the turn or its thread names it, even when nothing of that name is configured.
+    pub harness: str
+    pub meta: TurnMeta
+    /// Set when another harness ran before this turn and there is something to tell of it.
+    pub handoff: Option<ContextHandoff> = .None
+    /// Whether the prompt itself must tell what was said, since the session it goes to may not know.
+    pub tells_past: bool = false
+}
+
+/// The effort a turn asks for, by its own field or by the setting of an ACP session.
+priv fn effective_effort(o: agent.TurnOptions) -> str {
+    if !o.reasoning_effort.is_empty() {
+        o.reasoning_effort.clone()
+    } else {
+        o.config_overrides.lookup_str("thought_level") ?? (o.config_overrides.lookup_str("reasoning_effort") ?? "")
+    }
+}
+
+/// What the latest turn of the thread before `turn_id` ran on; `.None` for a thread from before that was recorded. Turns
+/// that were cancelled in the queue ran on nothing, and what other threads merged in belongs to no turn.
+priv fn last_turn_meta(fx: FalqRuntime, thread_id: str, turn_id: str) -> Option<TurnMeta> needs { store.FalqDb, std.sys.Fs } {
+    let find: Vec<sql.Val> = [db_text(thread_id), db_text(turn_id)]
+    let raw = store.run_store< Option<str>>(fx.db) { mut _s =>
+        let found = store.db_query("SELECT meta_json FROM turn_items WHERE thread_id = ? AND kind = 'user' AND turn_id <> '' AND turn_id <> ? AND instr(meta_json, '\"harness\":') > 0 ORDER BY seq DESC LIMIT 1", find.view_of()) ?? return .None
+        if found.items.is_empty() { return .None }
+        if found.items[0].vals[0] is .Text(b) { .Some(b.clone()) } else { .None }
+    }
+    if raw is .Some(text) { (try std.json.decode<TurnMeta>(text)).ok() } else { .None }
+}
+
+/// Decides how `job` runs. What the thread is set to does not tell what ran last: a client may change it between turns, and
+/// only external harnesses are written back to it.
+priv fn plan_turn_route(fx: FalqRuntime, job: agent.TurnJob) -> TurnRoute needs { store.FalqDb, std.sys.Fs } {
+    let o = job.options.clone()
+    let cfg = fx.current_config()
+    let own = load_thread(fx, job.thread_id)
+    let own_harness = if own is .Some(t) && !t.harness.is_empty() { t.harness.clone() } else { "adk" }
+    let harness = if o.harness.is_empty() { own_harness.clone() } else { o.harness.clone() }
+    let is_external = is_external_harness(harness, cfg)
+    let meta = TurnMeta {
+        harness: if is_external { harness.clone() } else { "adk" },
+        // The default of an external harness is its own business.
+        model: if !o.model.is_empty() || is_external { o.model.clone() } else { cfg.agent.default_model.clone() },
+        reasoning_effort: effective_effort(o),
+    }
+    let out = TurnRoute { harness: harness.clone(), meta: meta }
+    let before = last_turn_meta(fx, job.thread_id, job.turn_id)
+        ?? TurnMeta { harness: own_harness.clone(), model: if own is .Some(t) { t.model.clone() } else { "" }, reasoning_effort: "" }
+    let is_switch = before.harness != harness && before.harness != out.meta.harness
+    // A turn that failed leaves the thread with the harness before it, whose messages this one may never have got.
+    let is_behind = is_external && harness != own_harness
+    if (!is_switch && !is_behind) || turn_note(fx, job.turn_id, NOTE_FRESH_CONTEXT) is .Some(_) || load_thread_past(fx, job.thread_id).events.is_empty() {
+        return out
+    }
+    out.tells_past = true
+    if is_switch {
+        out.handoff = .Some(ContextHandoff { from_harness: before.harness.clone(), from_model: before.model.clone(), to_harness: out.meta.harness.clone(), to_model: out.meta.model.clone() })
+    }
+    out
+}
+
+/// Tells the model that takes over which one it takes over from; empty when none ran before it but its own.
+priv fn handoff_line(route: TurnRoute) -> str {
+    let .Some(h) = route.handoff else { return "" }
+    "[Context handoff from ${h.from_harness} (${named_model(h.from_model)}) to ${h.to_harness} (${named_model(h.to_model)})]\n"
+}
+
+priv fn named_model(model: str) -> str { if model.is_empty() { "default model" } else { model.clone() } }

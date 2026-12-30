@@ -1,0 +1,1002 @@
+/// Pull requests on GitHub, read through the person's own `gh`, whose sign-in and TLS it uses. What was read once is
+/// answered at once and read again behind it.
+namespace server
+
+/// What of the outside world is being read, and what was found there last.
+pub struct ScmState {
+    pub servers: LocalServersReply = LocalServersReply {}
+    /// Workspaces whose files changed since the git watcher looked last.
+    pub edited_dirs: Vec<str> = []
+    /// A project or worktree was added that the git watcher has not heard of.
+    pub has_new_workspace: bool = false
+    /// Workspaces whose branch has another pull request than clients were told; "" stands for any of them.
+    pub pr_dirs: Vec<str> = []
+    /// The GitHub CLI: a name on `PATH` or a path.
+    pub gh_program: str = "gh"
+    /// Cached GitHub REST API token for `github.com` direct HTTPS fast path.
+    pub github_token: str = ""
+    /// When `github_token` was last resolved, in Unix milliseconds.
+    pub github_token_checked_at_ms: i64 = 0i64
+    /// Program used for direct HTTPS REST requests with `If-None-Match` (`curl` in production; overridable in tests).
+    pub github_rest_program: str = "curl"
+    /// Pull requests that are being read, by [[read_key]].
+    pub reading: Vec<str> = []
+    pub jobs: Vec<PrJob> = []
+    /// When a read that failed may be tried again behind an answer, in Unix milliseconds.
+    pub retry_at_ms: Map<str, i64> = Map.with_capacity(0u64)
+    /// Pull requests whose checks are read again and again.
+    pub watched: Vec<PrWatch> = []
+}
+
+/// Something to read again behind an answer that was given already.
+pub struct PrJob {
+    pub host: str
+    pub repository: str
+    /// 0 for the pull request of a branch.
+    pub number: i64 = 0i64
+    /// Also what was said, and whom and what it could be given.
+    pub full: bool = false
+    pub branch: str = ""
+    pub cwd: str = ""
+}
+
+/// Why GitHub gave no answer.
+@derive(Eq, Show)
+pub struct GhError {
+    /// `missing-tool`, `unauthenticated`, `forbidden`, `rate-limited`, `not-found`, `unreachable` or `invalid`.
+    pub reason: str
+    pub detail: str
+}
+
+priv const GH_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const GH_DIFF_TIMEOUT_NS: u64 = 60_000_000_000u64
+/// How long what was read counts as current: while the pull request is open and once it is done.
+priv const PR_FRESH_MS: i64 = 15_000i64
+priv const PR_DONE_FRESH_MS: i64 = 300_000i64
+priv const BRANCH_FRESH_MS: i64 = 60_000i64
+/// How long a failed read is not tried again behind an answer.
+priv const PR_RETRY_MS: i64 = 60_000i64
+/// A second reader waits at most this long for the first.
+priv const PR_READ_WAIT_MS: i64 = 60_000i64
+priv const PR_MAX_CHECK_PAGES: u64 = 10u64
+priv const PR_MAX_FILE_PAGES: u64 = 30u64
+/// A longer patch is read in pages.
+priv const DIFF_MAX_BYTES: u64 = 8_388_608u64
+/// A longer patch is not kept.
+priv const DIFF_KEEP_BYTES: u64 = 2_097_152u64
+priv const DIFF_PAGE_FILES: u64 = 30u64
+priv const DIFF_FILE_MAX_BYTES: u64 = 1_048_576u64
+/// The longest argument the system takes is a little above.
+priv const GH_MAX_ARGUMENT: u64 = 120_000u64
+
+// ---- gh ----
+
+/// What a failed `gh` says went wrong.
+priv fn gh_failure(stdout: str, stderr: str) -> GhError {
+    let said = ""
+    if (try std.json.Value.parse(stdout)) is .Ok(v) {
+        let errors = dig_each(v, "errors", { e => if e.is_str() { e.as_str() ?? "" } else { dig_str(e, "message") } })
+        let message = dig_str(v, "message")
+        said = if !message.is_empty() && !errors.is_empty() { "${message}: ${std.text.join(errors, "; ")}" } else if !message.is_empty() { message } else { std.text.join(errors, "; ") }
+    }
+    if said.is_empty() { said = stderr.trim().clone() }
+    if said.is_empty() { said = "gh failed without saying why" }
+    let all = "${stderr} ${said}".lower()
+    let reason = if all.contains("http 401") || all.contains("gh auth login") || all.contains("bad credentials") {
+        "unauthenticated"
+    } else if all.contains("rate limit") {
+        "rate-limited"
+    } else if all.contains("http 404") || all.contains("could not resolve to") {
+        "not-found"
+    } else if all.contains("http 403") {
+        "forbidden"
+    } else if all.contains("error connecting") || all.contains("dial tcp") || all.contains("no such host") {
+        "unreachable"
+    } else {
+        "invalid"
+    }
+    GhError { reason: reason, detail: said }
+}
+
+/// Runs `gh`, and answers what it printed and whether it was content.
+priv fn run_gh(fx: FalqRuntime, args: Vec<str>, cwd: str = "", timeout_ns: u64 = GH_TIMEOUT_NS) -> (str, str, bool) needs { std.sys.Process } fails { GhError } {
+    if args.any({ a => a.contains("\0") || a.len() > GH_MAX_ARGUMENT }) {
+        fail GhError { reason: "invalid", detail: "the text is too long to send" }
+    }
+    let program = lock_state<ScmState, str>(fx.scm) { mut st => st.gh_program.clone() }
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+        program: program,
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(agent.merge_child_env(fx.base_child_env, ["GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0"])),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: timeout_ns,
+    })
+    match ran {
+        .Ok(out) => (out.stdout.clone(), out.stderr.clone(), !out.timed_out && out.status is .Code { code: 0u8 })
+        .Err(e) => if e.kind is .NotFound {
+            fail GhError { reason: "missing-tool", detail: "The GitHub CLI is not installed on this server. Install it from https://cli.github.com and run `gh auth login`." }
+        } else {
+            fail GhError { reason: "unreachable", detail: if e.kind is .TimedOut { "GitHub took too long to answer" } else { "cannot run gh: ${e.kind.message()}" } }
+        }
+    }
+}
+
+/// A variable of a query: its text is sent as it is, and a number or flag as one.
+priv enum GhVar {
+    Text { value: str }
+    Plain { value: str }
+}
+
+/// Asks the GraphQL API of `host`, and answers its `data`. GitHub may leave out a part it cannot tell and say so beside
+/// the rest, which is an answer all the same as long as there is something at `needed`.
+priv fn gh_graphql(fx: FalqRuntime, host: str, query: str, vars: [(str, GhVar)], needed: str) -> std.json.Value needs { std.sys.Process } fails { GhError } {
+    let args: Vec<str> = ["api", "graphql", "--hostname", host.clone(), "-f", "query=${query}"]
+    for (name, v) in vars {
+        match v {
+            .Text { value } => { args.push("-f"); args.push("${name}=${value}") }
+            .Plain { value } => { args.push("-F"); args.push("${name}=${value}") }
+        }
+    }
+    let (stdout, stderr, ok) = run_gh(fx, args)?
+    let reply = std.json.Value.parse(stdout) catch { _ => fail gh_failure(stdout, stderr) }
+    if !has_value(reply, "data") || (!needed.is_empty() && !has_value(reply, "data.${needed}")) {
+        fail if ok && dig_each(reply, "errors", { e => dig_str(e, "message") }).is_empty() { GhError { reason: "not-found", detail: "GitHub knows no such pull request" } } else { gh_failure(stdout, stderr) }
+    }
+    reply.get("data") ?? .Null
+}
+
+/// Asks the REST API of `host`, with `fields` of the body as `gh api` takes them.
+priv fn gh_rest(fx: FalqRuntime, host: str, method: str, path: str, move fields: Vec<str> = [], accept: str = "application/vnd.github+json", timeout_ns: u64 = GH_TIMEOUT_NS) -> str needs { std.sys.Process } fails { GhError } {
+    let args: Vec<str> = ["api", "--hostname", host.clone(), "--method", method.clone(), "-H", "Accept: ${accept}", path.clone()]
+    args.append_move(fields)
+    let (stdout, stderr, ok) = run_gh(fx, args, "", timeout_ns)?
+    if !ok { fail gh_failure(stdout, stderr) }
+    stdout
+}
+
+priv fn gh_rest_json(fx: FalqRuntime, host: str, path: str) -> std.json.Value needs { std.sys.Process } fails { GhError } {
+    let body = gh_rest(fx, host, "GET", path)?
+    std.json.Value.parse(body) catch { _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" } }
+}
+
+// ---- REST ETag / If-None-Match conditional cache + direct github.com fast path ----
+
+/// Maximum number of REST ETag cache entries retained in SQLite `falq_meta`.
+pub const GH_ETAG_CACHE_MAX_KEYS: u64 = 64u64
+pub const GH_ETAG_INDEX_META_KEY: str = "github_etag_cache_index_v1"
+priv const GH_TOKEN_CACHE_TTL_MS: i64 = 300_000i64
+priv const GH_DIRECT_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+@derive(Eq, Show)
+pub struct GhEtagCacheEntry {
+    pub etag: str
+    pub body_json: str
+    pub updated_at_ms: i64
+}
+
+/// Returns `true` when the direct HTTPS `curl` fast path should be used for `host` and `token`.
+/// Only `github.com` with a non-empty token uses the direct fast path; GitHub Enterprise / custom hosts
+/// and unauthenticated calls fall back automatically to `gh api`.
+pub fn should_use_github_direct_fast_path(host: str, token: str) -> bool {
+    host.trim().lower() == "github.com" && !token.trim().is_empty()
+}
+
+/// Builds the SQLite `falq_meta` key for a cached GitHub REST ETag entry.
+pub fn gh_etag_meta_key(host: str, path: str) -> str {
+    "github_etag:${host.trim().lower()}:${path.trim()}"
+}
+
+priv fn find_header_body_split(raw: str, from: u64) -> Option<(u64, u64)> {
+    let bytes: [u8] = raw
+    let n = raw.len()
+    let i = from
+    while i < n {
+        if i + 3u64 < n && bytes[i] == '\r' && bytes[i + 1u64] == '\n' && bytes[i + 2u64] == '\r' && bytes[i + 3u64] == '\n' {
+            return .Some((i, i + 4u64))
+        }
+        if i + 1u64 < n && bytes[i] == '\n' && bytes[i + 1u64] == '\n' {
+            return .Some((i, i + 2u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_http_status_line(line: str) -> u16 {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("HTTP/") {
+        return 0u16
+    }
+    let sp = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), ' ')
+    if sp >= trimmed.len() {
+        return 0u16
+    }
+    let rest = trimmed[(sp + 1u64)..trimmed.len()].trim_start()
+    let code_end = 0u64
+    let rbytes: [u8] = rest
+    while code_end < rest.len() && rbytes[code_end] >= '0' && rbytes[code_end] <= '9' {
+        code_end += 1u64
+    }
+    if code_end == 0u64 {
+        return 0u16
+    }
+    let code_u64 = (try std.num.parse_u64(rest[0u64..code_end])).ok() ?? 0u64
+    if code_u64 > 599u64 { 0u16 } else { code_u64.to_u16() }
+}
+
+/// Pure helper extracting `(http_status, etag, body)` from a raw HTTP response (`curl -i` output).
+/// Handles `\r\n` and `\n` separators, case-insensitive `ETag` headers, `304 Not Modified` with empty body,
+/// and intermediate `1xx` / proxy header blocks.
+pub fn parse_http_etag_response(raw_headers_and_body: str) -> (u16, str, str) {
+    if raw_headers_and_body.is_empty() {
+        return (0u16, "", "")
+    }
+    let start = 0u64
+    let headers_block = raw_headers_and_body.clone()
+    let body = ""
+
+    while true {
+        if find_header_body_split(raw_headers_and_body, start) is .Some((sep, next_start)) {
+            let block = raw_headers_and_body[start..sep]
+            let rest = raw_headers_and_body[next_start..raw_headers_and_body.len()]
+            let first_nl = std.bytes.find_byte(block, 0u64, block.len(), '\n')
+            let first_line = block[0u64..first_nl].trim()
+            let st = parse_http_status_line(first_line)
+            // Skip intermediate 1xx or proxy CONNECT header blocks when another HTTP/ block follows.
+            if (st >= 100u16 && st < 200u16 || (st == 200u16 && first_line.lower().contains("connection established"))) && rest.starts_with("HTTP/") {
+                start = next_start
+                continue
+            }
+            headers_block = block.clone()
+            body = rest.clone()
+            break
+        } else {
+            headers_block = raw_headers_and_body[start..raw_headers_and_body.len()].clone()
+            body = ""
+            break
+        }
+    }
+
+    let status = 0u16
+    let etag = ""
+    let first = true
+    for raw_line in headers_block.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if first {
+            first = false
+            status = parse_http_status_line(line)
+            continue
+        }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon < line.len() {
+            let name = line[0u64..colon].trim().lower()
+            if name == "etag" {
+                etag = line[(colon + 1u64)..line.len()].trim().clone()
+            }
+        }
+    }
+    (status, etag, body)
+}
+
+priv fn gh_etag_cache_load(fx: FalqRuntime, host: str, path: str) -> Option<GhEtagCacheEntry> needs { store.FalqDb, std.sys.Fs } {
+    let key = gh_etag_meta_key(host, path)
+    let raw = store.run_store< Option<str>>(fx.db) { mut s =>
+        (try s.get_meta(key)).ok() ?? .None
+    }
+    let .Some(text) = raw else { return .None }
+    if text.is_empty() { return .None }
+    let doc = (try std.json.Value.parse(text)).ok() ?? return .None
+    if !doc.is_object() { return .None }
+    let etag = dig_raw(doc, "etag")
+    let body_json = dig_raw(doc, "body_json")
+    let updated_at_ms = dig_int(doc, "updated_at_ms")
+    if etag.is_empty() { return .None }
+    .Some(GhEtagCacheEntry { etag: etag, body_json: body_json, updated_at_ms: updated_at_ms })
+}
+
+priv fn gh_etag_cache_store(
+    fx: FalqRuntime,
+    host: str,
+    path: str,
+    entry: GhEtagCacheEntry,
+) needs { store.FalqDb, std.sys.Fs } {
+    if entry.etag.is_empty() { return }
+    let key = gh_etag_meta_key(host, path)
+    let entry_obj = JsonObj {}
+    entry_obj.str("etag", entry.etag)
+    entry_obj.str("body_json", entry.body_json)
+    entry_obj.int("updated_at_ms", entry.updated_at_ms)
+    let entry_json = entry_obj.end()
+
+    store.run_store< ()>(fx.db) { mut s =>
+        let _ = (try s.set_meta(key, entry_json)).is_ok()
+        let keys: Vec<str> = []
+        if ((try s.get_meta(GH_ETAG_INDEX_META_KEY)).ok() ?? .None) is .Some(idx_raw) && !idx_raw.is_empty() {
+            if (try std.json.Value.parse(idx_raw)) is .Ok(arr) && arr.is_array() {
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(v) && v.as_str() is .Some(k) && k != key && !k.is_empty() {
+                        keys.push(k)
+                    }
+                }
+            }
+        }
+        keys.push(key.clone())
+        let evict_count = if keys.len() > GH_ETAG_CACHE_MAX_KEYS { keys.len() - GH_ETAG_CACHE_MAX_KEYS } else { 0u64 }
+        for i in 0u64..evict_count {
+            let _ = (try s.set_meta(keys[i], "")).is_ok()
+        }
+        let kept: Vec<str> = []
+        for i in evict_count..keys.len() {
+            kept.push(keys[i].clone())
+        }
+        let _ = (try s.set_meta(GH_ETAG_INDEX_META_KEY, json_strings(kept.view_of()))).is_ok()
+    }
+}
+
+priv fn resolve_github_rest_token(fx: FalqRuntime) -> str needs { std.sys.Clock, std.sys.Process } {
+    let now_ms = wall_ms()
+    let (cached_tok, checked_at, gh_prog) = lock_state<ScmState, (str, i64, str)>(fx.scm) { mut st =>
+        (st.github_token.clone(), st.github_token_checked_at_ms, st.gh_program.clone())
+    }
+    if !cached_tok.is_empty() && (checked_at == 0i64 || now_ms - checked_at < GH_TOKEN_CACHE_TTL_MS) {
+        return cached_tok
+    }
+    for kv in fx.base_child_env {
+        if kv.starts_with("GITHUB_TOKEN=") {
+            let tok = kv[13u64..kv.len()].trim().clone()
+            if !tok.is_empty() {
+                lock_state<ScmState, ()>(fx.scm) { mut st =>
+                    st.github_token = tok.clone()
+                    st.github_token_checked_at_ms = now_ms
+                }
+                return tok
+            }
+        }
+        if kv.starts_with("GH_TOKEN=") {
+            let tok = kv[9u64..kv.len()].trim().clone()
+            if !tok.is_empty() {
+                lock_state<ScmState, ()>(fx.scm) { mut st =>
+                    st.github_token = tok.clone()
+                    st.github_token_checked_at_ms = now_ms
+                }
+                return tok
+            }
+        }
+    }
+    if checked_at > 0i64 && now_ms - checked_at < GH_TOKEN_CACHE_TTL_MS {
+        return ""
+    }
+    let resolved = ""
+    if gh_prog == "gh" {
+        if (try run_gh(fx, ["auth", "token"], "", 5_000_000_000u64)) is .Ok((stdout, _, true)) {
+            resolved = stdout.trim().clone()
+        }
+    }
+    lock_state<ScmState, ()>(fx.scm) { mut st =>
+        st.github_token = resolved.clone()
+        st.github_token_checked_at_ms = now_ms
+    }
+    resolved
+}
+
+priv struct GhDirectGetReq {
+    pub path: str
+    pub token: str
+    pub cached_etag: str = ""
+    pub accept: str = "application/vnd.github+json"
+}
+
+priv fn gh_rest_direct_get(
+    fx: FalqRuntime,
+    req: GhDirectGetReq,
+) -> Result<(u16, str, str), GhError> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let raw_rand = std.sys.Random.bytes(12u64) catch {
+        _ => return .Err(GhError { reason: "invalid", detail: "random failed" })
+    }
+    let cfg_path = "/tmp/falq-gh-${std.enc.hex_str(raw_rand.view_of())}.cfg"
+    let clean_tok = req.token.replace("\r", "").replace("\n", "").replace("\"", "")
+    let clean_accept = req.accept.replace("\r", "").replace("\n", "").replace("\"", "")
+    let cfg_lines: Vec<str> = [
+        "header = \"Authorization: Bearer ${clean_tok}\"",
+        "header = \"Accept: ${clean_accept}\"",
+        "header = \"X-GitHub-Api-Version: 2022-11-28\"",
+        "header = \"User-Agent: falq\"",
+    ]
+    if !req.cached_etag.is_empty() {
+        let clean_etag = req.cached_etag.replace("\r", "").replace("\n", "").replace("\"", "\\\"")
+        cfg_lines.push("header = \"If-None-Match: ${clean_etag}\"")
+    }
+    if !write_private(cfg_path, std.text.join(cfg_lines, "\n")) {
+        return .Err(GhError { reason: "invalid", detail: "failed to write private curl header config" })
+    }
+    defer { let _ = (try std.sys.Fs.remove(cfg_path)).is_ok() }
+
+    let clean_path = if req.path.starts_with("/") { req.path[1u64..req.path.len()].clone() } else { req.path.clone() }
+    let url = "https://api.github.com/${clean_path}"
+    let program = lock_state<ScmState, str>(fx.scm) { mut st => st.github_rest_program.clone() }
+    let ran = std.sys.Process.run_status(std.sys.Command {
+        program: program,
+        args: ["-sS", "-i", "--compressed", "--max-time", "15", "-K", cfg_path.clone(), url],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: GH_DIRECT_TIMEOUT_NS,
+    }) catch {
+        std.sys.IoError { .. } => return .Err(GhError { reason: "unreachable", detail: "direct GitHub REST curl failed" })
+    }
+    if ran.timed_out {
+        return .Err(GhError { reason: "unreachable", detail: "GitHub REST request timed out" })
+    }
+    let (status, etag, body) = parse_http_etag_response(ran.stdout)
+    if status == 0u16 {
+        return .Err(GhError { reason: "unreachable", detail: if ran.stderr.trim().is_empty() { "unparseable HTTP response" } else { ran.stderr.trim().clone() } })
+    }
+    .Ok((status, etag, body))
+}
+
+/// Performs a conditional GitHub REST `GET` using `If-None-Match` (`ETag` -> `304 Not Modified`)
+/// persisted in SQLite `falq_meta` (bounded to 64 keys).
+///
+/// - For `github.com` with a cached token (from `GITHUB_TOKEN` / `GH_TOKEN` / `gh auth token`),
+///   uses the direct HTTPS `curl` fast path with a private `0600` header config and `--compressed`.
+/// - On HTTP `304 Not Modified`, immediately returns cached `body_json` with 0 GitHub API rate-limit cost.
+/// - Automatically falls back to `gh api` for GitHub Enterprise / custom hosts or when no token is available.
+pub fn github_rest_get_cached(
+    fx: FalqRuntime,
+    host: str,
+    path: str,
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { GhError } {
+    let norm_host = host.trim().lower()
+    let cached = gh_etag_cache_load(fx, norm_host, path)
+    let cached_etag = if cached is .Some(c) { c.etag.clone() } else { "" }
+
+    let (gh_prog, rest_prog) = lock_state<ScmState, (str, str)>(fx.scm) { mut st =>
+        (st.gh_program.clone(), st.github_rest_program.clone())
+    }
+    let allow_direct = gh_prog == "gh" || rest_prog != "curl"
+    if allow_direct {
+        let token = resolve_github_rest_token(fx)
+        if should_use_github_direct_fast_path(norm_host, token) {
+            if gh_rest_direct_get(fx, GhDirectGetReq { path: path.clone(), token: token, cached_etag: cached_etag }) is .Ok((status, etag, body)) {
+                if status == 304u16 && cached is .Some(hit) {
+                    gh_etag_cache_store(fx, norm_host, path, GhEtagCacheEntry {
+                        etag: if etag.is_empty() { hit.etag.clone() } else { etag },
+                        body_json: hit.body_json.clone(),
+                        updated_at_ms: wall_ms(),
+                    })
+                    return hit.body_json
+                }
+                if status >= 200u16 && status < 300u16 {
+                    if !etag.is_empty() {
+                        gh_etag_cache_store(fx, norm_host, path, GhEtagCacheEntry {
+                            etag: etag,
+                            body_json: body.clone(),
+                            updated_at_ms: wall_ms(),
+                        })
+                    }
+                    return body
+                }
+                if status == 401u16 {
+                    lock_state<ScmState, ()>(fx.scm) { mut st =>
+                        st.github_token = ""
+                        st.github_token_checked_at_ms = 0i64
+                    }
+                }
+            }
+        }
+    }
+
+    gh_rest(fx, norm_host, "GET", path)?
+}
+
+priv fn github_rest_get_cached_json(
+    fx: FalqRuntime,
+    host: str,
+    path: str,
+) -> std.json.Value needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { GhError } {
+    let body = github_rest_get_cached(fx, host, path)?
+    std.json.Value.parse(body) catch { _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" } }
+}
+
+priv fn repo_parts(repository: str) -> (str, str) {
+    let i = std.bytes.find_byte(repository, 0u64, repository.len(), '/')
+    if i >= repository.len() { (repository.clone(), "") } else { (repository[0u64..i].clone(), repository[i + 1u64..repository.len()].clone()) }
+}
+
+/// The variables that every query about one pull request has.
+priv fn pr_vars(t: PrTarget) -> Vec<(str, GhVar)> {
+    let (owner, name) = repo_parts(t.repository)
+    [("owner", .Text { value: owner }), ("name", .Text { value: name }), ("number", .Plain { value: "${t.number}" })]
+}
+
+// ---- what is asked for ----
+
+priv fn is_host_name(host: str) -> bool {
+    let bytes: [u8] = host
+    !host.is_empty() && !host.starts_with("-") && !host.starts_with(".") && !bytes.any({ b => !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '.' && b != '-' && b != ':' })
+}
+
+/// Whether `repository` is `owner/name` in the letters GitHub allows, rejecting `.` / `..` path traversal segments.
+priv fn is_repository_name(repository: str) -> bool {
+    let (owner, name) = repo_parts(repository)
+    let bytes: [u8] = repository
+    !owner.is_empty() && !name.is_empty() && !name.contains("/") && !owner.starts_with("-") && owner != "." && owner != ".." && name != "." && name != ".."
+        && !bytes.any({ b => !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '.' && b != '-' && b != '_' && b != '/' })
+}
+
+/// Hosts that `gh` is signed into on this machine, parsed from `$GH_CONFIG_DIR/hosts.yml`,
+/// `$XDG_CONFIG_HOME/gh/hosts.yml`, or `~/.config/gh/hosts.yml`.
+priv fn gh_authenticated_hosts(base_env: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let gh_dir = ""
+    let xdg_dir = ""
+    let home = ""
+    for kv in base_env {
+        if kv.starts_with("GH_CONFIG_DIR=") { gh_dir = kv[14u64..kv.len()].clone() }
+        if kv.starts_with("XDG_CONFIG_HOME=") { xdg_dir = kv[16u64..kv.len()].clone() }
+        if kv.starts_with("HOME=") { home = kv[5u64..kv.len()].clone() }
+    }
+    let path = if !gh_dir.is_empty() {
+        std.path.join(gh_dir, "hosts.yml")
+    } else if !xdg_dir.is_empty() {
+        std.path.join(std.path.join(xdg_dir, "gh"), "hosts.yml")
+    } else if !home.is_empty() {
+        std.path.join(std.path.join(std.path.join(home, ".config"), "gh"), "hosts.yml")
+    } else {
+        return []
+    }
+    let text = std.sys.Fs.read_text(path) ?? return []
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let trimmed = line.trim_end()
+        if trimmed.is_empty() || trimmed.starts_with(" ") || trimmed.starts_with("\t") || trimmed.starts_with("#") || !trimmed.ends_with(":") {
+            continue
+        }
+        let host = trimmed[0u64..trimmed.len() - 1u64].trim().lower()
+        if !host.is_empty() && is_host_name(host) && !out.contains(host) {
+            out.push(host)
+        }
+    }
+    out
+}
+
+/// Whether `host` is trusted for GitHub PR operations: `github.com`, any registered local project's remote host,
+/// or a host that `gh` is already signed into. Blocks prompt-injected / SSRF hosts.
+priv fn is_trusted_pr_host(fx: FalqRuntime, host: str, projects: [store.ProjectRow]) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let h = host.trim().lower()
+    if !is_host_name(h) { return false }
+    if h == "github.com" { return true }
+    for p in projects {
+        if !is_local(p) { continue }
+        if store.git_repo_identity(p.cwd) is .Some(id) && id.host.lower() == h {
+            return true
+        }
+    }
+    gh_authenticated_hosts(fx.base_child_env.view_of()).contains(h)
+}
+
+/// The member `key` of what a client sent, also in the spelling of this server: `projectId` or `project_id`.
+priv fn sent(body: std.json.Value, key: str) -> Option<view std.json.Value> {
+    if body.get_view(key) is .Some(v) { return if v.is_null() { .None } else { .Some(v) } }
+    let snake = std.bytes.Bytes.new()
+    let bytes: [u8] = key
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            snake.push_byte('_')
+            snake.push_byte(b + 32u8)
+        } else {
+            snake.push_byte(b)
+        }
+    }
+    let v = body.get_view(snake.to_str() ?? "") ?? return .None
+    if v.is_null() { .None } else { .Some(v) }
+}
+
+priv fn sent_str(body: std.json.Value, key: str) -> str {
+    if sent(body, key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn sent_bool(body: std.json.Value, key: str) -> bool {
+    if sent(body, key) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+/// The pull request that `body` names, under its project, or under one of the same repository when it names none.
+/// Set `allow_untrusted = true` only for `unlink`, so a user can always remove a previously linked untrusted host.
+priv fn pr_target(fx: FalqRuntime, body: std.json.Value, allow_untrusted: bool = false) -> PrTarget needs { store.FalqDb, std.sys.Fs } fails { GhError } {
+    // It may be nested, as in an invalidation.
+    if sent(body, "reference") is .Some(inner) && inner.is_object() { return pr_target(fx, inner, allow_untrusted)? }
+    let t = PrTarget {
+        host: sent_str(body, "host").trim().lower(),
+        repository: sent_str(body, "repository").trim().clone(),
+        number: if sent(body, "number") is .Some(n) { n.as_i64() ?? 0i64 } else { 0i64 },
+        project_id: sent_str(body, "projectId"),
+    }
+    let found = find_pr_refs(sent_str(body, "url"))
+    if !found.is_empty() {
+        t.host = found[0].host.clone()
+        t.repository = found[0].repository.clone()
+        t.number = found[0].number
+    }
+    if !is_repository_name(t.repository) { fail GhError { reason: "invalid", detail: "'${t.repository}' is not a repository (owner/name)" } }
+    if t.number <= 0i64 { fail GhError { reason: "invalid", detail: "a pull request has a number above 0" } }
+    let projects = store.run_store< Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    for p in projects {
+        if !is_local(p) || (!t.project_id.is_empty() && p.id != t.project_id) { continue }
+        let id = store.git_repo_identity(p.cwd)
+        let is_same = id is .Some(i) && "${i.owner}/${i.name}".lower() == t.repository.lower() && (t.host.is_empty() || i.host.lower() == t.host)
+        if t.project_id.is_empty() && !is_same { continue }
+        t.project_id = p.id.clone()
+        t.project_title = p.name.clone()
+        t.workspace_root = p.cwd.clone()
+        if t.host.is_empty() && is_same && id is .Some(i) { t.host = i.host.lower() }
+        break
+    }
+    if t.host.is_empty() { t.host = "github.com" }
+    if allow_untrusted {
+        if !is_host_name(t.host) { fail GhError { reason: "invalid", detail: "'${t.host}' is not a host" } }
+    } else if !is_trusted_pr_host(fx, t.host, projects.view_of()) {
+        fail GhError { reason: "invalid", detail: "'${t.host}' is not a trusted GitHub host" }
+    }
+    t
+}
+
+// ---- reading once, answering many ----
+
+priv fn read_key(host: str, repository: str, number: i64, branch: str = "") -> str { "${host}/${repository.lower()}#${number}${branch}" }
+
+/// Takes the right to read `key`, after whoever reads it now. True when somebody else did meanwhile.
+priv fn begin_read(fx: FalqRuntime, key: str) -> bool needs { std.sys.Clock } {
+    let give_up = wall_ms() + PR_READ_WAIT_MS
+    let waited = false
+    while true {
+        let is_mine = lock_state<ScmState, bool>(fx.scm) { mut st =>
+            if st.reading.contains(key) { return false }
+            st.reading.push(key.clone())
+            true
+        }
+        if is_mine { return waited }
+        waited = true
+        if wall_ms() > give_up { return true }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    waited
+}
+
+priv fn end_read(fx: FalqRuntime, key: str) {
+    lock_state<ScmState, ()>(fx.scm) { mut st => st.reading.retain { k => k != key } }
+}
+
+priv fn kept_pr(fx: FalqRuntime, t: PrTarget, kind: str) -> Option<store.PrCacheEntry> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.PrCacheEntry>>(fx.db) { mut s => s.get_pr_cache(t.host, t.repository, t.number, kind) ?? .None }
+}
+
+/// Whether reading the pull request without what was said about it brings `kind`.
+priv fn is_core_kind(kind: str) -> bool { kind == "summary" || kind == "detail" || kind == "preview" || kind == "checks" }
+
+/// Has `job` done behind the answer, unless it is waiting already or failed a moment ago.
+priv fn refresh_later(scm: std.sync.Shared<std.sync.Mutex<ScmState>>, job: PrJob) needs { std.sys.Clock } {
+    let key = read_key(job.host, job.repository, job.number, job.branch)
+    let now_ms = wall_ms()
+    lock_state<ScmState, ()>(scm) { mut st =>
+        if (st.retry_at_ms.lookup(key) ?? 0i64) > now_ms || st.reading.contains(key) { return }
+        for j in mut st.jobs {
+            if read_key(j.host, j.repository, j.number, j.branch) == key {
+                j.full = j.full || job.full
+                return
+            }
+        }
+        st.jobs.push(PrJob { host: job.host.clone(), repository: job.repository.clone(), number: job.number, full: job.full, branch: job.branch.clone(), cwd: job.cwd.clone() })
+    }
+}
+
+/// The `kind` of a pull request as JSON text: what is kept, which is read again behind the answer when it is old, or else
+/// what GitHub says now.
+priv fn read_pr(fx: FalqRuntime, t: PrTarget, kind: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    if kept_pr(fx, t, kind) is .Some(kept) {
+        let is_done = kept.payload_json.contains("\"state\":\"closed\"") || kept.payload_json.contains("\"state\":\"merged\"")
+        if wall_ms() - kept.updated_at_ms > (if is_done && is_core_kind(kind) { PR_DONE_FRESH_MS } else { PR_FRESH_MS }) {
+            refresh_later(fx.scm, PrJob { host: t.host.clone(), repository: t.repository.clone(), number: t.number, full: !is_core_kind(kind) })
+        }
+        return for_project(t, kind, kept.payload_json, kept.updated_at_ms)
+    }
+    let key = read_key(t.host, t.repository, t.number)
+    let waited = begin_read(fx, key)
+    defer end_read(fx, key)
+    if !waited || kept_pr(fx, t, kind) is .None { fetch_pr(fx, t, !is_core_kind(kind) || kind == "detail")? }
+    let .Some(kept) = kept_pr(fx, t, kind) else { fail GhError { reason: "invalid", detail: "the pull request could not be kept" } }
+    for_project(t, kind, kept.payload_json, kept.updated_at_ms)
+}
+
+/// Every check of the head commit; a long list comes in pages.
+priv fn all_checks(fx: FalqRuntime, t: PrTarget, pr: std.json.Value) -> Vec<CheckEntry> needs { std.sys.Process } fails { GhError } {
+    let raw: Vec<CheckEntry> = []
+    let after = ""
+    let rollup = "headCommit.nodes"
+    if dig(pr, rollup) is .Some(nodes) && nodes.at_view(0u64) is .Some(c) && dig(c, "commit.statusCheckRollup.contexts") is .Some(page) {
+        if dig(page, "nodes") is .Some(items) { read_checks(items, mut raw) }
+        if dig_bool(page, "pageInfo.hasNextPage") { after = dig_str(page, "pageInfo.endCursor") }
+    }
+    for _ in 0u64..PR_MAX_CHECK_PAGES {
+        if after.is_empty() { break }
+        let vars = pr_vars(t)
+        vars.push(("after", .Text { value: after.clone() }))
+        let more = gh_graphql(fx, t.host, GH_MORE_CHECKS, vars, "repository.pullRequest")?
+        after = ""
+        if dig(more, "repository.pullRequest.${rollup}") is .Some(nodes) && nodes.at_view(0u64) is .Some(c) && dig(c, "commit.statusCheckRollup.contexts") is .Some(page) {
+            if dig(page, "nodes") is .Some(items) { read_checks(items, mut raw) }
+            if dig_bool(page, "pageInfo.hasNextPage") { after = dig_str(page, "pageInfo.endCursor") }
+        }
+    }
+    current_checks(raw)
+}
+
+/// Reads a pull request from GitHub, keeps every view of it, and tells clients which of those they may hold changed.
+priv fn fetch_pr(fx: FalqRuntime, t: PrTarget, full: bool) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    let vars = pr_vars(t)
+    vars.push(("headRef", .Text { value: "refs/pull/${t.number}/head" }))
+    vars.push(("full", .Plain { value: "${full}" }))
+    let data = gh_graphql(fx, t.host, GH_PULL_REQUEST, vars, "repository.pullRequest")?
+    let .Some(repo) = dig(data, "repository") else { return }
+    let .Some(pr) = dig(repo, "pullRequest") else { return }
+    let checks = all_checks(fx, t, pr)?
+    let views: Vec<(str, str)> = [
+        ("summary", summary_json(t, pr, .Some(checks.clone()))),
+        ("detail", detail_json(t, data, repo, pr, checks)),
+        ("preview", preview_json(t, pr)),
+        ("checks", "{\"state\":\"${pr_state_of(pr)}\",\"checks\":${checks_json(checks)}}"),
+    ]
+    if full {
+        views.push(("activity", activity_json(pr, dig_str(data, "viewer.login"))))
+        views.push(("reviewers", reviewer_candidates_json(repo, false)))
+        views.push(("labels", label_candidates_json(repo)))
+    }
+    keep_pr(fx, t, views, dig_str(pr, "headRefOid"))
+}
+
+priv fn keep_pr(fx: FalqRuntime, t: PrTarget, views: Vec<(str, str)>, head: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let now_ms = wall_ms()
+    let (news, moved) = store.run_store< (Vec<str>, bool)>(fx.db) { mut s =>
+        let news: Vec<str> = []
+        let threads: Vec<store.ThreadRow> = []
+        let moved = false
+        for (kind, json) in views {
+            let before: Option<store.PrCacheEntry> = s.get_pr_cache(t.host, t.repository, t.number, kind) ?? .None
+            if before is .Some(b) && b.payload_json != json {
+                news.push(kind.clone())
+                // Patches are kept per commit.
+                if kind == "summary" && !b.payload_json.contains("\"headSha\":\"${head}\"") { news.push("diff") }
+            }
+            let _ = (try s.put_pr_cache(store.PrCacheEntry { host: t.host.clone(), repository: t.repository.clone(), number: t.number, kind: kind.clone(), payload_json: json.clone(), updated_at_ms: now_ms })).is_ok()
+            if kind != "summary" { continue }
+            let summary = std.json.Value.parse(json) ?? .Null
+            if update_branch_pr(mut s, t, summary) { moved = true }
+            let ids = s.list_pr_linked_threads(t.host, t.repository, t.number) ?? []
+            if ids.is_empty() { continue }
+            let is_stale = before is .None || news.contains("summary")
+            for id in ids {
+                let lacks_one = (s.list_thread_prs(id) ?? []).any({ l => l.host == t.host && l.repository == t.repository && l.number == t.number && l.snapshot_json.is_empty() })
+                if !is_stale && !lacks_one { continue }
+                let _ = (try s.update_thread_pr_snapshot(id, t.host, t.repository, t.number, link_snapshot_json(summary, std.time.format_rfc3339(std.sys.Clock.wall())))).is_ok()
+                if (s.get_thread(id) ?? .None) is .Some(row) { threads.push(row.clone()) }
+            }
+        }
+        for row in threads { publish_whole_thread(fx.hub, mut s, row) }
+        (news, moved)
+    }
+    // Which workspaces have its branch checked out is not known here.
+    if moved { lock_state<ScmState, ()>(fx.scm) { mut st => if !st.pr_dirs.contains("") { st.pr_dirs.push("") } } }
+    for kind in news { publish_pr_refreshed(fx, t.as_ref(), kind) }
+    for (kind, json) in views { if kind == "checks" { note_checks(fx, t, json, news.contains("checks")) } }
+}
+
+/// Brings what is kept for the branch of a pull request in line with its `PullRequestSummary`. True when it was not.
+priv fn update_branch_pr(mut s: store.Store, t: PrTarget, summary: std.json.Value) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let kind = branch_kind(dig_str(summary, "headBranch"))
+    let kept: Option<store.PrCacheEntry> = s.get_pr_cache(t.host, t.repository, 0i64, kind) ?? .None
+    let .Some(entry) = kept else { return false }
+    let read: Option<GitPrWire> = try std.json.decode<GitPrWire>(entry.payload_json)
+    let .Some(pr) = read else { return false }
+    if pr.number != t.number { return false }
+    let now = GitPrWire { title: dig_str(summary, "title"), state: dig_str(summary, "state"), is_draft: dig_bool(summary, "isDraft"), base_ref: dig_str(summary, "baseBranch"), ..pr.clone() }
+    if now == pr { return false }
+    (try s.put_pr_cache(store.PrCacheEntry { payload_json: std.json.encode(now), ..entry.clone() })).is_ok()
+}
+
+/// Forgets what is kept of a pull request, and tells clients once to read it again. The event names the first of `kinds`, the
+/// views that changed: clients read all they show after any of them.
+priv fn forget_pr(fx: FalqRuntime, t: PrTarget, kinds: [str]) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    store.run_store< ()>(fx.db) { mut s => let _ = (try s.invalidate_pr_cache(t.host, t.repository, t.number)).is_ok() }
+    lock_state<ScmState, ()>(fx.scm) { mut st => let _ = st.retry_at_ms.remove(read_key(t.host, t.repository, t.number)) }
+    if !kinds.is_empty() { publish_pr_refreshed(fx, t.as_ref(), kinds[0]) }
+}
+
+// ---- the pull request of a branch ----
+
+/// Has the pull request of the branch checked out in `dir` read, when what is known of it is old. Only a branch that was
+/// pushed has one.
+priv fn want_branch_pr(db: store.Store, scm: std.sync.Shared<std.sync.Mutex<ScmState>>, dir: str, status: store.GitRichStatus) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    if status.branch.is_empty() || status.is_default_ref || status.provider_kind != "github" { return }
+    let .Some(id) = store.git_repo_identity(dir) else { return }
+    let is_pushed = status.has_upstream || (store.git_list_remote_branches(dir) ?? []).any({ b => b == "origin/${status.branch}" })
+    if !is_pushed { return }
+    let t = PrTarget { host: id.host.lower(), repository: "${id.owner}/${id.name}" }
+    if cached_branch_pr(db, id, status.branch) is .Some(kept) && wall_ms() - kept.updated_at_ms < BRANCH_FRESH_MS { return }
+    refresh_later(scm, PrJob { host: t.host.clone(), repository: t.repository.clone(), branch: status.branch.clone(), cwd: dir.clone() })
+}
+
+/// Reads the pull request of a branch and keeps it; `.None` when it has none.
+priv fn fetch_branch_pr(fx: FalqRuntime, t: PrTarget, branch: str, cwd: str) -> Option<GitPrWire> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { GhError } {
+    let (owner, name) = repo_parts(t.repository)
+    let data = gh_graphql(fx, t.host, GH_BRANCH, [("owner", .Text { value: owner.clone() }), ("name", .Text { value: name }), ("branch", .Text { value: branch.clone() })], "repository")?
+    let found = branch_pr_of(data, owner)
+    let json = if found is .Some(pr) { std.json.encode(pr) } else { "null" }
+    let now_ms = wall_ms()
+    let is_news = store.run_store< bool>(fx.db) { mut s =>
+        let before: Option<store.PrCacheEntry> = s.get_pr_cache(t.host, t.repository, 0i64, branch_kind(branch)) ?? .None
+        let _ = (try s.put_pr_cache(store.PrCacheEntry { host: t.host.clone(), repository: t.repository.clone(), number: 0i64, kind: branch_kind(branch), payload_json: json.clone(), updated_at_ms: now_ms })).is_ok()
+        if before is .Some(b) { b.payload_json != json } else { json != "null" }
+    }
+    if is_news && !cwd.is_empty() {
+        lock_state<ScmState, ()>(fx.scm) { mut st => if !st.pr_dirs.contains(cwd) { st.pr_dirs.push(cwd.clone()) } }
+    }
+    found
+}
+
+/// Reads again what was answered from what is kept, until `stop` is set.
+priv fn run_pr_refreshes(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    while !is_stopped(stop) {
+        poll_checks(fx)
+        if !refresh_next_pr(fx) { std.sys.Clock.sleep(std.time.millis(50i64)) }
+    }
+}
+
+/// Does one waiting job; false when there is none.
+priv fn refresh_next_pr(fx: FalqRuntime) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let next = lock_state<ScmState, Option<PrJob>>(fx.scm) { mut st =>
+        for i in 0u64..st.jobs.len() {
+            let key = read_key(st.jobs[i].host, st.jobs[i].repository, st.jobs[i].number, st.jobs[i].branch)
+            // Somebody reads it right now, so it will be fresh.
+            let is_read = st.reading.contains(key)
+            if !is_read { st.reading.push(key) }
+            let job = st.jobs.remove(i) ?? return .None
+            return if is_read { .None } else { .Some(job) }
+        }
+        .None
+    }
+    let job = next ?? return false
+    let key = read_key(job.host, job.repository, job.number, job.branch)
+    defer end_read(fx, key)
+    let done: Result<(), GhError> = if job.number > 0i64 {
+        try fetch_pr(fx, PrTarget { host: job.host.clone(), repository: job.repository.clone(), number: job.number }, job.full)
+    } else {
+        match try fetch_branch_pr(fx, PrTarget { host: job.host.clone(), repository: job.repository.clone() }, job.branch, job.cwd) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+    }
+    let retry_at = wall_ms() + PR_RETRY_MS
+    lock_state<ScmState, ()>(fx.scm) { mut st =>
+        if done.is_ok() { let _ = st.retry_at_ms.remove(key) } else { st.retry_at_ms.insert(key.clone(), retry_at) }
+    }
+    true
+}
+
+// ---- diffs ----
+
+priv fn is_commit_sha(sha: str) -> bool {
+    let bytes: [u8] = sha
+    sha.len() >= 7u64 && sha.len() <= 64u64 && !bytes.any({ b => !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') && !(b >= 'A' && b <= 'F') })
+}
+
+priv fn diff_json(patch: str, omitted: [str], next: str, truncated: bool) -> str {
+    let o = JsonObj {}
+    o.str("patch", patch)
+    o.flag("truncated", truncated)
+    o.text_or_null("nextCursor", next)
+    if !omitted.is_empty() {
+        o.put("omittedFileStats", json_list(omitted))
+        o.flag("withheldFilesReadable", true)
+    }
+    o.end()
+}
+
+/// A page of the files a pull request or one of its commits changes.
+priv fn diff_page(fx: FalqRuntime, t: PrTarget, commit: str, page: u64) -> str needs { std.sys.Process } fails { GhError } {
+    let paging = "per_page=${DIFF_PAGE_FILES}&page=${page}"
+    let path = if commit.is_empty() { "repos/${t.repository}/pulls/${t.number}/files?${paging}" } else { "repos/${t.repository}/commits/${commit}?${paging}" }
+    let reply = gh_rest_json(fx, t.host, path)?
+    let files = if commit.is_empty() { reply } else { reply.get("files") ?? .Null }
+    let (patch, omitted) = files_patch(files)
+    diff_json(patch, omitted, if files.len() >= DIFF_PAGE_FILES { "${page + 1u64}" } else { "" }, !omitted.is_empty())
+}
+
+/// `PullRequestDiffResult`: the whole patch when GitHub makes one, and otherwise pages of files.
+priv fn read_pr_diff(fx: FalqRuntime, t: PrTarget, commit: str, cursor: str, path: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    if !commit.is_empty() && !is_commit_sha(commit) { fail GhError { reason: "invalid", detail: "'${commit}' is not a commit" } }
+    let page = if cursor.is_empty() { 0u64 } else { std.num.parse_u64(cursor) ?? 0u64 }
+    if !cursor.is_empty() && page == 0u64 { fail GhError { reason: "invalid", detail: "'${cursor}' is no cursor of this diff" } }
+    // The patch of a commit never changes.
+    let at = if commit.is_empty() { dig_str(std.json.Value.parse(read_pr(fx, t, "summary")?) ?? .Null, "headSha") } else { commit.clone() }
+    let kind = "diff:${at}:${page}"
+    if path.is_empty() && !at.is_empty() && kept_pr(fx, t, kind) is .Some(kept) { return kept.payload_json.clone() }
+    let made = if page > 0u64 {
+        diff_page(fx, t, commit, page)?
+    } else {
+        let url = if commit.is_empty() { "repos/${t.repository}/pulls/${t.number}" } else { "repos/${t.repository}/commits/${commit}" }
+        let whole: Result<str, GhError> = try gh_rest(fx, t.host, "GET", url, [], "application/vnd.github.v3.diff", GH_DIFF_TIMEOUT_NS)
+        match whole {
+            .Ok(patch) => if !path.is_empty() {
+                let .Some(part) = patch_section(patch, path) else { fail GhError { reason: "not-found", detail: "GitHub's diff does not include ${path}." } }
+                diff_json(part, [], "", false)
+            } else if patch.len() > DIFF_MAX_BYTES {
+                diff_page(fx, t, commit, 1u64)?
+            } else {
+                diff_json(patch, [], "", false)
+            }
+            // GitHub refuses a patch that it finds too large.
+            .Err(e) => if path.is_empty() && e.reason == "invalid" { diff_page(fx, t, commit, 1u64)? } else { fail GhError { reason: e.reason.clone(), detail: e.detail.clone() } }
+        }
+    }
+    if path.is_empty() && !at.is_empty() && made.len() <= DIFF_KEEP_BYTES {
+        let now_ms = wall_ms()
+        store.run_store< ()>(fx.db) { mut s =>
+            let _ = (try s.put_pr_cache(store.PrCacheEntry { host: t.host.clone(), repository: t.repository.clone(), number: t.number, kind: kind.clone(), payload_json: made.clone(), updated_at_ms: now_ms })).is_ok()
+        }
+    }
+    made
+}
+
+/// A file of the repository as it was at `revision`.
+priv fn file_at(fx: FalqRuntime, t: PrTarget, revision: str, path: str) -> str needs { std.sys.Process } fails { GhError } {
+    let url = ""
+    for part in path.split("/") {
+        if part == "." || part == ".." {
+            fail GhError { reason: "invalid", detail: "'${path}' has an invalid path segment" }
+        }
+        url.push("/")
+        std.url.encode_component(mut url, part)
+    }
+    let text = gh_rest(fx, t.host, "GET", "repos/${t.repository}/contents${url}?ref=${revision}", [], "application/vnd.github.raw+json", GH_DIFF_TIMEOUT_NS)?
+    if text.len() > DIFF_FILE_MAX_BYTES || text.contains("\0") { fail GhError { reason: "invalid", detail: "${path} is ${if text.contains("\0") { "not text" } else { "too large" }}" } }
+    text
+}
+
+/// The whole of a changed file before and after.
+priv fn diff_file_contents(fx: FalqRuntime, t: PrTarget, body: std.json.Value) -> (str, str) needs { std.sys.Process } fails { GhError } {
+    let commit = sent_str(body, "commit")
+    if !commit.is_empty() && !is_commit_sha(commit) { fail GhError { reason: "invalid", detail: "'${commit}' is not a commit" } }
+    let change = sent_str(body, "changeType")
+    let refs = gh_rest_json(fx, t.host, if commit.is_empty() { "repos/${t.repository}/pulls/${t.number}" } else { "repos/${t.repository}/commits/${commit}" })?
+    let head = if commit.is_empty() { dig_str(refs, "head.sha") } else { dig_str(refs, "sha") }
+    let base = if commit.is_empty() { dig_str(refs, "base.sha") } else if dig(refs, "parents") is .Some(p) && p.at_view(0u64) is .Some(first) { dig_str(first, "sha") } else { "" }
+    if commit.is_empty() && change != "new" {
+        // A pull request changes what its branch left, not what the target is now.
+        if (try gh_rest_json(fx, t.host, "repos/${t.repository}/compare/${base}...${head}?per_page=1&page=2")) is .Ok(c) && is_commit_sha(dig_str(c, "merge_base_commit.sha")) { base = dig_str(c, "merge_base_commit.sha") }
+    }
+    if !is_commit_sha(head) || (change != "new" && !is_commit_sha(base)) { fail GhError { reason: "not-found", detail: "GitHub does not say which commits the diff is between" } }
+    let old = if change == "new" { "" } else { file_at(fx, t, base, sent_str(body, "oldPath"))? }
+    let new = if change == "deleted" { "" } else { file_at(fx, t, head, sent_str(body, "newPath"))? }
+    (old, new)
+}
+
+/// The changed files with their line counts and whether the person has looked at them, and the id of the pull request.
+priv fn pr_files(fx: FalqRuntime, t: PrTarget) -> (Vec<PrFile>, str) needs { std.sys.Process } fails { GhError } {
+    let out: Vec<PrFile> = []
+    let id = ""
+    let after = ""
+    for _ in 0u64..PR_MAX_FILE_PAGES {
+        let vars = pr_vars(t)
+        if !after.is_empty() { vars.push(("after", .Text { value: after.clone() })) }
+        let data = gh_graphql(fx, t.host, GH_FILES, vars, "repository.pullRequest")?
+        id = dig_str(data, "repository.pullRequest.id")
+        if dig(data, "repository.pullRequest.files.nodes") is .Some(nodes) {
+            for i in 0u64..nodes.len() {
+                if nodes.at_view(i) is .Some(f) { out.push(PrFile { path: dig_raw(f, "path"), additions: dig_int(f, "additions"), deletions: dig_int(f, "deletions"), state: dig_str(f, "viewerViewedState").lower() }) }
+            }
+        }
+        after = if dig_bool(data, "repository.pullRequest.files.pageInfo.hasNextPage") { dig_str(data, "repository.pullRequest.files.pageInfo.endCursor") } else { "" }
+        if after.is_empty() { break }
+    }
+    (out, id)
+}

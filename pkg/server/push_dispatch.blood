@@ -1,0 +1,87 @@
+/// Blind multi-device push alert dispatcher with smart active-device suppression.
+/// Never sends prompts, secret values, or command arguments — only `{ thread_id, kind, title, seq, created_at_ms }`.
+/// Uses `http.Call` so production dispatches over real HTTP (`http.Call.FromClient`) and unit tests run
+/// deterministically in-process over `http.Call.Loopback`.
+namespace server
+
+/// Maps a live event name into a strictly blind `protocol.PushAlert`, or `.None` if the event
+/// should not trigger a mobile/desktop push notification.
+pub fn build_blind_push_alert(
+    thread_id: str,
+    event: str,
+    seq: i64,
+    now_ms: i64,
+) -> Option<protocol.PushAlert> {
+    let tid = std.text.trim(thread_id)
+    if tid.is_empty() {
+        return .None
+    }
+    let (kind, title) = match event {
+        "turn_settled" | "turn_done" => ("turn_done", "Turn finished")
+        "secret_requested" => ("secret_requested", "Secret input needed")
+        "confirm_requested" | "approval_pending" => ("approval_needed", "Approval needed")
+        "question_requested" => ("question_needed", "Question waiting")
+        "link_requested" => ("link_requested", "Link approval needed")
+        "handoff_requested" => ("handoff_requested", "Handoff requested")
+        "proposed_plan" => ("proposed_plan", "Plan ready for review")
+        _ => return .None
+    }
+    .Some(protocol.PushAlert {
+        thread_id: tid.clone(),
+        kind: kind,
+        title: title,
+        seq: seq,
+        created_at_ms: now_ms,
+    })
+}
+
+priv fn push_priority_for_kind(kind: str) -> str {
+    match kind {
+        "secret_requested" | "approval_needed" | "question_needed" | "link_requested" | "handoff_requested" => "high"
+        _ => "default"
+    }
+}
+
+priv fn send_one_push_alert(
+    device: protocol.PushDevice,
+    alert: protocol.PushAlert,
+) -> bool needs { http.Call } {
+    if !protocol.valid_push_endpoint(device.endpoint) {
+        return false
+    }
+    let req0 = http.ClientRequest.post(device.endpoint).with_json(alert)
+    let .Ok(req1) = try req0.with_header("Title", alert.title) else { return false }
+    let .Ok(req2) = try req1.with_header("Priority", push_priority_for_kind(alert.kind)) else { return false }
+    let .Ok(req) = try req2.with_header("X-Falq-Alert-Kind", alert.kind) else { return false }
+    let .Ok(resp) = try http.Call.execute(req) else { return false }
+    resp.status >= 200u16 && resp.status < 300u16
+}
+
+/// Dispatches a blind `protocol.PushAlert` to all registered `push_devices`, unless any connected
+/// device is actively focused on `alert.thread_id` within `protocol.PRESENCE_TTL_MS` (unless `force == true`).
+/// Returns `(suppressed, delivered, targets)`.
+pub fn dispatch_push_alert(
+    fx: FalqRuntime,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    alert: protocol.PushAlert,
+    now_ms: i64,
+    force: bool = false,
+) -> (bool, u64, u64) needs { store.FalqDb, std.sys.Fs, http.Call } {
+    if !force && should_suppress_push(ext_host, alert.thread_id, now_ms) {
+        return (true, 0u64, 0u64)
+    }
+    let devices: Vec<protocol.PushDevice> = store.run_store< Vec<protocol.PushDevice>>(fx.db) { mut s =>
+        s.list_push_devices() ?? []
+    }
+    let targets = devices.len()
+    if targets == 0u64 {
+        return (false, 0u64, 0u64)
+    }
+    let delivered = 0u64
+    for dev in devices {
+        if send_one_push_alert(dev, alert) {
+            delivered += 1u64
+        }
+    }
+    (false, delivered, targets)
+}

@@ -1,0 +1,774 @@
+/// What the API can do with external harnesses outside a turn: ask one what it offers, find and add agents from the
+/// official ACP registry, and work with the conversations an agent has stored.
+namespace server
+
+// ---- probing ----
+
+@derive(std.Json)
+pub struct HarnessProbeRequest {
+    /// Where to start the agent; the home directory when empty.
+    pub cwd: str = ""
+    /// Answer from the last probe when it is no older; 0 always asks the agent.
+    pub max_age_ms: i64 = 0i64
+}
+
+@derive(std.Json)
+pub struct HarnessStatusReply {
+    pub harness_id: str
+    pub ok: bool
+    pub error: str = ""
+    pub probed_at_ms: i64
+    /// Nothing was started for this answer.
+    pub cached: bool = false
+    /// Models, modes, commands and capabilities; `.None` when the probe failed, or the harness has no such probe.
+    pub snapshot: Option<agent.AcpSessionSnapshot> = .None
+    /// What the program calls its version; empty for an ACP agent.
+    pub version: str = ""
+    pub models: Vec<ModelInfo> = []
+    /// What can be sent to it as `/name`.
+    pub commands: Vec<HarnessSlashCommand> = []
+    /// True while the initial probe has not completed or returned empty commands within the short retry window.
+    pub slash_commands_pending: bool = false
+}
+
+/// What is kept of the probe of a harness that does not speak ACP.
+@derive(std.Json)
+priv struct ProbedProgram {
+    pub version: str = ""
+    pub models: Vec<ModelInfo> = []
+    pub commands: Vec<HarnessSlashCommand> = []
+}
+
+/// How long an agent may take after its session is open to announce the rest.
+priv const PROBE_GRACE_MS: u64 = 15_000u64
+/// How long a boot probe considers a cached provider status fresh (1 hour).
+priv const BOOT_PROBE_MAX_AGE_MS: i64 = 3_600_000i64
+/// Short retry TTL when a cached probe has empty slash commands so slow cold-boot harnesses recover quickly.
+pub const EMPTY_COMMANDS_RETRY_MS: i64 = 30_000i64
+
+/// Returns the effective cache TTL for a harness probe: when no slash commands were captured yet,
+/// clamp to [[EMPTY_COMMANDS_RETRY_MS]] (30s) instead of caching an empty command list for an hour.
+pub fn effective_probe_max_age_ms(max_age_ms: i64, has_commands: bool) -> i64 {
+    if max_age_ms <= 0i64 {
+        return 0i64
+    }
+    if has_commands { max_age_ms } else { std.num.min<i64>(max_age_ms, EMPTY_COMMANDS_RETRY_MS) }
+}
+
+/// Builds rich [[ModelInfo]] entries from an ACP session snapshot: prefers `configOptions[category=="model"]`
+/// (clean base model ids + display names) and attaches the effort levels and the current one of whatever option
+/// [[agent.extract_reasoning_config_option]] finds, falling back to `available_models` and `known_reasoning_efforts`.
+pub fn catalog_models_from_acp_snapshot(harness_id: str, snap: agent.AcpSessionSnapshot) -> Vec<ModelInfo> {
+    let opts = std.json.decode<Vec<agent.AcpConfigOptionState>>(snap.config_options_json) ?? []
+    let reasoning = agent.extract_reasoning_config_option(opts.view_of())
+    let efforts: Vec<str> = if reasoning is .Some(o) { o.values.clone() } else { [] }
+    // Of a session nobody has changed yet, so it is what the harness starts with.
+    let default_effort = if reasoning is .Some(o) && o.values.contains(o.current_value) { o.current_value.clone() } else { "" }
+    let model_opt: Option<agent.AcpConfigOptionState> = .None
+    for o in opts {
+        if (o.category == "model" || o.id == "model") && !o.values.is_empty() && model_opt is .None {
+            model_opt = .Some(o.clone())
+        }
+    }
+    let out: Vec<ModelInfo> = []
+    let seen: Set<str> = Set.new()
+    if model_opt is .Some(mo) {
+        for i in 0u64..mo.values.len() {
+            let raw = mo.values[i].clone()
+            if raw.is_empty() || !seen.insert(raw.clone()) { continue }
+            let disp = if i < mo.value_names.len() && !mo.value_names[i].is_empty() { mo.value_names[i].clone() } else { raw.clone() }
+            let eff = if !efforts.is_empty() { efforts.clone() } else { agent.known_reasoning_efforts(raw) }
+            out.push(ModelInfo {
+                id: if raw.contains("/") { raw.clone() } else { "${harness_id}/${raw}" },
+                provider: harness_id.clone(),
+                display_name: disp,
+                owned_by: harness_id.clone(),
+                reasoning_efforts: eff,
+                default_effort: default_effort.clone(),
+            })
+        }
+        if !out.is_empty() {
+            return out
+        }
+    }
+    for m in snap.available_models {
+        if m.is_empty() || !seen.insert(m.clone()) { continue }
+        let eff = if !efforts.is_empty() { efforts.clone() } else { agent.known_reasoning_efforts(m) }
+        out.push(ModelInfo {
+            id: if m.contains("/") { m.clone() } else { "${harness_id}/${m}" },
+            provider: harness_id.clone(),
+            display_name: m.clone(),
+            owned_by: harness_id.clone(),
+            reasoning_efforts: eff,
+            default_effort: default_effort.clone(),
+        })
+    }
+    out
+}
+
+/// Parses the `control_response` to Claude's `initialize` request into live [[ModelInfo]] rows.
+pub fn parse_claude_init_models(harness_id: str, line: str) -> Option<Vec<ModelInfo>> {
+    let v = (try std.json.Value.parse(line)).ok()?
+    if (v.get_view("type")? .as_str() ?? "") != "control_response" {
+        return .None
+    }
+    let resp = v.get_view("response")?
+    if (resp.get_view("subtype")? .as_str() ?? "") != "success" {
+        return .None
+    }
+    let inner = resp.get_view("response")?
+    let arr = inner.get_view("models")?
+    if !arr.is_array() {
+        return .Some([])
+    }
+    let out: Vec<ModelInfo> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let val = if item.get_view("value") is .Some(x) { x.as_str() ?? "" } else { "" }
+        if val == "default" { continue }
+        let resolved = if item.get_view("resolvedModel") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let wire_id = if !resolved.is_empty() { resolved } else { val }
+        if wire_id.is_empty() || !seen.insert(wire_id.clone()) { continue }
+        let disp = if item.get_view("displayName") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let efforts: Vec<str> = []
+        if item.get_view("supportedEffortLevels") is .Some(ea) && ea.is_array() {
+            for j in 0u64..ea.len() {
+                if ea.at_view(j) is .Some(ev) && ev.as_str() is .Some(s) && !s.is_empty() {
+                    efforts.push(s)
+                }
+            }
+        }
+        if efforts.is_empty() {
+            let supports = if item.get_view("supportsEffort") is .Some(x) { x.as_bool() ?? false } else { false }
+            if supports {
+                efforts = agent.known_reasoning_efforts(wire_id)
+            }
+        }
+        out.push(ModelInfo {
+            id: if wire_id.contains("/") { wire_id.clone() } else { "${harness_id}/${wire_id}" },
+            provider: harness_id.clone(),
+            display_name: if !disp.is_empty() { disp } else { wire_id.clone() },
+            owned_by: harness_id.clone(),
+            reasoning_efforts: efforts,
+        })
+    }
+    .Some(out)
+}
+
+/// Parses Pi's `get_available_models` RPC response into live [[ModelInfo]] rows.
+pub fn parse_pi_models_response(harness_id: str, line: str) -> Option<Vec<ModelInfo>> {
+    let v = (try std.json.Value.parse(line)).ok()?
+    if (v.get_view("type")? .as_str() ?? "") != "response" {
+        return .None
+    }
+    if (v.get_view("command")? .as_str() ?? "") != "get_available_models" {
+        return .None
+    }
+    if !(v.get_view("success")? .as_bool() ?? false) {
+        return .Some([])
+    }
+    let data = v.get_view("data")?
+    let arr = data.get_view("models")?
+    if !arr.is_array() {
+        return .Some([])
+    }
+    let out: Vec<ModelInfo> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let raw_id = if item.get_view("id") is .Some(x) { x.as_str() ?? "" } else { "" }
+        if raw_id.is_empty() { continue }
+        let prov = if item.get_view("provider") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let wire_id = if !prov.is_empty() && !raw_id.contains("/") { "${prov}/${raw_id}" } else { raw_id.clone() }
+        if !seen.insert(wire_id.clone()) { continue }
+        let disp = if item.get_view("name") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let ctx_len = if item.get_view("contextWindow") is .Some(x) && x.as_i64() is .Some(n) && n > 0i64 { n.to_u64() } else { 0u64 }
+        let reasoning = if item.get_view("reasoning") is .Some(x) { x.as_bool() ?? false } else { false }
+        let efforts: Vec<str> = []
+        if item.get_view("thinkingLevelMap") is .Some(tm) && tm.is_object() {
+            for level in ["low", "medium", "high", "xhigh", "max"] {
+                if tm.get_view(level) is .Some(lv) && !lv.is_null() {
+                    efforts.push(level.clone())
+                }
+            }
+        }
+        if efforts.is_empty() && reasoning {
+            efforts = ["low", "medium", "high"]
+        }
+        out.push(ModelInfo {
+            id: "${harness_id}/${wire_id}",
+            provider: harness_id.clone(),
+            display_name: if !disp.is_empty() { disp } else { raw_id.clone() },
+            owned_by: harness_id.clone(),
+            context_length: ctx_len,
+            reasoning_efforts: efforts,
+        })
+    }
+    .Some(out)
+}
+
+/// Runs a short-lived stdio JSON-line probe (zero tokens billed), cleans up the process on return. `take` gets every line and
+/// answers whether it was the last one needed.
+priv fn probe_stdio(
+    fx: FalqRuntime,
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    extra_env: Vec<str>,
+    request_lines: str,
+    label: str,
+    take: str -> bool,
+) needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    let env = agent.merge_child_env(fx.base_child_env.view_of(), extra_env.view_of())
+    let spawned = try std.sys.spawn_io(
+        std.sys.Command {
+            program: program.clone(),
+            args: args.clone(),
+            cwd: cwd.clone(),
+            env: .Some(env),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0u64,
+        },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )
+    let .Ok(child) = spawned else { return }
+    let pid = child.pid()
+    agent.ProcessTracker.track(pid, pid, label)
+    if (try child.write_all(std.bytes.of_str("${request_lines}\n").view_of())).is_ok() {
+        let rx = agent.LineBuf.new()
+        let deadline = std.sys.Clock.now() + PROBE_GRACE_MS * 1_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let eof = match (try rx.read_from(mut child, 50u64)) {
+                .Ok(0u64) => true
+                .Ok(_) => false
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => false
+                .Err(_) => true
+            }
+            let done = false
+            while rx.next_line() is .Some(raw) {
+                let text = std.text.from_utf8_lossy(raw.view_of()).trim()
+                if text.is_empty() { continue }
+                if take(text) {
+                    done = true
+                    break
+                }
+            }
+            if done || eof || (child.try_wait() ?? .None) is .Some(_) {
+                break
+            }
+        }
+    }
+    agent.ProcessTracker.untrack(pid)
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn harness_env_pairs(h: store.HarnessConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in h.env.keys_view() {
+        if h.env.lookup_str(k) is .Some(v) {
+            out.push("${k}=${v}")
+        }
+    }
+    out
+}
+
+priv fn probe_claude_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str) -> ProbedProgram needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    let out = ProbedProgram {}
+    let args: Vec<str> = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    probe_stdio(
+        fx,
+        h.command,
+        args,
+        cwd,
+        harness_env_pairs(h),
+        agent.encode_claude_init_request("falq-probe"),
+        "probe:${id}",
+        { line =>
+            let models = parse_claude_init_models(id, line)
+            let commands = parse_claude_init_commands(line)
+            let done = models is .Some(_) || commands is .Some(_)
+            if done { out = ProbedProgram { models: models ?? [], commands: commands ?? [] } }
+            done
+        },
+    )
+    out
+}
+
+priv fn probe_pi_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str) -> ProbedProgram needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    let out = ProbedProgram {}
+    let has_models = false
+    let has_commands = false
+    let args: Vec<str> = if h.args.is_empty() { ["--mode", "rpc"] } else { h.args.clone() }
+    probe_stdio(
+        fx,
+        h.command,
+        args,
+        cwd,
+        harness_env_pairs(h),
+        "${agent.encode_pi_get_models("falq-probe")}\n${agent.encode_pi_get_commands("falq-probe-commands")}",
+        "probe:${id}",
+        { line =>
+            if parse_pi_models_response(id, line) is .Some(models) {
+                out.models = models.clone()
+                has_models = true
+            } else if parse_pi_commands_response(line) is .Some(commands) {
+                out.commands = commands.clone()
+                has_commands = true
+            }
+            has_models && has_commands
+        },
+    )
+    out
+}
+
+priv fn config_harness_models(harness_id: str, ids: Vec<str>) -> Vec<ModelInfo> {
+    [ModelInfo {
+        id: if m.contains("/") { m.clone() } else { "${harness_id}/${m}" },
+        provider: harness_id.clone(),
+        display_name: m.clone(),
+        owned_by: harness_id.clone(),
+        reasoning_efforts: agent.known_reasoning_efforts(m),
+    } for m in ids if !m.is_empty()]
+}
+
+priv fn status_reply(row: store.ProviderStatusRow, cached: bool, now_ms: i64 = 0i64) -> HarnessStatusReply {
+    let snapshot = (try std.json.decode<agent.AcpSessionSnapshot>(row.payload_json)).ok()
+    let program = std.json.decode<ProbedProgram>(row.payload_json) ?? ProbedProgram {}
+    let models = if snapshot is .Some(s) {
+        catalog_models_from_acp_snapshot(row.harness_id, s)
+    } else {
+        program.models.clone()
+    }
+    let cmds = stored_commands(row.payload_json)
+    let pending = row.ok && cmds.is_empty() && (row.probed_at_ms == 0i64 || now_ms == 0i64 || now_ms - row.probed_at_ms <= EMPTY_COMMANDS_RETRY_MS)
+    HarnessStatusReply {
+        harness_id: row.harness_id.clone(),
+        ok: row.ok,
+        error: row.error.clone(),
+        probed_at_ms: row.probed_at_ms,
+        cached: cached,
+        snapshot: snapshot,
+        version: program.version.clone(),
+        models: models,
+        commands: cmds,
+        slash_commands_pending: pending,
+    }
+}
+
+priv fn known_harness(fx: FalqRuntime, id: str) -> store.HarnessConfig fails { http.Answered } {
+    fx.current_config().resolve_harness(id) ?? fail answered(404u16, "unknown_harness", "no harness '${id}' is configured")
+}
+
+/// The directory an agent outside a turn starts in.
+priv fn idle_agent_cwd(fx: FalqRuntime, asked: str) -> str needs { std.sys.Fs } fails { http.Answered } {
+    let dir = if !asked.is_empty() { asked.clone() } else if fx.home_dir.is_empty() { "/tmp" } else { fx.home_dir.clone() }
+    if !std.path.is_abs(dir) || dir.contains("\0") || !((try std.sys.Fs.stat(dir)) is .Ok(st) && st.kind == .Dir) {
+        fail answered(400u16, "invalid_cwd", "cwd must be an existing absolute directory")
+    }
+    dir
+}
+
+/// Where an agent outside a turn starts, and what it goes on with.
+priv struct IdleAgent {
+    pub cwd: str
+    pub thread_id: str = ""
+    pub session_id: str = ""
+}
+
+priv fn idle_agent_request(fx: FalqRuntime, id: str, at: IdleAgent) -> agent.AcpTurnRequest fails { http.Answered } {
+    let .Some(launch) = agent.acp_launch_from_config(id, at.cwd, fx.current_config()) else {
+        fail answered(501u16, "unsupported", "harness '${id}' does not speak ACP, so it can only be used in turns")
+    }
+    agent.AcpTurnRequest {
+        thread_id: at.thread_id.clone(),
+        harness: id.clone(),
+        launch: launch,
+        prompt: "",
+        session_id: at.session_id.clone(),
+        base_env: fx.base_child_env.clone(),
+    }
+}
+
+/// The first line that `program --version` prints; empty when it prints none.
+priv fn program_version(fx: FalqRuntime, program: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args: ["--version"], cwd: "", env: .Some(agent.merge_child_env(fx.base_child_env, [])), stdout: .Capture, stderr: .Capture, timeout_ns: PROBE_GRACE_MS * 1_000_000u64 }
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = ran else { return "" }
+    if out.status is .Code { code } && code == 0u8 { out.stdout.trim().split("\n")[0].clone() } else { "" }
+}
+
+/// Starts the harness once to learn what it offers, and remembers the answer, failures too.
+priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> HarnessStatusReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+    let h = known_harness(fx, id)?
+    let known = store.run_store< Option<store.ProviderStatusRow>>(fx.db) { mut s => s.get_provider_status(id) ?? .None }
+    // What an earlier version stored of a program says nothing of its commands.
+    let is_acp = h.driver == "acp" || h.driver == "acp-jsonrpc"
+    let now_ms = wall_ms()
+    if known is .Some(row) && body.max_age_ms > 0i64 && (is_acp || !row.ok || row.payload_json.contains("\"commands\":")) {
+        let has_cmds = !stored_commands(row.payload_json).is_empty()
+        let effective_ttl = effective_probe_max_age_ms(body.max_age_ms, has_cmds)
+        if now_ms - row.probed_at_ms <= effective_ttl {
+            let reply = status_reply(row, true, now_ms)
+            if !reply.models.is_empty() {
+                offer_harness_catalog_models(fx, id, reply.models)
+            }
+            return reply
+        }
+    }
+    let cwd = idle_agent_cwd(fx, body.cwd)?
+    let row = store.ProviderStatusRow { harness_id: id.clone(), ok: false, payload_json: "{}", probed_at_ms: wall_ms() }
+    if is_acp {
+        let req = idle_agent_request(fx, id, IdleAgent { cwd: cwd, thread_id: "probe:${id}" })?
+        let asked: Result<agent.AcpSessionSnapshot, agent.LlmError> = provide { RuntimeProcessTracker(fx.processes, fx.children, "probe:${id}") } {
+            try agent.probe_harness_acp_tracked(req, PROBE_GRACE_MS)
+        }
+        match asked {
+            .Ok(snap) => {
+                row.ok = true
+                row.payload_json = std.json.encode(snap)
+                offer_harness_catalog_models(fx, id, catalog_models_from_acp_snapshot(id, snap))
+            }
+            .Err(e) => row.error = redact(fx, e.message)
+        }
+    } else {
+        row.ok = look_for_harnesses(fx).any({ p => p.id == id && p.installed })
+        if row.ok {
+            let live: ProbedProgram = provide { RuntimeProcessTracker(fx.processes, fx.children, "probe:${id}") } {
+                if h.driver == "claude-stream-json" || h.driver == "claude-stream" {
+                    probe_claude_live(fx, id, h, cwd)
+                } else if h.driver == "pi-rpc" {
+                    probe_pi_live(fx, id, h, cwd)
+                } else {
+                    ProbedProgram {}
+                }
+            }
+            let models = if !live.models.is_empty() { live.models.clone() } else { config_harness_models(id, h.models) }
+            row.payload_json = std.json.encode(ProbedProgram { version: program_version(fx, h.command), models: models.clone(), commands: live.commands })
+            if !models.is_empty() {
+                offer_harness_catalog_models(fx, id, models)
+            }
+        } else {
+            row.error = "'${h.command}' is not installed"
+        }
+    }
+    let _ = store.run_store< bool>(fx.db) { mut s => (try s.upsert_provider_status(row)).is_ok() }
+    announce_harness(fx.hub, id, row.ok, stored_commands(row.payload_json))
+    status_reply(row, false, wall_ms())
+}
+
+/// What the last probe of every configured harness found, for those that had one. Reads beside the writer where the
+/// database is a file, as the bootstrap may not wait for it.
+priv fn harness_statuses(fx: FalqRuntime) -> Vec<HarnessStatusReply> needs { store.FalqDb, std.sys.Fs } {
+    let ids = [id.clone() for (id, _) in fx.current_config().effective_harnesses()]
+    store.run_store< Vec<HarnessStatusReply>>(fx.db) { mut s =>
+        let out: Vec<HarnessStatusReply> = []
+        for id in ids {
+            if (s.get_provider_status(id) ?? .None) is .Some(row) { out.push(status_reply(row, true)) }
+        }
+        out
+    }
+}
+
+/// Offers configured `[harnesses.<id>].models` and models cached from earlier probes, without starting any agent.
+/// Runs synchronously at server boot so the model picker is populated at 0 ms.
+priv fn restore_harness_models(fx: FalqRuntime) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    for (id, h) in fx.current_config().effective_harnesses() {
+        if !h.models.is_empty() {
+            offer_harness_catalog_models(fx, id, config_harness_models(id, h.models))
+        }
+    }
+    for s in harness_statuses(fx) {
+        if !s.models.is_empty() {
+            offer_harness_catalog_models(fx, s.harness_id, s.models)
+        }
+    }
+}
+
+/// Non-blocking boot discovery: probes every installed external harness whose cached status is missing or stale,
+/// broadcasting `models_updated` and `harness_updated` as each completes.
+priv fn probe_installed_harnesses_boot(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    for h in look_for_harnesses(fx) {
+        if is_stopped(stop) {
+            return
+        }
+        if h.id == "adk" || !h.installed {
+            continue
+        }
+        let _ = (try probe_harness(fx, h.id, HarnessProbeRequest { max_age_ms: BOOT_PROBE_MAX_AGE_MS })).is_ok()
+    }
+}
+
+// ---- the ACP registry ----
+
+pub struct AcpRegistryCache {
+    priv entries: Vec<agent.AcpRegistryEntry> = []
+    /// 0 until the first fetch.
+    priv fetched_at_ms: i64 = 0i64
+}
+
+pub fn AcpRegistryCache.new() -> AcpRegistryCache { AcpRegistryCache {} }
+
+@derive(std.Json)
+pub struct AcpRegistryItem {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: str = ""
+    pub repository: str = ""
+    /// How it is run: `npx` or `uvx`.
+    pub distribution: str
+    /// A harness of this id is configured.
+    pub installed: bool
+}
+
+@derive(std.Json)
+pub struct AcpRegistryReply {
+    pub agents: Vec<AcpRegistryItem>
+    pub fetched_at_ms: i64
+}
+
+@derive(std.Json)
+pub struct AcpInstallRequest {
+    pub id: str
+    /// The version that was shown; refused when the registry has another by now. Empty takes what there is.
+    pub version: str = ""
+}
+
+@derive(std.Json)
+pub struct AcpInstallReply {
+    pub ok: bool
+    pub harness_id: str
+    pub command: str
+    pub args: Vec<str>
+}
+
+priv const REGISTRY_MAX_AGE_MS: i64 = 3_600_000i64
+
+/// The registry, fetched at most once an hour; an older copy serves when it cannot be reached.
+priv fn acp_registry(fx: FalqRuntime) -> (Vec<agent.AcpRegistryEntry>, i64) needs { std.sys.Clock, http.Client } fails { http.Answered } {
+    let (known, at) = lock_state<AcpRegistryCache, (Vec<agent.AcpRegistryEntry>, i64)>(fx.acp_registry) { mut c => (c.entries.clone(), c.fetched_at_ms) }
+    let now_ms = wall_ms()
+    if at > 0i64 && now_ms - at < REGISTRY_MAX_AGE_MS {
+        return (known, at)
+    }
+    // No platform has this name, so what is listed can be run by `npx` or `uvx`, which need no unpacked archive.
+    let packages: Result<Vec<agent.AcpRegistryEntry>, agent.AcpRegistryError> = try agent.fetch_acp_registry(agent.ACP_REGISTRY_URL, "packages")
+    match packages {
+        .Ok(rows) => {
+            lock_state<AcpRegistryCache, ()>(fx.acp_registry) { mut c => c = AcpRegistryCache { entries: rows.clone(), fetched_at_ms: now_ms } }
+            (rows.clone(), now_ms)
+        }
+        .Err(e) => {
+            if at == 0i64 { fail answered(502u16, "registry_unavailable", e.message) }
+            (known, at)
+        }
+    }
+}
+
+priv fn search_registry(fx: FalqRuntime, query: str) -> AcpRegistryReply needs { std.sys.Clock, http.Client } fails { http.Answered } {
+    let (entries, at) = acp_registry(fx)?
+    let cfg = fx.current_config()
+    AcpRegistryReply { agents: [AcpRegistryItem {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        version: e.version.clone(),
+        description: e.description.clone(),
+        repository: e.repository.clone(),
+        distribution: e.distribution.kind.clone(),
+        installed: cfg.resolve_harness(e.id) is .Some(_),
+    } for e in agent.search_acp_registry(entries.view_of(), query)], fetched_at_ms: at }
+}
+
+/// Adds an agent of the registry to the user's `config.toml`. Only the registry's own entry counts, pinned to one version,
+/// never a command from the request, and nothing is run or downloaded before the first turn.
+priv fn install_from_registry(fx: FalqRuntime, body: AcpInstallRequest) -> AcpInstallReply needs { std.sys.Fs, std.sys.Clock, http.Client, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+    let (entries, _) = acp_registry(fx)?
+    let found: Option<agent.AcpRegistryEntry> = .None
+    for e in entries { if e.id == body.id { found = .Some(e.clone()) } }
+    let .Some(entry) = found else {
+        fail answered(404u16, "unknown_agent", "the registry has no '${body.id}' that npx or uvx can run")
+    }
+    if !body.version.is_empty() && body.version != entry.version {
+        fail answered(409u16, "version_changed", "the registry now has version ${entry.version} of '${entry.id}'")
+    }
+    if fx.home_dir.is_empty() {
+        fail answered(409u16, "no_config", "there is no home directory with a config.toml")
+    }
+    let cfg = fx.current_config()
+    if entry.id == "adk" || cfg.harnesses.lookup_str(entry.id) is .Some(_) || cfg.resolve_harness(entry.id) is .Some(_) {
+        fail answered(409u16, "harness_exists", "a harness '${entry.id}' is configured already")
+    }
+    let d = entry.distribution.clone()
+    let args: Vec<str> = if d.kind == "npx" { ["-y", d.package_or_url.clone()] } else { [d.package_or_url.clone()] }
+    args.append_cloned(d.args)
+    // One at a time: each call writes back the whole file it read.
+    let saved: Result<(), str> = lock_state<store.Config, Result<(), str>>(fx.config_shared) { mut _cfg =>
+        append_harness_config(user_config_path(fx.home_dir), entry.id, d.kind, args)
+    }
+    if saved is .Err(why) {
+        fail answered(500u16, "config_not_saved", why)
+    }
+    let reloaded = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
+    if !reloaded.ok || fx.current_config().resolve_harness(entry.id) is .None {
+        fail answered(500u16, "config_not_loaded", "saved, but the config does not load it: ${reloaded.error}")
+    }
+    AcpInstallReply { ok: true, harness_id: entry.id.clone(), command: d.kind.clone(), args: args }
+}
+
+/// Adds `[harnesses.<id>]` at the end of the TOML file `path`, which is created when missing. All that is in it stays as
+/// it is, and so do its permissions; a file that is not TOML is left alone.
+priv fn append_harness_config(path: str, id: str, command: str, args: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        let target = std.sys.Fs.resolve(path) ?? path.clone()
+        let exists = std.sys.Fs.exists(target)?
+        let text = if exists { std.sys.Fs.read_text(target)? } else { "" }
+        // A JSON string is a TOML basic string too.
+        let list = std.text.join([std.json.encode(a) for a in args], ", ")
+        let gap = if text.is_empty() { "" } else if text.ends_with("\n") { "\n" } else { "\n\n" }
+        let next = "${text}${gap}[harnesses.${std.json.encode(id)}]\ndriver = \"acp\"\ncommand = ${std.json.encode(command)}\nargs = [${list}]\n"
+        if store.Config.parse_toml(next)?.resolve_harness(id) is .None {
+            return .Err("${path} would not have the new harness")
+        }
+        if exists {
+            std.sys.Fs.write(target, std.bytes.of_str(next))?
+            return .Ok(())
+        }
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? "/")?
+        if write_private(target, next) { .Ok(()) } else { .Err("cannot write ${path}") }
+    } catch {
+        std.sys.IoError { .. } => .Err("cannot read or write ${path}")
+        std.Malformed { .. } => .Err("${path} is not UTF-8 text")
+        toml.Error { line, msg, .. } => .Err("${path}, line ${line}: ${msg}")
+    }
+}
+
+// ---- stored sessions ----
+
+@derive(std.Json)
+pub struct HarnessSessionRequest {
+    /// The thread whose conversation is meant.
+    pub thread_id: str
+    /// `fork` copies a conversation, `resume` has a thread go on with one.
+    pub action: str = "fork"
+    /// The provider's id of the conversation; the thread's own when empty.
+    pub session_id: str = ""
+    /// The thread that goes on with the copy of a `fork`; none when empty.
+    pub target_thread_id: str = ""
+}
+
+@derive(std.Json)
+pub struct HarnessSessionReply {
+    pub ok: bool
+    pub session_id: str
+    /// The thread whose next turn goes on with it; empty when none does.
+    pub thread_id: str = ""
+}
+
+priv fn agent_failure(fx: FalqRuntime, e: agent.LlmError) -> http.Answered {
+    let status = if e.status == 501u64 { 501u16 } else if e.status == 504u64 { 504u16 } else { 502u16 }
+    answered(status, "harness_failed", redact(fx, e.message))
+}
+
+/// Runs `f` on an agent started for this alone, whose own new session leaves no trace where the agent lets it be deleted.
+priv fn with_new_agent<T>(fx: FalqRuntime, req: agent.AcpTurnRequest, f: (mut agent.AcpSession) -> Result<T, agent.LlmError>) -> T needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.TurnAbort, agent.TurnControl } fails { agent.LlmError } {
+    provide { agent.NodeTunnel.None, agent.AcpTerminalBridge.None, RuntimeProcessTracker(fx.processes, fx.children, "sessions:${req.harness}") } {
+        let s = agent.AcpSession.start_tracked(req)?
+        let done = f(mut s)
+        if req.session_id.is_empty() {
+            let own = s.snapshot().session_id
+            let _ = (try s.delete_session(own)).is_ok()
+        }
+        agent.AcpSession.close(move s)
+        match move done {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv fn provider_session_of(t: store.ThreadRow, harness: str) -> str { agent.get_provider_session(t.provider_session_ids_json, harness) ?? "" }
+
+/// Which stored conversations to list; without a `cwd`, those of the thread's directory.
+priv struct StoredSessionQuery {
+    pub thread_id: str
+    pub cwd: str
+    pub cursor: str
+}
+
+/// The conversations the agent has stored, through the idle agent of the thread when it has one.
+priv fn list_harness_sessions(fx: FalqRuntime, id: str, q: StoredSessionQuery) -> agent.AcpSessionPage needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
+    let _ = known_harness(fx, id)?
+    let dir = if q.cwd.is_empty() && !q.thread_id.is_empty() { existing_thread(fx, q.thread_id)?.cwd } else { q.cwd.clone() }
+    let req = idle_agent_request(fx, id, IdleAgent { cwd: idle_agent_cwd(fx, dir)?, thread_id: q.thread_id.clone() })?
+    provide { agent.TurnAbort.None, agent.NoopTurnControl } {
+        let query = agent.AcpSessionQuery { cwd: dir, cursor: q.cursor.clone() }
+        let idle: Result<agent.AcpSessionPage, agent.LlmError> = if q.thread_id.is_empty() { .Err(agent.LlmError { status: 404u64, message: "" }) } else { try agent.AcpSessions.list_sessions(q.thread_id, id, query) }
+        let page: Result<agent.AcpSessionPage, agent.LlmError> = if idle is .Err(e) && e.status == 404u64 { try with_new_agent<agent.AcpSessionPage>(fx, req, { mut s => try s.list_sessions(query.cwd, query.cursor) }) } else { idle.clone() }
+        match page {
+            .Ok(p) => p.clone()
+            .Err(e) => fail agent_failure(fx, e)
+        }
+    }
+}
+
+/// Has the next turn of a thread go on with `session_id`.
+priv fn bind_session(fx: FalqRuntime, thread_id: str, harness: str, session_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
+    let _ = existing_thread(fx, thread_id)?
+    if fx.turns.active_turn(thread_id) is .Some(_) {
+        fail answered(409u16, "thread_busy", "thread '${thread_id}' is still running")
+    }
+    close_kept_agents(fx, thread_id)
+    remember_provider_session(fx.db, thread_id, harness, session_id, true)
+}
+
+priv fn use_harness_session(fx: FalqRuntime, id: str, body: HarnessSessionRequest) -> HarnessSessionReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
+    let _ = known_harness(fx, id)?
+    let t = existing_thread(fx, body.thread_id)?
+    let own = provider_session_of(t, id)
+    let wanted = if body.session_id.is_empty() { own.clone() } else { body.session_id.clone() }
+    if wanted.is_empty() {
+        fail answered(409u16, "no_session", "thread '${t.id}' has no conversation in '${id}' yet")
+    }
+    if body.action == "resume" {
+        bind_session(fx, t.id, id, wanted)?
+        return HarnessSessionReply { ok: true, session_id: wanted, thread_id: t.id.clone() }
+    }
+    if body.action != "fork" {
+        fail answered(400u16, "invalid_action", "action must be fork or resume")
+    }
+    if !body.target_thread_id.is_empty() { let _ = existing_thread(fx, body.target_thread_id)? }
+    let req = idle_agent_request(fx, id, IdleAgent { cwd: idle_agent_cwd(fx, t.cwd)?, thread_id: t.id.clone(), session_id: wanted.clone() })?
+    let copy = provide { agent.TurnAbort.None, agent.NoopTurnControl } {
+        let idle: Result<str, agent.LlmError> = if wanted == own { try agent.AcpSessions.fork_session(t.id, id) } else { .Err(agent.LlmError { status: 404u64, message: "" }) }
+        let made: Result<str, agent.LlmError> = if idle is .Err(e) && e.status == 404u64 { try with_new_agent<str>(fx, req, { mut s => try s.fork_session() }) } else { idle.clone() }
+        match made {
+            .Ok(new_id) => new_id.clone()
+            .Err(e) => fail agent_failure(fx, e)
+        }
+    }
+    if !body.target_thread_id.is_empty() { bind_session(fx, body.target_thread_id, id, copy)? }
+    HarnessSessionReply { ok: true, session_id: copy, thread_id: body.target_thread_id.clone() }
+}
+
+/// Deletes a conversation the agent has stored. A thread that was in it starts a new one.
+priv fn delete_harness_session(fx: FalqRuntime, id: str, session_id: str, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
+    let _ = known_harness(fx, id)?
+    let thr: Option<store.ThreadRow> = if thread_id.is_empty() { .None } else { .Some(existing_thread(fx, thread_id)?) }
+    if thr is .Some(t) && fx.turns.active_turn(t.id) is .Some(_) {
+        fail answered(409u16, "thread_busy", "thread '${thread_id}' is still running")
+    }
+    let req = idle_agent_request(fx, id, IdleAgent { cwd: idle_agent_cwd(fx, if thr is .Some(t) { t.cwd.clone() } else { "" })?, thread_id: thread_id.clone() })?
+    provide { agent.TurnAbort.None, agent.NoopTurnControl } {
+        let idle: Result<(), agent.LlmError> = if thread_id.is_empty() { .Err(agent.LlmError { status: 404u64, message: "" }) } else { try agent.AcpSessions.delete_session(thread_id, id, session_id) }
+        let done: Result<(), agent.LlmError> = if idle is .Err(e) && e.status == 404u64 { try with_new_agent<()>(fx, req, { mut s => try s.delete_session(session_id) }) } else { idle.clone() }
+        if done is .Err(e) { fail agent_failure(fx, e) }
+    }
+    if thr is .Some(t) && provider_session_of(t, id) == session_id { bind_session(fx, t.id, id, "")? }
+}

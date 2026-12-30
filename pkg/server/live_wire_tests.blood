@@ -1,0 +1,771 @@
+/// Turns with everything around them: checkpoints of their worktree, their processes, approvals, routines, and the
+/// harnesses that keep an agent between turns.
+namespace server
+
+/// `put` writes its argument, `<path> <text>`; `steer_twice` steers its thread two times under one name.
+priv layer PutTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agent.ToolRunner needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
+        if call.name == "put" {
+            let words = std.text.splitn(call.args_json, " ", 2u64)
+            std.sys.write_text(words[0u64], words[1u64]) catch { _ => fail agent.ToolError { tool: "put", message: "cannot write" } }
+        } else if call.name == "steer_twice" {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            for _ in 0u64..2u64 { let _ = steer_from_user(fx, call.args_json, "look left", .None, "s1") }
+        }
+        "ran:${call.id}"
+    }
+}
+
+/// Works on turns until the runtime stops, with real ACP agents.
+priv fn live_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), agent.AcpSessionPool(pool), ScriptLlm, PutTools(cell) } {
+        fx.turns.work { job => execute_turn(fx, job) }
+    }
+}
+
+/// Runs everything that is queued, on this thread. External agents use the HTTP routes in `web`.
+priv fn drain_live(fx: FalqRuntime, web: http.ClientStubConfig = http.ClientStubConfig {}) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
+    let cell = fx.to_cell()
+    defer FalqRuntime.close_cell(move cell)
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(web.clone()), ScriptLlm, PutTools(cell) } {
+        fx.turns.work_available { job => execute_turn(fx, job) }
+    }
+}
+
+/// Queues turn `op` on `thread_id`; the turn has the same id.
+priv fn queue_live(fx: FalqRuntime, thread_id: str, op: str, prompt: str, runtime_mode: str = "") -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    submit_turn(fx, agent.TurnJob { turn_id: op.clone(), thread_id: thread_id.clone(), op_id: op.clone(), prompt: prompt.clone(), options: agent.TurnOptions { runtime_mode: runtime_mode.clone() } }) is .Queued
+}
+
+priv fn vcs_rows(fx: FalqRuntime, thread_id: str) -> Vec<store.VcsCheckpointRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Vec<store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints(thread_id) ?? [] }
+}
+
+/// A repository in `dir` with `a.txt`, which says `one`, and an ignored `secret.env`.
+priv fn small_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = git_in(dir, ["init", "-q", "-b", "main"])?
+    std.sys.write_text("${dir}/a.txt", "one\n")?
+    std.sys.write_text("${dir}/.gitignore", "secret.env\n")?
+    std.sys.write_text("${dir}/secret.env", "KEY=1\n")?
+    let _ = git_in(dir, ["add", "a.txt", ".gitignore"])?
+    let _ = git_in(dir, ["commit", "-q", "-m", "first"])?
+}
+
+/// Waits up to 10 seconds until `is_so`.
+priv fn wait_until(is_so: () -> bool) -> bool {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    for _ in 0u64..1000u64 {
+        if is_so() { return true }
+        let _ = pause.wait_timeout(10_000_000u64)
+    }
+    is_so()
+}
+
+test "every turn in a git worktree leaves a checkpoint, also one that fails, and undo puts the whole tree back" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-vcs")?
+        defer { let _ = try td.close() }
+        let repo = std.path.resolve(td.path())?
+        small_repo(repo)?
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t", repo)
+        for (op, prompt) in [("one", "call put ${repo}/a.txt two"), ("two", "call put ${repo}/b.txt new"), ("three", "fail")] {
+            assert queue_live(fx, "t", op, prompt) && drain_live(fx) == 1u64
+        }
+        assert phase_of(fx, "three") == "failed"
+        let rows = vcs_rows(fx, "t")
+        assert [r.turn_id.clone() for r in rows] == ["one", "two", "three"] && [r.ordinal for r in rows] == [1i64, 2i64, 3i64]
+        assert !rows.any({ r => r.baseline_ref.is_empty() || r.post_ref.is_empty() || r.cwd != repo })
+        // The person's own branch, index and history are as they were.
+        assert git_in(repo, ["log", "--oneline", "--all", "--not", "--glob=refs/falq/*"])?.lines().len() == 0u64
+        assert git_in(repo, ["diff", "--cached", "--name-only"])? == ""
+
+        let one = turn_checkpoint_diff(fx, "one")?
+        assert one is .Some(d) && d.patch.contains("-one") && d.patch.contains("+two") && !d.patch.contains("b.txt")
+        assert turn_checkpoint_diff(fx, "three")? is .Some(d) && d.patch.is_empty()
+        assert thread_checkpoint_diff(fx, "t")? is .Some(d) && d.patch.contains("+two") && d.patch.contains("b.txt")
+        assert turn_checkpoint_diff(fx, "nope")? is .None && undo_turn_worktree(fx, "nope") is .None
+
+        // Not while something runs there.
+        assert lease_workspace(fx, "x", repo, .Terminal) == ""
+        assert undo_turn_worktree(fx, "two") is .Some(r) && !r.ok && r.error.contains("running there")
+        release_leases(fx, "x")
+
+        std.sys.write_text("${repo}/later.txt", "by hand")?
+        let undone = undo_turn_worktree(fx, "two")
+        assert undone is .Some(r) && r.ok && r.restored_files == 2u64 && !r.safety_ref.is_empty()
+        assert !std.sys.Fs.exists("${repo}/b.txt")? && !std.sys.Fs.exists("${repo}/later.txt")?
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "two" && std.sys.Fs.read_text("${repo}/secret.env")? == "KEY=1\n"
+        if undone is .Some(r) { assert git_in(repo, ["show", "${r.safety_ref}:later.txt"])? == "by hand" }
+        assert [r.turn_id.clone() for r in vcs_rows(fx, "t")] == ["one"]
+        assert undo_turn_worktree(fx, "one") is .Some(r) && r.ok && std.sys.Fs.read_text("${repo}/a.txt")? == "one\n"
+
+        // The next turn counts on from what is left, and the undo keeps no lease.
+        assert queue_live(fx, "t", "four", "call put ${repo}/c.txt c") && drain_live(fx) == 1u64
+        assert vcs_rows(fx, "t").len() == 1u64 && lease_workspace(fx, "y", repo, .Exclusive) == ""
+        release_leases(fx, "y")
+        drop_thread_checkpoints(fx, "t")
+        assert git_in(repo, ["for-each-ref", "refs/falq"])? == ""
+    }
+        }
+    }
+}
+
+test "a turn waits for a branch switch in its repository, and a switch is refused while a turn starts" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-lease")?
+        defer { let _ = try td.close() }
+        let repo = std.path.resolve(td.path())?
+        small_repo(repo)?
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        assert lease_workspace(fx, "start", repo, .TurnStart) == ""
+        assert lease_workspace(fx, "switch", repo, .Checkout).contains("a turn is starting there")
+        release_leases(fx, "start")
+        add_thread(fx, "t", repo)
+        assert lease_workspace(fx, "switch", repo, .Checkout) == "" && queue_live(fx, "t", "one", "hello")
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let waited = scope {
+            let work = fork { script_workers(cell) }
+            let pause = std.sync.WaitFlag.new()
+            let _ = pause.wait_timeout(300_000_000u64)
+            std.sync.WaitFlag.close(move pause)
+            let waited = phase_of(fx, "one") != "done" && vcs_rows(fx, "t").is_empty()
+            release_leases(fx, "switch")
+            let waited = waited && wait_phase(fx, "one", "done")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move work)
+            waited
+        }
+        assert waited && vcs_rows(fx, "t").len() == 1u64
+    }
+        }
+    }
+}
+
+/// An ACP agent that writes a file and starts a child on every prompt, and then never answers.
+priv const HANGING_ACP: str = r##"
+say() { printf '%s\n' "$1"; }
+while IFS= read -r line; do
+  rest=${line#*\"id\":}; id=${rest%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}" ;;
+    *'"method":"session/new"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"s-1\"}}" ;;
+    *'"method":"session/prompt"'*)
+      echo half > made.txt
+      trap '' TERM
+      sleep 60 >/dev/null 2>&1 &
+      echo "$$ $!" > pids.tmp; mv pids.tmp pids ;;
+  esac
+done
+"##
+
+test "force-stop kills an agent that ignores everything and its children, settles the turn, and keeps its checkpoint" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-force")?
+        defer { let _ = try td.close() }
+        let root = std.path.resolve(td.path())?
+        let repo = "${root}/repo"
+        small_repo(repo)?
+        let cfg = store.Config.default_config()
+        cfg.harnesses.insert("mock", store.HarnessConfig { command: "/bin/sh", args: ["-c", HANGING_ACP] })
+        let fx = test_runtime("${root}/falq.db", cfg)?
+        defer { FalqRuntime.close(move fx) }
+        let pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
+        defer { std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move pool, { move p => p.close_all() }) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        add_thread(fx, "t", repo, "local", "mock")
+        assert queue_live(fx, "t", "hang", "hi")
+        let (started, tracked, stopped, cancelled) = scope {
+            let work = fork { live_worker(cell, pool) }
+            let started = wait_until({ => std.sys.Fs.exists("${repo}/pids") ?? false })
+            let tracked = fx.processes.active_count() > 0u64 && !(std.sys.Fs.list("${root}/falq.db.state/live-procs") ?? []).is_empty()
+            let stopped = provide { http.SseHub.None, agent.LiveFanout.None, agent.AcpSessionPool(pool) } { force_stop_thread(fx, "t") }
+            let cancelled = wait_phase(fx, "hang", "cancelled")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move work)
+            (started, tracked, stopped, cancelled)
+        }
+        assert started && tracked && stopped && cancelled
+        for pid in std.text.split_whitespace(std.sys.Fs.read_text("${repo}/pids")?) { assert wait_gone(std.num.parse_u32(pid)?) }
+        assert fx.processes.active_count() == 0u64 && (std.sys.Fs.list("${root}/falq.db.state/live-procs") ?? []).is_empty()
+        assert frames(fx, "t").contains("event: turn_settled") && frames(fx, agent.APP_EVENTS_TOPIC).contains("\"phase\":\"cancelled\"")
+        assert turn_checkpoint_diff(fx, "hang")? is .Some(d) && d.patch.contains("+half")
+        let again = provide { http.SseHub.None, agent.LiveFanout.None, agent.AcpSessionPool(pool) } { force_stop_thread(fx, "t") }
+        assert !again
+    }
+        }
+    }
+}
+
+test "a server ends the children that one before it left behind, and nothing else" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
+        let td = std.r#test.TempDir.with_prefix("falq-reap")?
+        defer { let _ = try td.close() }
+        let db_path = "${td.path()}/falq.db"
+        // A group of its own, as every tracked child has.
+        let out = std.sys.Process.run_status(std.sys.Command { program: "sh", args: ["-c", "setsid sleep 60 >/dev/null 2>&1 & echo $!"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64 })?
+        let left = std.num.parse_u32(out.stdout.trim())?
+        let other = start_sleeper()?
+        defer { let _ = try std.sys.Process.kill(other.to_u64(), 9i32) }
+        // It dies without a chance to end anything.
+        let crashed = ChildJournal.new(db_path)
+        let registry = agent.ProcessRegistry.new()
+        provide { RuntimeProcessTracker(registry, crashed, "turn:x") } { agent.ProcessTracker.track(left, left, "bash") }
+        assert registry.active_count() == 1u64
+        ChildJournal.close(move crashed)
+        agent.ProcessRegistry.close(move registry)
+
+        let next = ChildJournal.new(db_path)
+        defer { ChildJournal.close(move next) }
+        assert next.reap_stale() == 1u64 && wait_gone(left) && next.reap_stale() == 0u64
+        assert (try std.sys.Process.kill(other.to_u64(), 0i32)) is .Ok(_)
+    }
+}
+
+test "a held queue starts nothing until it is resumed" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        assert queue_live(fx, "t", "one", "hello")
+        enqueue_text(fx, "q1", "after that")?
+        assert abort_from_user(fx, "t", true)
+        assert drain_live(fx) == 0u64 && queued_texts(fx) == ["after that"]
+        assert queue_live(fx, "t", "two", "by hand") && drain_live(fx) == 1u64
+        assert queued_texts(fx) == ["after that"] && !texts(fx, "t").contains("after that")
+        resume_followups(fx, "t")
+        assert drain_live(fx) == 1u64 && queued_texts(fx).is_empty() && texts(fx, "t").contains("echo:after that")
+    }
+        }
+    }
+}
+
+test "steering twice under one name counts once, into a running turn and as a turn of its own" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        assert queue_live(fx, "t", "one", "call steer_twice t") && drain_live(fx) == 1u64
+        assert texts(fx, "t").split("user=look left").len() == 2u64
+        let first = steer_from_user(fx, "t", "go", .None, "s2")
+        let again = steer_from_user(fx, "t", "go", .None, "s2")
+        assert first.ok && again.ok && first.turn_id == again.turn_id && drain_live(fx) == 1u64
+        // The same name on another thread is another message.
+        add_thread(fx, "u")
+        assert steer_from_user(fx, "u", "go", .None, "s2").turn_id != first.turn_id && drain_live(fx) == 1u64
+    }
+        }
+    }
+}
+
+test "an approval can last for the session or for good, a refusal says what to do instead, and a cancel ends the turn" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        for id in ["t", "u"] { add_thread(fx, id) }
+        let asks = agent.MODE_APPROVAL_REQUIRED
+        let (first, silent, always, refused, cancelled, odd) = scope {
+            let pool = fork { script_workers(cell) }
+            assert queue_turn(fx, "t", "call probe {}", asks) is .Queued
+            let parked = wait_phase(fx, "t-op", "waiting_confirm")
+            let odd = decide_thread(fx, "t", ConfirmRequest { decision: "maybe", call_id: "c1" }).ok
+            let first = parked && decide_thread(fx, "t", ConfirmRequest { decision: "accept_for_session", call_id: "c1" }).ok && wait_phase(fx, "t-op", "done")
+            // Nobody answers this one.
+            let silent = queue_mode(fx, "t", "t2", "call probe {}", asks) && wait_phase(fx, "t2", "done")
+            // Another tool, then another thread, still ask.
+            let always = queue_mode(fx, "t", "t3", "call other {}", asks) && wait_phase(fx, "t3", "waiting_confirm")
+                && decide_thread(fx, "t", ConfirmRequest { decision: "accept_always" }).ok && wait_phase(fx, "t3", "done")
+            let refused = queue_mode(fx, "u", "u1", "call probe {}", asks) && wait_phase(fx, "u1", "waiting_confirm")
+                && decide_thread(fx, "u", ConfirmRequest { decision: "decline", feedback: "use the other one" }).ok && wait_phase(fx, "u1", "done")
+            let cancelled = queue_mode(fx, "u", "u2", "call probe {}", asks) && wait_phase(fx, "u2", "waiting_confirm")
+                && decide_thread(fx, "u", ConfirmRequest { decision: "cancel" }).ok && wait_phase(fx, "u2", "cancelled")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move pool)
+            (first, silent, always, refused, cancelled, odd)
+        }
+        assert first && silent && always && refused && cancelled && !odd
+        assert !texts(fx, "u").contains("ran:c1") && texts(fx, "u").contains("user=use the other one")
+        let kept = store.run_store< (bool, bool, bool)>(fx.db) { mut s =>
+            (s.has_approval_grant("t", "other") ?? false, s.has_approval_grant("t", "probe") ?? false, s.has_approval_grant("u", "other") ?? false)
+        }
+        assert kept == (true, false, false)
+    }
+        }
+    }
+}
+
+/// [[queue_live]] in an interaction mode.
+priv fn queue_mode(fx: FalqRuntime, thread_id: str, op: str, prompt: str, mode: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    submit_turn(fx, agent.TurnJob { turn_id: op.clone(), thread_id: thread_id.clone(), op_id: op.clone(), prompt: prompt.clone(), options: agent.TurnOptions { interaction_mode: mode.clone() } }) is .Queued
+}
+
+test "a question takes the answers to a whole form, or is closed without one" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        assert !answer_question_thread(fx, "t", QuestionAnswerRequest { call_id: "c", answer: "x" }).ok
+        let w = std.json.decode<QuestionAnswerRequest>("{\"call_id\":\"c\",\"dismissed\":true}")?
+        assert w.dismissed && w.answer.is_empty() && w.answers_json.is_empty()
+        assert queue_live(fx, "t", "one", "hello")
+        for bad in ["[1]", "\"x\"", "{"] {
+            assert answer_question_thread(fx, "t", QuestionAnswerRequest { call_id: "c", answers_json: bad.clone() }).error != ""
+        }
+    }
+        }
+    }
+}
+
+test "auto-accept-edits lets changes in the workspace through and asks about everything else" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-edits")?
+        defer { let _ = try td.close() }
+        let dir = std.path.resolve(td.path())?
+        let inside = "{\"path\":\"${dir}/src/a.txt\"}"
+        for (tool, args, yes) in [
+            ("write_file", inside.clone(), true),
+            ("edit_file", "{\"path\":\"a.txt\"}", true),
+            ("read_file", "{\"path\":\"/etc/hosts\"}", true),
+            ("write_file", "{\"path\":\"/etc/hosts\"}", false),
+            ("edit_file", "{\"path\":\"../out.txt\"}", false),
+            ("write_file", "{}", false),
+            ("bash", "{\"command\":\"ls\"}", false),
+        ] {
+            assert is_accepted_edit(tool, args, dir) == yes
+        }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        add_thread(fx, "t", dir)
+        let (edited, asked) = scope {
+            let pool = fork { script_workers(cell) }
+            let edited = queue_live(fx, "t", "one", "call write_file ${inside}", AUTO_ACCEPT_EDITS) && wait_phase(fx, "one", "done")
+            let asked = queue_live(fx, "t", "two", "call bash {\"command\":\"ls\"}", AUTO_ACCEPT_EDITS) && wait_phase(fx, "two", "waiting_confirm")
+            let _ = abort_thread(fx, "t")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move pool)
+            (edited, asked)
+        }
+        assert edited && asked
+        // Work that is handed on keeps the mode.
+        assert hop_options(agent.TurnOptions { runtime_mode: AUTO_ACCEPT_EDITS }, "t", "default", "auto").runtime_mode == AUTO_ACCEPT_EDITS
+        assert hop_options(agent.TurnOptions { runtime_mode: AUTO_ACCEPT_EDITS }, "t", "default", agent.RUNTIME_APPROVAL_REQUIRED).runtime_mode == agent.RUNTIME_APPROVAL_REQUIRED
+    }
+        }
+    }
+}
+
+test "a once: routine runs one time and is switched off, an every: one runs each period, and one run by hand at any time" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        store.run_store< ()>(fx.db) { mut s =>
+            for (id, schedule) in [("once", "once:100000"), ("often", "every:30s"), ("never", "")] {
+                assert (try s.upsert_routine(store.RoutineRow { id: id.clone(), name: id.clone(), schedule: schedule.clone(), prompt: "do ${id}" })).is_ok()
+            }
+        }
+        let last = std.sync.Atomic.new<u64>(70_000u64)
+        let ran: Vec<u64> = []
+        for now in [80_000u64, 95_000u64, 105_000u64, 115_000u64, 125_000u64] {
+            run_routine_tick(fx, last, now)
+            ran.push(drain_live(fx))
+        }
+        // 90 s and 120 s for the one, 100 s for the other.
+        assert ran == [0u64, 1u64, 1u64, 0u64, 1u64]
+        assert !routine_row(fx, "once").enabled && routine_row(fx, "often").enabled
+        assert texts(fx, "routine:once") == "user=do once|assistant=echo:do once"
+        assert run_routine(fx, routine_row(fx, "never"), 125_000u64, true) != "" && run_routine(fx, routine_row(fx, "once"), 125_000u64, true) != ""
+        assert drain_live(fx) == 2u64
+    }
+        }
+    }
+}
+
+test "terminals are announced when they open, exit and close" {
+    let known: Map<str, agent.TerminalInfo> = Map.new()
+    let a = agent.TerminalInfo { id: "a", cwd: "/w", rows: 24u64, cols: 80u64 }
+    let b = agent.TerminalInfo { id: "b", ..a.clone() }
+    let ended = agent.TerminalInfo { status: "exited", exit_code: .Some(1i32), ..a.clone() }
+    assert changed_terminals(mut known, [a.clone(), b.clone()]) == ["a:opened", "b:opened"]
+    assert changed_terminals(mut known, [a.clone(), b.clone()]).is_empty()
+    // What runs in one, and what it calls itself, are both news.
+    let busy = agent.TerminalInfo { has_running_subprocess: true, label: "vim", ..a.clone() }
+    assert changed_terminals(mut known, [busy.clone(), b.clone()]) == ["a:activity"]
+    assert changed_terminals(mut known, [busy.clone(), b.clone()]).is_empty()
+    assert changed_terminals(mut known, [agent.TerminalInfo { label: "top", ..busy.clone() }, b.clone()]) == ["a:activity"]
+    assert changed_terminals(mut known, [ended.clone(), b.clone()]) == ["a:exited"]
+    assert changed_terminals(mut known, [a.clone()]) == ["a:opened", "b:closed"]
+    assert changed_terminals(mut known, [agent.TerminalInfo { id: "c", ..ended.clone() }]) == ["c:opened", "c:exited", "a:closed"]
+    assert changed_terminals(mut known, []) == ["c:closed"]
+}
+
+priv fn changed_terminals(mut known: Map<str, agent.TerminalInfo>, now: Vec<agent.TerminalInfo>) -> Vec<str> {
+    ["${t.id}:${kind}" for (t, kind) in terminal_changes(mut known, now)]
+}
+
+/// Speaks Claude's stream-json. It answers with its pid, how many prompts it had, whether it was resumed, whether it was
+/// told `first words`, and what came of its request to run a command.
+priv const CLAUDE_MOCK: str = r##"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+fail_with() { say "{\"type\":\"result\",\"subtype\":\"error\",\"is_error\":true,\"result\":\"$1\",\"session_id\":\"sess-1\"}"; }
+n=0; resumed=no
+case " $* " in *" sess-1 "*|*"=sess-1 "*) resumed=yes ;; esac
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      rest=${line#*\"request_id\":\"}
+      say "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"${rest%%\"*}\",\"response\":{\"commands\":[{\"name\":\"compact\"}],\"models\":[{\"value\":\"opus\"}]}}}" ;;
+    *'"type":"user"'*)
+      n=$((n+1)); story=no; ran=none
+      if [ $resumed = yes ] && [ -e "$MOCK_DIR/gone" ]; then fail_with "No conversation found with session ID"; continue; fi
+      if [ -e "$MOCK_DIR/busy" ]; then rm "$MOCK_DIR/busy"; fail_with "the server is busy"; continue; fi
+      case "$line" in *"first words"*) story=yes ;; esac
+      case "$line" in *'use bash"}'*)
+        say '{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"tu1"}}'
+        IFS= read -r reply; ran=denied
+        case "$reply" in *'"behavior":"allow"'*) ran=allowed ;; esac ;;
+      esac
+      say "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pid=$$ n=$n resumed=$resumed story=$story ran=$ran\"}},\"parent_tool_use_id\":null}"
+      say '{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sess-1","usage":{"input_tokens":3,"output_tokens":6}}'
+      case "$line" in *"then end"*) exit 0 ;; esac ;;
+  esac
+done
+"##
+
+/// The part of a mock's answer after its pid, and the pid.
+priv fn mock_said(fx: FalqRuntime, op: str) -> (str, str) needs { store.FalqDb, std.sys.Fs } {
+    let words = std.text.splitn(result_of(fx, op), " ", 3u64)
+    if words.len() == 3u64 && words[0u64] == "done:" { (words[2u64].clone(), words[1u64].clone()) } else { (result_of(fx, op), "") }
+}
+
+test "a claude-stream agent stays between turns, resumes after its process ends, and starts over when its session is gone" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-native")?
+        defer { let _ = try td.close() }
+        let dir = std.path.resolve(td.path())?
+        write_program("${dir}/claude", CLAUDE_MOCK)?
+        let env: Map<str, str> = Map.new()
+        env.insert("MOCK_DIR", dir.clone())
+        let cfg = store.Config.default_config()
+        cfg.harnesses.insert("mock", store.HarnessConfig { driver: "claude-stream", command: "${dir}/claude", env: env })
+        let fx = test_runtime("", cfg)?
+        errdefer { FalqRuntime.close(move fx) }
+        fx.base_child_env = ["PATH=/usr/bin:/bin"]
+        add_thread(fx, "t", dir, "local", "mock")
+        let full = agent.RUNTIME_FULL_ACCESS
+        for (op, prompt) in [("a", "first words"), ("b", "use bash"), ("c", "then end"), ("d", "more")] {
+            assert queue_live(fx, "t", op, prompt, full) && drain_live(fx) == 1u64
+        }
+        let (a, first) = mock_said(fx, "a")
+        assert a == "n=1 resumed=no story=yes ran=none"
+        assert mock_said(fx, "b") == ("n=2 resumed=no story=no ran=allowed", first.clone())
+        assert mock_said(fx, "c") == ("n=3 resumed=no story=no ran=none", first.clone())
+        let (d, second) = mock_said(fx, "d")
+        assert d == "n=1 resumed=yes story=no ran=none" && second != first
+        // Kept, and held by no turn.
+        assert fx.processes.active_count() == 1u64 && fx.processes.active_for_turn("warm:t").len() == 1u64
+
+        std.sys.write_text("${dir}/busy", "")?
+        assert queue_live(fx, "t", "e", "again", full) && drain_live(fx) == 1u64
+        assert mock_said(fx, "e") == ("n=3 resumed=yes story=no ran=none", second.clone())
+
+        std.sys.write_text("${dir}/gone", "")?
+        assert queue_live(fx, "t", "f", "and now", full) && drain_live(fx) == 1u64
+        let (f, third) = mock_said(fx, "f")
+        assert f == "n=1 resumed=no story=yes ran=none" && third != second
+
+        // Without full access a command in plan mode is refused, by another process.
+        assert submit_turn(fx, agent.TurnJob { turn_id: "g", thread_id: "t", op_id: "g", prompt: "use bash", options: agent.TurnOptions { interaction_mode: "plan" } }) is .Queued
+        std.sys.Fs.remove("${dir}/gone")?
+        assert drain_live(fx) == 1u64 && mock_said(fx, "g").0.ends_with("ran=denied")
+
+        let last = std.num.parse_u32(mock_said(fx, "g").1[4u64..mock_said(fx, "g").1.len()])?
+        assert (try std.sys.Process.kill(last.to_u64(), 0i32)) is .Ok(_)
+        FalqRuntime.close(move fx)
+        assert wait_gone(last)
+    }
+        }
+    }
+}
+
+/// `codex app-server` with one thread, `th`.
+priv const CODEX_MOCK: str = r##"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+how=new
+while IFS= read -r line; do
+  rest=${line#*\"id\":}; id=${rest%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) say "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/start"'*) say "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th\"},\"model\":\"m\"}}" ;;
+    *'"method":"thread/resume"'*) how=resumed; say "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th\"}}}" ;;
+    *'"method":"turn/start"'*)
+      say "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"tu\"}}}"
+      say '{"method":"item/commandExecution/requestApproval","id":90,"params":{"threadId":"th","turnId":"tu","itemId":"c1","command":"ls"}}'
+      IFS= read -r reply; ran=no; case "$reply" in *'"accept'*) ran=yes ;; esac
+      say "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"th\",\"turnId\":\"tu\",\"itemId\":\"i\",\"delta\":\"$how ran=$ran token=${FALQ_ORCHESTRATOR_TOKEN:+set}\"}}"
+      say '{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"tu","items":[],"status":"completed","error":null}}}' ;;
+  esac
+done
+"##
+
+/// `pi --mode rpc`.
+priv const PI_MOCK: str = r##"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prompt"'*)
+      rest=${line#*\"id\":\"}
+      say "{\"id\":\"${rest%%\"*}\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true}"
+      say '{"type":"agent_start"}'
+      say '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"pi here"}}'
+      say '{"type":"turn_end","message":{"role":"assistant","usage":{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.5}}},"toolResults":[]}'
+      say '{"type":"agent_settled"}' ;;
+  esac
+done
+"##
+
+test "codex app-server, pi and an opencode server run turns through their own protocols" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-native2")?
+        defer { let _ = try td.close() }
+        let dir = std.path.resolve(td.path())?
+        write_program("${dir}/codex", CODEX_MOCK)?
+        write_program("${dir}/pi", PI_MOCK)?
+        write_program("${dir}/opencode", "#!/bin/sh\necho \"opencode server listening on http://127.0.0.1:4096\"\nexec sleep 60\n")?
+        let cfg = store.Config.default_config()
+        for (id, driver) in [("codex", "codex-app-server"), ("pi", "pi-rpc"), ("opencode", "opencode_http")] {
+            cfg.harnesses.insert("my-${id}", store.HarnessConfig { driver: driver.clone(), command: "${dir}/${id}" })
+        }
+        let fx = test_runtime("", cfg)?
+        defer { FalqRuntime.close(move fx) }
+        fx.base_child_env = ["PATH=/usr/bin:/bin"]
+        let full = agent.RUNTIME_FULL_ACCESS
+        add_thread(fx, "c", dir, "local", "my-codex")
+        assert queue_live(fx, "c", "c1", "hi", full) && drain_live(fx) == 1u64
+        assert result_of(fx, "c1").starts_with("done: new ran=yes")
+        provide { http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None } { close_kept_agents(fx, "c") }
+        assert fx.processes.active_count() == 0u64
+        assert queue_live(fx, "c", "c2", "hi", full) && drain_live(fx) == 1u64
+        assert result_of(fx, "c2").starts_with("done: resumed ran=yes")
+
+        add_thread(fx, "p", dir, "local", "my-pi")
+        for op in ["p1", "p2"] { assert queue_live(fx, "p", op, "hi", full) && drain_live(fx) == 1u64 && result_of(fx, op) == "done: pi here" }
+
+        let said = "data: {\"type\":\"message.part.delta\",\"properties\":{\"sessionID\":\"ses\",\"messageID\":\"m\",\"partID\":\"p\",\"field\":\"text\",\"delta\":\"open here\"}}\n\ndata: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses\"}}\n\n"
+        let web = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(.Post, .Exact { path: "/session" }, 200u16, "{\"id\":\"ses\"}"))
+            .with_route(http.StubRoute.text(.Post, .Exact { path: "/session/ses/prompt_async" }, 204u16, ""))
+            .with_route(http.StubRoute.text(.Get, .Exact { path: "/event" }, 200u16, said))
+        add_thread(fx, "o", dir, "local", "my-opencode")
+        assert queue_live(fx, "o", "o1", "hi", full) && drain_live(fx, web) == 1u64
+        assert result_of(fx, "o1") == "done: open here"
+    }
+        }
+    }
+}
+
+test "a turn sends as much of the thread as fits the window its model says it has" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
+            let _fdb_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+                defer {
+                    store.falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { store.FalqDbLive(_fdb_pool) } {
+        let seen = std.sync.Shared.new_mutex<Vec<SeenCall>>([])
+        defer std.sync.Shared.release_mutex<Vec<SeenCall>>(move seen)
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        std.sync.Shared.with_mutex<ModelCatalogCache, ()>(fx.model_cache) { mut mc =>
+            let _ = mc.catalog.set_provider_models([agent.CatalogModel { id: "p/tiny", provider: "p", context_length: 8_000u64 }])
+        }
+        assert context_window_of(fx, "p/tiny") == 8_000u64 && context_window_of(fx, "p/unheard-of") == DEFAULT_CONTEXT_WINDOW
+        store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+            try {
+                for i in 0i64..20i64 {
+                    s.append_event(store.EventRow { id: "e${i}", thread_id: "t", author: if i % 2i64 == 0i64 { "user" } else { "assistant" }, text: "${i}: ${"word ".repeat(1_000u64)}", created_at: i })?
+                }
+                .Ok(())
+            } catch { e => .Err(e) }
+        }?
+        provide { RecordingLlm(seen) } {
+            for (op, model) in [("small", "p/tiny"), ("large", "p/unheard-of")] {
+                assert submit_turn(fx, agent.TurnJob { turn_id: op.clone(), thread_id: "t", op_id: op.clone(), prompt: "and?", options: agent.TurnOptions { model: model.clone() } }) is .Queued
+                assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+            }
+        }
+        let sent = std.sync.Shared.with_mutex<Vec<SeenCall>, Vec<u64>>(seen) { mut v => [std.text.join([m.content.clone() for m in c.messages], "").len() for c in v] }
+        // 100,000 characters are some 25,000 tokens: far too many for the first, and nothing for the second.
+        assert sent.len() == 2u64 && sent[0u64] < 24_000u64 && sent[1u64] > 90_000u64
+        let words = [agent.Message { role: "user", content: "word ".repeat(1_000u64) } for _ in 0u64..20u64]
+        assert [fit_to_window(words, w).len() for w in [2_000u64, 11_000u64, 22_000u64, 128_000u64]] == [2u64, 6u64, 12u64, 20u64]
+    }
+            }
+        }
+}
+
+/// Runs commands as they are, and has `sql` change the store before each.
+priv layer MeddlingProcess(db: store.Store, sql: str): std.sys.Process needs { store.FalqDb, std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        store.run_store< ()>(db) { mut _s => let _ = (try store.FalqDb.exec_script(sql)).is_ok() }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+test "a turn that a rewind took while its last checkpoint was made leaves the refs of the turns that stay" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+                // Whose row goes meanwhile, and which refs of the thread are left.
+                for (sql, left) in [
+                    ("DELETE FROM vcs_checkpoints WHERE turn_id = 'three'", "1 2 3 4"),
+                    ("UPDATE vcs_checkpoints SET turn_id = 'next' WHERE turn_id = 'three'", "1 2 3 4 5 6"),
+                    ("DELETE FROM vcs_checkpoints; DELETE FROM threads", ""),
+                ] {
+                    let td = std.r#test.TempDir.with_prefix("falq-rewound")?
+                    defer { let _ = try td.close() }
+                    let repo = std.path.resolve(td.path())?
+                    small_repo(repo)?
+                    let fx = test_runtime("")?
+                    defer { FalqRuntime.close(move fx) }
+                    for tbl in ["vcs_checkpoints", "durable_turns", "session_events", "turn_items", "threads"] {
+                        let _ = store.db_exec("DELETE FROM ${tbl}")?
+                    }
+                    add_thread(fx, "t", repo)
+                    for op in ["one", "two"] { assert queue_live(fx, "t", op, "call put ${repo}/a.txt ${op}") && drain_live(fx) == 1u64 }
+                    begin_turn_checkpoint(fx, agent.TurnJob { turn_id: "three", thread_id: "t", op_id: "three", prompt: "" }, repo)?
+                    assert vcs_rows(fx, "t").len() == 3u64
+                    provide { MeddlingProcess(fx.db, sql) } { end_turn_checkpoint(fx, "three") }
+                    let refs = git_in(repo, ["for-each-ref", "--format=%(refname:lstrip=-1)", "refs/falq"])?.lines()
+                    assert std.text.join([r.trim() for r in refs if !r.trim().is_empty()], " ") == left
+                    if left == "1 2 3 4" {
+                        assert undo_turn_worktree(fx, "two") is .Some(r) && r.ok && std.sys.Fs.read_text("${repo}/a.txt")? == "one"
+                    }
+                }
+            }
+        }
+    }
+}

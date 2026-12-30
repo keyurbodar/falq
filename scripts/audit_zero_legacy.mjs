@@ -111,7 +111,9 @@ function measure() {
   }
 
   // Check peer_links_devices_api.blood curl usage
-  const peerFile = path.join(ROOT, "apps/falq/peer_links_devices_api.blood");
+  const peerFile = fs.existsSync(path.join(ROOT, "pkg/server/peer_links_devices_api.blood"))
+    ? path.join(ROOT, "pkg/server/peer_links_devices_api.blood")
+    : path.join(ROOT, "apps/falq/peer_links_devices_api.blood");
   const peerCurlCalls = fs.existsSync(peerFile) ? countMatches([peerFile], /program:\s*"curl"/g) : 0;
 
   // Check window.prompt usage in Falq Web components

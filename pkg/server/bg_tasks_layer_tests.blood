@@ -1,0 +1,168 @@
+/// Tests for `apps/falq/bg_tasks_layer.blood`: `manage_task`, `schedule` (cron routines + in-turn
+/// conditional timers), `run_bg_bash_tool`, and `poll_in_turn_timers` waking `fx.turns`.
+namespace server
+
+test "dispatch_bg_or_schedule_tool handles manage_task lifecycle end-to-end and returns None for other tools" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.sys.Threads.Live, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+                let td = std.r#test.TempDir.with_prefix("falq-bg-layer")?
+                defer { let _ = try td.close() }
+                let fx = test_runtime("")?
+                defer { FalqRuntime.close(move fx) }
+                add_thread(fx, "thr-bg")
+
+                let bg = std.sync.Shared.new_mutex<agent.BgTaskHubState>(agent.BgTaskHubState.new()?)
+                defer {
+                    agent.close_bg_task_hub(bg)
+                    std.sync.Shared.release_mutex<agent.BgTaskHubState>(move bg)
+                }
+                let timers = std.sync.Shared.new_mutex<agent.InTurnTimerHub>(agent.InTurnTimerHub.new()?)
+                defer std.sync.Shared.release_mutex<agent.InTurnTimerHub>(move timers)
+
+                let job = agent.TurnJob { turn_id: "turn-1", thread_id: "thr-bg", op_id: "op-1", prompt: "go" }
+
+                provide { BgTaskServiceLive(bg, timers) } {
+                    // Unrelated tool returns .None
+                    assert dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall { id: "c0", name: "read_file", args_json: "{}" })? == .None
+
+                    // Spawn an async background task directly via run_bg_bash_tool
+                    let spawned = run_bg_bash_tool(fx, job, "cat", "", false, 0u64, 0u64, [])?
+                    let parsed_spawn = std.json.decode<agent.BgTaskSpawnPayload>(spawned)?
+                    assert parsed_spawn.task_id == "task-1" && parsed_spawn.status == "running"
+
+                    // list shows task-1
+                    let listed = dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall {
+                        id: "c1", name: "manage_task", args_json: "{\"action\":\"list\"}",
+                    })? ?? ""
+                    assert listed.contains("\"ok\":true") && listed.contains("\"task_id\":\"task-1\"")
+
+                    // send_input writes stdin to cat
+                    let sent = dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall {
+                        id: "c2", name: "manage_task", args_json: "{\"action\":\"send_input\",\"task_id\":\"task-1\",\"input\":\"hello-layer\\n\"}",
+                    })? ?? ""
+                    assert sent.contains("\"sent\":true")
+
+                    // Wait briefly for reader thread to flush log
+                    let saw = false
+                    for _ in 0u64..80u64 {
+                        let status_json = dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall {
+                            id: "c3", name: "manage_task", args_json: "{\"action\":\"status\",\"task_id\":\"task-1\",\"tail_bytes\":4096}",
+                        })? ?? ""
+                        if status_json.contains("hello-layer") {
+                            saw = true
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(20i64))
+                    }
+                    assert saw
+
+                    // kill terminates task-1 cleanly and broadcasts bg_task_killed
+                    let killed = dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall {
+                        id: "c4", name: "manage_task", args_json: "{\"action\":\"kill\",\"task_id\":\"task-1\"}",
+                    })? ?? ""
+                    assert killed.contains("\"status\":\"killed\"")
+                    assert app_events(fx.hub, 0u64).any({ e => e.event == "bg_task_killed" && e.data.contains("task-1") })
+                }
+            }
+        }
+    }
+}
+
+test "schedule persists cron_expression as store.RoutineRow, registers conditional timers, and poll_in_turn_timers wakes fx.turns" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.sys.Threads.Live, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+                let fx = test_runtime("")?
+                defer { FalqRuntime.close(move fx) }
+                add_thread(fx, "thr-sched")
+
+                let bg = std.sync.Shared.new_mutex<agent.BgTaskHubState>(agent.BgTaskHubState.new()?)
+                defer {
+                    agent.close_bg_task_hub(bg)
+                    std.sync.Shared.release_mutex<agent.BgTaskHubState>(move bg)
+                }
+                let timers = std.sync.Shared.new_mutex<agent.InTurnTimerHub>(agent.InTurnTimerHub.new()?)
+                defer std.sync.Shared.release_mutex<agent.InTurnTimerHub>(move timers)
+
+                let job = agent.TurnJob { turn_id: "turn-s", thread_id: "thr-sched", op_id: "op-s", prompt: "schedule" }
+
+                provide { BgTaskServiceLive(bg, timers) } {
+                    // 1. Recurring cron_expression persists to store.RoutineRow
+                    let cron_reply = dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall {
+                        id: "s1",
+                        name: "schedule",
+                        args_json: "{\"prompt\":\"check CI health\",\"cron_expression\":\"*/5 * * * *\",\"is_daemon\":true}",
+                    })? ?? ""
+                    assert cron_reply.contains("\"kind\":\"cron\"") && cron_reply.contains("*/5 * * * *")
+                    let routines = store.run_store<Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
+                    assert routines.len() == 1u64 && routines[0].schedule == "*/5 * * * *" && routines[0].thread_id == "thr-sched" && routines[0].prompt == "check CI health"
+
+                    // 2. Mutual exclusion rejects both duration_seconds and cron_expression
+                    let both_err = try dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall {
+                        id: "s2",
+                        name: "schedule",
+                        args_json: "{\"prompt\":\"bad\",\"duration_seconds\":10,\"cron_expression\":\"*/5 * * * *\"}",
+                    })
+                    assert both_err is .Err(e) && e.message.contains("mutually exclusive")
+
+                    // 3. Plan mode blocks schedule
+                    let plan_job = agent.TurnJob { options: agent.TurnOptions { interaction_mode: "plan" }, ..job.clone() }
+                    let plan_err = try dispatch_bg_or_schedule_tool(fx, plan_job, agent.ToolCall {
+                        id: "s3",
+                        name: "schedule",
+                        args_json: "{\"prompt\":\"nope\",\"duration_seconds\":5}",
+                    })
+                    assert plan_err is .Err(e) && e.message.contains("plan")
+
+                    // 4. One-shot timers with TimerCondition
+                    let t1_json = dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall {
+                        id: "s4",
+                        name: "schedule",
+                        args_json: "{\"prompt\":\"wake on timeout\",\"duration_seconds\":2,\"timer_condition\":\"never\"}",
+                    })? ?? ""
+                    let t2_json = dispatch_bg_or_schedule_tool(fx, job, agent.ToolCall {
+                        id: "s5",
+                        name: "schedule",
+                        args_json: "{\"prompt\":\"cancel me on subagent\",\"duration_seconds\":2,\"timer_condition\":\"sub-42\"}",
+                    })? ?? ""
+                    assert t1_json.contains("\"kind\":\"timer\"") && t2_json.contains("\"timer_condition\":\"sub-42\"")
+
+                    // Incoming message from sub-42 cancels t2 early
+                    assert cancel_matching_in_turn_timers("thr-sched", "sub-42") == 1u64
+
+                    // Advancing clock past fire_at_ms wakes fx.turns for t1 only
+                    let future_ms = wall_ms() + 10_000i64
+                    let woken = poll_in_turn_timers(fx, future_ms)
+                    assert woken == 1u64
+                    assert app_events(fx.hub, 0u64).any({ e => e.event == "in_turn_timer_fired" && e.data.contains("thr-sched") })
+
+                    // Verify the durable turn was persisted & queued on fx.turns
+                    let queued_turns = store.run_store<Vec<store.DurableTurnRow>>(fx.db) { mut s =>
+                        [t.clone() for t in s.list_incomplete_turns() ?? [] if t.thread_id == "thr-sched"]
+                    }
+                    assert queued_turns.len() == 1u64
+                    assert queued_turns[0].prompt.contains("wake on timeout")
+                    assert queued_turns[0].phase == "queued"
+
+                    // Polling again does not fire a second time
+                    assert poll_in_turn_timers(fx, future_ms + 5000i64) == 0u64
+                }
+            }
+        }
+    }
+}

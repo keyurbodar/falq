@@ -1,0 +1,10 @@
+/// Centralized scoped mutex helper for `pkg/server` shared handles.
+namespace server
+
+@inline
+priv fn lock_state<T: ?Discard + std.Portable, R: ?Discard>(
+    s: view std.sync.Shared<std.sync.Mutex<T>>,
+    f: |mut T| -> R from { f },
+) -> R {
+    std.sync.Shared.with_mutex<T, R>(s, f)
+}

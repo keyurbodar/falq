@@ -1,0 +1,357 @@
+/// Tests for live harness model/effort discovery, guest share links, conversation-only rewind, and storage stats/reclaim.
+namespace server
+
+test "catalog_models_from_acp_snapshot prefers clean configOptions models and thought_level efforts" {
+    let opts: Vec<agent.AcpConfigOptionState> = [
+        agent.AcpConfigOptionState {
+            id: "model",
+            name: "Model",
+            category: "model",
+            kind: "select",
+            current_value: "gemini-helium",
+            values: ["gemini-helium", "gemini-4-neon"],
+            value_names: ["Gemini Helium", "Gemini 4 Neon"],
+        },
+        agent.AcpConfigOptionState {
+            id: "thought_level",
+            name: "Thought Level",
+            category: "thought_level",
+            kind: "select",
+            current_value: "medium",
+            values: ["low", "medium", "high", "xhigh"],
+            value_names: ["Low", "Medium", "High", "Extra High"],
+        },
+    ]
+    let snap = agent.AcpSessionSnapshot {
+        session_id: "s1",
+        config_options_json: std.json.encode(opts),
+        // Legacy exploded suffixes must be ignored when clean configOptions model values exist.
+        available_models: ["gemini-helium-low", "gemini-helium-high", "gemini-4-neon-medium"],
+    }
+    let models = catalog_models_from_acp_snapshot("antigravity", snap)
+    assert models.len() == 2u64
+    assert models[0].id == "antigravity/gemini-helium"
+    assert models[0].provider == "antigravity"
+    assert models[0].display_name == "Gemini Helium"
+    assert models[0].reasoning_efforts == ["low", "medium", "high", "xhigh"]
+    assert models[1].id == "antigravity/gemini-4-neon"
+    assert models[1].display_name == "Gemini 4 Neon"
+    assert models[0].default_effort == "medium" && std.json.encode(models[0]).contains("\"default_effort\":\"medium\"")
+}
+
+test "the effort a harness advertises is found whatever it calls the option, and is empty without one" {
+    let model = agent.AcpConfigOptionState { id: "model", name: "Model", category: "model", kind: "select", current_value: "m", values: ["m"], value_names: ["M"] }
+    let effort = agent.AcpConfigOptionState { id: "reasoning_effort", name: "Reasoning", category: "", kind: "select", current_value: "deep", values: ["quick", "deep"], value_names: ["Quick", "Deep"] }
+    let both: Vec<agent.AcpConfigOptionState> = [model.clone(), effort]
+    let alone: Vec<agent.AcpConfigOptionState> = [model]
+    let with_effort = catalog_models_from_acp_snapshot("any", agent.AcpSessionSnapshot { session_id: "s", config_options_json: std.json.encode(both) })
+    assert with_effort.len() == 1u64 && with_effort[0].default_effort == "deep" && with_effort[0].reasoning_efforts == ["quick", "deep"]
+    let without = catalog_models_from_acp_snapshot("any", agent.AcpSessionSnapshot { session_id: "s", config_options_json: std.json.encode(alone) })
+    assert without.len() == 1u64 && without[0].default_effort.is_empty()
+}
+
+test "catalog_models_from_acp_snapshot falls back to available_models and known_reasoning_efforts" {
+    let snap = agent.AcpSessionSnapshot {
+        session_id: "s2",
+        config_options_json: "[]",
+        available_models: ["opencode/claude-opus-5-6", "opencode/big-pickle"],
+    }
+    let models = catalog_models_from_acp_snapshot("opencode", snap)
+    assert models.len() == 2u64
+    assert models[0].id == "opencode/claude-opus-5-6"
+    assert models[0].reasoning_efforts == ["low", "medium", "high", "max"]
+    assert models[1].id == "opencode/big-pickle"
+    assert models[1].reasoning_efforts.is_empty()
+}
+
+test "parse_claude_init_models parses live initialize control_response without duplicating default" {
+    let line = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"init1\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Default (recommended)\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]},{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Opus 5.6\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]},{\"value\":\"haiku\",\"resolvedModel\":\"claude-haiku-5-5\",\"displayName\":\"Haiku 5.5\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]},{\"value\":\"claude-haiku-4-5-20251001\",\"resolvedModel\":\"claude-haiku-4-5-20251001\",\"displayName\":\"Haiku 4.5\"}]}}}"
+    let parsed = parse_claude_init_models("claude", line)
+    assert parsed is .Some(_)
+    let models = parsed ?? []
+    assert models.len() == 3u64
+    assert models[0].id == "claude/claude-opus-5-6"
+    assert models[0].provider == "claude"
+    assert models[0].display_name == "Opus 5.6"
+    assert models[0].reasoning_efforts == ["low", "medium", "high", "xhigh", "max"]
+    assert models[1].id == "claude/claude-haiku-5-5"
+    assert models[1].display_name == "Haiku 5.5"
+    assert models[2].id == "claude/claude-haiku-4-5-20251001"
+    assert models[2].reasoning_efforts.is_empty()
+}
+
+test "parse_pi_models_response parses get_available_models with contextWindow and thinkingLevelMap" {
+    let line = "{\"id\":\"m1\",\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-fable-5\",\"name\":\"Claude Fable 5\",\"provider\":\"anthropic\",\"reasoning\":true,\"contextWindow\":1000000,\"thinkingLevelMap\":{\"low\":\"low\",\"medium\":\"medium\",\"high\":\"high\",\"xhigh\":\"xhigh\",\"max\":\"max\",\"off\":null}},{\"id\":\"plain-fast\",\"name\":\"Plain Fast\",\"provider\":\"local\",\"reasoning\":false,\"contextWindow\":128000}]}}"
+    let parsed = parse_pi_models_response("pi", line)
+    assert parsed is .Some(_)
+    let models = parsed ?? []
+    assert models.len() == 2u64
+    assert models[0].id == "pi/anthropic/claude-fable-5"
+    assert models[0].provider == "pi"
+    assert models[0].display_name == "Claude Fable 5"
+    assert models[0].context_length == 1000000u64
+    assert models[0].reasoning_efforts == ["low", "medium", "high", "xhigh", "max"]
+    assert models[1].id == "pi/local/plain-fast"
+    assert models[1].context_length == 128000u64
+    assert models[1].reasoning_efforts.is_empty()
+}
+
+test "guest share lifecycle enforces public token auth, redaction, comment toggle, dismiss, and revoke" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "thr-share", "/repo")?
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
+                try {
+                    let _ = s.append_turn_item(store.TurnItemRow { id: "i1", thread_id: "thr-share", turn_id: "t1", kind: "user", content: "hello guest", created_at: 10i64 })?
+                    let _ = s.append_turn_item(store.TurnItemRow { id: "i2", thread_id: "thr-share", turn_id: "t1", kind: "secret", content: "TOP_SECRET_PROMPT", created_at: 20i64 })?
+                    let _ = s.append_turn_item(store.TurnItemRow { id: "i3", thread_id: "thr-share", turn_id: "t1", kind: "assistant", content: "world reply", created_at: 30i64 })?
+                    .Ok(())
+                } catch { e => .Err(e) }
+            }?
+
+            // Create share (requires owner bearer token)
+            let created_r = srv.call(ask_post("/api/v1/threads/thr-share/guest-share", "{\"label\":\"Review\",\"allow_comments\":true}"))
+            assert created_r.status == 200u16
+            let created = created_r.json<GuestShareCreateReply>()?
+            assert created.ok && !created.token.is_empty() && created.share.label == "Review"
+
+            // Public GET with NO bearer token succeeds via share token and hides secret items
+            let guest_r = srv.call(http.TestReq.get("/api/v1/guest/${created.token}"))
+            assert guest_r.status == 200u16
+            let view = guest_r.json<GuestThreadReply>()?
+            assert view.ok && view.items.len() == 2u64
+            assert view.items[0].content == "hello guest"
+            assert view.items[1].content == "world reply"
+
+            // Unknown token is 404
+            assert srv.call(http.TestReq.get("/api/v1/guest/00000000000000000000000000000000")).status == 404u16
+
+            // Public POST guest message works without owner bearer token
+            let msg_r = srv.call(http.TestReq.post("/api/v1/guest/${created.token}/messages").body_json("{\"author_name\":\"Alice\",\"content\":\"Looks great!\"}"))
+            assert msg_r.status == 200u16
+            let posted = msg_r.json<GuestMessagePostReply>()?
+            assert posted.ok && posted.message.author_name == "Alice"
+
+            // Owner lists shares + messages, then dismisses message
+            let listed = srv.call(http.TestReq.get("/api/v1/threads/thr-share/guest-shares").bearer(EDGE_KEY)).json<GuestSharesListReply>()?
+            assert listed.shares.len() == 1u64 && listed.messages.len() == 1u64
+            let dism = srv.call(ask_post("/api/v1/threads/thr-share/guest-share/messages/${posted.message.id}/dismiss", "{}"))
+            assert dism.status == 200u16
+
+            // Dismissed message no longer shows in guest view
+            let view2 = srv.call(http.TestReq.get("/api/v1/guest/${created.token}")).json<GuestThreadReply>()?
+            assert view2.messages.is_empty()
+
+            // Revoke share -> 410 Gone on subsequent reads
+            let rev = srv.call(http.TestReq.delete("/api/v1/threads/thr-share/guest-share/${created.share.share_id}").bearer(EDGE_KEY))
+            assert rev.status == 200u16
+            assert srv.call(http.TestReq.get("/api/v1/guest/${created.token}")).status == 410u16
+        }
+    }
+        }
+    }
+}
+
+test "conversation-only rewind and storage stats/reclaim routes work end to end" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "thr-rw", "/repo")?
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
+                try {
+                    if s.get_thread("thr-rw")? is .Some(row) {
+                        s.upsert_thread(store.ThreadRow { provider_session_ids_json: "{\"claude\":\"sess-1\"}", ..row })?
+                    }
+                    let _ = s.append_turn_item(store.TurnItemRow { id: "r1", thread_id: "thr-rw", turn_id: "turn-1", kind: "user", content: "first", created_at: 10i64 })?
+                    let _ = s.append_turn_item(store.TurnItemRow { id: "r2", thread_id: "thr-rw", turn_id: "turn-1", kind: "assistant", content: "first reply", created_at: 20i64 })?
+                    let _ = s.append_turn_item(store.TurnItemRow { id: "r3", thread_id: "thr-rw", turn_id: "turn-2", kind: "user", content: "second", created_at: 30i64 })?
+                    let _ = s.append_turn_item(store.TurnItemRow { id: "r4", thread_id: "thr-rw", turn_id: "turn-2", kind: "assistant", content: "second reply", created_at: 40i64 })?
+                    .Ok(())
+                } catch { e => .Err(e) }
+            }?
+
+            let rw_r = srv.call(ask_post("/api/v1/threads/thr-rw/rewind", "{\"keep_through_turn_id\":\"turn-1\"}"))
+            assert rw_r.status == 200u16
+            let rw = rw_r.json<RewindThreadReply>()?
+            assert rw.ok && rw.deleted_items == 2u64
+
+            let snap = srv.call(http.TestReq.get("/api/v1/threads/thr-rw/snapshot").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
+            assert snap.items.len() == 2u64
+            assert snap.thread is .Some(t) && t.provider_session_ids_json == "{}"
+
+            let st_r = srv.call(http.TestReq.get("/api/v1/storage/stats").bearer(EDGE_KEY))
+            assert st_r.status == 200u16
+            let st = st_r.json<StorageStatsReply>()?
+            assert st.profile == "balanced" && st.stats.threads_count >= 1i64 && st.stats.page_size > 0i64
+            let st_raw = st_r.json<std.json.Value>()?
+            assert st_raw.get("total_bytes")?.as_i64() == .Some(st.stats.total_bytes)
+
+            let rec_r = srv.call(http.TestReq.post("/api/v1/storage/reclaim").bearer(EDGE_KEY))
+            assert rec_r.status == 200u16
+            let rec = rec_r.json<StorageReclaimReply>()?
+            assert rec.ok && rec.report is .Some(_)
+
+            // Also test client-runtime guest-share redeem, message, dismiss, and close-all routes
+            let sh = srv.call(ask_post("/api/v1/threads/thr-rw/guest-share", "{\"expires_at_ms\":0,\"allow_comments\":true}")).json<GuestShareCreateReply>()?
+            assert sh.ok
+            assert srv.call(ask_post("/api/v1/threads/thr-rw/guest-share/redeem", "{\"share_id\":${std.json.encode(sh.share.share_id)},\"guest_name\":\"Bob\"}")).status == 200u16
+            assert srv.call(ask_post("/api/v1/threads/thr-rw/guest-share/messages", "{\"id\":\"gm-1\",\"share_id\":${std.json.encode(sh.share.share_id)},\"author_name\":\"Bob\",\"content\":\"hi\"}")).status == 200u16
+            assert srv.call(http.TestReq.post("/api/v1/threads/thr-rw/guest-share/messages/gm-1/dismiss").bearer(EDGE_KEY)).status == 200u16
+            assert srv.call(http.TestReq.delete("/api/v1/threads/thr-rw/guest-share").bearer(EDGE_KEY)).status == 200u16
+            assert srv.call(http.TestReq.get("/api/v1/guest/${sh.token}")).status == 410u16
+        }
+    }
+        }
+    }
+}
+
+test "guests see only what was said, and a share limits its own comments, lifetime and expiry" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, FalqEdge("env-1"), WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo")?
+            let kinds = ["user", "tool_call", "tool_result", "thinking", "error", "approval", "handoff", "steer", "assistant"]
+            for i in 0u64..kinds.len() {
+                let row = store.TurnItemRow { id: "i${i}", thread_id: "t", turn_id: "t1", kind: kinds[i].clone(), content: "says ${kinds[i]}", created_at: i.to_i64() + 1i64 }
+                assert store.run_store< bool>(f.db) { mut s => (try s.append_turn_item(row)).is_ok() }
+            }
+            let path = "/api/v1/threads/t/guest-share"
+            let one = srv.call(ask_post(path, "{\"allow_comments\":true}")).json<GuestShareCreateReply>()?
+            let two = srv.call(ask_post(path, "{\"allow_comments\":true}")).json<GuestShareCreateReply>()?
+            let view = srv.call(http.TestReq.get("/api/v1/guest/${one.token}")).json<GuestThreadReply>()?
+            assert [i.content.clone() for i in view.items] == ["says user", "says steer", "says assistant"]
+
+            // Three may wait; answering one lets in another, and the other share counts for itself.
+            let say = "{\"author_name\":\"A\",\"content\":\"hi\"}"
+            let posts = "/api/v1/guest/${one.token}/messages"
+            for _ in 0u64..3u64 { assert srv.call(http.TestReq.post(posts).body_json(say)).status == 200u16 }
+            let full = srv.call(http.TestReq.post(posts).body_json(say))
+            assert full.status == 429u16 && body_of(full).contains("comment_limit_reached")
+            assert srv.call(http.TestReq.post("/api/v1/guest/${two.token}/messages").body_json(say)).status == 200u16
+            assert srv.call(http.TestReq.get("/api/v1/guest/${one.token}")).json<GuestThreadReply>()?.messages.len() == 3u64
+            assert srv.call(http.TestReq.get("/api/v1/guest/${two.token}")).json<GuestThreadReply>()?.messages.len() == 1u64
+
+            // Dismissed ones still count towards all it takes.
+            for round in 0u64..17u64 {
+                let listed = srv.call(http.TestReq.get("/api/v1/threads/t/guest-shares").bearer(EDGE_KEY)).json<GuestSharesListReply>()?
+                let waiting = [m.id.clone() for m in listed.messages if m.status == "pending" && m.share_id == one.share.share_id]
+                assert waiting.len() == 3u64
+                assert srv.call(ask_post("${path}/messages/${waiting[0]}/dismiss", "{}")).status == 200u16
+                assert srv.call(http.TestReq.post(posts).body_json(say)).status == 200u16
+            }
+            let last = srv.call(http.TestReq.get("/api/v1/threads/t/guest-shares").bearer(EDGE_KEY)).json<GuestSharesListReply>()?
+            for m in last.messages { let _ = srv.call(ask_post("${path}/messages/${m.id}/dismiss", "{}")) }
+            assert srv.call(http.TestReq.post(posts).body_json(say)).status == 429u16
+
+            assert srv.call(ask_post(path, "{\"expires_at_ms\":-1}")).status == 400u16
+            let long = srv.call(ask_post(path, "{\"ttl_ms\":9223372036854775807}")).json<GuestShareCreateReply>()?
+            let left = long.share.expires_at_ms - wall_ms()
+            assert left > MAX_SHARE_TTL_MS - 60_000i64 && left <= MAX_SHARE_TTL_MS
+            let past = srv.call(ask_post(path, "{\"expires_at_ms\":1,\"allow_comments\":true}")).json<GuestShareCreateReply>()?
+            assert srv.call(http.TestReq.get("/api/v1/guest/${past.token}")).status == 410u16
+            assert srv.call(http.TestReq.post("/api/v1/guest/${past.token}/messages").body_json(say)).status == 410u16
+        }
+    }
+        }
+    }
+}
+
+/// When pruning last ran, after a look at `now`.
+priv fn pruned_at(fx: FalqRuntime, last: std.sync.Atomic<u64>, now: u64) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    maybe_prune_storage(fx, last, now)
+    last.load(std.sync.Ordering.Relaxed)
+}
+
+test "storage is pruned every interval but not at the first look, and never when the interval is 0" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let last = std.sync.Atomic.new<u64>(0u64)
+        std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c.storage.auto_prune_interval_hours = 0u64 }
+        assert pruned_at(fx, last, 1_000u64) == 0u64 && pruned_at(fx, last, 90_000_000_000u64) == 0u64
+        std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c.storage.auto_prune_interval_hours = 2u64 }
+        assert pruned_at(fx, last, 1_000u64) == 1_000u64
+        assert pruned_at(fx, last, 7_200_999u64) == 1_000u64
+        assert pruned_at(fx, last, 7_201_000u64) == 7_201_000u64
+    }
+        }
+    }
+}

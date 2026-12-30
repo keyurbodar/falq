@@ -1,0 +1,469 @@
+/// Tests for the two-tier Deferred MCP Capability Catalog (`falq_tool_search`, `falq_tool_call`,
+/// `schedule_task`, threads/queues/projects, docs/memory/admin, preview_status) and expanded auto-discovery.
+namespace server
+
+test "default_harnesses includes native codex-app-server and all major zero-config ACP CLIs" {
+    let defs = store.default_harnesses()
+    let ids = [id.clone() for (id, _) in defs]
+    for wanted in ["claude", "codex", "codex-acp", "opencode", "antigravity", "pi", "gemini", "copilot", "cursor", "kiro", "amp", "cline"] {
+        assert ids.contains(wanted)
+    }
+    assert store.default_harness("codex") is .Some(c) && c.driver == "codex-app-server" && c.command == "codex"
+    assert store.default_harness("gemini") is .Some(g) && g.driver == "acp" && g.command == "gemini"
+}
+
+test "MCP orchestrator exposes falq_tool_search, falq_tool_call, and schedule_task with full deferred execution and safety" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        provide { OrchestratorDispatchLive(cell) } {
+            let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            assert names.contains(FALQ_TOOL_SEARCH)
+            assert names.contains(FALQ_TOOL_CALL)
+            assert !names.contains(SCHEDULE_TASK_TOOL)
+
+            // Search discovers all packs on demand.
+            let found_sched = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"schedule\"}")
+            assert !found_sched.is_error && found_sched.text.contains("list_scheduled_tasks") && found_sched.text.contains("run_scheduled_task_now")
+            let found_wt = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"worktree\"}")
+            assert !found_wt.is_error && found_wt.text.contains("worktree_create") && found_wt.text.contains("worktree_remove")
+            let found_prev = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"preview\"}")
+            assert !found_prev.is_error && found_prev.text.contains("preview_status") && found_prev.text.contains("preview_screenshot")
+
+            // Scheduling full CRUD + run via eager schedule_task and deferred falq_tool_call.
+            let created = OrchestratorDispatch.call_tool(claims, SCHEDULE_TASK_TOOL, "{\"id\":\"rt-check\",\"name\":\"Nightly check\",\"schedule\":\"*/15 * * * *\",\"prompt\":\"Check health\"}")
+            assert !created.is_error && created.text.contains("\"id\":\"rt-check\"")
+            let listed = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"list_scheduled_tasks\",\"arguments\":{}}")
+            assert !listed.is_error && listed.text.contains("Nightly check")
+            let updated = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"update_scheduled_task\",\"arguments\":{\"id\":\"rt-check\",\"enabled\":false,\"schedule\":\"every:30m\"}}")
+            assert !updated.is_error && updated.text.contains("\"enabled\":false") && updated.text.contains("every:30m")
+            let deleted = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"delete_scheduled_task\",\"arguments\":{\"id\":\"rt-check\"}}")
+            assert !deleted.is_error && deleted.text.contains("\"deleted\":\"rt-check\"")
+
+            // Threads, queues, docs, memory, core memory, machines, and preview_status.
+            let launched = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"thread_launch\",\"arguments\":{\"title\":\"Audit Thread\",\"cwd\":\"/tmp\"}}")
+            assert !launched.is_error && launched.text.contains("\"thread_id\":")
+            let org = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"thread_organize\",\"arguments\":{\"thread_id\":\"p\",\"pinned\":true,\"tags\":[\"vip\"]}}")
+            assert !org.is_error && org.text.contains("\"pinned\":true")
+            let upd = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"thread_update\",\"arguments\":{\"thread_id\":\"p\",\"goal_objective\":\"Ship MCP catalog\"}}")
+            assert !upd.is_error && upd.text.contains("Ship MCP catalog")
+            let q_enq = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"queue_enqueue\",\"arguments\":{\"content\":\"follow up\"}}")
+            assert !q_enq.is_error && q_enq.text.contains("follow up")
+            let q_list = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"queue_list\",\"arguments\":{}}")
+            assert !q_list.is_error && q_list.text.contains("follow up")
+
+            let dw = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"doc_write\",\"arguments\":{\"id\":\"spec-1\",\"title\":\"Spec\",\"content\":\"Hello spec\"}}")
+            assert !dw.is_error && dw.text.contains("Hello spec")
+            let dr = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"doc_read\",\"arguments\":{\"id\":\"spec-1\"}}")
+            assert !dr.is_error && dr.text.contains("Hello spec")
+            let ms = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"memory_save\",\"arguments\":{\"content\":\"Falq runs pure Blood 0.0.23\",\"tags\":\"arch\"}}")
+            assert !ms.is_error
+            let cm = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"core_memory_set\",\"arguments\":{\"key\":\"rule\",\"content\":\"zero unsafe\"}}")
+            assert !cm.is_error
+            let cml = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"core_memory_list\",\"arguments\":{}}")
+            assert !cml.is_error && cml.text.contains("zero unsafe")
+            let ps = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"preview_status\",\"arguments\":{}}")
+            assert !ps.is_error && ps.text.contains("\"available\":")
+        }
+    }
+        }
+    }
+}
+
+test "plan mode blocks mutating deferred tools via falq_tool_call while allowing read-only tools" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions { interaction_mode: "plan" })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let blocked = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"schedule_task\",\"arguments\":{\"name\":\"Nope\",\"schedule\":\"every:10m\",\"prompt\":\"hi\"}}")
+            assert blocked.is_error && blocked.text.contains("plan mode")
+            let allowed = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"list_scheduled_tasks\",\"arguments\":{}}")
+            assert !allowed.is_error && allowed.text.contains("\"ok\":true")
+        }
+    }
+        }
+    }
+}
+
+test "MCP orchestrator keeps schedule_task tools off eager list while supporting direct/deferred CRUD, run, and plan-mode safety" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        provide { OrchestratorDispatchLive(cell) } {
+            let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for deferred_name in [SCHEDULE_TASK_TOOL, LIST_SCHEDULED_TASKS_TOOL, UPDATE_SCHEDULED_TASK_TOOL, DELETE_SCHEDULED_TASK_TOOL, RUN_SCHEDULED_TASK_TOOL] {
+                assert !names.contains(deferred_name)
+            }
+
+            // Direct CRUD + run_scheduled_task via /mcp/orchestrator tools/call.
+            let created = OrchestratorDispatch.call_tool(claims, SCHEDULE_TASK_TOOL, "{\"id\":\"rt-direct\",\"name\":\"Direct cron\",\"schedule\":\"every:5m\",\"prompt\":\"Ping status\"}")
+            assert !created.is_error && created.text.contains("\"id\":\"rt-direct\"")
+            let listed = OrchestratorDispatch.call_tool(claims, LIST_SCHEDULED_TASKS_TOOL, "{}")
+            assert !listed.is_error && listed.text.contains("Direct cron")
+            let updated = OrchestratorDispatch.call_tool(claims, UPDATE_SCHEDULED_TASK_TOOL, "{\"id\":\"rt-direct\",\"schedule\":\"*/10 * * * *\",\"enabled\":true}")
+            assert !updated.is_error && updated.text.contains("*/10 * * * *")
+            let missing_run = OrchestratorDispatch.call_tool(claims, RUN_SCHEDULED_TASK_TOOL, "{\"id\":\"rt-does-not-exist\"}")
+            assert missing_run.is_error && missing_run.text.contains("no scheduled task")
+            let deleted = OrchestratorDispatch.call_tool(claims, DELETE_SCHEDULED_TASK_TOOL, "{\"id\":\"rt-direct\"}")
+            assert !deleted.is_error && deleted.text.contains("\"deleted\":\"rt-direct\"")
+        }
+
+        // Direct calls in plan mode block mutating schedule tools while allowing list_scheduled_tasks.
+        let plan_claims = card_claims(fx, agent.TurnOptions { interaction_mode: "plan" })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let blocked_direct = OrchestratorDispatch.call_tool(plan_claims, SCHEDULE_TASK_TOOL, "{\"name\":\"Blocked\",\"schedule\":\"every:5m\",\"prompt\":\"no\"}")
+            assert blocked_direct.is_error && blocked_direct.text.contains("plan mode")
+            let allowed_direct = OrchestratorDispatch.call_tool(plan_claims, LIST_SCHEDULED_TASKS_TOOL, "{}")
+            assert !allowed_direct.is_error && allowed_direct.text.contains("\"ok\":true")
+        }
+    }
+        }
+    }
+}
+
+test "orchestrator phone_* MCP tools are dynamically gated on connected phone capabilities and route via reverse RPC" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        provide { OrchestratorDispatchLive(cell) } {
+            // 1. Zero prompt tokens when no phone is connected.
+            let initial_names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for pt in ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"] {
+                assert !initial_names.contains(pt)
+            }
+
+            // Calling phone_screen while disconnected yields a clean structured phone_disconnected error.
+            let disc = OrchestratorDispatch.call_tool(claims, "phone_screen", "{}")
+            assert disc.is_error && disc.text.contains("phone_disconnected")
+
+            // 2. Register a connected Android phone announcing a subset of capabilities.
+            assert register_phone_capabilities(fx, "pixel-9", "android", ["phone_screen", "phone_act", "phone_data"])
+            let subset_names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            assert subset_names.contains("phone_screen")
+            assert subset_names.contains("phone_act")
+            assert subset_names.contains("phone_data")
+            assert !subset_names.contains("phone_overlay")
+            assert !subset_names.contains("phone_pin_shortcut")
+
+            // Register all 5 capabilities.
+            assert register_phone_capabilities(fx, "pixel-9", "android", ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"])
+            let full_names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for pt in ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"] {
+                assert full_names.contains(pt)
+            }
+
+            // 3. Disconnect removes all phone_* tools again (0 wasted prompt tokens).
+            assert disconnect_phone_device(fx, "pixel-9")
+            let after_disc = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for pt in ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"] {
+                assert !after_disc.contains(pt)
+            }
+        }
+    }
+        }
+    }
+}
+
+test "orchestrator phone_* MCP tools enforce plan mode and complete reverse RPC round-trips" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        assert register_phone_capabilities(fx, "pixel-9", "android", ["phone_screen", "phone_act", "phone_data", "phone_overlay", "phone_pin_shortcut"])
+
+        // Plan mode blocks mutating phone_* tools.
+        let plan_claims = card_claims(fx, agent.TurnOptions { interaction_mode: "plan" })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let blocked_act = OrchestratorDispatch.call_tool(plan_claims, "phone_act", "{\"action\":\"tap\",\"x\":100,\"y\":200}")
+            assert blocked_act.is_error && blocked_act.text.contains("plan mode")
+            let blocked_overlay = OrchestratorDispatch.call_tool(plan_claims, "phone_overlay", "{\"id\":\"ov-1\",\"visible\":true}")
+            assert blocked_overlay.is_error && blocked_overlay.text.contains("plan mode")
+            let blocked_pin = OrchestratorDispatch.call_tool(plan_claims, "phone_pin_shortcut", "{\"id\":\"sc-1\",\"short_label\":\"Agent\",\"route\":\"/mode/personal-agent\"}")
+            assert blocked_pin.is_error && blocked_pin.text.contains("plan mode")
+        }
+
+        // Reverse RPC round-trip via structured fork responder waiting on event flag (no sleep).
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        scope {
+            let responder = fork {
+                let fx_bg = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx_bg)
+                let handled = false
+                if begin_wait(fx_bg, CallWait { owner: "phone-responder", key: phone_req_wait_key("pixel-9") }) is .Ok(wid) {
+                    defer end_wait(fx_bg, wid)
+                    for _ in 0u64..10u64 {
+                        let flag = arm_wait(fx_bg, wid)
+                        let reqs = dequeue_phone_rpc_requests(fx_bg, "pixel-9")
+                        if !reqs.is_empty() {
+                            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                            let r = reqs[0].clone()
+                            let _ = complete_phone_rpc(fx_bg, PhoneRpcResponse {
+                                request_id: r.request_id.clone(),
+                                device_id: "pixel-9",
+                                ok: true,
+                                result_json: "{\"ok\":true,\"package\":\"com.falq.mobile\",\"tool\":\"phone_screen\"}",
+                            })
+                            handled = true
+                            break
+                        }
+                        let _ = agent.wait_turn_flag(move flag, .Some(500_000_000u64))
+                    }
+                }
+                handled
+            }
+            provide { OrchestratorDispatchLive(cell) } {
+                let res = OrchestratorDispatch.call_tool(claims, "phone_screen", "{\"device_id\":\"pixel-9\",\"timeout_ms\":3000}")
+                assert !res.is_error && res.text.contains("com.falq.mobile")
+            }
+            assert std.tasks.Task.join_ok(move responder)
+        }
+    }
+        }
+    }
+}
+
+test "neovim control plane MCP tools set theme, patch settings, open mode, and enforce plan mode" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        let plan_claims = card_claims(fx, agent.TurnOptions { interaction_mode: "plan" })?
+        provide { OrchestratorDispatchLive(cell) } {
+            let names = [t.name.clone() for t in OrchestratorDispatch.list_tools(claims)]
+            for wanted in ["falq_set_theme", "falq_settings_patch", "falq_open_mode", "falq_app_state"] {
+                assert names.contains(wanted)
+            }
+            // Plan mode blocks mutating control plane tools, allows read-only falq_app_state.
+            let blocked = OrchestratorDispatch.call_tool(plan_claims, "falq_set_theme", "{\"theme\":\"gruvbox\"}")
+            assert blocked.is_error && blocked.text.contains("plan mode")
+            let state_plan = OrchestratorDispatch.call_tool(plan_claims, "falq_app_state", "{}")
+            assert !state_plan.is_error && state_plan.text.contains("active_theme")
+
+            // 1-call theme switch persists and updates active_theme immediately.
+            let set_res = OrchestratorDispatch.call_tool(claims, "falq_set_theme", "{\"theme\":\"gruvbox\",\"appearance\":\"dark\"}")
+            assert !set_res.is_error && set_res.text.contains("\"active_theme\":\"gruvbox\"")
+            assert fx.current_config().ui.theme == "gruvbox"
+
+            // 1-call settings patch persists and merges cleanly.
+            let patch_res = OrchestratorDispatch.call_tool(claims, "falq_settings_patch", "{\"patch\":{\"theme\":\"gruvbox\",\"fontSize\":15}}")
+            assert !patch_res.is_error && patch_res.text.contains("\"fontSize\":15")
+
+            // 1-call mode open succeeds.
+            let mode_res = OrchestratorDispatch.call_tool(claims, "falq_open_mode", "{\"mode_id\":\"personal-agent\",\"path\":\"/today\"}")
+            assert !mode_res.is_error && mode_res.text.contains("\"mode_id\":\"personal-agent\"")
+
+            // State reflects gruvbox active_theme.
+            let state_res = OrchestratorDispatch.call_tool(claims, "falq_app_state", "{}")
+            assert !state_res.is_error && state_res.text.contains("\"active_theme\":\"gruvbox\"")
+        }
+
+        // Universal theme.json normalizer turns Web light/dark palettes into mobile tokens automatically.
+        let web_theme = std.json.Value.parse("{\"id\":\"gruvbox\",\"dark\":{\"background\":\"#282828\",\"card\":\"#3c3836\",\"foreground\":\"#ebdbb2\",\"primary\":\"#fe8019\",\"border\":\"#504945\"},\"light\":{\"background\":\"#fbf1c7\",\"foreground\":\"#3c3836\",\"primary\":\"#af3a03\"}}")?
+        let norm = normalize_theme_json_value(web_theme)
+        assert norm.get_view("mobile") is .Some(m) && m.get_view("dark") is .Some(d) && d.get_view("--color-screen") is .Some(sv) && sv.as_str() == .Some("#282828")
+        assert norm.get_view("tokens") is .Some(t) && t.get_view("--color-primary") is .Some(pv) && pv.as_str() == .Some("#fe8019")
+
+        // Leading ~/ expansion in expand_home_path.
+        assert expand_home_path("~/projects/falq", "/home/ubuntu") == "/home/ubuntu/projects/falq"
+        assert expand_home_path("~", "/home/ubuntu/") == "/home/ubuntu"
+    }
+        }
+    }
+}
+
+test "phase 1b expanded deferred MCP catalog exposes PR, CI, checkpoint, review annotations, html_preview, and secret tools" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let claims = card_claims(fx, agent.TurnOptions {})?
+        provide { OrchestratorDispatchLive(cell) } {
+            // All required building & orchestration tools are searchable via falq_tool_search.
+            let pr_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"pr\",\"limit\":30}")
+            assert !pr_search.is_error
+            for wanted in ["pull_request_create", "pr_review_guide", "ci_logs", "link_pull_request", "link_issue"] {
+                assert pr_search.text.contains(wanted)
+            }
+            let wt_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"checkpoint\",\"limit\":20}")
+            assert !wt_search.is_error && wt_search.text.contains("worktree_checkpoint")
+            let rev_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"review\",\"limit\":20}")
+            assert !rev_search.is_error && rev_search.text.contains("review_annotations_list") && rev_search.text.contains("review_annotations_send_batch")
+            let html_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"html\",\"limit\":20}")
+            assert !html_search.is_error && html_search.text.contains("html_preview") && html_search.text.contains("html_render")
+            let sec_search = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_SEARCH, "{\"query\":\"secret\",\"limit\":20}")
+            assert !sec_search.is_error && sec_search.text.contains("request_secret")
+
+            // Execute worktree_checkpoint upsert + list.
+            let cp_set = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"worktree_checkpoint\",\"arguments\":{\"worktree_path\":\"/tmp/wt-1\",\"status\":\"in-review\",\"comment\":\"Ready for review\"}}")
+            assert !cp_set.is_error && cp_set.text.contains("\"status\":\"in-review\"")
+            let cp_list = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"worktree_checkpoint\",\"arguments\":{\"action\":\"list\",\"worktree_path\":\"/tmp/wt-1\"}}")
+            assert !cp_list.is_error && cp_list.text.contains("Ready for review")
+
+            // Execute link_issue.
+            let issue_res = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"link_issue\",\"arguments\":{\"url\":\"https://github.com/org/repo/issues/42\"}}")
+            assert !issue_res.is_error && issue_res.text.contains("issues/42")
+
+            // Execute review_annotations_list and review_annotations_send_batch.
+            let ann_list = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"review_annotations_list\",\"arguments\":{}}")
+            assert !ann_list.is_error && ann_list.text.contains("\"annotations\":")
+            let ann_batch = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"review_annotations_send_batch\",\"arguments\":{\"resolve_after\":false}}")
+            assert !ann_batch.is_error && ann_batch.text.contains("\"count\":0")
+
+            // Execute html_preview inline.
+            let prev = OrchestratorDispatch.call_tool(claims, FALQ_TOOL_CALL, "{\"name\":\"html_preview\",\"arguments\":{\"title\":\"Chart\",\"html\":\"<div>ok</div>\",\"height\":240}}")
+            assert !prev.is_error && prev.text.contains("htmlRender") && prev.text.contains("\"title\":\"Chart\"")
+        }
+
+        // Rich <falq_instructions> header documents eager + deferred + CLI ops.
+        let instr = falq_harness_instructions()
+        assert instr.contains("delegate_task") && instr.contains("falq_tool_search") && instr.contains("falq_tool_call")
+        assert instr.contains("pull_request_create") && instr.contains("html_preview") && instr.contains("falq plugin")
+    }
+        }
+    }
+}
+
+test "phase 1b slash command parsing, empty-probe retry TTL, and slash_commands_pending" {
+    // Variant 1: ACP availableCommands with input.hint and argumentHint/inputHint aliases.
+    let acp_v1 = parse_harness_commands("{\"availableCommands\":[{\"name\":\"/deploy\",\"description\":\"Deploy app\",\"input\":{\"hint\":\"env\"}},{\"name\":\"review\",\"description\":\"Review PR\",\"argumentHint\":\"pr-number\"},{\"name\":\"plan\",\"description\":\"Draft plan\",\"inputHint\":\"topic\"}]}")
+    assert acp_v1.len() == 3u64
+    assert acp_v1[0].name == "deploy" && acp_v1[0].input_hint == "env"
+    assert acp_v1[1].name == "review" && acp_v1[1].input_hint == "pr-number"
+    assert acp_v1[2].name == "plan" && acp_v1[2].input_hint == "topic"
+
+    // Variant 2: nested update.commands format.
+    let acp_v2 = parse_harness_commands("{\"update\":{\"commands\":[{\"name\":\"grill-me\",\"description\":\"Interview\",\"input\":{\"argumentHint\":\"feature\"}}]}}")
+    assert acp_v2.len() == 1u64 && acp_v2[0].name == "grill-me" && acp_v2[0].input_hint == "feature"
+
+    // Empty-probe retry TTL clamps 1-hour cache to 30 seconds when no commands are stored.
+    assert effective_probe_max_age_ms(3_600_000i64, false) == EMPTY_COMMANDS_RETRY_MS
+    assert effective_probe_max_age_ms(3_600_000i64, true) == 3_600_000i64
+    assert effective_probe_max_age_ms(10_000i64, false) == 10_000i64
+    assert effective_probe_max_age_ms(0i64, false) == 0i64
+
+    // status_reply sets slash_commands_pending when empty within retry window, false when populated.
+    let empty_row = store.ProviderStatusRow { harness_id: "antigravity", ok: true, payload_json: "{\"session_id\":\"s1\",\"commands_json\":\"[]\"}", probed_at_ms: 100_000i64 }
+    let r_pending = status_reply(empty_row, true, 110_000i64)
+    assert r_pending.slash_commands_pending
+    let r_expired = status_reply(empty_row, true, 200_000i64)
+    assert !r_expired.slash_commands_pending
+    let full_row = store.ProviderStatusRow { harness_id: "antigravity", ok: true, payload_json: "{\"session_id\":\"s1\",\"commands_json\":\"[{\\\"name\\\":\\\"plan\\\"}]\"}", probed_at_ms: 100_000i64 }
+    let r_ready = status_reply(full_row, true, 110_000i64)
+    assert !r_ready.slash_commands_pending && r_ready.commands.len() == 1u64
+}
+
+test "phase 1b ACP stray stdout tolerance, 40-line stderr ring buffer, and cold-start EOF classification" {
+    // Non-JSON CLI banners/preambles are ignored cleanly instead of failing.
+    assert !agent.acp_is_jsonrpc_line("Starting Antigravity CLI v1.2.3...")
+    assert !agent.acp_is_jsonrpc_line("Warning: experimental flag enabled")
+    assert !agent.acp_is_jsonrpc_line("")
+    assert agent.acp_parse_stdout_frame("Banner: ready on stdio") is .None
+    assert agent.acp_is_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}")
+    assert agent.acp_parse_stdout_frame("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}") is .Some(_)
+
+    // Bounded 40-line stderr ring buffer retains only the last 40 lines and adds diagnostic hints.
+    let ring = agent.AcpStderrRing.new()
+    for i in 0u64..55u64 {
+        ring.push_chunk("stderr line ${i}\n")
+    }
+    assert ring.line_count() == agent.ACP_STDERR_RING_MAX_LINES
+    let lines = ring.lines_cloned()
+    assert lines[0] == "stderr line 15"
+    assert lines[39] == "stderr line 54"
+
+    let auth_ring = agent.AcpStderrRing.new()
+    let auth_err = agent.acp_format_close_error("agy", "401 Unauthorized: login required", mut auth_ring)
+    assert auth_err.status == 502u64 && auth_err.message.contains("hint: check harness authentication")
+
+    let bin_ring = agent.AcpStderrRing.new()
+    let bin_err = agent.acp_format_close_error("missing-cli", "ENOENT: command not found", mut bin_ring)
+    assert bin_err.message.contains("hint: verify 'missing-cli' is installed")
+
+    let rl_ring = agent.AcpStderrRing.new()
+    let rl_err = agent.acp_format_close_error("codex", "429 Too Many Requests: rate limit exceeded", mut rl_ring)
+    assert rl_err.message.contains("hint: provider rate/usage limit reached")
+
+    // Cold-start EOF classifier retries transient pipe close, not auth/missing binary.
+    assert is_acp_transport_eof(agent.LlmError { status: 502u64, message: "acp agent closed (agy): agy exited" })
+    assert !is_acp_transport_eof(agent.LlmError { status: 502u64, message: "acp agent closed (agy): 401 unauthorized" })
+    assert !is_acp_transport_eof(agent.LlmError { status: 502u64, message: "acp agent closed (agy): ENOENT not found" })
+}

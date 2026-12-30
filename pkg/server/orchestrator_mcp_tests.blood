@@ -1,0 +1,345 @@
+/// The orchestrator MCP endpoint without a server: tokens, the JSON-RPC lifecycle and the harness configs.
+namespace server
+
+priv const ORCH_SECRET: str = "orchestrator-test-hs256-secret-32b"
+priv const ORCH_NOW: i64 = 1_800_000_000i64
+
+priv fn orch_claims() -> OrchestratorClaims {
+    OrchestratorClaims {
+        caller_thread_id: "thr-caller",
+        caller_run_id: "run-7",
+        depth: 2u64,
+        chain: ["thr-root", "thr-mid"],
+        runtime_mode: "full_access",
+        interaction_mode: "plan",
+        exp: ORCH_NOW + 60i64,
+    }
+}
+
+/// Echoes what it was called with, so a reply shows which claims and arguments arrived.
+priv layer EchoDispatch: OrchestratorDispatch {
+    fn list_tools(claims: OrchestratorClaims) -> Vec<OrchestratorToolDef> {
+        [
+            OrchestratorToolDef { name: "spawn_agent", description: "for ${claims.caller_thread_id}", input_schema_json: "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}" },
+            OrchestratorToolDef { name: "broken", description: "schema is not JSON", input_schema_json: "nope" },
+        ]
+    }
+    fn call_tool(claims: OrchestratorClaims, name: str, args_json: str) -> OrchestratorToolReply {
+        if name == "boom" {
+            return OrchestratorToolReply { text: "it \"broke\"\n", is_error: true }
+        }
+        OrchestratorToolReply { text: std.json.encode(EchoedCall { claims: claims.clone(), name: name.clone(), args_json: args_json.clone() }) }
+    }
+}
+
+@derive(std.Json, Eq, Show)
+priv struct EchoedCall {
+    pub claims: OrchestratorClaims
+    pub name: str
+    pub args_json: str
+}
+
+priv fn orch_request(method: str, authorization: str, body: str) -> http.Request fails { http.Rejected } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("${method} /mcp/orchestrator HTTP/1.1\r\nHost: h\r\n")
+    if !authorization.is_empty() {
+        rx.push_str("Authorization: ${authorization}\r\n")
+    }
+    rx.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    let head_len = rx.len()
+    let head = http.parse_head(rx.view_of(), head_len)?
+    rx.push_str(body)
+    http.Request { head: head, body_span: std.bytes.Span { off: head_len.to_u32(), len: body.len().to_u32() }, rx: move rx }
+}
+
+/// POSTs `body` with a valid token to the endpoint in front of [[EchoDispatch]].
+priv fn orch_post(body: str) -> http.Response needs { crypto.Crypto } fails { http.Rejected, jwt.Error } {
+    let token = mint_orchestrator_token(ORCH_SECRET, orch_claims())?
+    provide { EchoDispatch } {
+        handle_orchestrator_mcp_http(orch_request("POST", "Bearer ${token}", body)?, ORCH_SECRET, ORCH_NOW)
+    }
+}
+
+priv fn orch_body(r: http.Response) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse_bytes(r.body.as_bytes())? }
+
+priv fn orch_error_code(r: http.Response) -> i64 fails { std.json.Bad, std.NotFound } {
+    orch_body(r)?.get("error")?.get("code")?.as_i64() ?? 0i64
+}
+
+test "an orchestrator token round-trips its claims" {
+    provide { crypto.Unaudited } {
+        let token = mint_orchestrator_token(ORCH_SECRET, orch_claims())?
+        assert verify_orchestrator_token(ORCH_SECRET, token, ORCH_NOW) == .Some(orch_claims())
+    }
+}
+
+test "a long chain still round-trips" {
+    provide { crypto.Unaudited } {
+        let claims = orch_claims()
+        for i in 0u64..40u64 {
+            claims.chain.push("thread-with-a-long-identifier-${i}")
+        }
+        let token = mint_orchestrator_token(ORCH_SECRET, claims)?
+        assert verify_orchestrator_token(ORCH_SECRET, token, ORCH_NOW) == .Some(claims)
+    }
+}
+
+test "a tampered payload, a wrong secret and garbage are rejected" {
+    provide { crypto.Unaudited } {
+        let token = mint_orchestrator_token(ORCH_SECRET, orch_claims())?
+        let forged_claims = orch_claims()
+        forged_claims.depth = 0u64
+        let forged = mint_orchestrator_token("another-secret-of-at-least-32-bytes!", forged_claims)?
+        let own = token.split(".")
+        let other = forged.split(".")
+        assert verify_orchestrator_token(ORCH_SECRET, "${own[0]}.${other[1]}.${own[2]}", ORCH_NOW).is_none()
+        assert verify_orchestrator_token(ORCH_SECRET, forged, ORCH_NOW).is_none()
+        for bad in ["", "x", "a.b.c", "${own[0]}.${own[1]}."] {
+            assert verify_orchestrator_token(ORCH_SECRET, bad, ORCH_NOW).is_none()
+        }
+        assert verify_orchestrator_token("short", token, ORCH_NOW).is_none()
+        assert (try mint_orchestrator_token("short", orch_claims())).is_err()
+    }
+}
+
+test "a token is dead from the second it expires" {
+    provide { crypto.Unaudited } {
+        let token = mint_orchestrator_token(ORCH_SECRET, orch_claims())?
+        assert verify_orchestrator_token(ORCH_SECRET, token, ORCH_NOW + 59i64).is_some()
+        assert verify_orchestrator_token(ORCH_SECRET, token, ORCH_NOW + 60i64).is_none()
+        assert verify_orchestrator_token(ORCH_SECRET, token, ORCH_NOW + 61i64).is_none()
+    }
+}
+
+test "a token that names no thread is rejected" {
+    provide { crypto.Unaudited } {
+        let claims = orch_claims()
+        claims.caller_thread_id = ""
+        let token = mint_orchestrator_token(ORCH_SECRET, claims)?
+        assert verify_orchestrator_token(ORCH_SECRET, token, ORCH_NOW).is_none()
+    }
+}
+
+test "API and orchestrator tokens of one secret do not pass for each other" {
+    provide { crypto.Unaudited } {
+        let api = store.mint_falq_jwt(ORCH_SECRET, "thr-caller", "admin", ORCH_NOW, 60i64)?
+        assert verify_orchestrator_token(ORCH_SECRET, api, ORCH_NOW).is_none()
+        // The same claims under the ordinary JWT type.
+        let untyped = jwt.sign_typed<OrchestratorClaims>(jwt.Header.new(.HS256), orch_claims(), jwt.SigningKey.hs256(ORCH_SECRET)?)?
+        assert verify_orchestrator_token(ORCH_SECRET, untyped, ORCH_NOW).is_none()
+        let orch = mint_orchestrator_token(ORCH_SECRET, orch_claims())?
+        assert (try store.verify_falq_jwt(orch, ORCH_SECRET, ORCH_NOW)).is_err()
+    }
+}
+
+test "a missing, bad or expired bearer token is a 401" {
+    provide { crypto.Unaudited } {
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        let token = mint_orchestrator_token(ORCH_SECRET, orch_claims())?
+        provide { EchoDispatch } {
+            for auth in ["", "Bearer nope", "Basic ${token}", token.clone()] {
+                let r = handle_orchestrator_mcp_http(orch_request("POST", auth, ping)?, ORCH_SECRET, ORCH_NOW)
+                assert r.status == 401u16
+                assert orch_body(r)?.get("code")?.as_str() == .Some("unauthorized")
+                assert r.header("WWW-Authenticate") == .Some("Bearer")
+            }
+            let late = handle_orchestrator_mcp_http(orch_request("POST", "Bearer ${token}", ping)?, ORCH_SECRET, ORCH_NOW + 3600i64)
+            assert late.status == 401u16
+            let get = handle_orchestrator_mcp_http(orch_request("GET", "Bearer ${token}", "")?, ORCH_SECRET, ORCH_NOW)
+            assert get.status == 405u16 && get.header("Allow") == .Some("POST")
+        }
+    }
+}
+
+test "initialize names the server and settles the protocol version" {
+    provide { crypto.Unaudited } {
+        for (asked, got) in [("2025-03-26", "2025-03-26"), ("2024-11-05", "2024-11-05"), ("2099-01-01", "2025-03-26")] {
+            let r = orch_post("{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${asked}\",\"capabilities\":{}}}")?
+            assert r.status == 200u16 && r.content_type == "application/json"
+            let doc = orch_body(r)?
+            assert doc.get("jsonrpc")?.as_str() == .Some("2.0") && doc.get("id")?.as_str() == .Some("init")
+            let result = doc.get("result")?
+            assert result.get("protocolVersion")?.as_str() == .Some(got.clone())
+            assert result.get("capabilities")?.get("tools")?.is_object()
+            assert result.get("serverInfo")?.encode() == "{\"name\":\"falq-orchestrator\",\"version\":\"0.2.0\"}"
+        }
+        let bare = orch_post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")?
+        assert orch_body(bare)?.get("result")?.get("protocolVersion")?.as_str() == .Some("2025-03-26")
+    }
+}
+
+test "official Blood pkg/mcp dual-era 2025-11-25 initialize and 2026-07-28 server/discover work over /mcp/orchestrator" {
+    provide { crypto.Unaudited } {
+        let init_2025 = orch_post("{\"jsonrpc\":\"2.0\",\"id\":\"m1\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"harness\",\"version\":\"1.0\"}}}")?
+        assert init_2025.status == 200u16
+        assert orch_body(init_2025)?.get("result")?.get("protocolVersion")?.as_str() == .Some("2025-11-25")
+
+        let discover = orch_post("{\"jsonrpc\":\"2.0\",\"id\":\"m2\",\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")?
+        assert discover.status == 200u16
+        let res = orch_body(discover)?.get("result")?
+        assert res.get("resultType")?.as_str() == .Some("complete")
+        assert res.get("supportedVersions")?.encode().contains("2026-07-28")
+        assert res.get("_meta")?.get("io.modelcontextprotocol/serverInfo")?.get("name")?.as_str() == .Some("falq-orchestrator")
+    }
+}
+
+test "a notification is accepted with an empty body" {
+    provide { crypto.Unaudited } {
+        for method in ["notifications/initialized", "notifications/cancelled"] {
+            let r = orch_post("{\"jsonrpc\":\"2.0\",\"method\":\"${method}\"}")?
+            assert r.status == 202u16 && r.body.is_empty()
+        }
+    }
+}
+
+test "ping answers an empty object" {
+    provide { crypto.Unaudited } {
+        let r = orch_post("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}")?
+        assert r.status == 200u16
+        assert orch_body(r)?.encode() == "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":5}"
+    }
+}
+
+test "tools/list gives each input schema as an object" {
+    provide { crypto.Unaudited } {
+        let r = orch_post("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")?
+        let tools = orch_body(r)?.get("result")?.get("tools")?
+        assert tools.is_array() && tools.len() == 2u64
+        let spawn = tools.at(0u64)?
+        assert spawn.get("name")?.as_str() == .Some("spawn_agent")
+        assert spawn.get("description")?.as_str() == .Some("for thr-caller")
+        let schema = spawn.get("inputSchema")?
+        assert schema.is_object()
+        assert schema.get("properties")?.get("prompt")?.get("type")?.as_str() == .Some("string")
+        assert tools.at(1u64)?.get("inputSchema")?.encode() == "{\"type\":\"object\"}"
+    }
+}
+
+test "tools/call runs with the claims of the token, whatever the arguments say" {
+    provide { crypto.Unaudited } {
+        let args = "{\"prompt\":\"hi\",\"caller_thread_id\":\"thr-victim\",\"depth\":0,\"big\":18446744073709551615}"
+        let r = orch_post("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_agent\",\"arguments\":${args}}}")?
+        assert r.status == 200u16
+        let result = orch_body(r)?.get("result")?
+        assert result.get("isError")?.as_bool() == .Some(false)
+        let content = result.get("content")?
+        assert content.len() == 1u64 && content.at(0u64)?.get("type")?.as_str() == .Some("text")
+        let echoed = std.json.decode<EchoedCall>(content.at(0u64)?.get("text")?.as_str() ?? "")?
+        assert echoed == EchoedCall { claims: orch_claims(), name: "spawn_agent", args_json: args }
+    }
+}
+
+test "tools/call without arguments passes an empty object" {
+    provide { crypto.Unaudited } {
+        for params in ["{\"name\":\"x\"}", "{\"name\":\"x\",\"arguments\":null}"] {
+            let r = orch_post("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":${params}}")?
+            let text = orch_body(r)?.get("result")?.get("content")?.at(0u64)?.get("text")?.as_str() ?? ""
+            assert std.json.decode<EchoedCall>(text)?.args_json == "{}"
+        }
+    }
+}
+
+test "a failed tool is a result with isError, not a JSON-RPC error" {
+    provide { crypto.Unaudited } {
+        let r = orch_post("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"boom\",\"arguments\":{}}}")?
+        assert r.status == 200u16
+        let result = orch_body(r)?.get("result")?
+        assert result.get("isError")?.as_bool() == .Some(true)
+        assert result.get("content")?.at(0u64)?.get("text")?.as_str() == .Some("it \"broke\"\n")
+    }
+}
+
+test "JSON-RPC errors carry their code" {
+    provide { crypto.Unaudited } {
+        let unknown = orch_post("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/list\"}")?
+        assert unknown.status == 200u16 && orch_error_code(unknown)? == -32601i64
+        assert orch_body(unknown)?.get("id")?.as_i64() == .Some(9i64)
+        for body in ["{\"jsonrpc\":", "", "nope"] {
+            let malformed = orch_post(body)?
+            assert malformed.status == 400u16 && orch_error_code(malformed)? == -32700i64
+            assert orch_body(malformed)?.get("id")?.is_null()
+        }
+        let not_rpc = orch_post("{\"id\":1}")?
+        assert not_rpc.status == 400u16 && orch_error_code(not_rpc)? == -32600i64
+        for params in ["{}", "{\"name\":7}", "{\"name\":\"\"}", "{\"name\":\"x\",\"arguments\":\"{}\"}", "[1]"] {
+            let r = orch_post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":${params}}")?
+            assert orch_error_code(r)? == -32602i64
+        }
+    }
+}
+
+test "a batch answers its requests in order and skips notifications" {
+    provide { crypto.Unaudited } {
+        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let r = orch_post("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},${note},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}]")?
+        let replies = orch_body(r)?
+        assert r.status == 200u16 && replies.is_array() && replies.len() == 2u64
+        assert replies.at(0u64)?.get("id")?.as_i64() == .Some(1i64)
+        assert replies.at(1u64)?.get("error")?.get("code")?.as_i64() == .Some(-32601i64)
+        let quiet = orch_post("[${note}]")?
+        assert quiet.status == 202u16 && quiet.body.is_empty()
+    }
+}
+
+test "without a dispatcher there are no tools and every call fails" {
+    provide { NoopOrchestratorDispatch } {
+        assert OrchestratorDispatch.list_tools(orch_claims()).is_empty()
+        assert OrchestratorDispatch.call_tool(orch_claims(), "spawn_agent", "{}").is_error
+    }
+}
+
+test "the ACP server list gains the orchestrator once and keeps the others" {
+    let url = orchestrator_mcp_url(8080u16)
+    assert url == "http://127.0.0.1:8080/mcp/orchestrator"
+    let entry = "{\"type\":\"http\",\"name\":\"falq-orchestrator\",\"url\":\"http://127.0.0.1:8080/mcp/orchestrator\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer tok-1\"}]}"
+    for empty in ["[]", "", "  [ ] ", "{}", "nope"] {
+        assert merge_acp_orchestrator_mcp(empty, url, "tok-1") == "[${entry}]"
+    }
+    let files = "{\"name\":\"files\",\"command\":\"npx\",\"args\":[\"-y\"],\"env\":[{\"name\":\"K\",\"value\":\"v\"}]}"
+    let docs = "{\"type\":\"http\",\"name\":\"docs\",\"url\":\"https://h/mcp\",\"headers\":[]}"
+    assert merge_acp_orchestrator_mcp("[${files},${docs}]", url, "tok-1") == "[${files},${docs},${entry}]"
+    let stale = merge_acp_orchestrator_mcp("[${files}]", url, "tok-0")
+    assert merge_acp_orchestrator_mcp(stale, url, "tok-1") == "[${files},${entry}]"
+    assert std.json.Value.parse(stale)?.at(1u64)?.get("headers")?.at(0u64)?.get("value")?.as_str() == .Some("Bearer tok-0")
+}
+
+test "the Claude CLI config carries the exact bearer header" {
+    let doc = std.json.Value.parse(claude_orchestrator_mcp_config_json(orchestrator_mcp_url(9000u16), "tok-2"))?
+    let server = doc.get("mcpServers")?.get("falq-orchestrator")?
+    assert server.get("type")?.as_str() == .Some("http")
+    assert server.get("url")?.as_str() == .Some("http://127.0.0.1:9000/mcp/orchestrator")
+    assert server.get("headers")?.encode() == "{\"Authorization\":\"Bearer tok-2\"}"
+}
+
+test "a call without a live orchestrator token is turned away by its head, before any of its body is read" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let claims = OrchestratorClaims { caller_thread_id: "p", exp: wall_ms() / 1000i64 + 60i64 }
+        let secret = orchestrator_secret(EDGE_JWT)
+        let live = mint_orchestrator_token(secret, claims)?
+        let expired = mint_orchestrator_token(secret, OrchestratorClaims { exp: 1i64, ..claims.clone() })?
+        let foreign = mint_orchestrator_token(ORCH_SECRET, claims)?
+        // Also on a server that asks for no access key.
+        for access_key in [EDGE_KEY, ""] {
+            provide { http.SseHub.None, WsAcceptor.None, EmptyBaseApp, http.Exchange.FromApp, FalqExchange(access_key, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions) } {
+                for auth in ["", "Bearer ", "Bearer nonsense", "Bearer ${EDGE_KEY}", "Bearer ${expired}", "Bearer ${foreign}", live.clone()] {
+                    let verdict = http.Exchange.check_head(http.RequestMeta {}, orch_request("POST", auth, "")?)
+                    assert verdict is .Reply(res) && res.status == 401u16 && res.headers.contains("WWW-Authenticate: Bearer")
+                }
+                assert !(http.Exchange.check_head(http.RequestMeta {}, orch_request("POST", "Bearer ${live}", "")?) is .Reply(_))
+            }
+        }
+    }
+        }
+    }
+}

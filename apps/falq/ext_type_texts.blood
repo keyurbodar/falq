@@ -1,6 +1,0 @@
-/// Re-exports of extension TypeScript/Lua declaration files from `pkg/ext/docs_types.blood`.
-namespace falq
-
-priv const EXT_SDK_DTS: str = ext.EXT_SDK_DTS
-priv const EXT_REACT_DTS: str = ext.EXT_REACT_DTS
-priv const EXT_LUA_DTS: str = ext.EXT_LUA_DTS

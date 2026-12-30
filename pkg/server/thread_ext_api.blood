@@ -1,0 +1,1573 @@
+/// Wave 2A Backend Core RPCs:
+/// - Thread RPCs: `feedback-answer`, `handoff/adopt`, `mcp-app-context`, `issues/link`, `issues/unlink`,
+///   `tool-overrides`, `auto-settle`, `session/detach`
+/// - MCP discovery & icons: `GET /api/v1/mcp/discovered`, `GET /api/v1/mcp/icons`
+/// - Webhook deliveries & secret rotation: `GET /api/v1/webhooks/{id}/deliveries`,
+///   `GET /api/v1/webhooks/deliveries/{delivery_id}`, `POST /api/v1/webhooks/{id}/rotate-token`
+/// - Worktree layout approval: `POST /api/v1/worktrees/layout/approve`
+/// - Custom harnesses CRUD: `POST /api/v1/harnesses`, `DELETE /api/v1/harnesses/{id}`
+namespace server
+
+// ---- Disjoint Wave 2A Route IDs (10010u32..10034u32) ----
+
+priv const ROUTE_WAVE2_THREAD_FEEDBACK_ANSWER: u32 = 10010u32
+priv const ROUTE_WAVE2_THREAD_HANDOFF_ADOPT: u32 = 10011u32
+priv const ROUTE_WAVE2_THREAD_MCP_APP_CONTEXT: u32 = 10012u32
+priv const ROUTE_WAVE2_THREAD_ISSUES_LINK: u32 = 10013u32
+priv const ROUTE_WAVE2_THREAD_ISSUES_UNLINK: u32 = 10014u32
+priv const ROUTE_WAVE2_THREAD_TOOL_OVERRIDES: u32 = 10015u32
+priv const ROUTE_WAVE2_THREAD_AUTO_SETTLE: u32 = 10016u32
+priv const ROUTE_WAVE2_THREAD_SESSION_DETACH: u32 = 10017u32
+priv const ROUTE_WAVE2_MCP_DISCOVERED: u32 = 10018u32
+priv const ROUTE_WAVE2_MCP_ICONS: u32 = 10019u32
+priv const ROUTE_WAVE2_WEBHOOK_DELIVERIES: u32 = 10020u32
+priv const ROUTE_WAVE2_WEBHOOK_DELIVERY_GET: u32 = 10021u32
+priv const ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN: u32 = 10022u32
+priv const ROUTE_WAVE2_WORKTREES_LAYOUT_APPROVE: u32 = 10023u32
+priv const ROUTE_WAVE2_HARNESSES_UPSERT: u32 = 10024u32
+priv const ROUTE_WAVE2_HARNESSES_DELETE: u32 = 10025u32
+priv const ROUTE_WAVE2_MCP_SERVER_PATCH: u32 = 10026u32
+priv const ROUTE_WAVE2_MCP_SERVER_DELETE: u32 = 10027u32
+priv const ROUTE_WAVE2_MCP_SERVER_RESTART: u32 = 10028u32
+
+priv const WAVE2_MAX_META_JSON_BYTES: u64 = 65_536u64
+priv const WAVE2_CUSTOM_HARNESSES_META_KEY: str = "custom_harnesses_json"
+
+// ---- DTOs ----
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Wave2OkReply {
+    pub ok: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2HandoffAdoptReply {
+    pub ok: bool = true
+    pub thread_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2LinkedIssue {
+    pub repository: str
+    pub host: str = "github.com"
+    pub number: i64 = 0i64
+    pub url: str = ""
+    pub title: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2LinkedIssuesReply {
+    pub ok: bool = true
+    pub linked_issues: Vec<Wave2LinkedIssue> = []
+}
+
+@derive(std.Json)
+priv struct Wave2IssueLinkedEvent {
+    pub thread_id: str
+    pub linked_issues: Vec<Wave2LinkedIssue> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2DiscoveredMcpServer {
+    pub name: str
+    pub source: str
+    pub transport: str = "stdio"
+    pub command: str = ""
+    pub url: str = ""
+    pub args: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2McpDiscoveredReply {
+    pub ok: bool = true
+    pub servers: Vec<Wave2DiscoveredMcpServer> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2McpServerActionReply {
+    pub ok: bool = true
+    pub name: str
+    pub action: str
+    pub config_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2WebhookDeliveriesReply {
+    pub ok: bool = true
+    pub deliveries: Vec<store.WebhookDeliveryRow> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2WebhookDeliveryReply {
+    pub ok: bool = true
+    pub delivery: store.WebhookDeliveryRow
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2RotateTokenReply {
+    pub ok: bool = true
+    pub secret: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2CustomHarness {
+    pub id: str
+    pub name: str = ""
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub description: str = ""
+    pub transport: str = "acp"
+    pub enabled: bool = true
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2HarnessReply {
+    pub ok: bool = true
+    pub harness: Wave2CustomHarness
+}
+
+@derive(std.Json)
+priv struct Wave2HarnessUpdatedEvent {
+    pub id: str
+    pub action: str
+}
+
+// ---- Shared Helpers ----
+
+priv fn wave2_parse_json_object(req: http.Request, allow_empty: bool = true) -> Result<std.json.Value, http.Response> {
+    let raw = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return .Err(http.Response.error_json(400u16, "bad_request", "request body must be valid UTF-8"))
+    }
+    if raw.trim().is_empty() {
+        if allow_empty {
+            return .Ok(std.json.Value.parse("{}") ?? .Null)
+        }
+        return .Err(http.Response.error_json(400u16, "bad_request", "JSON object body is required"))
+    }
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err(http.Response.error_json(400u16, "bad_request", "invalid JSON body"))
+    }
+    if !val.is_object() {
+        return .Err(http.Response.error_json(400u16, "bad_request", "JSON object body is required"))
+    }
+    .Ok(val)
+}
+
+priv fn wave2_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) && v.as_str() is .Some(s) {
+        s.trim()
+    } else {
+        ""
+    }
+}
+
+priv fn wave2_i64(obj: std.json.Value, key: str) -> i64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_i64() is .Some(n) { return n }
+        if v.as_str() is .Some(s) {
+            return (try std.num.parse_i64(s.trim())).ok() ?? 0i64
+        }
+    }
+    0i64
+}
+
+priv fn wave2_bool(obj: std.json.Value, key: str, fallback: bool = false) -> bool {
+    if obj.get_view(key) is .Some(v) && v.as_bool() is .Some(b) { b } else { fallback }
+}
+
+priv fn wave2_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn wave2_broadcast_thread_updated(fx: FalqRuntime, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let published = store.run_store< bool>(fx.db) { mut s =>
+        if (s.get_thread(thread_id) ?? .None) is .Some(row) {
+            publish_whole_thread(fx.hub, mut s, row)
+            true
+        } else {
+            false
+        }
+    }
+    if !published {
+        let payload = "{\"thread_id\":${std.json.encode(thread_id)}}"
+        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_updated", payload)
+    }
+}
+
+priv fn wave2_resolve_home_dir(fx: FalqRuntime) -> str {
+    for entry in fx.base_child_env {
+        if entry.starts_with("HOME=") {
+            let val = entry[5u64..entry.len()].trim()
+            if !val.is_empty() {
+                return val
+            }
+        }
+    }
+    fx.home_dir.trim()
+}
+
+priv fn wave2_bytes_to_lower_hex(bytes: [u8]) -> str {
+    let hex_chars = std.bytes.of_str("0123456789abcdef")
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() * 2u64)
+    for b in bytes {
+        let hi = (b >> 4u8).to_u64() & 15u64
+        let lo = b.to_u64() & 15u64
+        out.push(hex_chars[hi])
+        out.push(hex_chars[lo])
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn wave2_random_hex_32() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+        _ => {
+            assert false
+            []
+        }
+    }
+    wave2_bytes_to_lower_hex(raw.view_of())
+}
+
+/// Strips userinfo (`user:pass@`), query string (`?...`), and fragment (`#...`) from a URL so no
+/// embedded credentials or tokens ever leak through discovery endpoints.
+priv fn wave2_sanitize_url(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    // Strip query and fragment first.
+    let end = s.len()
+    let q = std.bytes.find_byte(s, 0u64, end, '?')
+    if q < end { end = q }
+    let h = std.bytes.find_byte(s, 0u64, end, '#')
+    if h < end { end = h }
+    let cleaned = s[0u64..end].clone()
+
+    // Strip userinfo if `scheme://userinfo@host...`.
+    let scheme_end = match try cleaned.split_once("://") {
+        .Ok(parts) => {
+            let scheme = parts.before
+            let rest = parts.after
+            let slash = std.bytes.find_byte(rest, 0u64, rest.len(), '/')
+            let authority = rest[0u64..slash]
+            let at = std.bytes.find_byte(authority, 0u64, authority.len(), '@')
+            if at < authority.len() {
+                let host_part = rest[at + 1u64..rest.len()]
+                return "${scheme}://${host_part}"
+            }
+            scheme.len()
+        }
+        .Err(_) => 0u64
+    }
+    let _ = scheme_end
+    cleaned
+}
+
+priv fn wave2_is_safe_harness_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 {
+        return false
+    }
+    for b in std.bytes.of_str(id) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// ---- 1. POST /api/v1/threads/{id}/feedback-answer (10010) ----
+
+priv fn wave2_resolve_feedback_pending(
+    fx: FalqRuntime,
+    thread_id: str,
+    body: std.json.Value,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let req_call_id = wave2_str(body, "call_id")
+    if req_call_id.is_empty() {
+        req_call_id = wave2_str(body, "request_id")
+    }
+    let answer_text = wave2_str(body, "answer")
+    if answer_text.is_empty() {
+        answer_text = wave2_str(body, "feedback")
+    }
+    if answer_text.is_empty() {
+        answer_text = std.json.encode(body)
+    }
+    let answers_json = wave2_str(body, "answers_json")
+    let dismissed = wave2_bool(body, "dismissed", false)
+
+    let (cards, raw_rows): (Vec<PendingCard>, Vec<store.PendingRequestRow>) = store.run_store< (Vec<PendingCard>, Vec<store.PendingRequestRow>)>(fx.db) { mut s =>
+        let rows = s.list_pending_requests(thread_id) ?? []
+        (cards_of(rows), rows)
+    }
+
+    // 1. Try to match a standard `${turn_id}:${call_id}` PendingCard (by call_id/request_id or latest on thread).
+    let matched_card: Option<PendingCard> = .None
+    if !req_call_id.is_empty() {
+        for c in cards {
+            if c.call_id == req_call_id || card_key(c.turn_id, c.call_id) == req_call_id {
+                matched_card = .Some(c.clone())
+                break
+            }
+        }
+    } else if !cards.is_empty() {
+        matched_card = .Some(cards[cards.len() - 1u64].clone())
+    }
+
+    if matched_card is .Some(card) {
+        if card.kind == "question" {
+            let reply = answer_question_thread(fx, thread_id, QuestionAnswerRequest {
+                call_id: card.call_id.clone(),
+                answer: answer_text.clone(),
+                answers_json: answers_json,
+                dismissed: dismissed,
+            })
+            if !reply.ok {
+                drop_card(fx.db, card.turn_id, card.call_id)
+                record_answered_card(fx, card, if dismissed {
+                    CardOutcome { decision: "dismissed" }
+                } else {
+                    CardOutcome { decision: "answered", answer: answer_text.clone() }
+                })
+                fx.turns.wake(thread_id)
+                publish_resolved(fx, thread_id, card.turn_id, .Some(card.clone()), card.call_id, "question")
+            }
+            return
+        }
+        if card.kind == "approval" {
+            let decision_raw = wave2_str(body, "decision")
+            let decision = if !decision_raw.is_empty() {
+                decision_raw
+            } else if body.get_view("approved") is .Some(av) && av.as_bool() is .Some(flag) {
+                if flag { "accept" } else { "decline" }
+            } else if dismissed {
+                "cancel"
+            } else {
+                "accept"
+            }
+            let approved = decision == "accept" || decision == "accept_for_session" || decision == "accept_always"
+            let reply = confirm_thread(fx, thread_id, ConfirmRequest {
+                call_id: card.call_id.clone(),
+                approved: approved,
+                decision: decision.clone(),
+                feedback: answer_text.clone(),
+            })
+            if !reply.ok {
+                drop_card(fx.db, card.turn_id, card.call_id)
+                record_answered_card(fx, card, CardOutcome { decision: decision, answer: answer_text.clone() })
+                fx.turns.wake(thread_id)
+                publish_resolved(fx, thread_id, card.turn_id, .Some(card.clone()), card.call_id, "approval")
+            }
+            return
+        }
+        if card.kind == "handoff" {
+            let status_raw = wave2_str(body, "status")
+            let status = if status_raw == "accepted" || status_raw == "declined" || status_raw == "cancelled" {
+                status_raw
+            } else if dismissed {
+                "declined"
+            } else {
+                "accepted"
+            }
+            let reply = answer_handoff_thread(fx, thread_id, HandoffAnswerRequest {
+                call_id: card.call_id.clone(),
+                status: status,
+                accepted_environment_id: wave2_str(body, "accepted_environment_id"),
+                accepted_label: wave2_str(body, "accepted_label"),
+                accepted_handoff_id: wave2_str(body, "accepted_handoff_id"),
+                failure: wave2_str(body, "failure"),
+            })
+            if !reply.ok {
+                drop_card(fx.db, card.turn_id, card.call_id)
+                fx.turns.wake(thread_id)
+                publish_resolved(fx, thread_id, card.turn_id, .Some(card.clone()), card.call_id, "handoff")
+            }
+            return
+        }
+        if fx.turns.active_turn(thread_id) is .Some(active_turn) {
+            let _ = agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, active_turn, card.call_id), answer_text, wall_ms())
+        }
+        drop_card(fx.db, card.turn_id, card.call_id)
+        record_answered_card(fx, card, CardOutcome { decision: if dismissed { "dismissed" } else { "answered" }, answer: answer_text })
+        fx.turns.wake(thread_id)
+        publish_resolved(fx, thread_id, card.turn_id, .Some(card.clone()), card.call_id, card.kind)
+        return
+    }
+
+    // 2. Fallback: resolve any raw `pending_requests` row on `thread_id` (e.g. non-prefixed call_id).
+    let matched_raw: Option<store.PendingRequestRow> = .None
+    if !req_call_id.is_empty() {
+        for r in raw_rows {
+            if r.call_id == req_call_id {
+                matched_raw = .Some(r.clone())
+                break
+            }
+        }
+    } else if !raw_rows.is_empty() {
+        matched_raw = .Some(raw_rows[raw_rows.len() - 1u64].clone())
+    }
+    if matched_raw is .Some(row) {
+        if fx.turns.active_turn(thread_id) is .Some(active_turn) {
+            let _ = agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, active_turn, row.call_id), answer_text, wall_ms())
+        }
+        store.run_store< ()>(fx.db) { mut s =>
+            let _ = (try s.resolve_pending_request(row.call_id)).is_ok()
+        }
+        fx.turns.wake(thread_id)
+    }
+}
+
+priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "thread id is required")
+    }
+    let body = match wave2_parse_json_object(req, true) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let now_ms = wall_ms()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("thread_id", id)
+    w.field_i64("updated_at_ms", now_ms)
+    w.key("payload")
+    w.value(body)
+    w.end_object()
+    let stored_json = w.finish()
+    if stored_json.len() > WAVE2_MAX_META_JSON_BYTES {
+        return http.Response.error_json(413u16, "payload_too_large", "feedback answer exceeds 64 KiB limit")
+    }
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+        try s.set_meta("thread_feedback:${id}", stored_json)
+    }
+    if saved is .Err(e) {
+        return http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+    wave2_resolve_feedback_pending(fx, id, body)
+    wave2_broadcast_thread_updated(fx, id)
+    http.Response.json(200u16, Wave2OkReply { ok: true })
+}
+
+// ---- 2. POST /api/v1/threads/{id}/handoff/adopt (10011) ----
+
+priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let source_id = raw_id.trim()
+    if source_id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "source thread id is required")
+    }
+    let body = match wave2_parse_json_object(req, true) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let now_ms = wall_ms()
+    let req_target = wave2_str(body, "target_thread_id")
+    if req_target.is_empty() {
+        req_target = wave2_str(body, "thread_id")
+    }
+    let target_id = if !req_target.is_empty() {
+        req_target
+    } else {
+        "handoff-${now_ms}-${std.sync.next_unique_id()}"
+    }
+    let summary = wave2_str(body, "summary")
+    let brief_override = wave2_str(body, "brief")
+    let title_override = wave2_str(body, "title")
+    let cwd_override = wave2_str(body, "cwd")
+    let model_override = wave2_str(body, "model")
+    let harness_override = wave2_str(body, "harness")
+    let machine_override = wave2_str(body, "machine_id")
+
+    let res: Result<store.ThreadRow, sql.Error> = store.run_store< Result<store.ThreadRow, sql.Error>>(fx.db) { mut s =>
+        try {
+            let src = s.get_thread(source_id)?
+            let existing_target = s.get_thread(target_id)?
+            let row = if existing_target is .Some(t) {
+                let updated = t.clone()
+                if !title_override.is_empty() { updated.title = title_override.clone() }
+                if !cwd_override.is_empty() { updated.cwd = cwd_override.clone() }
+                if !model_override.is_empty() { updated.model = model_override.clone() }
+                if !harness_override.is_empty() { updated.harness = harness_override.clone() }
+                if !machine_override.is_empty() { updated.machine_id = machine_override.clone() }
+                if !brief_override.is_empty() {
+                    updated.brief = brief_override.clone()
+                } else if !summary.is_empty() {
+                    updated.brief = summary.clone()
+                }
+                updated.updated_at = now_ms
+                updated
+            } else {
+                let base_title = if !title_override.is_empty() {
+                    title_override.clone()
+                } else if src is .Some(st) && !st.title.is_empty() {
+                    "${st.title} (handoff)"
+                } else {
+                    "Handoff from ${source_id}"
+                }
+                let base_cwd = if !cwd_override.is_empty() { cwd_override.clone() } else if src is .Some(st) { st.cwd.clone() } else { "" }
+                let base_model = if !model_override.is_empty() { model_override.clone() } else if src is .Some(st) { st.model.clone() } else { "" }
+                let base_harness = if !harness_override.is_empty() { harness_override.clone() } else if src is .Some(st) && !st.harness.is_empty() { st.harness.clone() } else { "adk" }
+                let base_machine = if !machine_override.is_empty() { machine_override.clone() } else if src is .Some(st) && !st.machine_id.is_empty() { st.machine_id.clone() } else { "local" }
+                let base_brief = if !brief_override.is_empty() {
+                    brief_override.clone()
+                } else if !summary.is_empty() {
+                    summary.clone()
+                } else if src is .Some(st) {
+                    st.brief.clone()
+                } else {
+                    ""
+                }
+                store.ThreadRow {
+                    id: target_id.clone(),
+                    title: base_title,
+                    cwd: base_cwd,
+                    model: base_model,
+                    harness: base_harness,
+                    machine_id: base_machine,
+                    interaction_mode: if src is .Some(st) && !st.interaction_mode.is_empty() { st.interaction_mode.clone() } else { "default" },
+                    runtime_mode: if src is .Some(st) { st.runtime_mode.clone() } else { "" },
+                    status: "idle",
+                    brief: base_brief,
+                    provider_session_ids_json: "{}",
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                }
+            }
+            s.upsert_thread(row.clone())?
+            let meta_w = std.json.Writer.new()
+            meta_w.begin_object()
+            meta_w.field_str("origin_thread_id", source_id)
+            meta_w.field_str("target_thread_id", target_id)
+            meta_w.field_i64("adopted_at_ms", now_ms)
+            meta_w.field_str("summary", summary)
+            meta_w.end_object()
+            s.set_meta("thread_handoff:${target_id}", meta_w.finish())?
+            publish_whole_thread(fx.hub, mut s, row.clone())
+            row
+        }
+    }
+    match res {
+        .Ok(row) => {
+            if body.get_view("git_bundle") is .Some(gb_val) && gb_val.is_object() {
+                if (try std.json.decode<scm.HandoffGitBundle>(std.json.encode(gb_val))) is .Ok(bundle) {
+                    if !row.cwd.trim().is_empty() && (std.sys.Fs.exists(row.cwd) ?? false) {
+                        let _ = scm.apply_handoff_git_bundle(row.cwd, bundle)
+                    }
+                }
+            }
+            http.Response.json(200u16, Wave2HandoffAdoptReply { ok: true, thread_id: row.id })
+        }
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+}
+
+// ---- 3. POST /api/v1/threads/{id}/mcp-app-context (10012) ----
+
+priv fn handle_wave2_thread_mcp_app_context(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "thread id is required")
+    }
+    let body = match wave2_parse_json_object(req, true) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let encoded = std.json.encode(body)
+    if encoded.len() > WAVE2_MAX_META_JSON_BYTES {
+        return http.Response.error_json(413u16, "payload_too_large", "mcp-app-context exceeds 64 KiB limit")
+    }
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+        try s.set_meta("thread_mcp_app_ctx:${id}", encoded)
+    }
+    match saved {
+        .Ok(()) => http.Response.json(200u16, Wave2OkReply { ok: true })
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+}
+
+// ---- 4 & 5. POST /api/v1/threads/{id}/issues/{link,unlink} (10013, 10014) ----
+
+priv fn wave2_load_linked_issues(mut s: store.Store, id: str) -> Vec<Wave2LinkedIssue> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [db_text(id)]
+    let rs = store.db_query(
+        "SELECT host, repository, number, url, title FROM thread_issue_links WHERE thread_id = ? ORDER BY created_at_ms ASC, rowid ASC",
+        params.view_of(),
+    )?
+    let out: Vec<Wave2LinkedIssue> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
+        let v = r.vals.view_of()
+        out.push(Wave2LinkedIssue {
+            host: db_str(v[0u64]),
+            repository: db_str(v[1u64]),
+            number: db_int(v[2u64]),
+            url: db_str(v[3u64]),
+            title: db_str(v[4u64]),
+        })
+    }
+    out
+}
+
+priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "thread id is required")
+    }
+    let body = match wave2_parse_json_object(req, false) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let repo = wave2_str(body, "repository")
+    let host_raw = wave2_str(body, "host")
+    let host = if host_raw.is_empty() { "github.com" } else { host_raw.lower() }
+    let number = wave2_i64(body, "number")
+    let url_raw = wave2_str(body, "url")
+    let title = wave2_str(body, "title")
+    if repo.is_empty() && url_raw.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "repository or url is required")
+    }
+    let url = if !url_raw.is_empty() {
+        url_raw
+    } else if !repo.is_empty() && number > 0i64 {
+        "https://${host}/${repo}/issues/${number}"
+    } else {
+        ""
+    }
+    let now_ms = wall_ms()
+    let updated: Result<Vec<Wave2LinkedIssue>, sql.Error> = store.run_store< Result<Vec<Wave2LinkedIssue>, sql.Error>>(fx.db) { mut s =>
+        try {
+            if number > 0i64 && !repo.is_empty() {
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(host.lower()), db_text(repo.lower()), .Int(number)]
+                let _ = store.db_exec(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ? AND number = ?",
+                    del_params.view_of(),
+                )?
+            } else if !url.is_empty() {
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(url)]
+                let _ = store.db_exec(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND url = ?",
+                    del_params.view_of(),
+                )?
+            }
+            let ins_params: Vec<sql.Val> = [
+                db_text(id),
+                db_text(host),
+                db_text(repo),
+                .Int(number),
+                db_text(url),
+                db_text(title),
+                .Int(now_ms),
+            ]
+            let _ = store.db_exec(
+                "INSERT INTO thread_issue_links (thread_id, host, repository, number, url, title, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id, host, repository, number) DO UPDATE SET url = excluded.url, title = excluded.title, created_at_ms = excluded.created_at_ms",
+                ins_params.view_of(),
+            )?
+            wave2_load_linked_issues(mut s, id)?
+        }
+    }
+    match updated {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(items) => {
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_issue_linked", std.json.encode(Wave2IssueLinkedEvent {
+                thread_id: id,
+                linked_issues: items.clone(),
+            }))
+            http.Response.json(200u16, Wave2LinkedIssuesReply { ok: true, linked_issues: items })
+        }
+    }
+}
+
+priv fn handle_wave2_thread_issues_unlink(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "thread id is required")
+    }
+    let body = match wave2_parse_json_object(req, false) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let repo = wave2_str(body, "repository")
+    let host_raw = wave2_str(body, "host")
+    let host = if host_raw.is_empty() { "github.com" } else { host_raw.lower() }
+    let number = wave2_i64(body, "number")
+    let url = wave2_str(body, "url")
+    if repo.is_empty() && url.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "repository or url is required")
+    }
+    let updated: Result<Vec<Wave2LinkedIssue>, sql.Error> = store.run_store< Result<Vec<Wave2LinkedIssue>, sql.Error>>(fx.db) { mut s =>
+        try {
+            if number > 0i64 && !repo.is_empty() {
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(host.lower()), db_text(repo.lower()), .Int(number)]
+                let _ = store.db_exec(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ? AND number = ?",
+                    del_params.view_of(),
+                )?
+            } else if !url.is_empty() {
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(url)]
+                let _ = store.db_exec(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND url = ?",
+                    del_params.view_of(),
+                )?
+            } else {
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(host.lower()), db_text(repo.lower())]
+                let _ = store.db_exec(
+                    "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ?",
+                    del_params.view_of(),
+                )?
+            }
+            wave2_load_linked_issues(mut s, id)?
+        }
+    }
+    match updated {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(items) => {
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_issue_linked", std.json.encode(Wave2IssueLinkedEvent {
+                thread_id: id,
+                linked_issues: items.clone(),
+            }))
+            http.Response.json(200u16, Wave2LinkedIssuesReply { ok: true, linked_issues: items })
+        }
+    }
+}
+
+// ---- 6. POST /api/v1/threads/{id}/tool-overrides (10015) ----
+
+priv fn handle_wave2_thread_tool_overrides(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "thread id is required")
+    }
+    let body = match wave2_parse_json_object(req, true) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let encoded = std.json.encode(body)
+    if encoded.len() > WAVE2_MAX_META_JSON_BYTES {
+        return http.Response.error_json(413u16, "payload_too_large", "tool overrides exceed 64 KiB limit")
+    }
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+        try s.set_meta("thread_tool_overrides:${id}", encoded)
+    }
+    if saved is .Err(e) {
+        return http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+    wave2_broadcast_thread_updated(fx, id)
+    http.Response.json(200u16, Wave2OkReply { ok: true })
+}
+
+// ---- 7. POST /api/v1/threads/{id}/auto-settle (10016) ----
+
+priv fn handle_wave2_thread_auto_settle(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "thread id is required")
+    }
+    let body = match wave2_parse_json_object(req, true) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let archive = wave2_bool(body, "archive", false)
+    let now_ms = wall_ms()
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+        try {
+            let patch = store.ThreadPatch {
+                settled: .Some(true),
+                archived: if archive { .Some(true) } else { .None },
+            }
+            let _ = s.update_thread_meta(id, patch)?
+            s.set_meta("thread_auto_settle:${id}", "${now_ms}")?
+        }
+    }
+    if saved is .Err(e) {
+        return http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+    wave2_broadcast_thread_updated(fx, id)
+    http.Response.json(200u16, Wave2OkReply { ok: true })
+}
+
+// ---- 8. POST /api/v1/threads/{id}/session/detach (10017) ----
+
+priv fn wave2_remove_session_key(raw_json: str, harness: str) -> str {
+    if harness.is_empty() {
+        return "{}"
+    }
+    let parsed = match try std.json.Value.parse(raw_json) {
+        .Ok(v) if v.is_object() => v
+        _ => return "{}"
+    }
+    let .Object { keys, values } = parsed else { return "{}" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0u64..keys.len() {
+        if keys[i] != harness {
+            w.key(keys[i])
+            w.value(values[i])
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_wave2_thread_session_detach(
+    fx: FalqRuntime,
+    raw_id: str,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "thread id is required")
+    }
+    let body = match wave2_parse_json_object(req, true) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let target_harness = wave2_str(body, "harness")
+    let target_session = wave2_str(body, "session_id")
+
+    // Read persisted session bindings on the thread so we can close active ACP sessions cleanly.
+    let (thread_harness, persisted_sessions): (str, Vec<(str, str)>) = store.run_store< (str, Vec<(str, str)>)>(fx.db) { mut s =>
+        let .Some(row) = (s.get_thread(id) ?? .None) else { return ("", []) }
+        let pairs: Vec<(str, str)> = []
+        if (try std.json.Value.parse(row.provider_session_ids_json)) is .Ok(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if values[i].as_str() is .Some(sid) && !sid.trim().is_empty() {
+                    pairs.push((keys[i].clone(), sid.trim()))
+                }
+            }
+        }
+        (row.harness.clone(), pairs)
+    }
+
+    // Gracefully close matching active ACP sessions.
+    let snaps = agent.AcpSessions.list_snapshots(id)
+    provide { agent.TurnAbort.None, agent.NoopTurnControl } {
+        if !target_harness.is_empty() && !target_session.is_empty() {
+            let _ = (try agent.AcpSessions.close_session(id, target_harness, target_session)).is_ok()
+        } else {
+            for (h, sid) in persisted_sessions {
+                if !target_harness.is_empty() && h != target_harness {
+                    continue
+                }
+                let _ = (try agent.AcpSessions.close_session(id, h, sid)).is_ok()
+            }
+            let fallback_harness = if !target_harness.is_empty() { target_harness.clone() } else { thread_harness.clone() }
+            if !fallback_harness.is_empty() {
+                for snap in snaps {
+                    if !snap.session_id.is_empty() {
+                        let _ = (try agent.AcpSessions.close_session(id, fallback_harness, snap.session_id)).is_ok()
+                    }
+                }
+            }
+        }
+    }
+    if target_harness.is_empty() {
+        agent.AcpSessions.close_thread(id)
+    }
+
+    // Clear persisted session id(s) on the thread row.
+    let cleared: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+        try {
+            if s.get_thread(id)? is .Some(row) {
+                let next_json = wave2_remove_session_key(row.provider_session_ids_json, target_harness)
+                let params: Vec<sql.Val> = [db_text(next_json), db_text(id)]
+                let _ = store.db_exec("UPDATE threads SET provider_session_ids_json = ? WHERE id = ?", params.view_of())?
+            }
+        }
+    }
+    if cleared is .Err(e) {
+        return http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+    wave2_broadcast_thread_updated(fx, id)
+    http.Response.json(200u16, Wave2OkReply { ok: true })
+}
+
+// ---- 9. GET /api/v1/mcp/discovered (10018) ----
+
+priv fn wave2_extract_json_mcp_servers(root: std.json.Value, key: str, source: str, mut out: Vec<Wave2DiscoveredMcpServer>) {
+    let .Some(tbl) = root.get_view(key) else { return }
+    let .Object { keys, values } = tbl else { return }
+    for i in 0u64..keys.len() {
+        let name = keys[i].trim()
+        let cfg = values[i]
+        if name.is_empty() || !cfg.is_object() {
+            continue
+        }
+        let raw_url = wave2_str(cfg, "url")
+        if raw_url.is_empty() {
+            raw_url = wave2_str(cfg, "serverUrl")
+        }
+        let url = wave2_sanitize_url(raw_url)
+        let cmd = wave2_str(cfg, "command")
+        let args = wave2_str_list(cfg, "args")
+        // OpenCode uses `command: ["bin", "arg1", ...]` as an array.
+        if cmd.is_empty() && cfg.get_view("command") is .Some(.List { items }) && items.len() > 0u64 {
+            cmd = (items[0u64].as_str() ?? "").trim()
+            if args.is_empty() {
+                for j in 1u64..items.len() {
+                    if items[j].as_str() is .Some(a) {
+                        args.push(a.clone())
+                    }
+                }
+            }
+        }
+        let raw_transport = wave2_str(cfg, "type")
+        if raw_transport.is_empty() {
+            raw_transport = wave2_str(cfg, "transport")
+        }
+        let transport = if !raw_transport.is_empty() {
+            raw_transport.lower()
+        } else if !url.is_empty() {
+            "http"
+        } else {
+            "stdio"
+        }
+        if cmd.is_empty() && url.is_empty() {
+            continue
+        }
+        out.push(Wave2DiscoveredMcpServer {
+            name: name,
+            source: source.clone(),
+            transport: transport,
+            command: cmd,
+            url: url,
+            args: args,
+        })
+    }
+}
+
+priv fn wave2_scan_json_mcp_file(path: str, source: str, keys: [str], mut out: Vec<Wave2DiscoveredMcpServer>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return
+    }
+    if !root.is_object() {
+        return
+    }
+    for k in keys {
+        wave2_extract_json_mcp_servers(root, k, source, mut out)
+    }
+}
+
+priv fn wave2_scan_codex_toml(path: str, mut out: Vec<Wave2DiscoveredMcpServer>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let root = toml.parse(text) catch {
+        toml.Error { .. } => return
+    }
+    let .Some(mt) = root.get_table("mcp_servers") else { return }
+    let .Table(entries) = mt else { return }
+    for e in entries {
+        let name = e.key.trim()
+        if name.is_empty() {
+            continue
+        }
+        let tbl = e.value
+        let cmd = (tbl.get_str("command") ?? "").trim()
+        let url = wave2_sanitize_url(tbl.get_str("url") ?? "")
+        let args: Vec<str> = []
+        if tbl.get_array("args") is .Some(arr) {
+            for item in arr {
+                if item is .Str(s) {
+                    args.push(s.clone())
+                }
+            }
+        }
+        if cmd.is_empty() && url.is_empty() {
+            continue
+        }
+        let transport = if !url.is_empty() { "http" } else { "stdio" }
+        out.push(Wave2DiscoveredMcpServer {
+            name: name,
+            source: "codex",
+            transport: transport,
+            command: cmd,
+            url: url,
+            args: args,
+        })
+    }
+}
+
+priv fn handle_wave2_mcp_discovered(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let home = wave2_resolve_home_dir(fx)
+    let servers: Vec<Wave2DiscoveredMcpServer> = []
+    if !home.is_empty() {
+        wave2_scan_json_mcp_file(std.path.join(home, ".claude.json"), "claude", ["mcpServers"], mut servers)
+        wave2_scan_codex_toml(std.path.join(std.path.join(home, ".codex"), "config.toml"), mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(home, ".gemini"), "settings.json"), "gemini", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(std.path.join(home, ".gemini"), "antigravity"), "mcp_config.json"), "antigravity", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(home, ".cursor"), "mcp.json"), "cursor", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(std.path.join(home, ".codeium"), "windsurf"), "mcp_config.json"), "windsurf", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(std.path.join(home, ".config"), "opencode"), "opencode.json"), "opencode", ["mcp", "mcpServers"], mut servers)
+    }
+    // Also scan registered project workspaces for project-local `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json`.
+    let projects = store.run_store<Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    for proj in projects {
+        let dir = proj.cwd.trim()
+        if dir.is_empty() { continue }
+        wave2_scan_json_mcp_file(std.path.join(dir, ".mcp.json"), "project", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(dir, ".cursor"), "mcp.json"), "cursor-project", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(dir, ".vscode"), "mcp.json"), "vscode-project", ["servers", "mcpServers"], mut servers)
+    }
+    http.Response.json(200u16, Wave2McpDiscoveredReply { ok: true, servers: servers })
+}
+
+// ---- 10. GET /api/v1/mcp/icons (10019) ----
+
+priv fn wave2_builtin_mcp_icon(name: str, url: str) -> str {
+    let low = name.trim().lower()
+    if low.contains("github") { return "github" }
+    if low.contains("linear") { return "linear" }
+    if low.contains("notion") { return "notion" }
+    if low.contains("slack") { return "slack" }
+    if low.contains("postgres") || low.contains("psql") || low == "pg" { return "postgres" }
+    if low.contains("filesystem") || low == "fs" || low.contains("files") { return "filesystem" }
+    if low.contains("falq") || low == "orchestrator" { return "falq" }
+    if low.contains("playwright") || low.contains("browser") { return "browser" }
+    if low.contains("sentry") { return "sentry" }
+    if low.contains("stripe") { return "stripe" }
+    if low.contains("figma") { return "figma" }
+    if low.contains("gitlab") { return "gitlab" }
+    if low.contains("jira") { return "jira" }
+    if low.contains("supabase") { return "supabase" }
+    if low.contains("vercel") { return "vercel" }
+    if low.contains("cloudflare") { return "cloudflare" }
+
+    // Derive favicon URL for public HTTP servers when no built-in icon matches.
+    let clean = wave2_sanitize_url(url)
+    if (clean.starts_with("https://") || clean.starts_with("http://")) && (try clean.split_once("://")) is .Ok(parts) {
+        let rest = parts.after
+        let slash = std.bytes.find_byte(rest, 0u64, rest.len(), '/')
+        let host_port = rest[0u64..slash].lower()
+        let colon = std.bytes.find_byte(host_port, 0u64, host_port.len(), ':')
+        let host = host_port[0u64..colon]
+        if !host.is_empty() && host != "localhost" && host != "127.0.0.1" && host != "::1" && !host.starts_with("127.") {
+            return "${parts.before}://${host_port}/favicon.ico"
+        }
+    }
+    "mcp"
+}
+
+priv fn handle_wave2_mcp_icons(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let icons: Map<str, str> = Map.with_capacity(0u64)
+    icons.insert("falq", "falq")
+
+    // Load configured servers from `<home>/.falq/mcp.json` (and `<data_dir>/mcp.json` if distinct).
+    let home = wave2_resolve_home_dir(fx)
+    let paths: Vec<str> = []
+    if !home.is_empty() {
+        paths.push(std.path.join(std.path.join(home, ".falq"), "mcp.json"))
+    }
+    let data_dir = wave1_data_dir(fx)
+    if !data_dir.is_empty() {
+        let alt = std.path.join(data_dir, "mcp.json")
+        if !paths.contains(alt) {
+            paths.push(alt)
+        }
+    }
+    for p in paths {
+        let found: Vec<Wave2DiscoveredMcpServer> = []
+        wave2_scan_json_mcp_file(p, "falq", ["mcpServers", "servers"], mut found)
+        for srv in found {
+            icons.insert(srv.name.clone(), wave2_builtin_mcp_icon(srv.name, srv.url))
+        }
+    }
+
+    // Also include any servers that have synced tools in SQLite.
+    let tools = store.run_store< Vec<store.McpToolRow>>(fx.db) { mut s =>
+        s.list_mcp_tools() ?? []
+    }
+    for t in tools {
+        if icons.lookup_str(t.server) is .None {
+            icons.insert(t.server.clone(), wave2_builtin_mcp_icon(t.server, ""))
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("icons")
+    w.begin_object()
+    for name in icons.keys_view() {
+        w.field_str(name, icons.lookup_str(name) ?? "mcp")
+    }
+    w.end_object()
+    w.end_object()
+    json_raw_response(200u16, w.finish())
+}
+
+// ---- 11. Webhook Deliveries & Secret Rotation (10020, 10021, 10022) ----
+
+priv fn handle_wave2_webhook_deliveries(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "webhook id is required")
+    }
+    let rows: Result<Vec<store.WebhookDeliveryRow>, sql.Error> = store.run_store< Result<Vec<store.WebhookDeliveryRow>, sql.Error>>(fx.db) { mut s =>
+        try s.list_webhook_deliveries(id, 50i64)
+    }
+    match rows {
+        .Ok(list) => http.Response.json(200u16, Wave2WebhookDeliveriesReply { ok: true, deliveries: list })
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+}
+
+priv fn handle_wave2_webhook_delivery_get(fx: FalqRuntime, raw_delivery_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let delivery_id = raw_delivery_id.trim()
+    if delivery_id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "delivery_id is required")
+    }
+    let found: Result<Option<store.WebhookDeliveryRow>, sql.Error> = store.run_store< Result<Option<store.WebhookDeliveryRow>, sql.Error>>(fx.db) { mut s =>
+        try s.get_webhook_delivery(delivery_id)
+    }
+    match found {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(.None) => http.Response.error_json(404u16, "not_found", "webhook delivery '${delivery_id}' not found")
+        .Ok(.Some(row)) => http.Response.json(200u16, Wave2WebhookDeliveryReply { ok: true, delivery: row })
+    }
+}
+
+priv fn handle_wave2_webhook_rotate_token(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "webhook id is required")
+    }
+    let new_secret = wave2_random_hex_32()
+    let now_ms = wall_ms()
+    let rotated: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
+        try {
+            let .Some(prev) = s.get_webhook(id)? else { return .Ok(false) }
+            let next = store.WebhookRow {
+                secret: new_secret.clone(),
+                updated_at: now_ms,
+                ..prev
+            }
+            s.upsert_webhook(next)?
+            true
+        }
+    }
+    match rotated {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(false) => http.Response.error_json(404u16, "not_found", "webhook '${id}' not found")
+        .Ok(true) => http.Response.json(200u16, Wave2RotateTokenReply { ok: true, secret: new_secret })
+    }
+}
+
+// ---- 12. POST /api/v1/worktrees/layout/approve (10023) ----
+
+priv fn handle_wave2_worktrees_layout_approve(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    let body = match wave2_parse_json_object(req, false) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let raw_path = wave2_str(body, "workspace_path")
+    if raw_path.is_empty() { raw_path = wave2_str(body, "path") }
+    if raw_path.is_empty() { raw_path = wave2_str(body, "cwd") }
+    if raw_path.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "workspace_path is required")
+    }
+    let canonical = if (try std.sys.Fs.resolve(raw_path)) is .Ok(abs) && !abs.is_empty() {
+        abs
+    } else {
+        raw_path.clone()
+    }
+    let commands = wave2_str_list(body, "commands")
+    let hash = wave2_str(body, "hash")
+    let now_ms = wall_ms()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("workspace_path", canonical)
+    w.field_i64("approved_at_ms", now_ms)
+    if !hash.is_empty() { w.field_str("hash", hash) }
+    w.key("commands")
+    w.begin_array()
+    for c in commands {
+        w.str(c)
+    }
+    w.end_array()
+    w.end_object()
+    let payload = w.finish()
+    if payload.len() > WAVE2_MAX_META_JSON_BYTES {
+        return http.Response.error_json(413u16, "payload_too_large", "approved layout payload exceeds 64 KiB limit")
+    }
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+        try s.set_meta("worktree_layout_approved:${canonical}", payload)
+    }
+    match saved {
+        .Ok(()) => http.Response.json(200u16, Wave2OkReply { ok: true })
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+    }
+}
+
+// ---- 13. POST /api/v1/harnesses & DELETE /api/v1/harnesses/{id} (10024, 10025) ----
+
+priv fn wave2_load_custom_harnesses(mut s: store.Store) -> Vec<Wave2CustomHarness> needs { store.FalqDb, std.sys.Fs } {
+    let raw = (try s.get_meta(WAVE2_CUSTOM_HARNESSES_META_KEY)).ok() ?? .None
+    let text = raw ?? ""
+    if text.trim().is_empty() {
+        return []
+    }
+    std.json.decode<Vec<Wave2CustomHarness>>(text) ?? []
+}
+
+priv fn handle_wave2_harnesses_upsert(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = match wave2_parse_json_object(req, false) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let id = wave2_str(body, "id")
+    if !wave2_is_safe_harness_id(id) {
+        return http.Response.error_json(400u16, "bad_request", "valid harness id is required")
+    }
+    let name = wave2_str(body, "name")
+    let command = wave2_str(body, "command")
+    let args = wave2_str_list(body, "args")
+    let description = wave2_str(body, "description")
+    let transport_raw = wave2_str(body, "transport")
+    let transport = if transport_raw.is_empty() { "acp" } else { transport_raw }
+    let enabled = wave2_bool(body, "enabled", true)
+    let now_ms = wall_ms()
+    let entry = Wave2CustomHarness {
+        id: id.clone(),
+        name: if name.is_empty() { id.clone() } else { name },
+        command: command,
+        args: args,
+        description: description,
+        transport: transport,
+        enabled: enabled,
+        updated_at_ms: now_ms,
+    }
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+        try {
+            let list = wave2_load_custom_harnesses(mut s)
+            let found_idx: Option<u64> = .None
+            for i in 0u64..list.len() {
+                if list[i].id == id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            if found_idx is .Some(idx) {
+                list[idx] = entry.clone()
+            } else {
+                list.push(entry.clone())
+            }
+            s.set_meta(WAVE2_CUSTOM_HARNESSES_META_KEY, std.json.encode(list))?
+        }
+    }
+    match saved {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(()) => {
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "harness_updated", std.json.encode(Wave2HarnessUpdatedEvent {
+                id: id,
+                action: "upsert",
+            }))
+            http.Response.json(200u16, Wave2HarnessReply { ok: true, harness: entry })
+        }
+    }
+}
+
+priv fn handle_wave2_harnesses_delete(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return http.Response.error_json(400u16, "bad_request", "harness id is required")
+    }
+    let deleted: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
+        try {
+            let list = wave2_load_custom_harnesses(mut s)
+            let kept: Vec<Wave2CustomHarness> = []
+            let removed = false
+            for item in list {
+                if item.id == id {
+                    removed = true
+                } else {
+                    kept.push(item.clone())
+                }
+            }
+            if removed {
+                s.set_meta(WAVE2_CUSTOM_HARNESSES_META_KEY, std.json.encode(kept))?
+            }
+            removed
+        }
+    }
+    match deleted {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(false) => http.Response.error_json(404u16, "not_found", "custom harness '${id}' not found")
+        .Ok(true) => {
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "harness_updated", std.json.encode(Wave2HarnessUpdatedEvent {
+                id: id,
+                action: "delete",
+            }))
+            http.Response.json(200u16, Wave2OkReply { ok: true })
+        }
+    }
+}
+
+// ---- 14. MCP Server CRUD: PATCH/DELETE /api/v1/mcp/servers/{name} & POST .../restart (10026..10028) ----
+
+priv fn wave2_is_safe_mcp_server_name(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        return false
+    }
+    for b in std.bytes.of_str(trimmed) {
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !(is_alnum || b == '-' || b == '_' || b == '.') {
+            return false
+        }
+    }
+    !trimmed.contains("..")
+}
+
+priv fn wave2_mcp_config_path(fx: FalqRuntime) -> str {
+    let home = wave2_resolve_home_dir(fx)
+    if !home.is_empty() {
+        return std.path.join(std.path.join(home, ".falq"), "mcp.json")
+    }
+    let data_dir = wave1_data_dir(fx)
+    if !data_dir.is_empty() {
+        return std.path.join(data_dir, "mcp.json")
+    }
+    ".falq/mcp.json"
+}
+
+priv fn wave2_read_mcp_root(path: str) -> std.json.Value needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return std.json.Value.parse("{\"mcpServers\":{}}") ?? .Null
+    }
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return (std.json.Value.parse("{\"mcpServers\":{}}") ?? .Null)
+    let parsed = (try std.json.Value.parse(text)).ok() ?? return (std.json.Value.parse("{\"mcpServers\":{}}") ?? .Null)
+    if parsed.is_object() {
+        parsed
+    } else {
+        std.json.Value.parse("{\"mcpServers\":{}}") ?? .Null
+    }
+}
+
+priv fn wave2_write_mcp_json_atomic(path: str, json_text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) {
+            return .Err(std.text.show(e))
+        }
+    }
+    let tmp = "${path}.tmp.${std.sync.next_unique_id()}"
+    let _ = (try std.sys.write_text(tmp, json_text)).is_ok()
+    if !(std.sys.Fs.exists(tmp) ?? false) {
+        return .Err("failed to write temp mcp.json")
+    }
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(e) {
+        let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+        return .Err(std.text.show(e))
+    }
+    .Ok(())
+}
+
+priv fn wave2_mcp_server_names(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if root.get_view("mcpServers") is .Some(.Object { keys, values: _ }) {
+        for k in keys.view_of() {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn wave2_write_mcp_servers_map(root: std.json.Value, name: str, replacement: Option<std.json.Value>) -> (str, bool, Vec<str>) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let found = false
+    let remaining: Vec<str> = []
+    if root is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != "mcpServers" {
+                w.key(keys[i])
+                w.value(values[i])
+            }
+        }
+    }
+    w.key("mcpServers")
+    w.begin_object()
+    if root.get_view("mcpServers") is .Some(.Object { keys: sks, values: svs }) {
+        for i in 0u64..sks.len() {
+            if sks[i] == name {
+                found = true
+                if replacement is .Some(new_val) {
+                    w.key(name)
+                    w.value(new_val)
+                    remaining.push(name.clone())
+                }
+            } else {
+                w.key(sks[i])
+                w.value(svs[i])
+                remaining.push(sks[i].clone())
+            }
+        }
+    }
+    if !found {
+        if replacement is .Some(new_val) {
+            w.key(name)
+            w.value(new_val)
+            remaining.push(name.clone())
+        }
+    }
+    w.end_object()
+    w.end_object()
+    (w.finish(), found, remaining)
+}
+
+priv fn wave2_publish_mcp_reloaded(fx: FalqRuntime, servers: Vec<str>, synced: u64, pruned: u64) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "mcp_reloaded", std.json.encode(McpReloadEvent {
+        servers: servers.clone(),
+        synced: synced,
+        pruned: pruned,
+    }))
+}
+
+priv fn handle_wave2_mcp_server_patch(fx: FalqRuntime, raw_name: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let name = raw_name.trim()
+    if !wave2_is_safe_mcp_server_name(name) {
+        return http.Response.error_json(400u16, "bad_request", "invalid MCP server name")
+    }
+    let body = match wave2_parse_json_object(req, false) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let path = wave2_mcp_config_path(fx)
+    let root = wave2_read_mcp_root(path)
+    let (json_text, _existed, servers) = wave2_write_mcp_servers_map(root, name, .Some(body))
+    if wave2_write_mcp_json_atomic(path, json_text) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", e)
+    }
+    wave2_publish_mcp_reloaded(fx, servers, 1u64, 0u64)
+    http.Response.json(200u16, Wave2McpServerActionReply {
+        ok: true,
+        name: name,
+        action: "updated",
+        config_path: path,
+    })
+}
+
+priv fn handle_wave2_mcp_server_delete(fx: FalqRuntime, raw_name: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let name = raw_name.trim()
+    if !wave2_is_safe_mcp_server_name(name) {
+        return http.Response.error_json(400u16, "bad_request", "invalid MCP server name")
+    }
+    let path = wave2_mcp_config_path(fx)
+    let root = wave2_read_mcp_root(path)
+    let (json_text, existed, servers) = wave2_write_mcp_servers_map(root, name, .None)
+    if !existed {
+        return http.Response.error_json(404u16, "not_found", "MCP server '${name}' not found")
+    }
+    if wave2_write_mcp_json_atomic(path, json_text) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", e)
+    }
+    wave2_publish_mcp_reloaded(fx, servers, 0u64, 1u64)
+    http.Response.json(200u16, Wave2McpServerActionReply {
+        ok: true,
+        name: name,
+        action: "deleted",
+        config_path: path,
+    })
+}
+
+priv fn handle_wave2_mcp_server_restart(fx: FalqRuntime, raw_name: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let name = raw_name.trim()
+    if !wave2_is_safe_mcp_server_name(name) {
+        return http.Response.error_json(400u16, "bad_request", "invalid MCP server name")
+    }
+    let path = wave2_mcp_config_path(fx)
+    let root = wave2_read_mcp_root(path)
+    let servers = wave2_mcp_server_names(root)
+    let exists = false
+    for s in servers {
+        if s == name {
+            exists = true
+            break
+        }
+    }
+    if !exists {
+        return http.Response.error_json(404u16, "not_found", "MCP server '${name}' not found")
+    }
+    wave2_publish_mcp_reloaded(fx, servers, 1u64, 0u64)
+    http.Response.json(200u16, Wave2McpServerActionReply {
+        ok: true,
+        name: name,
+        action: "restarted",
+        config_path: path,
+    })
+}
+
+// ---- Exported Router Registration & Dispatch ----
+
+/// Registers all Wave 2A routes on `b` using collision-free route IDs (`10010u32..10028u32`).
+pub fn add_wave2_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Post, "/api/v1/threads/{id}/feedback-answer", ROUTE_WAVE2_THREAD_FEEDBACK_ANSWER, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/handoff/adopt", ROUTE_WAVE2_THREAD_HANDOFF_ADOPT, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/mcp-app-context", ROUTE_WAVE2_THREAD_MCP_APP_CONTEXT, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/issues/link", ROUTE_WAVE2_THREAD_ISSUES_LINK, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/issues/unlink", ROUTE_WAVE2_THREAD_ISSUES_UNLINK, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/tool-overrides", ROUTE_WAVE2_THREAD_TOOL_OVERRIDES, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/auto-settle", ROUTE_WAVE2_THREAD_AUTO_SETTLE, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/session/detach", ROUTE_WAVE2_THREAD_SESSION_DETACH, policy)?
+    b.add(.Get, "/api/v1/mcp/discovered", ROUTE_WAVE2_MCP_DISCOVERED, policy)?
+    b.add(.Get, "/api/v1/mcp/icons", ROUTE_WAVE2_MCP_ICONS, policy)?
+    b.add(.Patch, "/api/v1/mcp/servers/{name}", ROUTE_WAVE2_MCP_SERVER_PATCH, policy)?
+    b.add(.Delete, "/api/v1/mcp/servers/{name}", ROUTE_WAVE2_MCP_SERVER_DELETE, policy)?
+    b.add(.Post, "/api/v1/mcp/servers/{name}/restart", ROUTE_WAVE2_MCP_SERVER_RESTART, policy)?
+    b.add(.Get, "/api/v1/webhooks/{id}/deliveries", ROUTE_WAVE2_WEBHOOK_DELIVERIES, policy)?
+    b.add(.Get, "/api/v1/webhooks/deliveries/{delivery_id}", ROUTE_WAVE2_WEBHOOK_DELIVERY_GET, policy)?
+    b.add(.Post, "/api/v1/webhooks/{id}/rotate-token", ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN, policy)?
+    b.add(.Post, "/api/v1/worktrees/layout/approve", ROUTE_WAVE2_WORKTREES_LAYOUT_APPROVE, policy)?
+    b.add(.Post, "/api/v1/harnesses", ROUTE_WAVE2_HARNESSES_UPSERT, policy)?
+    b.add(.Delete, "/api/v1/harnesses/{id}", ROUTE_WAVE2_HARNESSES_DELETE, policy)?
+}
+
+/// Dispatches a matched Wave 2A route, returning `.Some(response)` when `route_id` belongs to this module, or `.None` otherwise.
+pub fn dispatch_wave2_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+    match route_id {
+        ROUTE_WAVE2_THREAD_FEEDBACK_ANSWER => .Some(handle_wave2_thread_feedback_answer(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_THREAD_HANDOFF_ADOPT => .Some(handle_wave2_thread_handoff_adopt(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_THREAD_MCP_APP_CONTEXT => .Some(handle_wave2_thread_mcp_app_context(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_THREAD_ISSUES_LINK => .Some(handle_wave2_thread_issues_link(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_THREAD_ISSUES_UNLINK => .Some(handle_wave2_thread_issues_unlink(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_THREAD_TOOL_OVERRIDES => .Some(handle_wave2_thread_tool_overrides(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_THREAD_AUTO_SETTLE => .Some(handle_wave2_thread_auto_settle(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_THREAD_SESSION_DETACH => .Some(handle_wave2_thread_session_detach(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_MCP_DISCOVERED => .Some(handle_wave2_mcp_discovered(fx))
+        ROUTE_WAVE2_MCP_ICONS => .Some(handle_wave2_mcp_icons(fx))
+        ROUTE_WAVE2_MCP_SERVER_PATCH => .Some(handle_wave2_mcp_server_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_MCP_SERVER_DELETE => .Some(handle_wave2_mcp_server_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_WAVE2_MCP_SERVER_RESTART => .Some(handle_wave2_mcp_server_restart(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_WAVE2_WEBHOOK_DELIVERIES => .Some(handle_wave2_webhook_deliveries(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_WAVE2_WEBHOOK_DELIVERY_GET => .Some(handle_wave2_webhook_delivery_get(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN => .Some(handle_wave2_webhook_rotate_token(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_WAVE2_WORKTREES_LAYOUT_APPROVE => .Some(handle_wave2_worktrees_layout_approve(fx, req))
+        ROUTE_WAVE2_HARNESSES_UPSERT => .Some(handle_wave2_harnesses_upsert(fx, req))
+        ROUTE_WAVE2_HARNESSES_DELETE => .Some(handle_wave2_harnesses_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        _ => .None
+    }
+}

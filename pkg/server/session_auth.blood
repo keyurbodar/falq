@@ -1,0 +1,145 @@
+/// Browser sessions: who a `falq_session` cookie admits, and when it is set, renewed and cleared.
+namespace server
+
+/// `HttpOnly; SameSite=Strict` browser session cookie name.
+pub const SESSION_COOKIE_NAME: str = "falq_session"
+/// 7 days in seconds / milliseconds for `falq_session` browser cookies.
+pub const SESSION_TTL_SECS: i64 = 604_800i64
+pub const SESSION_TTL_MS: i64 = 604_800_000i64
+/// A session with less time left than this gets a new cookie.
+priv const SESSION_RENEW_MS: i64 = 302_400_000i64
+/// How long a verified session is believed without another look at the database.
+priv const SESSION_TRUST_MS: i64 = 60_000i64
+/// Sessions remembered at once.
+priv const MAX_TRUSTED_SESSIONS: u64 = 1024u64
+
+/// The sessions verified lately.
+priv struct SessionAuthCache {
+    /// Until when each is believed, in Unix milliseconds, by the hash of its token. Never past its own end.
+    pub trusted: Map<str, i64> = Map.with_capacity(0u64)
+    /// Moves on with every revocation, so that what was read before one is not kept after it.
+    pub revocations: u64 = 0u64
+}
+
+/// Tells whether a session cookie is good without waiting for the writer of the database (`sql.sqlite.Open` WAL readers).
+pub struct SessionVerifier {
+    priv db: store.Store
+    priv cache: std.sync.Shared<std.sync.Mutex<SessionAuthCache>>
+}
+
+pub fn SessionVerifier.new(db: store.Store) -> SessionVerifier {
+    SessionVerifier {
+        db: db.clone(),
+        cache: std.sync.Shared.new_mutex<SessionAuthCache>(SessionAuthCache {}),
+    }
+}
+
+/// Another handle to the same verifier. Every handle needs its own `close`.
+pub fn SessionVerifier.share(v: SessionVerifier) -> SessionVerifier {
+    SessionVerifier { db: v.db.clone(), cache: v.cache.share() }
+}
+
+pub fn SessionVerifier.close(move v: SessionVerifier) {
+    let SessionVerifier { cache, .. } = move v
+    std.sync.Shared.release_mutex<SessionAuthCache>(move cache)
+}
+
+/// Whether the session of `token` is there and lasts past `at_ms`. Unreadable counts as no.
+fn SessionVerifier.lasts_until(v: SessionVerifier, token: str, at_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
+    if token.is_empty() { return false }
+    store.run_store< bool>(v.db) { mut s => s.verify_browser_session(token, at_ms) ?? false }
+}
+
+/// Whether `token` belongs to a session that is neither expired nor revoked.
+pub fn SessionVerifier.is_valid(v: SessionVerifier, token: str, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
+    if token.is_empty() { return false }
+    let hash = store.browser_session_hash(token)
+    let (is_trusted, revocations) = lock_state<SessionAuthCache, (bool, u64)>(v.cache) { mut c =>
+        ((c.trusted.get_cloned(hash) ?? 0i64) > now_ms, c.revocations)
+    }
+    if is_trusted { return true }
+    let until = now_ms + SESSION_TRUST_MS
+    if !v.lasts_until(token, until) {
+        // One that ends sooner is looked up every time.
+        return v.lasts_until(token, now_ms)
+    }
+    lock_state<SessionAuthCache, ()>(v.cache) { mut c =>
+        if c.revocations != revocations { return }
+        if c.trusted.len() >= MAX_TRUSTED_SESSIONS && !c.trusted.contains(hash) { c.trusted.clear() }
+        c.trusted.insert(hash.clone(), until)
+    }
+    true
+}
+
+/// Opens a session lasting `ttl_ms` (pruning expired rows first) and answers its token; `.None` when it could not be stored.
+fn SessionVerifier.open_session(v: SessionVerifier, now_ms: i64, ttl_ms: i64 = SESSION_TTL_MS) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Random } {
+    if ttl_ms <= 0i64 { return .None }
+    store.run_store< Option<str>>(v.db) { mut s =>
+        let _ = s.prune_expired_browser_sessions(now_ms) ?? 0i64
+        (try s.create_browser_session(now_ms, ttl_ms)).ok()
+    }
+}
+
+/// Ends the session of `token` for every handle at once. Clears in-memory cache even if the DB write fails; false on DB error.
+fn SessionVerifier.revoke(v: SessionVerifier, token: str) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let ok = store.run_store< bool>(v.db) { mut s =>
+        (try s.revoke_browser_session(token)).is_ok()
+    }
+    lock_state<SessionAuthCache, ()>(v.cache) { mut c =>
+        c.revocations += 1u64
+        let _ = c.trusted.remove(store.browser_session_hash(token))
+    }
+    ok
+}
+
+/// Whether `req` may act on its session cookie, which a browser sends along whoever has it ask: `SameSite=Strict` does not
+/// keep out a page on another port of this host. So only this server's own pages may, never those that `FALQ_CORS_ORIGIN`
+/// names. A request that changes something, or opens a socket, must say where it comes from.
+priv fn may_use_cookie(req: http.Request, limiter: ClientLimiter) -> bool {
+    let origin = req.header("Origin")
+    if origin is .Some(from) && !is_own_origin(req, from, limiter.server_domain, limiter.trusts_proxy) { return false }
+    let site = (req.header("Sec-Fetch-Site") ?? "").trim().lower()
+    let only_reads = (req.method() == .Get || req.method() == .Head) && !has_token(req.header("Upgrade"), "websocket")
+    // `none` is a person who typed the address, which only ever reads.
+    site == "same-origin" || (site.is_empty() && (only_reads || origin is .Some(_))) || (site == "none" && only_reads)
+}
+
+/// The session cookie of `req` when it is good and may be used; see [[may_use_cookie]].
+priv fn admitted_cookie(req: http.Request, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> Option<str> needs { store.FalqDb, std.sys.Fs } {
+    let .Some(cookie) = request_cookie(req, SESSION_COOKIE_NAME) else { return .None }
+    if may_use_cookie(req, limiter) && sessions.is_valid(cookie, now_ms) { .Some(cookie) } else { .None }
+}
+
+/// Remaining lifetime in seconds a bearer token may grant to a new browser session, capped at [[SESSION_TTL_SECS]].
+priv fn token_session_ttl_secs(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> Option<i64> needs { crypto.Crypto } {
+    if token.is_empty() { return .None }
+    if std.crypto.ct_eq(token, access_key) { return .Some(SESSION_TTL_SECS) }
+    let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+    if vres is .Ok(c) && c.scope != "node" {
+        let left = c.exp - now_sec
+        if left <= 0i64 { return .None }
+        return .Some(if left < SESSION_TTL_SECS { left } else { SESSION_TTL_SECS })
+    }
+    .None
+}
+
+/// Whether the browser reached this server over TLS, its own or that of a proxy in front of it.
+priv fn is_over_tls(req: http.Request, serves_tls: bool) -> bool {
+    serves_tls || (req.header("X-Forwarded-Proto") ?? "").trim().lower() == "https"
+}
+
+/// The `Set-Cookie` value that has the browser keep `token` for `max_age` seconds; 0 has it forget the cookie.
+priv fn session_cookie(token: str, max_age: i64, secure: bool) -> str {
+    "${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${max_age}${if secure { "; Secure" } else { "" }}"
+}
+
+/// Adds a session cookie to `res`, the answer to a request that proved itself by token, unless the browser has one that
+/// lasts a while yet.
+priv fn with_session_cookie(v: SessionVerifier, req: http.Request, move res: http.Response, access_key: str, jwt_secret: str, serves_tls: bool) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let now_ms = wall_ms()
+    if res.status != 200u16 { return res }
+    let .Some(ttl_secs) = token_session_ttl_secs(request_token(req), access_key, jwt_secret, now_ms / 1000i64) else { return res }
+    if request_cookie(req, SESSION_COOKIE_NAME) is .Some(held) && v.lasts_until(held, now_ms + SESSION_RENEW_MS) { return res }
+    let token = v.open_session(now_ms, ttl_secs * 1000i64) ?? return res
+    (move res).with_added_header("Set-Cookie", session_cookie(token, ttl_secs, is_over_tls(req, serves_tls)))
+}

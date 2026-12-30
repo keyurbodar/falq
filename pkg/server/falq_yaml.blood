@@ -1,0 +1,109 @@
+/// Thin `apps/falq` adapter over `pkg/scm` (`scm.*`) for `falq.yaml` & `.worktreeinclude` parsing
+/// and git-ignored file materialization.
+namespace server
+
+pub const WORKTREE_MATERIALIZE_DEFAULT_MAX_BYTES: u64 = scm.WORKTREE_MATERIALIZE_DEFAULT_MAX_BYTES
+pub const WORKTREE_MATERIALIZE_DEFAULT_MAX_ENTRIES: u64 = scm.WORKTREE_MATERIALIZE_DEFAULT_MAX_ENTRIES
+
+@derive(std.Json, Eq, Show)
+pub struct FalqDefaultTab {
+    pub title: str = ""
+    pub command: str = ""
+    pub kind: str = "terminal"
+    pub cwd: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FalqYamlConfig {
+    pub setup_script: str = ""
+    pub archive_script: str = ""
+    pub setup_agent_startup_policy: str = "start-immediately"
+    pub shared_directories: Vec<str> = []
+    pub default_tabs: Vec<FalqDefaultTab> = []
+    pub warnings: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeIncludeRule {
+    pub pattern: str
+    pub is_negated: bool = false
+    pub is_literal: bool = false
+    pub dir_only: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeMaterializeReport {
+    pub ok: bool = true
+    pub copied_files: u64 = 0u64
+    pub copied_bytes: u64 = 0u64
+    pub symlinked_dirs: Vec<str> = []
+    pub skipped_tracked: u64 = 0u64
+    pub skipped_budget: u64 = 0u64
+    pub warnings: Vec<str> = []
+}
+
+priv fn from_pkg_yaml(c: scm.FalqYamlConfig) -> FalqYamlConfig {
+    FalqYamlConfig {
+        setup_script: c.setup_script.clone(),
+        archive_script: c.archive_script.clone(),
+        setup_agent_startup_policy: c.setup_agent_startup_policy.clone(),
+        shared_directories: c.shared_directories.clone(),
+        default_tabs: [FalqDefaultTab { title: t.title.clone(), command: t.command.clone(), kind: t.kind.clone(), cwd: t.cwd.clone() } for t in c.default_tabs],
+        warnings: c.warnings.clone(),
+    }
+}
+
+priv fn from_pkg_rule(r: scm.WorktreeIncludeRule) -> WorktreeIncludeRule {
+    WorktreeIncludeRule {
+        pattern: r.pattern.clone(),
+        is_negated: r.is_negated,
+        is_literal: r.is_literal,
+        dir_only: r.dir_only,
+    }
+}
+
+priv fn to_pkg_rule(r: WorktreeIncludeRule) -> scm.WorktreeIncludeRule {
+    scm.WorktreeIncludeRule {
+        pattern: r.pattern.clone(),
+        is_negated: r.is_negated,
+        is_literal: r.is_literal,
+        dir_only: r.dir_only,
+    }
+}
+
+pub fn parse_falq_yaml(raw: str) -> Result<FalqYamlConfig, str> {
+    match scm.parse_falq_yaml(raw) {
+        .Ok(cfg) => .Ok(from_pkg_yaml(cfg))
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn parse_worktree_include(raw: str) -> Result<Vec<WorktreeIncludeRule>, str> {
+    match scm.parse_worktree_include(raw) {
+        .Ok(rules) => .Ok([from_pkg_rule(r) for r in rules])
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn match_worktree_include(rel_path: str, is_dir: bool, rules: [WorktreeIncludeRule]) -> bool {
+    let mapped: Vec<scm.WorktreeIncludeRule> = [to_pkg_rule(r) for r in rules]
+    scm.match_worktree_include(rel_path, is_dir, mapped.view_of())
+}
+
+pub fn materialize_worktree_includes(
+    source_root: str,
+    dest_root: str,
+    max_bytes: u64 = WORKTREE_MATERIALIZE_DEFAULT_MAX_BYTES,
+    max_entries: u64 = WORKTREE_MATERIALIZE_DEFAULT_MAX_ENTRIES,
+) -> WorktreeMaterializeReport needs { std.sys.Fs, std.sys.Process } {
+    let r = scm.materialize_worktree_includes(source_root, dest_root, max_bytes, max_entries)
+    WorktreeMaterializeReport {
+        ok: r.ok,
+        copied_files: r.copied_files,
+        copied_bytes: r.copied_bytes,
+        symlinked_dirs: r.symlinked_dirs,
+        skipped_tracked: r.skipped_tracked,
+        skipped_budget: r.skipped_budget,
+        warnings: r.warnings,
+    }
+}

@@ -1,0 +1,911 @@
+/// Thin `apps/falq` HTTP adapter over `pkg/devices` (`devices.*`) for Cross-Machine `peerLinks.*`
+/// Bridge, Thread Handoff, and Android/ADB Device Panel Controller (`10070u32..10084u32`, `10098u32`).
+namespace server
+
+priv const ROUTE_W4_PEER_LINKS_LIST: u32 = 10070u32
+priv const ROUTE_W4_PEER_LINKS_LINK: u32 = 10071u32
+priv const ROUTE_W4_PEER_LINKS_UNLINK: u32 = 10072u32
+priv const ROUTE_W4_PEER_LINKS_PAIR_CLIENT: u32 = 10073u32
+priv const ROUTE_W4_PEER_LINKS_PAIR_LINK: u32 = 10074u32
+priv const ROUTE_W4_PEER_LINKS_THREAD_HISTORY: u32 = 10075u32
+priv const ROUTE_W4_PEER_LINKS_THREAD_ITEM: u32 = 10076u32
+
+priv const ROUTE_W4_DEVICES_LIST: u32 = 10077u32
+priv const ROUTE_W4_DEVICES_CONFIGURE: u32 = 10078u32
+priv const ROUTE_W4_DEVICES_TEST_HOST: u32 = 10079u32
+priv const ROUTE_W4_DEVICES_OPEN: u32 = 10080u32
+priv const ROUTE_W4_DEVICES_CLOSE: u32 = 10081u32
+priv const ROUTE_W4_DEVICES_SHUTDOWN: u32 = 10082u32
+priv const ROUTE_W4_DEVICES_DETAIL: u32 = 10083u32
+priv const ROUTE_W4_DEVICES_ACTION: u32 = 10084u32
+priv const ROUTE_W4_THREAD_HANDOFF_START: u32 = 10098u32
+
+// ---- Exported Wire Types ----
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4PeerLinkView {
+    pub id: str
+    pub name: str
+    pub url: str = ""
+    pub machine_id: str = ""
+    pub status: str = "linked"
+    pub paired_at_ms: i64 = 0i64
+    pub expires_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4PeerLinksListReply {
+    pub ok: bool = true
+    pub links: Vec<Wave4PeerLinkView> = []
+    pub names: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4PeerLinkReply {
+    pub ok: bool = true
+    pub link: Wave4PeerLinkView
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Wave4PeerUnlinkReply {
+    pub ok: bool = true
+    pub removed: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4PairClientReply {
+    pub ok: bool = true
+    pub code: str
+    pub expires_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Wave4PeerLinksUpdatedEvent {
+    pub reason: str
+    pub peer_id: str = ""
+    pub count: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct Wave4PeerThreadHistoryReply {
+    pub ok: bool = true
+    pub peer_id: str
+    pub thread_id: str
+    pub source: str = "local"
+    pub peer_name: str = ""
+    pub peer_url: str = ""
+    pub has_token: bool = false
+    pub status: str = "ok"
+    pub detail: str = ""
+    pub items: Vec<store.TurnItemRow> = []
+    pub has_more: bool = false
+    pub oldest_seq: i64 = 0i64
+    pub newest_seq: i64 = 0i64
+}
+
+@derive(std.Json)
+pub struct Wave4PeerThreadItemReply {
+    pub ok: bool = true
+    pub peer_id: str
+    pub thread_id: str
+    pub item: store.TurnItemRow
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4ThreadHandoffStartReply {
+    pub ok: bool = true
+    pub handoff_id: str
+    pub source_thread_id: str
+    pub target_thread_id: str
+    pub target_peer_id: str
+    pub target_peer_name: str = ""
+    pub status: str = "moved"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DeviceHost {
+    pub id: str
+    pub name: str
+    pub address: str = ""
+    pub kind: str = "local"
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DeviceEntry {
+    pub id: str
+    pub host_id: str = "local"
+    pub name: str
+    pub platform: str = "android"
+    pub state: str = "device"
+    pub model: str = ""
+    pub open: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DevicesListReply {
+    pub ok: bool = true
+    pub adb_available: bool = false
+    pub ios_available: bool = false
+    pub devices: Vec<Wave4DeviceEntry> = []
+    pub hosts: Vec<Wave4DeviceHost> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DevicesConfigureReply {
+    pub ok: bool = true
+    pub hosts: Vec<Wave4DeviceHost> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DeviceTestHostReply {
+    pub ok: bool = true
+    pub reachable: bool = false
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DeviceSessionReply {
+    pub ok: bool = true
+    pub device_id: str
+    pub open: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DeviceShutdownReply {
+    pub ok: bool = true
+    pub device_id: str
+    pub emulator_killed: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DeviceDetailReply {
+    pub ok: bool = true
+    pub device_id: str
+    pub model: str = ""
+    pub os_version: str = ""
+    pub abi: str = ""
+    pub state: str = "offline"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave4DeviceActionReply {
+    pub ok: bool = true
+    pub device_id: str
+    pub action: str
+    pub output: str = ""
+    pub blob_id: str = ""
+    pub url: str = ""
+    pub bytes: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Wave4DeviceStateUpdatedEvent {
+    pub reason: str
+    pub device_id: str = ""
+    pub open: bool = false
+}
+
+@derive(std.Json)
+priv struct W4HandoffAdoptPayload {
+    pub target_thread_id: str
+    pub title: str
+    pub cwd: str
+    pub model: str
+    pub harness: str
+    pub machine_id: str
+    pub brief: str
+    pub summary: str
+    pub git_bundle: Option<scm.HandoffGitBundle> = .None
+}
+
+@derive(std.Json)
+priv struct W4HandoffMetaPayload {
+    pub handoff_id: str
+    pub origin_thread_id: str
+    pub target_thread_id: str
+    pub target_peer_id: str
+    pub target_peer_name: str
+    pub target_peer_url: str
+    pub status: str
+    pub moved_at_ms: i64
+}
+
+// ---- Thin forwarding helpers (preserves `peer_links_devices_api_tests.blood`) ----
+
+priv fn w4_is_valid_device_id(raw: str) -> bool { devices.is_valid_device_id(raw) }
+priv fn w4_is_valid_package_name(raw: str) -> bool { devices.is_valid_package_name(raw) }
+priv fn w4_is_valid_keycode(raw: str) -> bool { devices.is_valid_keycode(raw) }
+priv fn w4_sanitize_adb_text(raw: str) -> Option<str> { devices.sanitize_adb_text(raw) }
+
+priv fn w4_from_dev_entry(d: devices.DeviceEntry) -> Wave4DeviceEntry {
+    Wave4DeviceEntry { id: d.id.clone(), host_id: d.host_id.clone(), name: d.name.clone(), platform: d.platform.clone(), state: d.state.clone(), model: d.model.clone(), open: d.open }
+}
+
+priv fn w4_from_dev_host(h: devices.DeviceHost) -> Wave4DeviceHost {
+    Wave4DeviceHost { id: h.id.clone(), name: h.name.clone(), address: h.address.clone(), kind: h.kind.clone(), enabled: h.enabled }
+}
+
+priv fn w4_from_peer_view(v: devices.PeerLinkView) -> Wave4PeerLinkView {
+    Wave4PeerLinkView { id: v.id.clone(), name: v.name.clone(), url: v.url.clone(), machine_id: v.machine_id.clone(), status: v.status.clone(), paired_at_ms: v.paired_at_ms, expires_at_ms: v.expires_at_ms }
+}
+
+priv fn w4_parse_adb_devices_output(stdout: str, open_set: Set<str>) -> Vec<Wave4DeviceEntry> {
+    [w4_from_dev_entry(d) for d in devices.parse_adb_devices_output(stdout, open_set)]
+}
+
+priv fn w4_parse_json_obj(req: http.Request) -> Result<std.json.Value, http.Response> {
+    let raw = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return .Err(http.Response.error_json(400u16, "bad_request", "request body must be valid UTF-8"))
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Ok(std.json.Value.parse("{}") ?? .Null) }
+    let val = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return .Err(http.Response.error_json(400u16, "bad_request", "invalid JSON body"))
+    }
+    if !val.is_object() { return .Err(http.Response.error_json(400u16, "bad_request", "JSON object body is required")) }
+    .Ok(val)
+}
+
+priv fn w4_json_str(v: std.json.Value, key: str, fallback: str = "") -> str {
+    if v.get_view(key) is .Some(f) && f.as_str() is .Some(s) { s.clone() } else { fallback.clone() }
+}
+
+priv fn w4_get_meta(fx: FalqRuntime, key: str) -> Option<str> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<str>>(fx.db) { mut s => (try s.get_meta(key)).ok() ?? .None }
+}
+
+priv fn w4_set_meta(fx: FalqRuntime, key: str, value: str) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Result<(), sql.Error>>(fx.db) { mut s => try s.set_meta(key, value) }
+}
+
+priv fn w4_load_peer_links(fx: FalqRuntime) -> Vec<devices.StoredPeerLink> needs { store.FalqDb, std.sys.Fs } {
+    let raw = w4_get_meta(fx, devices.META_PEER_LINKS) ?? ""
+    if raw.trim().is_empty() { [] } else { std.json.decode<Vec<devices.StoredPeerLink>>(raw) ?? [] }
+}
+
+priv fn w4_save_peer_links(fx: FalqRuntime, links: Vec<devices.StoredPeerLink>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
+    w4_set_meta(fx, devices.META_PEER_LINKS, std.json.encode(links))
+}
+
+priv fn w4_load_pairing_codes(fx: FalqRuntime) -> Vec<devices.PairingCodeRecord> needs { store.FalqDb, std.sys.Fs } {
+    let raw = w4_get_meta(fx, devices.META_PEER_PAIRING_CODES) ?? ""
+    if raw.trim().is_empty() { [] } else { std.json.decode<Vec<devices.PairingCodeRecord>>(raw) ?? [] }
+}
+
+priv fn w4_save_pairing_codes(fx: FalqRuntime, codes: Vec<devices.PairingCodeRecord>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
+    w4_set_meta(fx, devices.META_PEER_PAIRING_CODES, std.json.encode(codes))
+}
+
+priv fn w4_load_device_hosts(fx: FalqRuntime) -> Vec<devices.DeviceHost> needs { store.FalqDb, std.sys.Fs } {
+    let raw = w4_get_meta(fx, devices.META_DEVICE_HOSTS) ?? ""
+    if raw.trim().is_empty() { [] } else { std.json.decode<Vec<devices.DeviceHost>>(raw) ?? [] }
+}
+
+priv fn w4_save_device_hosts(fx: FalqRuntime, hosts: Vec<devices.DeviceHost>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
+    w4_set_meta(fx, devices.META_DEVICE_HOSTS, std.json.encode(hosts))
+}
+
+priv fn w4_load_open_devices(fx: FalqRuntime) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
+    let raw = w4_get_meta(fx, devices.META_OPEN_DEVICE_SESSIONS) ?? ""
+    if raw.trim().is_empty() { [] } else { std.json.decode<Vec<str>>(raw) ?? [] }
+}
+
+priv fn w4_save_open_devices(fx: FalqRuntime, open_ids: Vec<str>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
+    w4_set_meta(fx, devices.META_OPEN_DEVICE_SESSIONS, std.json.encode(open_ids))
+}
+
+priv fn w4_broadcast_peer_links_updated(fx: FalqRuntime, reason: str, peer_id: str, count: u64) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "peer_links_updated", std.json.encode(Wave4PeerLinksUpdatedEvent { reason: reason.clone(), peer_id: peer_id.clone(), count: count }))
+}
+
+priv fn w4_broadcast_device_state_updated(fx: FalqRuntime, reason: str, device_id: str, open: bool) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "device_state_updated", std.json.encode(Wave4DeviceStateUpdatedEvent { reason: reason.clone(), device_id: device_id.clone(), open: open }))
+}
+
+priv fn w4_list_machines(fx: FalqRuntime) -> Vec<store.MachineRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
+}
+
+priv fn w4_resolve_peer_token(fx: FalqRuntime, p: devices.StoredPeerLink) -> str needs { store.FalqDb, std.sys.Fs } {
+    if !fx.vault_key.is_empty() {
+        let opened = open_secret(fx.db, fx.vault_key.view_of(), "peer_link_token:${p.id}")
+        if opened.found && !opened.value.is_empty() { return opened.value }
+    }
+    p.token.clone()
+}
+
+// ---- Remote Peer HTTP Helpers (`http.Client`) ----
+
+priv fn w4_fetch_remote_peer_json(base_url: str, path: str, token: str) -> Option<str> needs { http.Client } {
+    let trimmed = devices.normalize_base_url(base_url)
+    if !devices.is_valid_http_url(trimmed) { return .None }
+    let req = http.ClientRequest.new(.Get, "${trimmed}${path}")
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 6_000u64, idle_ms: 5_000u64 })
+        .with_max_response_bytes(4_194_304u64)
+    if !token.is_empty() {
+        if !devices.is_safe_token(token) { return .None }
+        match try req.with_header("Authorization", "Bearer ${token}") { .Ok(next) => req = next, .Err(_) => return .None }
+    }
+    match try http.Client.execute(req) {
+        .Ok(resp) if resp.status >= 200u16 && resp.status < 300u16 => {
+            let txt = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+            if txt.trim().is_empty() { .None } else { .Some(txt) }
+        }
+        _ => .None
+    }
+}
+
+priv fn w4_post_remote_peer_json(base_url: str, path: str, token: str, body_json: str) -> Result<str, str> needs { http.Client } {
+    let trimmed = devices.normalize_base_url(base_url)
+    if !devices.is_valid_http_url(trimmed) { return .Err("invalid peer URL") }
+    let req = http.ClientRequest.new(.Post, "${trimmed}${path}")
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 12_000u64, idle_ms: 10_000u64 })
+        .with_max_response_bytes(4_194_304u64)
+    if !token.is_empty() {
+        if !devices.is_safe_token(token) { return .Err("invalid characters in peer bearer token") }
+        match try req.with_header("Authorization", "Bearer ${token}") { .Ok(next) => req = next, .Err(_) => return .Err("failed to set peer Authorization header") }
+    }
+    match try http.Client.execute(req) {
+        .Ok(resp) if resp.status >= 200u16 && resp.status < 300u16 => .Ok(std.text.from_utf8_slice(resp.body.view_of()) ?? "")
+        .Ok(resp) => {
+            let txt = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+            .Err(if !txt.trim().is_empty() { txt.trim() } else { "remote peer HTTP ${resp.status}" })
+        }
+        .Err(err) => .Err(err.describe())
+    }
+}
+
+// ---- Group 1: Cross-Machine `peerLinks.*` Handlers ----
+
+priv fn handle_w4_peer_links_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let stored = w4_load_peer_links(fx)
+    let machines: Vec<devices.MachinePeerInfo> = [
+        devices.MachinePeerInfo { id: m.id.clone(), name: m.name.clone(), endpoint: m.endpoint.clone(), enabled: m.enabled, status: m.status.clone(), updated_at: m.updated_at }
+        for m in w4_list_machines(fx)
+    ]
+    let (views, names) = devices.merge_peer_links_with_machines(stored.view_of(), machines.view_of())
+    http.Response.json(200u16, Wave4PeerLinksListReply { ok: true, links: [w4_from_peer_view(v) for v in views], names: names })
+}
+
+priv fn handle_w4_peer_links_link(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let body = match w4_parse_json_obj(req) { .Ok(v) => v, .Err(resp) => return resp }
+    let raw_id = w4_json_str(body, "id").trim()
+    let name = w4_json_str(body, "name").trim()
+    let url = w4_json_str(body, "url").trim()
+    let machine_id = w4_json_str(body, "machine_id").trim()
+    let token = w4_json_str(body, "token")
+    if name.is_empty() || name.len() > 128u64 { return http.Response.error_json(400u16, "bad_request", "name is required (1..128 chars)") }
+    if !raw_id.is_empty() && !devices.is_safe_id(raw_id) { return http.Response.error_json(400u16, "bad_request", "invalid peer link id") }
+    if !url.is_empty() && !devices.is_valid_http_url(url) { return http.Response.error_json(400u16, "bad_request", "url must be a valid http:// or https:// URL") }
+    if !machine_id.is_empty() && !devices.is_safe_id(machine_id) { return http.Response.error_json(400u16, "bad_request", "invalid machine_id") }
+    let now_ms = wall_ms()
+    let id = if raw_id.is_empty() { devices.random_id("peer", now_ms) } else { raw_id }
+    let has_tok = !token.is_empty()
+    if has_tok && !devices.is_safe_token(token) { return http.Response.error_json(400u16, "bad_request", "peer token contains disallowed control or quote characters") }
+    if has_tok && fx.vault_key.is_empty() { return http.Response.error_json(503u16, "vault_unavailable", "cannot persist peer token without an active vault encryption key") }
+    if has_tok { let _ = seal_secret(fx.db, fx.vault_key.view_of(), "peer_link_token:${id}", token) }
+    let entry = devices.StoredPeerLink { id: id.clone(), name: name, url: url, machine_id: machine_id, token: "", has_token: has_tok, status: "linked", paired_at_ms: now_ms }
+    let updated = devices.upsert_peer_link(w4_load_peer_links(fx).view_of(), entry.clone())
+    let count = updated.len()
+    if w4_save_peer_links(fx, updated) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+    w4_broadcast_peer_links_updated(fx, "link", id, count)
+    http.Response.json(200u16, Wave4PeerLinkReply { ok: true, link: w4_from_peer_view(devices.to_peer_view(entry)) })
+}
+
+priv fn handle_w4_peer_links_unlink(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = match w4_parse_json_obj(req) { .Ok(v) => v, .Err(resp) => return resp }
+    let id = w4_json_str(body, "id").trim()
+    if id.is_empty() || !devices.is_safe_id(id) { return http.Response.error_json(400u16, "bad_request", "valid id is required") }
+    let (kept, removed) = devices.remove_peer_link(w4_load_peer_links(fx).view_of(), id)
+    let count = kept.len()
+    if removed {
+        if w4_save_peer_links(fx, kept) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+        w4_broadcast_peer_links_updated(fx, "unlink", id, count)
+    }
+    http.Response.json(200u16, Wave4PeerUnlinkReply { ok: true, removed: removed })
+}
+
+priv fn handle_w4_peer_links_pair_client(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(code) = devices.random_pairing_code() else { return http.Response.error_json(500u16, "entropy_error", "failed to generate peer pairing code") }
+    let (active, expires_at_ms) = devices.prune_and_add_pairing_code(w4_load_pairing_codes(fx).view_of(), code, wall_ms())
+    if w4_save_pairing_codes(fx, active) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+    http.Response.json(200u16, Wave4PairClientReply { ok: true, code: code, expires_at_ms: expires_at_ms })
+}
+
+priv fn handle_w4_peer_links_pair_link(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let body = match w4_parse_json_obj(req) { .Ok(v) => v, .Err(resp) => return resp }
+    let code = w4_json_str(body, "code").trim().upper()
+    let name = w4_json_str(body, "name").trim()
+    let url = w4_json_str(body, "url").trim()
+    let machine_id = w4_json_str(body, "machine_id").trim()
+    let token = w4_json_str(body, "token")
+    let req_peer_id = w4_json_str(body, "peer_id").trim()
+    if req_peer_id.is_empty() { req_peer_id = w4_json_str(body, "peerId").trim() }
+    let req_env_id = w4_json_str(body, "environment_id").trim()
+    if req_env_id.is_empty() { req_env_id = w4_json_str(body, "environmentId").trim() }
+    let req_access = w4_json_str(body, "access").trim()
+
+    // Direct peer-link confirmation/access update ({ peer_id / environment_id, access }).
+    if code.is_empty() && (!req_peer_id.is_empty() || !req_env_id.is_empty()) {
+        let (links, linked) = devices.apply_direct_peer_pairing(
+            w4_load_peer_links(fx).view_of(),
+            devices.DirectPairInput { peer_id: req_peer_id, environment_id: req_env_id, name: name, url: url, machine_id: machine_id, access: req_access },
+            wall_ms(),
+        )
+        let count = links.len()
+        if w4_save_peer_links(fx, links) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+        w4_broadcast_peer_links_updated(fx, "pair_link", linked.id, count)
+        return http.Response.json(200u16, Wave4PeerLinkReply { ok: true, link: w4_from_peer_view(devices.to_peer_view(linked)) })
+    }
+
+    if code.is_empty() { return http.Response.error_json(400u16, "bad_request", "code (or peer_id/environment_id) is required") }
+    if name.is_empty() || name.len() > 128u64 { return http.Response.error_json(400u16, "bad_request", "name is required (1..128 chars)") }
+    if !url.is_empty() && !devices.is_valid_http_url(url) { return http.Response.error_json(400u16, "bad_request", "url must be a valid http:// or https:// URL") }
+    if !machine_id.is_empty() && !devices.is_safe_id(machine_id) { return http.Response.error_json(400u16, "bad_request", "invalid machine_id") }
+
+    let now_ms = wall_ms()
+    let (remaining, matched) = devices.consume_pairing_code(w4_load_pairing_codes(fx).view_of(), code, now_ms)
+    if !matched { return http.Response.error_json(401u16, "invalid_pairing_code", "pairing code is invalid or expired") }
+    if w4_save_pairing_codes(fx, remaining) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+
+    let id = devices.random_id("peer", now_ms)
+    let has_tok = !token.is_empty()
+    if has_tok && !devices.is_safe_token(token) { return http.Response.error_json(400u16, "bad_request", "peer token contains disallowed control or quote characters") }
+    if has_tok && fx.vault_key.is_empty() { return http.Response.error_json(503u16, "vault_unavailable", "cannot persist peer token without an active vault encryption key") }
+    if has_tok { let _ = seal_secret(fx.db, fx.vault_key.view_of(), "peer_link_token:${id}", token) }
+    let entry = devices.StoredPeerLink { id: id.clone(), name: name, url: url, machine_id: machine_id, token: "", has_token: has_tok, status: "paired", paired_at_ms: now_ms }
+    let links = w4_load_peer_links(fx)
+    links.push(entry.clone())
+    let count = links.len()
+    if w4_save_peer_links(fx, links) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+    w4_broadcast_peer_links_updated(fx, "pair_link", id, count)
+    http.Response.json(200u16, Wave4PeerLinkReply { ok: true, link: w4_from_peer_view(devices.to_peer_view(entry)) })
+}
+
+priv fn handle_w4_thread_handoff_start(
+    fx: FalqRuntime,
+    raw_thread_id: str,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
+    let source_id = raw_thread_id.trim()
+    if !devices.is_safe_id(source_id) { return http.Response.error_json(400u16, "bad_request", "valid thread id is required") }
+    if fx.turns.active_turn(source_id) is .Some(_) {
+        return http.Response.error_json(409u16, "thread_active", "cannot move thread '${source_id}' while a turn is actively running; stop or wait for it first")
+    }
+    let body = match w4_parse_json_obj(req) { .Ok(v) => v, .Err(resp) => return resp }
+    let target_peer = w4_json_str(body, "target_peer_id").trim()
+    if target_peer.is_empty() { target_peer = w4_json_str(body, "environment_id").trim() }
+    if target_peer.is_empty() { target_peer = w4_json_str(body, "machine_id").trim() }
+    if target_peer.is_empty() { return http.Response.error_json(400u16, "bad_request", "target_peer_id or environment_id is required") }
+    let target_cwd_req = w4_json_str(body, "target_cwd").trim()
+    if target_cwd_req.is_empty() { target_cwd_req = w4_json_str(body, "cwd").trim() }
+    if !target_cwd_req.is_empty() { target_cwd_req = std.path.normalize(target_cwd_req) }
+    let include_uncommitted = match (try body.get("include_uncommitted")).ok() { .Some(.Bool { value }) => value, _ => true }
+    let continuation_prompt = w4_json_str(body, "continuation_prompt").trim()
+    let summary_override = w4_json_str(body, "summary").trim()
+
+    let (src_opt, recent_events) = store.run_store< (Option<store.ThreadRow>, Vec<store.EventRow>)>(fx.db) { mut s =>
+        let r = s.get_thread(source_id) ?? .None
+        let evs = if r is .Some(_) { s.list_events(source_id, 40i64) ?? [] } else { [] }
+        (r, evs)
+    }
+    let .Some(src) = src_opt else { return http.Response.error_json(404u16, "not_found", "thread '${source_id}' not found") }
+    let now_ms = wall_ms()
+    let handoff_id = devices.random_id("handoff", now_ms)
+    let target_thread_id = w4_json_str(body, "target_thread_id").trim()
+    if target_thread_id.is_empty() { target_thread_id = "moved-${now_ms}-${std.sync.next_unique_id()}" }
+    else if !devices.is_safe_id(target_thread_id) { return http.Response.error_json(400u16, "bad_request", "invalid target_thread_id") }
+    let target_cwd = if !target_cwd_req.is_empty() { target_cwd_req } else { src.cwd.clone() }
+    let git_ctx = devices.capture_git_handoff_context(fx.base_child_env, src.cwd, include_uncommitted)
+    let brief = devices.build_handoff_brief(devices.HandoffBriefInput {
+        source_id: source_id.clone(), summary_override: summary_override.clone(), src_brief: src.brief.clone(),
+        git_ctx: git_ctx, continuation_prompt: continuation_prompt,
+        recent_events: [devices.HandoffTranscriptLine { author: ev.author.clone(), text: ev.text.clone() } for ev in recent_events],
+    })
+    let moved_title = if src.title.trim().is_empty() { "Moved: ${source_id}" } else { "${src.title} (moved)" }
+    let target_peer_name = target_peer.clone()
+    let target_peer_url = ""
+
+    if target_peer == "local" {
+        let new_row = store.ThreadRow {
+            id: target_thread_id.clone(), title: moved_title.clone(), cwd: target_cwd.clone(), model: src.model.clone(),
+            harness: src.harness.clone(), machine_id: "local", interaction_mode: src.interaction_mode.clone(),
+            runtime_mode: src.runtime_mode.clone(), status: "idle", brief: brief.clone(),
+            provider_session_ids_json: "{}", created_at: now_ms, updated_at: now_ms,
+        }
+        let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+            try { s.upsert_thread(new_row.clone())?; publish_whole_thread(fx.hub, mut s, new_row) }
+        }
+        if saved is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+    } else {
+        let matched: Option<devices.StoredPeerLink> = for l in w4_load_peer_links(fx) {
+            if l.id == target_peer || l.machine_id == target_peer || l.name == target_peer { break .Some(l.clone()) }
+        } else { .None }
+        let .Some(peer) = matched else { return http.Response.error_json(404u16, "peer_not_found", "peer '${target_peer}' is not linked") }
+        if peer.url.trim().is_empty() { return http.Response.error_json(400u16, "peer_missing_url", "peer '${peer.name}' has no reachable URL") }
+        target_peer_name = peer.name.clone()
+        target_peer_url = peer.url.clone()
+        let git_bundle: Option<scm.HandoffGitBundle> = if include_uncommitted && !src.cwd.trim().is_empty() {
+            .Some(scm.build_handoff_git_bundle(src.cwd))
+        } else {
+            .None
+        }
+        let adopt_json = std.json.encode(W4HandoffAdoptPayload {
+            target_thread_id: target_thread_id.clone(), title: moved_title, cwd: target_cwd, model: src.model.clone(),
+            harness: if src.harness.is_empty() { "adk" } else { src.harness.clone() }, machine_id: "local", brief: brief,
+            summary: if !summary_override.is_empty() { summary_override } else { "Moved from ${source_id}" },
+            git_bundle: git_bundle,
+        })
+        if w4_post_remote_peer_json(peer.url, "/api/v1/threads/${source_id}/handoff/adopt", w4_resolve_peer_token(fx, peer), adopt_json) is .Err(err_msg) {
+            return http.Response.error_json(502u16, "peer_handoff_failed", "failed to move thread to peer '${peer.name}': ${err_msg}")
+        }
+    }
+
+    let meta_json = std.json.encode(W4HandoffMetaPayload {
+        handoff_id: handoff_id.clone(), origin_thread_id: source_id.clone(), target_thread_id: target_thread_id.clone(),
+        target_peer_id: target_peer.clone(), target_peer_name: target_peer_name.clone(), target_peer_url: target_peer_url,
+        status: "departed", moved_at_ms: now_ms,
+    })
+    let departed_row: Option<store.ThreadRow> = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s =>
+        let out: Option<store.ThreadRow> = .None
+        if (try s.set_meta("thread_handoff:${source_id}", meta_json)).is_ok() {
+            if (s.get_thread(source_id) ?? .None) is .Some(cur) {
+                let departed = cur.clone()
+                if departed.status == "idle" || departed.status == "done" { departed.status = "departed" }
+                departed.updated_at = now_ms
+                if (try s.upsert_thread(departed)).is_ok() { publish_whole_thread(fx.hub, mut s, departed); out = .Some(departed) }
+            }
+        }
+        out
+    }
+    if departed_row is .Some(dep) {
+        let _ = emit_live_commit(fx, live.CommitRecord {
+            table: live.TABLE_THREADS, scope: dep.cwd.clone(), row_id: dep.id.clone(), op: .Upsert,
+            changed_cols: live.THREAD_COL_STATUS | live.THREAD_COL_UPDATED_AT, sort_key: dep.updated_at, payload_json: std.json.encode(dep),
+        })
+    }
+    w4_broadcast_peer_links_updated(fx, "thread_handoff", target_peer, w4_load_peer_links(fx).len())
+    http.Response.json(200u16, Wave4ThreadHandoffStartReply {
+        ok: true, handoff_id: handoff_id, source_thread_id: source_id, target_thread_id: target_thread_id,
+        target_peer_id: target_peer, target_peer_name: target_peer_name, status: "moved",
+    })
+}
+
+priv fn w4_query_turn_item_by_id(fx: FalqRuntime, thread_id: str, item_id: str) -> Result<Option<store.TurnItemRow>, sql.Error> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Result<Option<store.TurnItemRow>, sql.Error>>(fx.db) { mut _s =>
+        try {
+            let params: Vec<sql.Val> = [db_text(thread_id), db_text(item_id)]
+            let rs = store.db_query(
+                "SELECT seq, id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at FROM turn_items WHERE thread_id = ? AND id = ? LIMIT 1",
+                params.view_of(),
+            )?
+            if rs.items.is_empty() { return .Ok(.None) }
+            let vals = rs.items[0u64].vals
+            .Some(store.TurnItemRow {
+                seq: store.val_int(vals[0u64]), id: store.val_text(vals[1u64]), thread_id: store.val_text(vals[2u64]),
+                turn_id: store.val_text(vals[3u64]), kind: store.val_text(vals[4u64]), call_id: store.val_text(vals[5u64]),
+                name: store.val_text(vals[6u64]), content: store.val_text(vals[7u64]), meta_json: store.val_text(vals[8u64]),
+                attachment_ids_json: store.val_text(vals[9u64]), created_at: store.val_int(vals[10u64]),
+            })
+        }
+    }
+}
+
+priv fn handle_w4_peer_thread_history(fx: FalqRuntime, raw_peer_id: str, raw_thread_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, http.Client } {
+    let peer_id = raw_peer_id.trim()
+    let thread_id = raw_thread_id.trim()
+    if !devices.is_safe_id(peer_id) || !devices.is_safe_id(thread_id) {
+        return http.Response.error_json(400u16, "bad_request", "valid peer_id and thread_id are required")
+    }
+    let local_exists = store.run_store< bool>(fx.db) { mut s => ((try s.get_thread(thread_id)).ok() ?? .None) is .Some(_) }
+    if peer_id == "local" || local_exists {
+        if !local_exists { return http.Response.error_json(404u16, "not_found", "local thread '${thread_id}' not found") }
+        return match try load_history(fx, thread_id, HistoryAsk {}) {
+            .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+            .Ok(.None) => http.Response.error_json(404u16, "not_found", "thread '${thread_id}' history not found")
+            .Ok(.Some(h)) => http.Response.json(200u16, Wave4PeerThreadHistoryReply {
+                ok: true, peer_id: peer_id, thread_id: thread_id, source: "local", peer_name: "local", status: "ok",
+                items: h.items, has_more: h.has_more, oldest_seq: h.oldest_seq, newest_seq: h.newest_seq,
+            })
+        }
+    }
+    for p in w4_load_peer_links(fx) {
+        if p.id == peer_id || p.machine_id == peer_id {
+            let tok = w4_resolve_peer_token(fx, p)
+            if !p.url.is_empty() {
+                if w4_fetch_remote_peer_json(p.url, "/api/v1/threads/${thread_id}/history", tok) is .Some(raw) {
+                    if (try std.json.decode<ThreadHistoryReply>(raw)) is .Ok(rh) {
+                        return http.Response.json(200u16, Wave4PeerThreadHistoryReply {
+                            ok: true, peer_id: peer_id, thread_id: thread_id, source: "remote_live", peer_name: p.name.clone(), peer_url: p.url.clone(),
+                            has_token: p.has_token || !tok.is_empty(), status: "ok", items: rh.items, has_more: rh.has_more, oldest_seq: rh.oldest_seq, newest_seq: rh.newest_seq,
+                        })
+                    }
+                }
+            }
+            return http.Response.json(200u16, Wave4PeerThreadHistoryReply {
+                ok: true, peer_id: peer_id, thread_id: thread_id, source: "remote_proxy", peer_name: p.name.clone(), peer_url: p.url.clone(),
+                has_token: p.has_token || !tok.is_empty(), status: p.status.clone(), detail: "remote peer unreachable or history unavailable",
+            })
+        }
+    }
+    for m in w4_list_machines(fx) {
+        if m.id == peer_id {
+            let display_name = if m.name.trim().is_empty() { m.id.clone() } else { m.name.clone() }
+            if m.enabled && !m.endpoint.is_empty() {
+                if w4_fetch_remote_peer_json(m.endpoint, "/api/v1/threads/${thread_id}/history", "") is .Some(raw) {
+                    if (try std.json.decode<ThreadHistoryReply>(raw)) is .Ok(rh) {
+                        return http.Response.json(200u16, Wave4PeerThreadHistoryReply {
+                            ok: true, peer_id: peer_id, thread_id: thread_id, source: "remote_live", peer_name: display_name, peer_url: m.endpoint.clone(),
+                            status: "ok", items: rh.items, has_more: rh.has_more, oldest_seq: rh.oldest_seq, newest_seq: rh.newest_seq,
+                        })
+                    }
+                }
+            }
+            return http.Response.json(200u16, Wave4PeerThreadHistoryReply {
+                ok: true, peer_id: peer_id, thread_id: thread_id, source: "remote_proxy", peer_name: display_name, peer_url: m.endpoint.clone(),
+                status: if m.enabled { m.status.clone() } else { "disabled" }, detail: "remote machine unreachable or history unavailable",
+            })
+        }
+    }
+    http.Response.error_json(404u16, "not_found", "peer '${peer_id}' not found")
+}
+
+priv fn handle_w4_peer_thread_item(fx: FalqRuntime, raw_peer_id: str, raw_thread_id: str, raw_item_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, http.Client } {
+    let peer_id = raw_peer_id.trim()
+    let thread_id = raw_thread_id.trim()
+    let item_id = raw_item_id.trim()
+    if !devices.is_safe_id(peer_id) || !devices.is_safe_id(thread_id) || !devices.is_safe_id(item_id) {
+        return http.Response.error_json(400u16, "bad_request", "valid peer_id, thread_id, and item_id are required")
+    }
+    if peer_id != "local" {
+        for p in w4_load_peer_links(fx) {
+            if (p.id == peer_id || p.machine_id == peer_id) && !p.url.is_empty() {
+                let tok = w4_resolve_peer_token(fx, p)
+                if w4_fetch_remote_peer_json(p.url, "/api/v1/peer-links/local/threads/${thread_id}/items/${item_id}", tok) is .Some(raw) {
+                    if (try std.json.decode<Wave4PeerThreadItemReply>(raw)) is .Ok(rep) {
+                        return http.Response.json(200u16, Wave4PeerThreadItemReply { ok: true, peer_id: peer_id, thread_id: thread_id, item: rep.item })
+                    }
+                }
+            }
+        }
+    }
+    match w4_query_turn_item_by_id(fx, thread_id, item_id) {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(.None) => http.Response.error_json(404u16, "not_found", "item '${item_id}' not found in thread '${thread_id}'")
+        .Ok(.Some(item)) => http.Response.json(200u16, Wave4PeerThreadItemReply { ok: true, peer_id: peer_id, thread_id: thread_id, item: item })
+    }
+}
+
+// ---- Group 2: Device Panel Controller Handlers ----
+
+priv fn handle_w4_devices_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
+    let hosts = [w4_from_dev_host(h) for h in w4_load_device_hosts(fx)]
+    let open_list = w4_load_open_devices(fx)
+    let (adb_available, dev_list) = devices.list_local_adb_devices(fx.base_child_env, open_list.view_of())
+    let (ios_available, ios_list) = devices.ios_list_devices(fx.base_child_env, open_list.view_of())
+    let all_devices: Vec<Wave4DeviceEntry> = [w4_from_dev_entry(d) for d in dev_list]
+    for d in ios_list {
+        all_devices.push(w4_from_dev_entry(d))
+    }
+    http.Response.json(200u16, Wave4DevicesListReply {
+        ok: true, adb_available: adb_available, ios_available: ios_available, devices: all_devices, hosts: hosts,
+    })
+}
+
+priv fn handle_w4_devices_configure(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = match w4_parse_json_obj(req) { .Ok(v) => v, .Err(resp) => return resp }
+    let hosts = match devices.parse_device_hosts_json(body) {
+        .Ok(hs) => hs
+        .Err(msg) => return http.Response.error_json(400u16, "bad_request", msg)
+    }
+    if w4_save_device_hosts(fx, hosts) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+    w4_broadcast_device_state_updated(fx, "configure", "", false)
+    http.Response.json(200u16, Wave4DevicesConfigureReply { ok: true, hosts: [w4_from_dev_host(h) for h in hosts] })
+}
+
+priv fn handle_w4_devices_test_host(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
+    let body = match w4_parse_json_obj(req) { .Ok(v) => v, .Err(resp) => return resp }
+    let host_id = w4_json_str(body, "host_id").trim()
+    if !host_id.is_empty() && !devices.is_valid_device_id(host_id) { return http.Response.error_json(400u16, "bad_request", "invalid host_id") }
+    if !host_id.is_empty() && host_id != "local" {
+        let found = w4_load_device_hosts(fx).any({ h => h.id == host_id })
+        if !found { return http.Response.json(200u16, Wave4DeviceTestHostReply { ok: true, reachable: false, detail: "host '${host_id}' is not configured" }) }
+    }
+    let (reachable, detail) = devices.test_adb_host(fx.base_child_env)
+    http.Response.json(200u16, Wave4DeviceTestHostReply { ok: true, reachable: reachable, detail: detail })
+}
+
+priv fn handle_w4_devices_open(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if !devices.is_valid_device_id(raw_id) { return http.Response.error_json(400u16, "invalid_device_id", "device id contains invalid characters") }
+    let (next, changed) = devices.add_open_device_id(w4_load_open_devices(fx).view_of(), raw_id)
+    if changed {
+        if w4_save_open_devices(fx, next) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+    }
+    w4_broadcast_device_state_updated(fx, "open", raw_id, true)
+    http.Response.json(200u16, Wave4DeviceSessionReply { ok: true, device_id: raw_id.clone(), open: true })
+}
+
+priv fn handle_w4_devices_close(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if !devices.is_valid_device_id(raw_id) { return http.Response.error_json(400u16, "invalid_device_id", "device id contains invalid characters") }
+    let kept = devices.remove_open_device_id(w4_load_open_devices(fx).view_of(), raw_id)
+    if w4_save_open_devices(fx, kept) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+    w4_broadcast_device_state_updated(fx, "close", raw_id, false)
+    http.Response.json(200u16, Wave4DeviceSessionReply { ok: true, device_id: raw_id.clone(), open: false })
+}
+
+priv fn handle_w4_devices_shutdown(
+    fx: FalqRuntime,
+    raw_id: str,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    if !devices.is_valid_device_id(raw_id) { return http.Response.error_json(400u16, "invalid_device_id", "device id contains invalid characters") }
+    let kept = devices.remove_open_device_id(w4_load_open_devices(fx).view_of(), raw_id)
+    if w4_save_open_devices(fx, kept) is .Err(e) { return http.Response.error_json(500u16, "db_error", std.text.show(e)) }
+    let emulator_killed = devices.shutdown_emulator_if_applicable(fx.base_child_env, raw_id)
+    w4_broadcast_device_state_updated(fx, "shutdown", raw_id, false)
+    http.Response.json(200u16, Wave4DeviceShutdownReply { ok: true, device_id: raw_id.clone(), emulator_killed: emulator_killed })
+}
+
+priv fn handle_w4_devices_detail(fx: FalqRuntime, raw_id: str) -> http.Response needs { std.sys.Process } {
+    if !devices.is_valid_device_id(raw_id) { return http.Response.error_json(400u16, "invalid_device_id", "device id contains invalid characters") }
+    let d = devices.query_device_detail(fx.base_child_env, raw_id)
+    http.Response.json(200u16, Wave4DeviceDetailReply { ok: true, device_id: d.device_id, model: d.model, os_version: d.os_version, abi: d.abi, state: d.state })
+}
+
+priv fn handle_w4_devices_action(
+    fx: FalqRuntime,
+    raw_id: str,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let body = match w4_parse_json_obj(req) { .Ok(v) => v, .Err(resp) => return resp }
+    let platform = w4_json_str(body, "platform").trim().lower()
+    if platform == "ios" {
+        if !devices.is_valid_ios_udid(raw_id) {
+            return http.Response.error_json(400u16, "invalid_device_id", "invalid iOS simulator UDID")
+        }
+        let action = w4_json_str(body, "action").trim()
+        match action {
+            "boot" => return match devices.ios_boot_device(fx.base_child_env, raw_id) {
+                .Ok(out) => http.Response.json(200u16, Wave4DeviceActionReply { ok: true, device_id: raw_id.clone(), action: action, output: out })
+                .Err((st, code, msg)) => http.Response.error_json(st, code, msg)
+            },
+            "open_url" => {
+                let url = w4_json_str(body, "url")
+                return match devices.ios_open_url(fx.base_child_env, raw_id, url) {
+                    .Ok(out) => http.Response.json(200u16, Wave4DeviceActionReply { ok: true, device_id: raw_id.clone(), action: action, output: out })
+                    .Err((st, code, msg)) => http.Response.error_json(st, code, msg)
+                }
+            }
+            "terminate_app" => {
+                let bundle_id = w4_json_str(body, "bundle_id")
+                if bundle_id.is_empty() { bundle_id = w4_json_str(body, "package") }
+                return match devices.ios_terminate_app(fx.base_child_env, raw_id, bundle_id) {
+                    .Ok(out) => http.Response.json(200u16, Wave4DeviceActionReply { ok: true, device_id: raw_id.clone(), action: action, output: out })
+                    .Err((st, code, msg)) => http.Response.error_json(st, code, msg)
+                }
+            }
+            "screenshot" => {
+                let png_bytes = match devices.ios_screenshot_png(fx.base_child_env, fx.home_dir, raw_id) {
+                    .Ok(b) => b
+                    .Err((st, code, msg)) => return http.Response.error_json(st, code, msg)
+                }
+                let now_ms = wall_ms()
+                let saved: Result<store.BlobMeta, sql.Error> = store.run_store< Result<store.BlobMeta, sql.Error>>(fx.db) { mut s =>
+                    try s.put_blob("image/png", "ios-${raw_id}.png", png_bytes.view_of(), now_ms)
+                }
+                return match saved {
+                    .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+                    .Ok(meta) => http.Response.json(200u16, Wave4DeviceActionReply {
+                        ok: true, device_id: raw_id.clone(), action: action, output: "${png_bytes.len()} bytes",
+                        blob_id: meta.id.clone(), url: "/api/v1/blobs/${meta.id}/raw", bytes: png_bytes.len(),
+                    })
+                }
+            }
+            _ => return http.Response.error_json(400u16, "invalid_action", "unsupported iOS action '${action}'"),
+        }
+    }
+    if !devices.is_valid_device_id(raw_id) { return http.Response.error_json(400u16, "invalid_device_id", "device id contains invalid characters") }
+    let (action, args) = match devices.build_device_action_args(raw_id, body) {
+        .Ok(pair) => pair
+        .Err((code, msg)) => return http.Response.error_json(400u16, code, msg)
+    }
+    if action == "screenshot" {
+        let png_bytes = match devices.capture_device_screenshot_bytes(fx.base_child_env, fx.home_dir, raw_id) {
+            .Ok(b) => b
+            .Err((st, code, msg)) => return http.Response.error_json(st, code, msg)
+        }
+        let now_ms = wall_ms()
+        let saved: Result<store.BlobMeta, sql.Error> = store.run_store< Result<store.BlobMeta, sql.Error>>(fx.db) { mut s =>
+            try s.put_blob("image/png", "device-${raw_id}.png", png_bytes.view_of(), now_ms)
+        }
+        return match saved {
+            .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+            .Ok(meta) => http.Response.json(200u16, Wave4DeviceActionReply {
+                ok: true, device_id: raw_id.clone(), action: action, output: "${png_bytes.len()} bytes",
+                blob_id: meta.id.clone(), url: "/api/v1/blobs/${meta.id}/raw", bytes: png_bytes.len(),
+            })
+        }
+    }
+    match devices.run_adb(fx.base_child_env, args) {
+        .Err(_) => http.Response.error_json(503u16, "adb_unavailable", "adb is not installed or unavailable")
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                http.Response.json(200u16, Wave4DeviceActionReply { ok: true, device_id: raw_id.clone(), action: action, output: out.stdout.trim() })
+            } else {
+                let detail = out.stderr.trim()
+                http.Response.error_json(502u16, "adb_error", if detail.is_empty() { "adb action '${action}' failed" } else { detail })
+            }
+        }
+    }
+}
+
+// ---- Exported Router Registration & Dispatch ----
+
+pub fn add_wave4_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/peer-links", ROUTE_W4_PEER_LINKS_LIST, policy)?
+    b.add(.Post, "/api/v1/peer-links/link", ROUTE_W4_PEER_LINKS_LINK, policy)?
+    b.add(.Post, "/api/v1/peer-links/unlink", ROUTE_W4_PEER_LINKS_UNLINK, policy)?
+    b.add(.Post, "/api/v1/peer-links/pair-client", ROUTE_W4_PEER_LINKS_PAIR_CLIENT, policy)?
+    b.add(.Post, "/api/v1/peer-links/pair-link", ROUTE_W4_PEER_LINKS_PAIR_LINK, policy)?
+    b.add(.Get, "/api/v1/peer-links/{peer_id}/threads/{thread_id}/history", ROUTE_W4_PEER_LINKS_THREAD_HISTORY, policy)?
+    b.add(.Get, "/api/v1/peer-links/{peer_id}/threads/{thread_id}/items/{item_id}", ROUTE_W4_PEER_LINKS_THREAD_ITEM, policy)?
+
+    b.add(.Get, "/api/v1/devices", ROUTE_W4_DEVICES_LIST, policy)?
+    b.add(.Post, "/api/v1/devices/configure", ROUTE_W4_DEVICES_CONFIGURE, policy)?
+    b.add(.Post, "/api/v1/devices/test-host", ROUTE_W4_DEVICES_TEST_HOST, policy)?
+    b.add(.Post, "/api/v1/devices/{id}/open", ROUTE_W4_DEVICES_OPEN, policy)?
+    b.add(.Post, "/api/v1/devices/{id}/close", ROUTE_W4_DEVICES_CLOSE, policy)?
+    b.add(.Post, "/api/v1/devices/{id}/shutdown", ROUTE_W4_DEVICES_SHUTDOWN, policy)?
+    b.add(.Get, "/api/v1/devices/{id}/detail", ROUTE_W4_DEVICES_DETAIL, policy)?
+    b.add(.Post, "/api/v1/devices/{id}/action", ROUTE_W4_DEVICES_ACTION, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/handoff/start", ROUTE_W4_THREAD_HANDOFF_START, policy)?
+}
+
+pub fn dispatch_wave4_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
+    if route_id >= ROUTE_W4_PEER_LINKS_LIST && route_id <= ROUTE_W4_PEER_LINKS_THREAD_ITEM {
+        if !check_builtin_module_enabled(fx, "peer_links") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'peer_links' is disabled"))
+        }
+    }
+    if route_id >= ROUTE_W4_DEVICES_LIST && route_id <= ROUTE_W4_DEVICES_ACTION {
+        if !check_builtin_module_enabled(fx, "devices") {
+            return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'devices' is disabled"))
+        }
+    }
+    match route_id {
+        ROUTE_W4_PEER_LINKS_LIST => .Some(handle_w4_peer_links_list(fx))
+        ROUTE_W4_PEER_LINKS_LINK => .Some(handle_w4_peer_links_link(fx, req))
+        ROUTE_W4_PEER_LINKS_UNLINK => .Some(handle_w4_peer_links_unlink(fx, req))
+        ROUTE_W4_PEER_LINKS_PAIR_CLIENT => .Some(handle_w4_peer_links_pair_client(fx))
+        ROUTE_W4_PEER_LINKS_PAIR_LINK => .Some(handle_w4_peer_links_pair_link(fx, req))
+        ROUTE_W4_PEER_LINKS_THREAD_HISTORY => .Some(handle_w4_peer_thread_history(fx, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? "")))
+        ROUTE_W4_PEER_LINKS_THREAD_ITEM => .Some(handle_w4_peer_thread_item(fx, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? ""), decode_path_segment(req.param(2u64) ?? "")))
+        ROUTE_W4_DEVICES_LIST => .Some(handle_w4_devices_list(fx))
+        ROUTE_W4_DEVICES_CONFIGURE => .Some(handle_w4_devices_configure(fx, req))
+        ROUTE_W4_DEVICES_TEST_HOST => .Some(handle_w4_devices_test_host(fx, req))
+        ROUTE_W4_DEVICES_OPEN => .Some(handle_w4_devices_open(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_W4_DEVICES_CLOSE => .Some(handle_w4_devices_close(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_W4_DEVICES_SHUTDOWN => .Some(handle_w4_devices_shutdown(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_W4_DEVICES_DETAIL => .Some(handle_w4_devices_detail(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_W4_DEVICES_ACTION => .Some(handle_w4_devices_action(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_W4_THREAD_HANDOFF_START => .Some(handle_w4_thread_handoff_start(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        _ => .None
+    }
+}

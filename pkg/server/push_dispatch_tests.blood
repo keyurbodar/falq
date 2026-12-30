@@ -1,0 +1,144 @@
+/// Deterministic tests for blind push dispatch, smart presence suppression, and hub event draining.
+namespace server
+
+priv struct MockPushSink {
+    pub received: Vec<protocol.PushAlert> = []
+    pub kinds: Vec<str> = []
+    pub priorities: Vec<str> = []
+}
+
+priv layer MockPushEndpoint(sink: std.sync.Shared<std.sync.Mutex<MockPushSink>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/ntfy/falq-device", 1u32)?
+        b.add(.Post, "/ntfy/broken", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            1u32 => {
+                let alert = std.json.decode_bytes<protocol.PushAlert>(req.body_bytes()) catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_json", "bad json")
+                }
+                let kind = req.header("X-Falq-Alert-Kind") ?? ""
+                let prio = req.header("Priority") ?? ""
+                std.sync.Shared.with_mutex<MockPushSink, ()>(sink) { mut s =>
+                    s.received.push(alert)
+                    s.kinds.push(kind.clone())
+                    s.priorities.push(prio.clone())
+                }
+                http.Response.json(200u16, "{\"ok\":true}")
+            }
+            2u32 => http.Response.error_json(503u16, "unavailable", "down")
+            _ => http.unmatched_response(req) ?? http.Response.error_json(404u16, "not_found", "not found")
+        }
+    }
+}
+
+test "build_blind_push_alert maps push-worthy events and ignores noisy deltas" {
+    let a1 = build_blind_push_alert("t-1", "turn_settled", 42i64, 1700000000i64)
+    assert a1 is .Some(a) && a.thread_id == "t-1" && a.kind == "turn_done" && a.title == "Turn finished" && a.seq == 42i64
+
+    let a2 = build_blind_push_alert("t-1", "secret_requested", 43i64, 1700000001i64)
+    assert a2 is .Some(a) && a.kind == "secret_requested" && a.title == "Secret input needed"
+
+    let a3 = build_blind_push_alert("t-1", "confirm_requested", 44i64, 1700000002i64)
+    assert a3 is .Some(a) && a.kind == "approval_needed"
+
+    assert build_blind_push_alert("t-1", "text_delta", 45i64, 1700000003i64) is .None
+    assert build_blind_push_alert("", "turn_settled", 45i64, 1700000003i64) is .None
+}
+
+test "dispatch_push_alert suppresses when active device is focused on thread and delivers otherwise" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let td = std.r#test.TempDir.with_prefix("falq-push-")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let shared = store.Store.open_memory()?
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-push")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new("${td.path()}/data"))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+
+        let now_ms = 1700000500i64
+        let _ = store.run_store< Result<protocol.PushDevice, sql.Error>>(fx.db) { mut s =>
+            try s.upsert_push_device(protocol.PushDevice {
+                device_id: "pixel-9",
+                platform: "android",
+                kind: "unifiedpush",
+                endpoint: "http://local/ntfy/falq-device",
+                label: "Pixel 9",
+                created_at_ms: now_ms,
+                last_seen_ms: now_ms,
+            })
+        }?
+        let _ = store.run_store< Result<protocol.PushDevice, sql.Error>>(fx.db) { mut s =>
+            try s.upsert_push_device(protocol.PushDevice {
+                device_id: "broken-dev",
+                platform: "android",
+                kind: "webhook",
+                endpoint: "http://local/ntfy/broken",
+                label: "Broken",
+                created_at_ms: now_ms,
+                last_seen_ms: now_ms,
+            })
+        }?
+
+        let sink = std.sync.Shared.new_mutex<MockPushSink>(MockPushSink {})
+        defer { std.sync.Shared.release_mutex<MockPushSink>(move sink) }
+
+        // Web desktop is focused on thread "t-focused"
+        std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st =>
+            st.presences.insert("web-1", protocol.DevicePresence {
+                device_id: "web-1",
+                platform: "web",
+                active_thread_id: "t-focused",
+                focused: true,
+                last_seen_ms: now_ms,
+            })
+        }
+
+        provide { MockPushEndpoint(sink), http.Call.Loopback, http.SseHub.None, agent.LiveFanout.None } {
+            let focused_alert = protocol.PushAlert {
+                thread_id: "t-focused",
+                kind: "turn_done",
+                title: "Turn finished",
+                seq: 10i64,
+                created_at_ms: now_ms,
+            }
+            let (sup1, del1, tgt1) = dispatch_push_alert(fx, ext_host, focused_alert, now_ms, false)
+            assert sup1 && del1 == 0u64 && tgt1 == 0u64
+
+            // Unfocused thread delivers to the healthy endpoint and tolerates the broken 503 endpoint
+            let other_alert = protocol.PushAlert {
+                thread_id: "t-other",
+                kind: "secret_requested",
+                title: "Secret input needed",
+                seq: 11i64,
+                created_at_ms: now_ms,
+            }
+            let (sup2, del2, tgt2) = dispatch_push_alert(fx, ext_host, other_alert, now_ms, false)
+            assert !sup2 && del2 == 1u64 && tgt2 == 2u64
+
+            let (count, first_prio) = std.sync.Shared.with_mutex<MockPushSink, (u64, str)>(sink) { mut s =>
+                (s.received.len(), if s.priorities.is_empty() { "" } else { s.priorities[0].clone() })
+            }
+            assert count == 1u64 && first_prio == "high"
+        }
+    }
+        }
+    }
+}

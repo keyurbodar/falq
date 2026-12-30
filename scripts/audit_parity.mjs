@@ -80,6 +80,10 @@ function loadOpenApiRouteSet() {
 function loadToolCorpus() {
   const files = [
     "pkg/agent/tool_specs.blood",
+    "pkg/server/orchestrator_catalog.blood",
+    "pkg/server/orchestrator_core.blood",
+    "pkg/server/card_tools.blood",
+    "pkg/server/tools_layer.blood",
     "apps/falq/orchestrator_catalog.blood",
     "apps/falq/orchestrator_core.blood",
     "apps/falq/card_tools.blood",
@@ -224,6 +228,7 @@ function runStructuralInvariants(ctx) {
   // 1. SQLite duplicate CREATE TABLE schema collision detector (catches durable_v2_tasks bug)
   const storeFiles = [
     ...walkFiles(path.join(ROOT, "pkg/store"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
+    ...walkFiles(path.join(ROOT, "pkg/server"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
     ...walkFiles(path.join(ROOT, "apps/falq"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
   ];
   const tableSchemas = new Map();
@@ -259,7 +264,7 @@ function runStructuralInvariants(ctx) {
   });
 
   // 2. QUIC hub shared with HTTP/WS serve_falq (not isolated qreg/qterms/qhub)
-  const mainBlood = readRepoFile("apps/falq/main.blood") ?? "";
+  const mainBlood = (readRepoFile("apps/falq/main.blood") ?? "") + "\n" + (readRepoFile("pkg/server/cli_entry.blood") ?? "");
   const isolatedQuic = /let\s+qreg\s*=.*TunnelRegistry\.new/.test(mainBlood) || /let\s+qhub\s*=.*EventHubState\.new/.test(mainBlood);
   checks.push({
     id: "quic_shared_hub",
@@ -313,7 +318,10 @@ function runStructuralInvariants(ctx) {
   });
 
   // 6. OpenAPI route coverage vs Blood declared routes
-  const appBloodFiles = walkFiles(path.join(ROOT, "apps/falq"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood"));
+  const appBloodFiles = [
+    ...walkFiles(path.join(ROOT, "pkg/server"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
+    ...walkFiles(path.join(ROOT, "apps/falq"), (p) => p.endsWith(".blood") && !p.endsWith("_tests.blood")),
+  ];
   const declaredRoutes = new Set();
   for (const f of appBloodFiles) {
     const txt = fs.readFileSync(f, "utf8");

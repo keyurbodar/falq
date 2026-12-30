@@ -1,0 +1,1363 @@
+/// The long-running server: boot recovery, the routine scheduler, async turn workers, and the wiring of reactor, workers and WebSocket tasks.
+namespace server
+
+/// How often the routine loop looks at the clock. Cron resolves to minutes, so each minute is seen several times.
+priv const ROUTINE_POLL_NS: u64 = 5_000_000_000u64
+priv const WATCH_OUTPUT_IN_PROMPT: u64 = 8192u64
+/// Workers kept for the calls that end or unblock a turn; see [[FalqLanes]].
+priv const CONTROL_WORKERS: u64 = 2u64
+/// For the orchestrator calls of external harnesses, some of which wait for a task.
+priv const AGENT_CALL_WORKERS: u64 = 4u64
+
+@derive(std.Json)
+priv struct RoutineFrame {
+    pub routine_id: str
+    pub fired: bool
+    pub error: str = ""
+}
+
+priv fn publish_routine(
+    fx: FalqRuntime,
+    id: str,
+    event_name: str,
+    frame: RoutineFrame,
+) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let data = std.json.encode(frame)
+    agent.publish_live(fx.hub, "routine:${id}", event_name, data)
+    if frame.fired {
+        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, event_name, data)
+    }
+}
+
+priv fn fail_routine(
+    fx: FalqRuntime,
+    id: str,
+    why: str,
+    now_ms: u64,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let _ = store.run_store< bool>(fx.db) { mut s =>
+        (try s.record_routine_result(id, false, now_ms.to_i64())).is_ok()
+    }
+    publish_routine(fx, id, "routine_failed", RoutineFrame { routine_id: id.clone(), fired: false, error: why.clone() })
+}
+
+/// Where a routine's Lua watch script reads files: the directory of its thread, else the configured default.
+priv fn routine_cwd(fx: FalqRuntime, r: store.RoutineRow) -> str needs { store.FalqDb, std.sys.Fs } {
+    let local = if load_thread(fx, r.thread_id) is .Some(t) && (t.machine_id.is_empty() || t.machine_id == "local") { t.cwd.clone() } else { "" }
+    skill_root(fx, local)
+}
+
+priv fn run_routine(
+    fx: FalqRuntime,
+    r: store.RoutineRow,
+    now_ms: u64,
+    is_forced: bool = false,
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    let rst = agent.routine_state(r)
+    if !rst.can_fire() && !is_forced {
+        return ""
+    }
+    let observed: Result<str, agent.ToolError> = if r.watch_cmd.trim().is_empty() {
+        .Ok(r.prompt.clone())
+    } else if !r.machine_id.is_empty() && r.machine_id != "local" {
+        try agent.run_remote_watch_probe(r.machine_id, r.watch_cmd, agent.WATCH_TIMEOUT_MS)
+    } else if r.watch_cmd.starts_with(agent.LUA_WATCH_PREFIX) {
+        try agent.run_lua_watch_probe(r.watch_cmd, r.last_output, routine_cwd(fx, r))
+    } else {
+        try agent.run_watch_probe(r.watch_cmd, agent.WATCH_TIMEOUT_MS, fx.base_child_env)
+    }
+    if observed is .Err(e) {
+        fail_routine(fx, r.id, e.message, now_ms)
+        return ""
+    }
+    let output = if observed is .Ok(text) { text.clone() } else { "" }
+    let ev = agent.evaluate_routine_watch(mut rst, output)
+    // Without a command to watch there is nothing that could be unchanged.
+    if !ev.should_fire && !is_forced && !r.watch_cmd.trim().is_empty() {
+        publish_routine(fx, r.id, "routine_quiet", RoutineFrame { routine_id: r.id.clone(), fired: false })
+        return ""
+    }
+    // Before the turn is queued: a turn that fails at once clears the hash again to ask for a retry.
+    let _ = store.run_store< bool>(fx.db) { mut s =>
+        (try s.set_routine_hash(r.id, "${ev.content_hash}", now_ms.to_i64(), output)).is_ok()
+    }
+    let ext_opt = store.run_store< Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
+        (try s.get_routine_schedule_ext(r.id)).ok() ?? .None
+    }
+    let base_tid = if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() }
+    let thread_id = match ext_opt {
+        .Some(ext) => resolve_routine_target_thread(ext, r.id, base_tid, now_ms.to_i64())
+        .None => base_tid
+    }
+    let prompt = if r.watch_cmd.trim().is_empty() {
+        r.prompt.clone()
+    } else {
+        let end = output.floor_char_boundary(std.num.min(output.len(), WATCH_OUTPUT_IN_PROMPT))
+        "${r.prompt}\n\n[Output of `${r.watch_cmd}`]\n${output[0..end]}"
+    }
+    // The same for every look at one due time, so that a restart does not run it twice.
+    let slot = match agent.parse_routine_schedule(r.schedule, r.timezone_offset_min) {
+        .Every { period_ms } => "every${period_ms}-${now_ms / period_ms}"
+        .Once { at_ms } => "once-${at_ms}"
+        _ => "${now_ms / 60000u64}"
+    }
+    let op_id = if is_forced { fresh_op_id("routine:${r.id}") } else { "routine:${r.id}:${slot}" }
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: "turn:${op_id}",
+        thread_id: thread_id.clone(),
+        op_id: op_id.clone(),
+        prompt: prompt,
+        options: agent.TurnOptions {
+            model: thread_model(fx, thread_id),
+            interaction_mode: thread_mode(fx, thread_id),
+            routine_id: r.id.clone(),
+        },
+    })
+    if res is .Rejected { error } {
+        fail_routine(fx, r.id, error, now_ms)
+        return ""
+    }
+    publish_routine(fx, r.id, "routine_fired", RoutineFrame { routine_id: r.id.clone(), fired: true })
+    "turn:${op_id}"
+}
+
+/// Fires every durable workflow clock and scheduled routine that came due since `last_tick`.
+/// Claims and wakes all due durable workflow clocks (sleeps, retry backoffs, SuspendOnFailure auto-resumes).
+/// Runs under the `workflows` module gate so workflow timers still fire even when `routines` is disabled.
+priv fn run_workflow_clock_tick(
+    fx: FalqRuntime,
+    now_i64: i64,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    let due_clocks = store.run_store< Vec<store.WfClockRow>>(fx.db) { mut s =>
+        (try s.wf_claim_due_clocks(now_i64, 50i64)).ok() ?? []
+    }
+    for clk in due_clocks {
+        let _ = wf_fire_due_clock_and_advance(fx, clk)
+    }
+}
+
+/// Resumes durable workflow runs that were interrupted mid-flight (`running` or `compensating`) before a server restart.
+priv fn resume_incomplete_workflows(
+    fx: FalqRuntime,
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    let all_runs = store.run_store< Vec<store.WfRunRow>>(fx.db) { mut s =>
+        (try s.wf_list_runs(200i64, false)).ok() ?? []
+    }
+    let resumed: u64 = 0u64
+    for r in all_runs {
+        if r.status != "running" && r.status != "compensating" { continue }
+        if wf_advance_run(fx, r.run_id).is_ok() {
+            resumed += 1u64
+        }
+    }
+    resumed
+}
+
+priv fn run_routine_tick(
+    fx: FalqRuntime,
+    last_tick: std.sync.Atomic<u64>,
+    now_ms: u64,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    let last_ms = last_tick.swap(now_ms, std.sync.Ordering.Relaxed)
+    let now_i64 = now_ms.to_i64()
+
+    // Evaluate due scheduled routines with single-lock batch ext load, persisted next_run_at_ms, circuit breaker, and guard commands.
+    let (rs, exts) = store.run_store< (Vec<store.RoutineRow>, Vec<store.RoutineScheduleExtRow>)>(fx.db) { mut s =>
+        (s.list_routines() ?? [], (try s.list_routine_schedule_exts()).ok() ?? [])
+    }
+    let ext_map: Map<str, store.RoutineScheduleExtRow> = Map.with_capacity(0u64)
+    for e in exts {
+        ext_map.insert(e.routine_id.clone(), e.clone())
+    }
+    for r in rs {
+        if !r.enabled {
+            continue
+        }
+        let ext_opt = (try ext_map.get(r.id)).ok()
+        let has_ext = ext_opt.is_some()
+        let ext = match move ext_opt {
+            .Some(e) => e
+            .None => store.RoutineScheduleExtRow { routine_id: r.id.clone(), schedule_kind: "cron" }
+        }
+        if ext.breaker_open {
+            continue
+        }
+        let is_due = if has_ext {
+            is_ext_routine_due(ext.clone(), r.schedule, r.timezone_offset_min, last_ms, now_i64)
+        } else {
+            agent.routine_is_due(r.schedule, now_ms, r.timezone_offset_min, last_ms)
+        }
+        if !is_due {
+            continue
+        }
+        let is_once = ext.schedule_kind == "once" || (agent.parse_routine_schedule(r.schedule, r.timezone_offset_min) is .Once { .. })
+        if is_once {
+            // Before it runs: once means at most once.
+            let off = store.run_store< bool>(fx.db) { mut s =>
+                (try disable_once_routine_before_dispatch(mut s, r.id, now_i64)).ok() ?? false
+            }
+            if !off { continue }
+        }
+        if !ext.guard_command.trim().is_empty() {
+            let (guard_ok, _, _) = evaluate_routine_guard(fx, ext.guard_command, routine_cwd(fx, r))
+            if !guard_ok {
+                let next_ms = compute_next_routine_run_ms(ext.clone(), r.schedule, r.timezone_offset_min, now_i64)
+                let _ = store.run_store< bool>(fx.db) { mut s =>
+                    (try s.set_routine_schedule_ext(store.RoutineScheduleExtRow { last_run_at_ms: now_i64, next_run_at_ms: next_ms, ..ext.clone() })).is_ok()
+                }
+                continue
+            }
+        }
+        if has_ext {
+            let next_ms = compute_next_routine_run_ms(ext.clone(), r.schedule, r.timezone_offset_min, now_i64)
+            let _ = store.run_store< bool>(fx.db) { mut s =>
+                (try s.set_routine_schedule_ext(store.RoutineScheduleExtRow { last_run_at_ms: now_i64, next_run_at_ms: next_ms, ..ext.clone() })).is_ok()
+            }
+        }
+        let _ = run_routine(fx, r, now_ms)
+    }
+}
+
+/// Polls the clock until `stop`. Watch commands may block for seconds, so this never runs on the HTTP loop.
+priv const PR_WATCH_POLL_MS: u64 = 30_000u64
+
+priv fn routine_loop(
+    fx: FalqRuntime,
+    stop: std.sync.WaitFlag,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    let last_tick = std.sync.Atomic.new<u64>(0u64)
+    let last_prune = std.sync.Atomic.new<u64>(0u64)
+    let last_hib = std.sync.Atomic.new<u64>(0u64)
+    let last_pr_poll = std.sync.Atomic.new<u64>(0u64)
+    while !stop.wait_timeout(ROUTINE_POLL_NS) {
+        let now = wall_ms().to_u64()
+        let _ = poll_in_turn_timers_fx(fx, now.to_i64())
+        if check_builtin_module_enabled(fx, "routines") {
+            run_routine_tick(fx, last_tick, now)
+        }
+        if check_builtin_module_enabled(fx, "workflows") {
+            run_workflow_clock_tick(fx, now.to_i64())
+            maybe_tick_durable_v2_sleepers(fx, now.to_i64())
+        }
+        let prev_pr = last_pr_poll.load(std.sync.Ordering.Relaxed)
+        if prev_pr == 0u64 || now >= prev_pr + PR_WATCH_POLL_MS {
+            last_pr_poll.store(now, std.sync.Ordering.Relaxed)
+            let _ = poll_watched_pull_requests(fx, now.to_i64())
+        }
+        maybe_hibernation_sweep(fx, last_hib, now)
+        maybe_prune_storage(fx, last_prune, now)
+    }
+}
+
+priv fn routine_task(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    stop: std.sync.WaitFlag,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    routine_loop(fx, stop)
+}
+
+/// Runs queued turns on `workers` threads until the runtime's turns stop, and side questions beside them.
+priv fn turn_worker_task(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    workers: u64,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    scope {
+        let asides = fork { side_workers(cell) }
+        run_turn_workers(fx, workers)
+        // The turns were stopped, and side questions end with them.
+        stop_side_questions(fx)
+        std.tasks.Task.join_ok(move asides)
+    }
+}
+
+priv fn run_turn_workers(fx: FalqRuntime, workers: u64) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
+    std.tasks.parallel_for(workers) { _ =>
+        fx.turns.work { job => execute_turn(fx, job) }
+    }
+}
+
+/// How many pull requests are read again at a time.
+priv const PR_READERS: u64 = 3u64
+
+priv fn watcher_tasks(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    watch_dir: str,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.os.Libc, pty.PtySys, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    scope {
+        let t_shell = fork { prewarm_first_terminal(cell, terms, watch_dir) }
+        let t_cfg = fork { run_config_watcher(cell, stop) }
+        let t_setups = fork { worktree_setup_task(cell, terms, stop) }
+        let t_clones = fork { clone_task(cell, stop) }
+        let t_probe = fork { probe_installed_harnesses_boot(cell, stop) }
+        let t_servers = fork { watch_local_servers(cell, terms, stop) }
+        let t_vcs = fork { vcs_task(cell, watch_dir, stop) }
+        let t_prs = fork { std.tasks.for_n_unordered(PR_READERS, PR_READERS, { _i => run_pr_refreshes(cell, stop) }) }
+        run_extension_watcher(cell, ext_host, stop, .None)
+        std.tasks.Task.join_ok(move t_shell)
+        std.tasks.Task.join_ok(move t_cfg)
+        std.tasks.Task.join_ok(move t_setups)
+        std.tasks.Task.join_ok(move t_clones)
+        std.tasks.Task.join_ok(move t_probe)
+        std.tasks.Task.join_ok(move t_servers)
+        std.tasks.Task.join_ok(move t_vcs)
+        std.tasks.Task.join_ok(move t_prs)
+    }
+}
+
+priv fn files_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, prompts: std.sync.Shared<PromptDiscoveryCache>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    run_multi_project_watch_cached(fx.db, watch_dir, fx.hub, stop, prompts, .None, .Some(fx.scm.share()))
+}
+
+priv fn vcs_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    run_vcs_watch(fx, watch_dir, stop)
+}
+
+priv fn worker_pool_tasks(
+    pool: http.WorkerPool,
+    control_pool: http.WorkerPool,
+    agent_pool: http.WorkerPool,
+) needs { std.tasks.Tasks, http.WorkerHandler, http.SseHub } {
+    scope {
+        let t_control = fork { control_pool.run() }
+        let t_agents = fork { agent_pool.run() }
+        pool.run()
+        std.tasks.Task.join_ok(move t_control)
+        std.tasks.Task.join_ok(move t_agents)
+    }
+}
+
+priv fn telemetry_export_tasks(
+    telemetry: FalqTelemetry,
+    otlp: OtlpSettings,
+    export_stop: std.sync.WaitFlag,
+) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    scope {
+        let t_spans = fork {
+            if otlp.traces is .Some(c) {
+                run_span_export(telemetry, c, export_stop)
+            }
+        }
+        if otlp.logs is .Some(c) {
+            run_log_export(telemetry.logs, c)
+        }
+        std.tasks.Task.join_ok(move t_spans)
+    }
+}
+
+priv fn ws_tasks(
+    port: WsPort,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    limiter: ClientLimiter,
+    m: FalqMetrics,
+    ws_workers: u64,
+    watch_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    logs: Option<FalqLogs>,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, http.SseHub, agent.LiveFanout, FalqApi } {
+    scope {
+        let t_jobs = fork { std.tasks.for_n_unordered(ws_workers, ws_workers, { _i => run_ws_jobs(port) }) }
+        if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
+            log_event(logs, .Error, "falq.ws", "websocket loop failed; /ws is unavailable until restart")
+            run_delta_flusher(hub, watch_stop)
+        }
+        std.tasks.Task.join_ok(move t_jobs)
+    }
+}
+
+priv fn memory_worker_task(
+    lane: std.sync.Channel<MemoryJob>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Clock, agent.Embedder, agent.Llm } {
+    let fx = FalqRuntime.from_cell(cell)
+    let db = fx.db.clone()
+    let vc = fx.vec_cache.share()
+    FalqRuntime.close(move fx)
+    defer {
+        std.sync.Shared.release_mutex<store.VectorCache>(move vc)
+    }
+    run_memory_worker(lane, db, vc)
+}
+
+priv layer FalqTicker(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, m: FalqMetrics): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        lock_state<TunnelRegistry, ()>(registry) { mut r => m.connected_nodes.set(r.nodes.len().to_i64()) }
+        .Continue
+    }
+}
+
+priv fn stop_turns(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>) {
+    lock_state<agent.EventHubState, ()>(hub, { mut st => st.stop() })
+}
+
+/// Answers the routes `FalqApi`, `FalqOpsApi`, `FalqWebApi` and `FalqScmApi` mark `.Worker`, off the reactor thread.
+pub layer FalqWorker: http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { FalqCombinedApp } { .Reply(http.App.handle(mut req)) }
+    }
+}
+
+/// Worker handler for `serve_falq`: [[FalqExtApi]] over [[FalqCombinedApp]]. The reactor knows their routes from
+/// [[FalqExtRouteTable]] and [[FalqRouteTable]].
+priv layer FalqServeWorker(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    access_key: str,
+    jwt_secret: str,
+): http.WorkerHandler needs { store.FalqDb, FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, crypto.Crypto } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { FalqCombinedApp } {
+            .Reply(handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req))
+        }
+    }
+}
+
+/// Waits for SIGTERM or SIGINT, then ends turns and sockets before the HTTP drain, which would otherwise
+/// wait for them. Returns early when the server is already done.
+priv fn stop_on_signal(
+    server: http.ServerHandle,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    port: WsPort,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    routine_stop: std.sync.WaitFlag,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    provide { std.sys.Signals.Live } {
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { signals.close() ?? () }
+        while !server.is_done() {
+            if std.sys.Signals.wait(signals, .Some(1_000_000_000u64))? is .Some(_) {
+                let fx = FalqRuntime.from_cell(cell)
+                fx.turns.stop()
+                stop_side_questions(fx)
+                FalqRuntime.close(move fx)
+                routine_stop.notify_all()
+                stop_turns(hub)
+                port.stop()
+                server.shutdown()
+                return
+            }
+        }
+    }
+}
+
+/// Whether outbound clients may dial private and loopback addresses. Off unless
+/// `FALQ_ALLOW_PRIVATE_IPS=1`, which a local model server, a node on the LAN or a local MCP server needs.
+/// `web_fetch`, whose URLs the model picks, never may.
+pub fn allow_private_ips() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("FALQ_ALLOW_PRIVATE_IPS") ?? "") == "1"
+}
+
+/// Model providers and remote nodes may be plain-HTTP servers named in the config.
+pub fn provider_client() -> http.ClientReactorConfig needs { std.sys.Env } {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(allow_private_ips())
+}
+
+/// The endpoints the private address rule will refuse, so the log can say so before a turn fails.
+priv fn blocked_endpoints(endpoints: [agent.LlmEndpoint]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in endpoints {
+        let parsed = try std.url.parse(e.base_url)
+        if parsed is .Ok(u) && agent.is_private_web_host(u.host) {
+            out.push(e.base_url.clone())
+        }
+    }
+    out
+}
+
+/// `OpenAiEmbedder` when an embedding endpoint is configured, else `Embedder.None`: recall is then
+/// lexical only and nothing is sent anywhere.
+priv layer ConfiguredEmbedder(config: Option<agent.EmbedConfig>): agent.Embedder needs { http.Client } {
+    fn embed(text: str) -> Vec<f32> fails { agent.EmbedError } {
+        if config is .Some(c) {
+            provide { agent.OpenAiEmbedder(c.clone()) } { agent.Embedder.embed(text)? }
+        } else {
+            provide { agent.Embedder.None } { agent.Embedder.embed(text)? }
+        }
+    }
+
+    fn model_name() -> str {
+        if config is .Some(c) {
+            provide { agent.OpenAiEmbedder(c.clone()) } { agent.Embedder.model_name() }
+        } else {
+            provide { agent.Embedder.None } { agent.Embedder.model_name() }
+        }
+    }
+}
+
+/// Ends the event hub's coalescing windows. The WebSocket loop does this at each window's exact end;
+/// this takes over when that loop has failed, so SSE clients still get the last delta of a burst.
+priv fn run_delta_flusher(
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    while !is_stopped(stop) {
+        let _ = agent.flush_live(hub)
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+}
+
+/// Runs what ACP agents ask for through `terminal/*` in sessions of the terminal hub, where people can watch them.
+///
+/// A session is an interactive shell on a PTY, which reports no exit code, so the shell prints the command's own after
+/// a marker that holds the terminal's id, and leaves. Another marker shows where the output begins.
+///
+/// Each shell is filed under [[terminal_holder]] with the children of the runtime in `cell`.
+pub layer HubAcpTerminals(
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): agent.AcpTerminalBridge needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    fn is_enabled() -> bool { true }
+
+    fn create(command: str, args: [str], cwd: str) -> Result<str, str> {
+        let id = "acp-${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}"
+        let typed = acp_shell_input(id, command, args)
+        let opened = lock_state<agent.TerminalHubState, Result<Option<u32>, str>>(terms) { mut st =>
+            if (try st.open(id, cwd, ACP_TERM_ROWS, ACP_TERM_COLS)).is_err() {
+                return .Err("cannot open a terminal in ${cwd}")
+            }
+            if st.control(id, .Input { data: std.bytes.of_str(typed).view_of().to_vec() }) is .Refused { reason } {
+                let _ = st.close(id)
+                return .Err(reason.clone())
+            }
+            .Ok(terminal_pid(st, id))
+        }
+        match opened {
+            .Err(why) => return .Err(why.clone())
+            .Ok(pid) => if pid is .Some(p) {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                wake_terminals(fx.terminal_wake)
+                provide { RuntimeProcessTracker(fx.processes, fx.children, terminal_holder(id)) } { agent.ProcessTracker.track(p, p, "acp terminal") }
+            }
+        }
+        .Ok(id)
+    }
+
+    fn output(terminal_id: str) -> Result<(str, bool, Option<i64>), str> {
+        lock_state<agent.TerminalHubState, Result<(str, bool, Option<i64>), str>>(terms) { mut st =>
+            let _ = st.pump()
+            let .Some(e) = st.sessions.get_view(terminal_id) else { return .Err("no terminal ${terminal_id}") }
+            let (text, cut) = acp_output_between(vt.format_terminal_plain(e.term, ACP_TERM_SCROLLBACK), terminal_id, e.term.scrollback_len() > 0u64)
+            .Ok((text, cut, acp_exit_code(e, terminal_id)))
+        }
+    }
+
+    fn wait_for_exit(terminal_id: str, timeout_ms: u64) -> Result<Option<i64>, str> {
+        let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+        loop {
+            let seen = lock_state<agent.TerminalHubState, Result<Option<i64>, str>>(terms) { mut st =>
+                let _ = st.pump()
+                let .Some(e) = st.sessions.get_view(terminal_id) else { return .Err("no terminal ${terminal_id}") }
+                .Ok(acp_exit_code(e, terminal_id))
+            }
+            match seen {
+                .Err(why) => return .Err(why.clone())
+                .Ok(.Some(code)) => return .Ok(.Some(code))
+                .Ok(.None) => ()
+            }
+            if std.sys.Clock.now() >= deadline {
+                return .Ok(.None)
+            }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+
+    fn kill(terminal_id: str) -> Result<(), str> {
+        lock_state<agent.TerminalHubState, Result<(), str>>(terms) { mut st =>
+            if st.sessions.get_view(terminal_id) is .None {
+                return .Err("no terminal ${terminal_id}")
+            }
+            // Refused when the command has ended already, which is what the caller wants.
+            let _ = st.control(terminal_id, .Signal { name: "SIGKILL" })
+            .Ok(())
+        }
+    }
+
+    fn release(terminal_id: str) -> Result<(), str> {
+        lock_state<agent.TerminalHubState, Result<(), str>>(terms) { mut st =>
+            if st.close(terminal_id) is .Refused { .. } { .Err("no terminal ${terminal_id}") } else { .Ok(()) }
+        }
+    }
+}
+
+priv const ACP_TERM_ROWS: u64 = 50u64
+priv const ACP_TERM_COLS: u64 = 200u64
+priv const ACP_TERM_SCROLLBACK: u64 = 10_000u64
+/// A terminal takes no line longer than 4095 bytes; quoting can make a piece four times as long.
+priv const ACP_LINE_BYTES: u64 = 900u64
+
+priv fn sh_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+/// What is typed into the shell of terminal `id` to run `command`: a shell command line when there are no `args`, else
+/// a program. The command arrives in pieces and is run by `eval`, in a subshell so that its `exit` is not the shell's.
+priv fn acp_shell_input(id: str, command: str, args: [str]) -> str {
+    let line = if args.is_empty() { command.clone() } else { sh_quote(command) }
+    for a in args {
+        line.push(" ")
+        line.push(sh_quote(a))
+    }
+    let out = " stty -echo; PS1=; PS2=; c=\n"
+    let at: u64 = 0u64
+    while at < line.len() {
+        let end = line.floor_char_boundary(std.num.min(line.len(), at + ACP_LINE_BYTES))
+        out.push("c=$$c${sh_quote(line[at..end])}\n")
+        at = end
+    }
+    // `%s` keeps the echo of these lines from looking like the markers themselves.
+    out.push("printf 'begin-%s\\n' ${id}; (eval \"$$c\"); printf '\\nend-%s:%s\\n' ${id} \"$$?\"; exit\n")
+    out
+}
+
+/// What was printed between the markers of terminal `id`, and whether its start has scrolled away.
+priv fn acp_output_between(screen: str, id: str, scrolled: bool) -> (str, bool) {
+    let mark = "begin-${id}\n"
+    let found = screen.find(mark) ?? std.u64.MAX
+    if found == std.u64.MAX && !scrolled {
+        return ("", false)
+    }
+    let from = if found == std.u64.MAX { 0u64 } else { found + mark.len() }
+    let rest = screen[from..screen.len()].clone()
+    let end = rest.find("\nend-${id}:") ?? rest.len()
+    (rest[0u64..end].clone(), found == std.u64.MAX)
+}
+
+/// How the command of `e` ended, `.None` while it runs: its exit code, or the negative of the signal that ended it. A
+/// shell that is gone without a word was killed itself.
+priv fn acp_exit_code(e: agent.TermEntry, id: str) -> Option<i64> {
+    let screen = vt.format_terminal_plain(e.term, 0u64)
+    let mark = "\nend-${id}:"
+    let at = screen.find(mark) ?? return if e.backend is .Exited { .Some(-9i64) } else { .None }
+    let rest = screen[at + mark.len()..screen.len()].clone()
+    let digits = rest.split("\n")[0].trim().clone()
+    let code = std.num.parse_i64(digits) ?? return .None
+    .Some(if code > 128i64 && code <= 192i64 { 128i64 - code } else { code })
+}
+
+pub struct ServeSettings {
+    pub port: u16
+    pub access_key: str
+    pub jwt_secret: str
+    pub vault_key: Vec<u8>
+    pub config: store.Config = store.Config.default_config()
+    pub db_path: str = ""
+    pub config_path: str = ""
+    /// The built web app to serve; "" for none.
+    pub web_dir: str = ""
+    /// Comma-separated web origins whose pages may call the API.
+    pub cors_origin: str = ""
+}
+
+/// What `--tls-cert` and `--tls-key` in `args` name, `.None` without either. One alone is refused, and so is a flag
+/// without its value, since the server would otherwise answer in the clear.
+///
+/// Enforces AGENTS.md Rule 5: Blood's pre-alpha unaudited `pkg/tls` is refused unless `--allow-unsafe-dev-tls`
+/// is explicitly passed for local development. Production deployments terminate HTTPS via OpenSSL/reverse proxy.
+pub fn tls_paths(args: [str]) -> Option<(str, str)> fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let asked = false
+    let allow_unsafe_dev_tls = false
+    for a in args {
+        if a == "--allow-unsafe-dev-tls" { allow_unsafe_dev_tls = true }
+    }
+    for name in ["--tls-cert", "--tls-key"] {
+        for a in args {
+            if a == name || a.starts_with("${name}=") { asked = true }
+        }
+        if cli_flag_value(args, name) is .Some(path) && !path.is_empty() && !path.starts_with("--") {
+            paths.push(path)
+        }
+    }
+    if !asked {
+        return .None
+    }
+    if !allow_unsafe_dev_tls {
+        fail std.sys.IoError {
+            kind: .Invalid,
+            path: "pre-alpha pkg/tls is disabled by default (AGENTS.md Rule 5): terminate public HTTPS via OpenSSL/reverse proxy or pass --allow-unsafe-dev-tls for local dev only",
+        }
+    }
+    if paths.len() != 2u64 {
+        fail std.sys.IoError { kind: .Invalid, path: "--tls-cert and --tls-key each need a path, and one needs the other" }
+    }
+    .Some((paths[0].clone(), paths[1].clone()))
+}
+
+/// The most bytes a PEM file may hold.
+priv const MAX_PEM_BYTES: u64 = 1_048_576u64
+
+/// Loads a PEM certificate chain and its private key for TLS 1.3. Fails when either cannot be read or parsed, or when
+/// they do not belong together.
+pub fn load_server_tls_config(cert_path: str, key_path: str) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { std.sys.IoError } {
+    let chain = std.sys.Fs.read_regular_bounded(cert_path, MAX_PEM_BYTES)?
+    let key = std.sys.Fs.read_regular_bounded(key_path, MAX_PEM_BYTES)?
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    try {
+        let identity = tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), [])?
+        // Clients that name a host get this certificate as well; whether it covers the name is theirs to judge.
+        tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0u64), alpn: ["http/1.1"] })?
+    } catch {
+        _ => fail std.sys.IoError { kind: .Invalid, path: "tls certificate ${cert_path} with key ${key_path}" }
+    }
+}
+
+priv fn release_tls(move server: Option<tls.Server>) needs { tls.Tls } {
+    if move server is .Some(t) { tls.Tls.close_server(move t) }
+}
+
+/// Serves HTTP, SSE and WebSocket traffic until SIGTERM or SIGINT, then drains.
+pub fn serve_falq(
+    settings: ServeSettings,
+    shared: store.Store,
+    quic_cfg: Option<QuicTunnelServerConfig> = .None,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let tls_files = tls_paths(std.os.args().view_of())?
+    // Held only to block the signals before any thread starts, so that `stop_on_signal` alone sees them.
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { signals.close() ?? () }
+    let _ = run_falq(settings, shared, shared, .None, tls_files, quic_cfg)?
+}
+
+/// Runs one turn the way [[serve_falq]] would and prints it; false when it failed. The turn is kept in `shared`, which
+/// should be a database of its own, while `secrets_db` has the vault and the tools of the MCP servers.
+pub fn ask_falq(
+    settings: ServeSettings,
+    shared: store.Store,
+    secrets_db: store.Store,
+    ask: AskRequest,
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    run_falq(settings, shared, secrets_db, .Some(ask.clone()), .None, .None)?
+}
+
+// Every closure in [[run_falq]] carries all that function holds, and the compiler takes at most 16 MiB of that from one
+// function: past it, `blood build` only says "the request is invalid". So the small ones are functions of their own.
+priv fn close_terminals(move terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>) needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+}
+
+priv fn close_acp_pool(move pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move pool, { move p => p.close_all() })
+}
+
+priv fn close_mcp_clients(move mcp: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with<agent.McpClientState>(move mcp, { move st => st.close_all() })
+}
+
+priv fn rename_scratch_project(db: store.Store, logs: Option<FalqLogs>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let renamed = store.run_store< Result<(), sql.Error>>(db) { mut s => try rename_old_scratch(mut s) }
+    if renamed is .Err(e) { log_event(logs, .Warn, "falq.serve", "cannot rename the scratch project: ${std.text.show(e)}") }
+}
+
+priv fn set_secure_cookie(host: std.sync.Shared<std.sync.Mutex<ExtHostState>>, secure: bool) {
+    lock_state<ExtHostState, ()>(host) { mut st => st.secure_cookie = secure }
+}
+
+priv fn tell_port(listen_port: std.sync.Shared<std.sync.Atomic<u64>>, port: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(listen_port) { p => p.store(port, std.sync.Ordering.Release) }
+}
+
+priv fn raise_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag) { a => a.store(true, std.sync.Ordering.Release) }
+}
+
+/// Builds the runtime with every layer a turn needs, then answers `ask` or, without one, serves.
+///
+/// Both go through this one function so that the turn engine, its tools and its model client are compiled once.
+/// When serving, the reactor thread answers health, stats and metrics and owns every SSE stream; two worker pools run
+/// the HTTP routes, turns run on `FalqRuntime`, routines run on a dedicated loop, and one task owns WebSocket
+/// connections.
+priv fn run_falq(
+    settings: ServeSettings,
+    shared: store.Store,
+    secrets_db: store.Store,
+    ask: Option<AskRequest>,
+    tls_files: Option<(str, str)>,
+    quic_cfg: Option<QuicTunnelServerConfig>,
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let secure = tls_files is .Some(_)
+    let otlp = OtlpSettings.from_env()
+    let inotify_ok = check_linux_inotify_ready()
+    let telemetry = FalqTelemetry.new(inotify_ok, otlp)?
+    defer { FalqTelemetry.close(move telemetry) }
+    let m = telemetry.metrics.share()
+    defer { FalqMetrics.close(move m) }
+    let logs: Option<FalqLogs> = .Some(telemetry.logs.share())
+    defer { release_logs(move logs) }
+    for problem in otlp.problems {
+        log_event(logs, .Warn, "falq.otel", problem)
+    }
+    let cors = CorsOrigins.parse(settings.cors_origin)
+    for entry in cors.invalid {
+        log_event(logs, .Warn, "falq.serve", "FALQ_CORS_ORIGIN: '${entry}' is not an origin like http://localhost:5733 and is ignored")
+    }
+    let limiter = ClientLimiter.new(200u64, 400u64, std.sys.Env.var("FALQ_TRUSTED_PROXIES") ?? "", cors.allowed, settings.config.server.domain)?
+    defer { ClientLimiter.close(move limiter) }
+    for entry in limiter.invalid_proxies() {
+        log_event(logs, .Warn, "falq.serve", "FALQ_TRUSTED_PROXIES: '${entry}' is not an address or CIDR block and is ignored")
+    }
+    let web = WebStatic.open(settings.web_dir)?
+    defer { WebStatic.close(move web) }
+    if !web.problem.is_empty() {
+        log_event(logs, .Warn, "falq.serve", web.problem)
+    }
+    // Offsets restart with the process, so the epoch must differ for clients to notice.
+    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("falq-${std.sys.Clock.wall().ns}")?)
+    defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new(agent.sanitized_child_env())?)
+    defer { close_terminals(move terms) }
+    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
+    defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+    let acp_pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
+    defer { close_acp_pool(move acp_pool) }
+    let mcp_path = falq_mcp_path()
+    let mcp = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(load_mcp_specs(mcp_path, share_logs(logs))))
+    defer { close_mcp_clients(move mcp) }
+    let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+    defer { std.sync.Shared.release_mutex<TunnelRegistry>(move registry) }
+    let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+    defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }
+    let lane = std.sync.Channel.new<UpgradedConn>(MAX_WS_SESSIONS)
+    defer { close_lane(move lane) }
+
+    let watch_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer { std.sync.Shared.release_atomic<bool>(move watch_stop) }
+    let watch_dir = std.sys.Env.var("FALQ_WATCH_DIR") ?? ""
+    let env_snap = std.sys.Env.snapshot()
+    provide { http.DnsLookup, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 8192u64 }) } {
+        let spare = http.WorkerPool.max_workers()
+        let ws_workers = if spare >= 16u64 { 4u64 } else { 1u64 + spare / 8u64 }
+        let turn_workers = if spare >= 16u64 { agent.TURN_WORKERS } else { 4u64 }
+        let mem_lane = std.sync.Channel.new<MemoryJob>(MEMORY_QUEUE_CAP)
+        defer { std.sync.Channel.release<MemoryJob>(move mem_lane) }
+        let mem_sink = std.sync.Channel.sink<MemoryJob>(mem_lane)
+        let home_dir = std.sys.Env.var("HOME") ?? ""
+        let config_source = ConfigSource { path: settings.config_path.clone(), home: home_dir.clone(), cwd: std.sys.Env.var("PWD") ?? "." }
+        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, config_source.encode(), home_dir, agent.sanitized_child_env(), settings.vault_key, .Some(telemetry.share()), (std.sys.Env.var("FALQ_TRUST_WORKSPACE_PLUGINS") ?? "") == "1", std.sys.Env.var("FALQ_DATA_DIR") ?? "")?
+        defer { FalqRuntime.close(move fx) }
+        // Nobody listens yet.
+        if ask is .None { provide { http.SseHub.None, agent.LiveFanout.None } { reset_stale_tunnels(shared, registry, hub) } }
+        rename_scratch_project(shared, logs)
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = fx.ext_host.share()
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        set_secure_cookie(ext_host, secure)
+        let cfg_shared = fx.config_shared.share()
+        defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
+        let discovery_cache = fx.discovery_cache.share()
+        defer { PromptDiscoveryCache.release(move discovery_cache) }
+        let terminal_wake = fx.terminal_wake.share()
+        defer { release_terminal_wake(move terminal_wake) }
+        let routine_stop = std.sync.WaitFlag.new()
+        defer { std.sync.WaitFlag.close(move routine_stop) }
+        let export_stop = std.sync.WaitFlag.new()
+        defer { std.sync.WaitFlag.close(move export_stop) }
+        let cooldowns = open_search_cooldowns()?
+        defer { close_search_cooldowns(move cooldowns) }
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: if spare >= 16u64 { 8u64 } else { 1u64 + spare / 3u64 } })?
+        defer { pool.release() }
+        let control_pool = http.WorkerPool.new(http.WorkerConfig { workers: CONTROL_WORKERS })?
+        defer { control_pool.release() }
+        let agent_pool = http.WorkerPool.new(http.WorkerConfig { workers: AGENT_CALL_WORKERS })?
+        defer { agent_pool.release() }
+        let (srv, server) = http.BoundServer.bind(http.ServerConfig { port: settings.port, tick_ms: .Some(1000u64), config: HTTP_LIMITS })?
+        defer { server.release() }
+        // Nothing is accepted before `run`, so a bad certificate never leads to an answer in the clear.
+        let tls_server: Option<tls.Server> = if tls_files is .Some((cert, key)) {
+            match move (try load_server_tls_config(cert, key)) {
+                .Ok(loaded) => .Some(move loaded)
+                .Err(e) => {
+                    srv.close()
+                    fail e
+                }
+            }
+        } else {
+            .None
+        }
+        let port = WsPort.new()
+        defer { port.close() }
+        let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private_ips() }
+        let embed_url = std.sys.Env.var("FALQ_EMBED_URL") ?? ""
+        let embed_key = std.sys.Env.var("FALQ_EMBED_API_KEY") ?? (std.sys.Env.var("OPENAI_API_KEY") ?? "")
+        let embed_model = std.sys.Env.var("FALQ_EMBED_MODEL") ?? "text-embedding-3-small"
+        let embed_cfg: Option<agent.EmbedConfig> = if embed_url.is_empty() && embed_key.is_empty() {
+            .None
+        } else {
+            .Some(agent.EmbedConfig { base_url: embed_url, api_key: embed_key, model: embed_model })
+        }
+        // A login's token must not cross the network in the clear, so plain http goes only where private servers do.
+        let oauth_cfg = http.ClientFetchConfig { allow_http: allow_private_ips(), allow_private_ips: allow_private_ips() }
+        let public_url = if settings.config.server.domain.is_empty() { "${if secure { "https" } else { "http" }}://127.0.0.1:${srv.port()}" } else { "https://${settings.config.server.domain}" }
+        let search_url = std.sys.Env.var("FALQ_WEB_SEARCH_URL") ?? ""
+        let search_key = std.sys.Env.var("FALQ_WEB_SEARCH_API_KEY") ?? ""
+        if !allow_private_ips() {
+            for url in blocked_endpoints(llm_endpoints(fx.current_config(), LIVE_SESSION).view_of()) {
+                log_event(logs, .Warn, "falq.serve", "model endpoint ${url} is at a private address and will be refused; set FALQ_ALLOW_PRIVATE_IPS=1 to allow it")
+            }
+        }
+        provide {
+            http.Client.Reactor(provider_client()),
+            FalqFanout(server, port),
+            agent.ExtraToolSpecs.None,
+            agent.ConfigFallbackLlm(cfg_shared, LIVE_SESSION),
+            LocalTools,
+            TunnelNodeLive(registry, terms),
+            DirectTunnelProcTransport(registry),
+            agent.AcpSessionPool(acp_pool),
+            agent.VaultSecrets(secrets_db, settings.vault_key),
+            FalqMcpInteraction(hub, cell),
+            agent.McpToolsInteractive(mcp, env_snap),
+        } {
+            provide {
+                FalqWebToolsLive(cooldowns, search_url, search_key),
+                ConfiguredEmbedder(embed_cfg),
+                HubAcpTerminals(terms, cell),
+                FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
+                FalqOpsApiLive(shared, terms, subagents, cell),
+                FalqWebApiLive(shared, hub, terms, cell), FalqScmApiLive(shared, hub, terms, cell),
+                FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
+                FalqServeWorker(cell, ext_host, settings.access_key, settings.jwt_secret),
+                FinishedWorkerReplies(cors.allowed, settings.config.server.domain, limiter.trusts_proxy),
+            } {
+                if ask is .Some(a) {
+                    srv.close()
+                    release_tls(move tls_server)
+                    provide { std.sys.Env.Fixed(env_snap.clone()) } {
+                        connect_mcp_servers(mcp, secrets_db, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
+                    }
+                    return scope {
+                        let t_bg = fork { run_bg_spawner_loop(cell) }
+                        let t_turns = fork { turn_worker_task(cell, turn_workers) }
+                        let ok = answer_ask(fx, a)
+                        fx.turns.stop()
+                        std.sync.Shared.with<std.sync.Channel<BgSpawnJob>, ()>(fx.bg_spawn_jobs) { ch => ch.close() }
+                        std.tasks.Task.join_ok(move t_turns)
+                        std.tasks.Task.join_ok(move t_bg)
+                        ok
+                    }
+                }
+                // The CA of a certificate may be one that no harness knows, so over TLS they go without the orchestrator.
+                if !secure { tell_port(fx.listen_port, srv.port().to_u64()) }
+                // Before any child of this server starts.
+                let reaped = fx.children.reap_stale()
+                restore_harness_models(fx)
+                let resumed = resume_incomplete_turns(fx)
+                let resumed_wfs = if check_builtin_module_enabled(fx, "workflows") { resume_incomplete_workflows(fx) } else { 0u64 }
+                log_event(logs, .Info, "falq.serve", "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, resumed_workflows=${resumed_wfs}, reaped_children=${reaped}, inotify=${inotify_ok})")
+                if secure {
+                    log_event(logs, .Warn, "falq.serve", "serving over TLS, which cannot carry WebSockets yet: live updates over /ws, terminals and remote nodes are unavailable")
+                }
+                scope {
+                    let t_pools = fork { worker_pool_tasks(pool, control_pool, agent_pool) }
+                    let t_bg = fork { run_bg_spawner_loop(cell) }
+                    let t_turns = fork { turn_worker_task(cell, turn_workers) }
+                    let t_memory = fork { memory_worker_task(mem_lane, cell) }
+                    let t_routines = fork { routine_task(cell, routine_stop) }
+                    let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub, terminal_wake) }
+                    let t_quic = fork {
+                        if quic_cfg is .Some(qcfg) {
+                            try {
+                                serve_quic_tunnels(qcfg, registry, terms, shared, hub, watch_stop)?
+                            } catch {
+                                std.sys.IoError { path, .. } => log_event(logs, .Warn, "falq.quic", "quic tunnel io error (${path})")
+                            }
+                        }
+                    }
+                    let t_mcp = fork {
+                        provide { std.sys.Env.Fixed(env_snap.clone()) } {
+                            connect_mcp_servers(mcp, shared, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
+                            run_mcp_watcher(mcp_path, mcp, shared, hub, settings.vault_key.view_of(), fetch_cfg, watch_stop, share_logs(logs))
+                        }
+                    }
+                    let t_otel = fork {
+                        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                            telemetry_export_tasks(telemetry, otlp, export_stop)
+                        }
+                    }
+                    let t_watch = fork {
+                        files_task(cell, watch_dir, watch_stop, discovery_cache)
+                    }
+                    let t_cfg_watch = fork {
+                        watcher_tasks(cell, ext_host, terms, watch_dir, watch_stop)
+                    }
+                    port.attach_live_hub(move fx.live_hub.share())
+                    let t_ws = fork { ws_tasks(port, hub, limiter, m, ws_workers, watch_stop, logs) }
+                    // Turns and sockets are told first, so the HTTP drain that follows has little to wait for.
+                    let t_signal = fork {
+                        // The signals are blocked, so a server that cannot watch them could not be stopped.
+                        if (try stop_on_signal(server, hub, port, cell, routine_stop)) is .Err(_) {
+                            log_event(logs, .Error, "falq.serve", "cannot watch for SIGTERM; shutting down")
+                            server.shutdown()
+                        }
+                    }
+                    let ran: Result<(), str> = provide {
+                        FalqLanes(control_pool, pool, agent_pool),
+                        http.PipeLane.None,
+                        WsAcceptor.Port(port),
+                        FalqTicker(registry, m),
+                        FalqRouteTable,
+                        FalqEdge(fx.environment_id),
+                        FalqExtRouteTable,
+                        http.Exchange.FromApp,
+                        FalqExchange(settings.access_key, settings.jwt_secret, limiter, hub, m, fx.sessions),
+                        FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, fx.sessions, ledger, lane),
+                        OAuthCallbackGate(limiter, m),
+                        WebAppExchange(web, limiter, m),
+                        WebBootExchange(web, limiter, m, fx.sessions, hub, terms, cell),
+                    } {
+                        try {
+                            if move tls_server is .Some(t) {
+                                srv.run_tls(move t)?
+                            } else {
+                                srv.run()?
+                            }
+                            .Ok(())
+                        } catch {
+                            std.sys.IoError { path, .. } => .Err("io error ${path}")
+                            _ => .Err("route conflict")
+                        }
+                    }
+                    fx.turns.stop()
+                    std.sync.Shared.with<std.sync.Channel<BgSpawnJob>, ()>(fx.bg_spawn_jobs) { ch => ch.close() }
+                    stop_side_questions(fx)
+                    mem_lane.close()
+                    routine_stop.notify_all()
+                    raise_flag(watch_stop)
+                    stop_turns(hub)
+                    stop_sockets(lane, registry, terms)
+                    let _ = end_all_children(fx, CHILD_GRACE_MS)
+                    port.stop()
+                    pool.close()
+                    control_pool.close()
+                    agent_pool.close()
+                    std.tasks.Task.join_ok(move t_signal)
+                    std.tasks.Task.join_ok(move t_pools)
+                    std.tasks.Task.join_ok(move t_bg)
+                    std.tasks.Task.join_ok(move t_turns)
+                    std.tasks.Task.join_ok(move t_memory)
+                    std.tasks.Task.join_ok(move t_routines)
+                    std.tasks.Task.join_ok(move t_sockets)
+                    std.tasks.Task.join_ok(move t_quic)
+                    std.tasks.Task.join_ok(move t_mcp)
+                    std.tasks.Task.join_ok(move t_watch)
+                    std.tasks.Task.join_ok(move t_cfg_watch)
+                    std.tasks.Task.join_ok(move t_ws)
+                    if ran is .Err(why) {
+                        log_event(logs, .Error, "falq.serve", "falq server failed: ${why}")
+                    }
+                    // Last, so that the turns that just ended are exported too.
+                    export_stop.notify_all()
+                    telemetry.logs.stop_export()
+                    std.tasks.Task.join_ok(move t_otel)
+                    if ran is .Err(_) {
+                        fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "falq.serve" }
+                    }
+                    true
+                }
+            }
+        }
+    }
+}
+
+/// One `falq ask`.
+pub struct AskRequest {
+    pub prompt: str
+    /// `<provider>/<model>`; empty for the configured default.
+    pub model: str = ""
+    pub harness: str = ""
+    pub interaction_mode: str = "default"
+    pub cwd: str = "."
+    /// Print one JSON object when the turn ends instead of its text as it comes.
+    pub as_json: bool = false
+    /// Print a JSON object on a line of its own for every step and tool call as it happens, and one for the turn's end.
+    /// Wins over `as_json`.
+    pub stream_json: bool = false
+    /// Print the text as the model wrote it, even to a terminal.
+    pub raw: bool = false
+    /// The columns to wrap styled text at; 0 prints it as the model wrote it.
+    pub ansi_width: u64 = 0u64
+}
+
+/// The text of a turn as it comes, on its way to a terminal: styled Markdown, or as the model wrote it when `width` is 0.
+pub struct AskText {
+    pub width: u64
+    pub renderer: md.Renderer
+    pub out: Vec<u8>
+    /// Whether the renderer took text since it last ended.
+    pub has_text: bool = false
+    /// Whether any rendered bytes were actually emitted since the last flush.
+    pub emitted: bool = false
+    /// Whether a blank line belongs before what comes next, which starts a document of its own.
+    pub parts: bool = false
+}
+
+pub fn AskText.new(width: u64) -> AskText {
+    AskText { width: width, renderer: md.Renderer.ansi(width, .Gfm), out: Vec.with_capacity<u8>(4096u64) }
+}
+
+pub fn AskText.print_out(mut t: AskText) needs { std.sys.Stdio } {
+    if t.out.view_of().is_empty() { return }
+    if t.parts { let _ = cli_print("\n") }
+    t.parts = false
+    let _ = cli_write(t.out.view_of())
+    t.out.clear()
+    t.emitted = true
+}
+
+pub fn AskText.push(mut t: AskText, text: str) needs { std.sys.Stdio } {
+    if t.width == 0u64 {
+        let _ = cli_print(text)
+        return
+    }
+    t.renderer.feed(std.bytes.of_str(text).view_of(), mut t.out)
+    t.has_text = t.has_text || !text.is_empty()
+    t.print_out()
+}
+
+/// Prints what the renderer still held back, such as an unfinished paragraph.
+pub fn AskText.flush(mut t: AskText) needs { std.sys.Stdio } {
+    if !t.has_text { return }
+    t.renderer.finish_into(mut t.out)
+    t.print_out()
+    t.renderer.reset()
+    t.has_text = false
+    if t.emitted { t.parts = true }
+    t.emitted = false
+}
+
+@derive(std.Json)
+priv struct AskReply {
+    pub ok: bool
+    pub thread_id: str
+    pub turn_id: str
+    pub phase: str
+    pub harness: str
+    pub model: str
+    pub text: str
+    pub error: str
+    pub usage: store.UsageSummary
+}
+
+/// The fields `falq ask` reads from the events of its thread.
+@derive(std.Json)
+priv struct AskEventWire {
+    pub text: str = ""
+    pub call_id: str = ""
+    pub key: str = ""
+}
+
+/// The fields `falq ask --stream-json` reads from the events of tools, steps and the turn's end.
+@derive(std.Json)
+priv struct AskProgressWire {
+    pub call_id: str = ""
+    pub name: str = ""
+    pub blocked: bool = false
+    pub step: u64 = 0u64
+    pub steps: u64 = 0u64
+    pub tool_calls: u64 = 0u64
+    pub usage: agent.TokenUsage = agent.TokenUsage {}
+    pub cumulative: agent.TokenUsage = agent.TokenUsage {}
+}
+
+/// How far a followed turn has come.
+@derive(Copy)
+priv struct AskProgress {
+    pub steps: u64 = 0u64
+    pub used: agent.TokenUsage = agent.TokenUsage {}
+}
+
+/// `used` as every reply of the CLI and the API spells it.
+priv fn usage_summary(used: agent.TokenUsage) -> store.UsageSummary {
+    store.UsageSummary {
+        input_tokens: used.input_tokens,
+        output_tokens: used.output_tokens,
+        cache_read_tokens: used.cache_read_tokens,
+        cost_usd: store.format_micro_usd(std.num.max(used.cost_micro_usd, 0i64)),
+    }
+}
+
+/// Prints one line of `--stream-json`: an object of this `type` with the fields that `fill` adds.
+priv fn print_ask_event(kind: str, fill: (mut std.json.Writer) -> ()) needs { std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", kind)
+    fill(mut w)
+    w.end_object()
+    let _ = cli_print("${w.finish()}\n")
+}
+
+/// Prints the end of a model step, and keeps the turn's totals up to it.
+priv fn print_ask_step(mut done: AskProgress, step: u64, tool_calls: u64, usage: agent.TokenUsage, cumulative: agent.TokenUsage) needs { std.sys.Stdio } {
+    done.steps = step
+    done.used = cumulative
+    print_ask_event("step_end") { mut w =>
+        w.field_u64("step", step)
+        w.field_u64("tool_calls", tool_calls)
+        w.field("usage", usage_summary(usage))
+        w.field("cumulative", usage_summary(cumulative))
+    }
+}
+
+/// Prints what the event `f` of the turn's thread says about its tools and steps.
+priv fn print_ask_progress(f: agent.LiveFrame, mut done: AskProgress) needs { std.sys.Stdio } {
+    let ev = std.json.decode<AskProgressWire>(f.data) ?? return
+    match f.event {
+        "tool_started" => print_ask_event("tool_start") { mut w =>
+            w.field_str("call_id", ev.call_id)
+            w.field_str("name", ev.name)
+        }
+        "tool_finished" => print_ask_event("tool_end") { mut w =>
+            w.field_str("call_id", ev.call_id)
+            w.field_str("name", ev.name)
+            w.field_bool("blocked", ev.blocked)
+        }
+        "step_finished" => print_ask_step(mut done, ev.step, ev.tool_calls, ev.usage, ev.cumulative)
+        // The last step calls no tools, and has no event but the turn's own.
+        "turn_finished" => if ev.steps > done.steps {
+            let total = std.json.decode<agent.TokenUsage>(f.data) ?? return
+            let last = agent.TokenUsage {
+                input_tokens: total.input_tokens - done.used.input_tokens,
+                output_tokens: total.output_tokens - done.used.output_tokens,
+                cache_read_tokens: total.cache_read_tokens - done.used.cache_read_tokens,
+                cost_micro_usd: total.cost_micro_usd - done.used.cost_micro_usd,
+            }
+            print_ask_step(mut done, ev.steps, 0u64, last, total)
+        }
+        _ => ()
+    }
+}
+
+priv const ASK_THREAD: str = "cli-ask"
+priv const ASK_POLL_MS: i64 = 25i64
+
+/// Queues the turn, prints it as it runs, and waits for its end. Nobody is there to answer the turn's questions, so
+/// approvals and secrets are denied and questions go back to the model.
+priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
+    let now_ms = wall_ms()
+    let row = store.ThreadRow {
+        id: ASK_THREAD, title: "falq ask", cwd: a.cwd.clone(), model: a.model.clone(), harness: if a.harness.is_empty() { "adk" } else { a.harness.clone() },
+        machine_id: "local", interaction_mode: a.interaction_mode.clone(), runtime_mode: "full-access", status: "idle", brief: "",
+        provider_session_ids_json: "{}", created_at: now_ms, updated_at: now_ms,
+    }
+    let saved = store.run_store< bool>(fx.db) { mut s => (try s.upsert_thread(row.clone())).is_ok() }
+    let sent = if saved {
+        send_queued(fx, a)
+    } else {
+        SendReply { ok: false, error: "cannot store the thread" }
+    }
+    let harness = if sent.harness.is_empty() { row.harness.clone() } else { sent.harness.clone() }
+    if a.stream_json {
+        print_ask_event("turn_start") { mut w =>
+            w.field_str("thread_id", ASK_THREAD)
+            w.field_str("model", a.model)
+            w.field_str("harness", harness)
+        }
+    }
+    let done = AskProgress {}
+    let end = if sent.ok { follow_ask(fx, a, sent.turn_id, mut done) } else { ThreadReply { turn_id: sent.turn_id, phase: "failed", error: sent.error } }
+    let ok = end.phase == "done"
+    let used = store.run_store< store.UsageSummary>(fx.db) { mut s => s.total_usage_summary() ?? no_usage() }
+    if a.stream_json {
+        // A failed turn leaves its usage out of the database.
+        let usage = if end.phase == "failed" && used.input_tokens < done.used.input_tokens { usage_summary(done.used) } else { used }
+        print_ask_event("turn_end") { mut w =>
+            w.field_bool("ok", ok)
+            w.field_str("thread_id", ASK_THREAD)
+            w.field_str("turn_id", end.turn_id)
+            w.field_str("phase", end.phase)
+            w.field_str("harness", harness)
+            w.field_str("model", a.model)
+            w.field_str("text", end.text)
+            w.field_str("error", end.error)
+            w.field("usage", usage)
+        }
+        return ok
+    }
+    let shown = if a.as_json {
+        std.json.encode(AskReply {
+            ok: ok, thread_id: ASK_THREAD, turn_id: end.turn_id.clone(), phase: end.phase.clone(), harness: sent.harness.clone(), model: a.model.clone(),
+            text: end.text.clone(), error: end.error.clone(), usage: used,
+        })
+    } else {
+        "\nusage: in=${used.input_tokens} out=${used.output_tokens} cache=${used.cache_read_tokens} cost_usd=${used.cost_usd}"
+    }
+    if !ok && !a.as_json {
+        std.sys.Stdio.eprintln("falq ask: turn ${end.phase}: ${end.error}")
+    }
+    cli_print("${shown}\n") && ok
+}
+
+priv fn send_queued(fx: FalqRuntime, a: AskRequest) -> SendReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    let op_id = "ask"
+    let turn_id = "turn:${ASK_THREAD}:${op_id}"
+    let harness = resolved_harness(fx, ASK_THREAD, a.harness)
+    if !a.harness.is_empty() && a.harness != "adk" && harness != a.harness {
+        return SendReply { ok: false, turn_id: turn_id, error: "harness '${a.harness}' is not configured" }
+    }
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: turn_id.clone(),
+        thread_id: ASK_THREAD,
+        op_id: op_id,
+        prompt: a.prompt.clone(),
+        options: agent.TurnOptions { model: a.model.clone(), harness: a.harness.clone(), interaction_mode: a.interaction_mode.clone() },
+    })
+    if res is .Rejected { error } {
+        return SendReply { ok: false, turn_id: turn_id, error: error.clone() }
+    }
+    SendReply { ok: true, turn_id: turn_id, harness: harness }
+}
+
+/// Prints the turn as it goes, its text or its events, and returns how it ended.
+priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskProgress) -> ThreadReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
+    let topic = agent.thread_topic(ASK_THREAD)
+    let seen: u64 = 0u64
+    let streamed = false
+    let as_text = !a.as_json && !a.stream_json
+    let text = AskText.new(if as_text { a.ansi_width } else { 0u64 })
+    loop {
+        let got = lock_state<agent.EventHubState, agent.Catchup>(fx.hub) { mut st => st.catch_up(topic, seen, "") }
+        seen = got.offset
+        for f in got.frames {
+            if f.event == "turn_settled" {
+                let end = std.json.decode<ThreadReply>(f.data) ?? ThreadReply { turn_id: "", phase: "" }
+                if end.turn_id != turn_id { continue }
+                if !streamed && as_text { text.push(end.text) }
+                text.flush()
+                return end
+            }
+            if a.stream_json {
+                print_ask_progress(f, mut done)
+            }
+            let ev = std.json.decode<AskEventWire>(f.data) ?? continue
+            match f.event {
+                "text_delta" => if as_text {
+                    streamed = true
+                    text.push(ev.text)
+                }
+                // Nothing that was said before may wait for the end of the turn.
+                "tool_started" | "step_finished" | "stream_reset" => text.flush()
+                "question_requested" => {
+                    let _ = answer_question_thread(fx, ASK_THREAD, QuestionAnswerRequest { call_id: ev.call_id, answer: "Nobody is here to answer; use your own judgement." })
+                }
+                "secret_requested" => {
+                    let _ = answer_secret_thread(fx, [], ASK_THREAD, SecretAnswerRequest { call_id: ev.call_id, key: ev.key, value: "" })
+                }
+                "confirm_requested" => {
+                    let _ = confirm_thread(fx, ASK_THREAD, ConfirmRequest { approved: false, call_id: ev.call_id })
+                }
+                _ => ()
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(ASK_POLL_MS))
+    }
+}

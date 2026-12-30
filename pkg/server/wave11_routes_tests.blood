@@ -1,0 +1,600 @@
+/// The routes that draw a client in one request, make and clone projects, and serve its file tree.
+namespace server
+
+/// The JSON of `body` at `path`, as the web client sends it.
+priv fn ask_post(path: str, body: str) -> http.TestReq { http.TestReq.post(path).body_json(body).bearer(EDGE_KEY) }
+
+/// What `project_clone_progress` said about `clone_id`, oldest first.
+priv fn clone_events(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, clone_id: str) -> Vec<ProjectCloneEvent> {
+    let all = [std.json.decode<ProjectCloneEvent>(e.data) ?? ProjectCloneEvent { clone_id: "", url: "", status: "unreadable", path: "" } for e in app_events(hub, 0u64) if e.event == "project_clone_progress"]
+    [e.clone() for e in all if e.clone_id == clone_id]
+}
+
+/// Queues a clone past the check of its URL, which refuses the repositories of this machine.
+priv fn queue_clone(fx: FalqRuntime, id: str, url: str, path: str, is_cancelled: bool = false) {
+    std.sync.Shared.with_mutex<Vec<CloneJob>, ()>(fx.clones) { mut all => all.push(CloneJob { id: id.clone(), url: url.clone(), path: path.clone(), name: id.clone(), is_cancelled: is_cancelled }) }
+}
+
+priv fn stored_project(db: store.Store, id: str) -> Option<store.ProjectRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.ProjectRow>>(db) { mut s => s.get_project(id) ?? .None }
+}
+
+test "bootstrap says where each thread comes from, and where projects and scratch threads go" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave11")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let cfg = store.Config.default_config()
+        cfg.workspace.projects_dir = "~/work"
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", "", home)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            for id in ["t", "fork", "sub", "side"] { save_thread(f.db, id, "/repo")? }
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
+                try {
+                    s.set_thread_lineage(store.ThreadLineage { thread_id: "fork", parent_thread_id: "t", root_thread_id: "t", relationship: "fork", forked_from_turn_id: "u1", worktree_path: "/repo/wt", worktree_branch: "b" })?
+                    s.set_thread_lineage(store.ThreadLineage { thread_id: "sub", parent_thread_id: "fork", root_thread_id: "t", relationship: "subagent" })?
+                    s.set_thread_lineage(store.ThreadLineage { thread_id: "side", parent_thread_id: "t", root_thread_id: "t", relationship: "fork", is_side_chat: true })?
+                    .Ok(())
+                } catch { e => .Err(e) }
+            }?
+            let reply = srv.call(http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY))
+            assert reply.status == 200u16
+            let raw = reply.json<std.json.Value>()?
+            // A thread keeps its own fields where they were.
+            assert raw.get("threads")?.at(0u64)?.get("title")?.as_str() is .Some(_) && raw.get("threads")?.at(0u64)?.get("lineage")?.get("root_thread_id")?.as_str() is .Some(_)
+            let first = reply.json<BootstrapReply>()?
+            assert first.scratch_workspace_root == "${home}/.falq/scratch" && first.projects_dir == "${home}/work"
+            assert first.threads.len() == 2u64 && first.child_threads.len() == 2u64
+            let all = first.threads.clone()
+            all.append_cloned(first.child_threads)
+            for t in all { assert t.lineage.thread_id == t.thread.id && t.thread.cwd == "/repo" }
+            assert first.threads.any({ t => t.thread.id == "t" && t.lineage.parent_thread_id.is_empty() })
+            assert first.threads.any({ t => t.lineage == store.ThreadLineage { thread_id: "fork", parent_thread_id: "t", root_thread_id: "t", relationship: "fork", forked_from_turn_id: "u1", worktree_path: "/repo/wt", worktree_branch: "b" } })
+            assert first.child_threads.any({ t => t.thread.id == "sub" && t.lineage.relationship == "subagent" && t.lineage.parent_thread_id == "fork" && t.lineage.root_thread_id == "t" })
+            assert first.child_threads.any({ t => t.thread.id == "side" && t.lineage.is_side_chat })
+        }
+    }
+        }
+    }
+}
+
+test "a snapshot has the end of a thread and all around it, and pages back without a gap" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave11")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let cfg = store.Config.default_config()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", "", home)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            for id in ["t", "other"] { save_thread(f.db, id, root)? }
+            let blobs = store.run_store< Result<Vec<str>, sql.Error>>(f.db) { mut s =>
+                try {
+                    let a = s.put_blob("image/png", "a.png", std.bytes.of_str("AAAA").view_of(), 1i64)?.id
+                    let b = s.put_blob("text/plain", "b.txt", std.bytes.of_str("BB").view_of(), 1i64)?.id
+                    let pictures: Vec<str> = [a.clone(), "gone"]
+                    let waiting: Vec<str> = [b.clone(), a.clone()]
+                    for i in 1i64..=12i64 {
+                        let _ = s.append_turn_item(store.TurnItemRow { id: "i${i}", thread_id: "t", turn_id: "u", kind: "user", content: "say ${i}", attachment_ids_json: if i == 11i64 { std.json.encode(pictures) } else { "[]" } })?
+                        let _ = s.append_turn_item(store.TurnItemRow { id: "o${i}", thread_id: "other", turn_id: "x", kind: "user", content: "not here" })?
+                    }
+                    let _ = s.enqueue_message(store.QueuedMessageRow { id: "q", thread_id: "t", position: 0i64, content: "next", attachments_json: std.json.encode(waiting) })?
+                    s.upsert_pending_request(store.PendingRequestRow { call_id: "live:c", thread_id: "t", turn_id: "live", kind: "approval", payload_json: "{}" })?
+                    s.upsert_pending_request(store.PendingRequestRow { call_id: "x:c", thread_id: "other", turn_id: "x", kind: "approval", payload_json: "{}" })?
+                    s.replace_todos("t", [store.TodoRow { thread_id: "t", id: "1", content: "do" }], 1i64)?
+                    for (id, thread, phase, at) in [("live", "t", "running", 9i64), ("x", "other", "running", 9i64), ("one", "t", "completed", 1i64), ("two", "t", "completed", 2i64), ("bad", "t", "failed", 3i64)] {
+                        s.upsert_durable_turn(store.DurableTurnRow { id: id.clone(), thread_id: thread.clone(), op_id: id.clone(), phase: phase.clone(), prompt: "p", created_at: at })?
+                    }
+                    .Ok([a, b])
+                } catch { e => .Err(e) }
+            }?
+            save_before(f.db, "c1", "one", "${root}/a.txt", "first\nkept\n", 1i64)?
+            save_before(f.db, "c2", "two", "${root}/a.txt", "second\nmore\nkept\n", 2i64)?
+            std.sys.write_text("${root}/a.txt", "kept\n")?
+
+            let path = "/api/v1/threads/t/snapshot"
+            provide { http.SseHub.None, agent.LiveFanout.None } { for _ in 0u64..2u64 { agent.publish_live(f.hub, "thread:t", "thread_updated", "{}") } }
+            let stood = channel_position(f.hub, "thread:t")
+            assert srv.get(path).status == 401u16
+            let reply = srv.call(http.TestReq.get("${path}?tail=5").bearer(EDGE_KEY))
+            assert reply.status == 200u16 && !reply.body_text()?.contains("AAAA")
+            let last = reply.json<ThreadSnapshotReply>()?
+            assert std.text.join([i.id.clone() for i in last.items], " ") == "i8 i9 i10 i11 i12" && last.has_more && last.oldest_seq == last.items[0].seq
+            assert last.offset == 2u64 && last.offset == stood.offset && !last.epoch.is_empty() && last.epoch == stood.epoch
+            assert last.thread is .Some(t) && t.id == "t" && last.lineage is .Some(l) && l.thread_id == "t"
+            assert last.pending_turns.len() == 1u64 && last.pending_turns[0].id == "live"
+            assert last.pending_requests.len() == 1u64 && last.pending_requests[0].call_id == "c"
+            assert last.queue.items.len() == 1u64 && last.queue.items[0].id == "q" && !last.queue.held
+            assert last.todos.len() == 1u64 && last.todos[0].content == "do"
+            let context = srv.call(http.TestReq.get("/api/v1/threads/t/context").bearer(EDGE_KEY)).json<ContextReply>()?
+            assert last.context_tokens > 0i64 && context.breakdown is .Some(b) && b.total_tokens.to_i64() == last.context_tokens
+            // Each once, and none for the blob that is gone.
+            assert last.attachments == [
+                BlobMetaWire { id: blobs[0].clone(), mime_type: "image/png", filename: "a.png", size_bytes: 4i64 },
+                BlobMetaWire { id: blobs[1].clone(), mime_type: "text/plain", filename: "b.txt", size_bytes: 2i64 },
+            ]
+            assert last.recent_turn_files == [
+                TurnFilesSummary { turn_id: "two", ok: true, files: [store.GitFileStat { path: "a.txt", additions: 0u64, deletions: 2u64 }] },
+                TurnFilesSummary { turn_id: "one", ok: true, files: [store.GitFileStat { path: "a.txt", additions: 2u64, deletions: 1u64 }] },
+            ]
+
+            let seen = last.items.clone()
+            let page = last
+            while page.has_more {
+                page = srv.call(http.TestReq.get("${path}?tail=5&before_seq=${page.oldest_seq}").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
+                let grown = page.items.clone()
+                grown.append_move(seen)
+                seen = grown
+            }
+            assert std.text.join([i.content.clone() for i in seen], ",") == std.text.join(["say ${i}" for i in 1i64..=12i64], ",")
+            let before_all = srv.call(http.TestReq.get("${path}?before_seq=${seen[0].seq}").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
+            assert before_all.epoch == "" && before_all.items.is_empty() && !before_all.has_more && before_all.oldest_seq == 0i64
+
+            for (tail, want) in [("", 12u64), ("?tail=0", 1u64), ("?tail=-4", 1u64), ("?tail=9999", 12u64), ("?tail=12", 12u64)] {
+                let got = srv.call(http.TestReq.get("${path}${tail}").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
+                assert got.items.len() == want && got.has_more == (want < 12u64)
+            }
+            let none = srv.call(http.TestReq.get("/api/v1/threads/nope/snapshot").bearer(EDGE_KEY))
+            assert none.status == 200u16 && none.json<ThreadSnapshotReply>()?.thread is .None
+        }
+    }
+        }
+    }
+}
+
+test "a snapshot counts the lines of a turn from its worktree checkpoints, and stops at 4 MiB of text" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave11")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let cfg = store.Config.default_config()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", "", home)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let repo = "${root}/repo"
+            small_repo(repo)?
+            save_thread(f.db, "t", repo)?
+            let before = store.capture_vcs_checkpoint(repo, "t", 1u64)?.ref_name
+            std.sys.write_text("${repo}/a.txt", "two\nthree\n")?
+            std.sys.write_text("${repo}/new file.txt", "x\n")?
+            let after = store.capture_vcs_checkpoint(repo, "t", 2u64)?.ref_name
+            let big = "b".repeat(3_000_000u64)
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
+                try {
+                    for (id, at) in [("u", 1i64), ("open", 2i64)] { s.upsert_durable_turn(store.DurableTurnRow { id: id.clone(), thread_id: "t", op_id: id.clone(), phase: "completed", prompt: "p", created_at: at })? }
+                    s.insert_vcs_checkpoint(store.VcsCheckpointRow { thread_id: "t", turn_id: "u", ordinal: 1i64, scope_id: "t", baseline_ref: before.clone(), post_ref: after.clone(), cwd: repo.clone(), created_at_ms: 1i64 })?
+                    s.insert_vcs_checkpoint(store.VcsCheckpointRow { thread_id: "t", turn_id: "open", ordinal: 2i64, scope_id: "t", baseline_ref: after.clone(), cwd: repo.clone(), created_at_ms: 2i64 })?
+                    for i in 1i64..=3i64 { let _ = s.append_turn_item(store.TurnItemRow { id: "i${i}", thread_id: "t", turn_id: "u", kind: "user", content: big.clone() })? }
+                    .Ok(())
+                } catch { e => .Err(e) }
+            }?
+            // The second answer comes from the cache.
+            for _ in 0u64..2u64 {
+                let got = srv.call(http.TestReq.get("/api/v1/threads/t/snapshot").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
+                assert got.items.len() == 1u64 && got.items[0].id == "i3" && got.has_more
+                assert got.recent_turn_files.len() == 2u64 && got.recent_turn_files[0] == TurnFilesSummary { turn_id: "open", ok: false }
+                assert got.recent_turn_files[1].ok && got.recent_turn_files[1].files == [
+                    store.GitFileStat { path: "a.txt", additions: 2u64, deletions: 1u64 },
+                    store.GitFileStat { path: "new file.txt", additions: 1u64 },
+                ]
+            }
+        }
+    }
+        }
+    }
+}
+
+test "create-new makes a repository in a new directory only, and the scratch project is made once" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave11")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let cfg = store.Config.default_config()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", "", home)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let path = "/api/v1/projects/create-new"
+            let made = srv.call(ask_post(path, "{\"name\":\" My app \"}")).json<ProjectReply>()?
+            assert made.ok && made.project.name == "My app" && made.project.cwd == "${home}/Projects/My app" && made.project.machine_id == "local"
+            assert std.sys.Fs.read_text("${made.project.cwd}/.git/HEAD")?.trim() == "ref: refs/heads/main"
+            assert stored_project(f.db, made.project.id) == .Some(made.project.clone())
+            let events = app_events(f.hub, 0u64)
+            assert events.len() == 1u64 && events[0].event == "project_updated" && std.json.decode<ProjectUpdatedEvent>(events[0].data)?.project == made.project
+            assert srv.call(ask_post(path, "{\"name\":\"x\",\"parent_dir\":\"${root}/a/b\"}")).json<ProjectReply>()?.project.cwd == "${root}/a/b/x"
+
+            // What is there already stays as it is.
+            assert srv.call(ask_post(path, "{\"name\":\"My app\"}")).status == 409u16 && std.sys.Fs.exists("${made.project.cwd}/.git/HEAD")?
+            for bad in ["", " ", ".", "..", ".hidden", "a/b", "/abs", "../up", "a..b", "-flag", "a\\u0000b", "a\\nb", "a\\\\b"] {
+                assert srv.call(ask_post(path, "{\"name\":\"${bad}\"}")).status == 400u16
+            }
+            for more in ["\"parent_dir\":\"rel\"", "\"parent_dir\":\"${root}/a/../c\"", "\"parent_dir\":\"${made.project.cwd}/.git/HEAD\"", "\"machine_id\":\"gpu\""] {
+                assert srv.call(ask_post(path, "{\"name\":\"y\",${more}}")).status == 400u16
+            }
+            assert !std.sys.Fs.exists("${home}/Projects/y")? && !std.sys.Fs.exists("${root}/c")?
+
+            let scratch = "/api/v1/projects/ensure-scratch"
+            let first = srv.call(ask_post(scratch, "{}")).json<ScratchReply>()?
+            assert first.ok && first.project.id == "scratch" && first.scratch_workspace_root == "${home}/.falq/scratch" && first.project.cwd == first.scratch_workspace_root
+            assert std.sys.Fs.stat(first.scratch_workspace_root)?.kind == .Dir
+            let told = app_events(f.hub, 0u64).len()
+            assert srv.call(ask_post(scratch, "{}")).json<ScratchReply>()?.project == first.project && app_events(f.hub, 0u64).len() == told
+            // Its settings outlive a move of the directory.
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s => try s.upsert_project(store.ProjectRow { default_model: "m", ..first.project.clone() }) }?
+            std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c.workspace.scratch_dir = "${root}/elsewhere" }
+            let moved = srv.call(ask_post(scratch, "{}")).json<ScratchReply>()?.project
+            assert moved.cwd == "${root}/elsewhere" && moved.default_model == "m" && stored_project(f.db, "scratch") == .Some(moved)
+        }
+    }
+        }
+    }
+}
+
+test "only the URLs of other machines are cloned, and none names an option, a helper or a file here" {
+    for good in ["https://github.com/o/r.git", "http://[::1]:3000/o/r", "https://user:tok@host/o/r", "ssh://git@host:22/o/r.git", "git@github.com:org/repo", "me@h-1.example:~/r.git"] {
+        assert is_safe_clone_url(good)
+    }
+    for bad in [
+        "", "ext::sh -c id", "ext::sh", "fd::17", "file:///etc", "/etc", "./r", "../r", "r", "-upload-pack=x", "--upload-pack=x", "git://host/r", "ftp://host/r",
+        "https://", "https://host", "https://host/", "https:///r", "ssh://-oProxyCommand=id/r", "ssh://git@-oProxyCommand=id/r", "-x@host:r", "git@-oProxyCommand=id:r",
+        "host:r", "git@host:", "git@host:-r", "git@host::r", "git@host://r", "https://host/a b", "https://host/a\nb", "https://host/a\0b", "a@b@host:r", "HTTPS://host/r",
+    ] {
+        assert !is_safe_clone_url(bad)
+    }
+    assert !is_safe_clone_url("https://host/${"a".repeat(2048u64)}")
+    assert public_clone_url("https://user:tok@host/o/r") == "https://host/o/r" && public_clone_url("https://tok@host/o/r") == "https://host/o/r"
+    assert public_clone_url("ssh://git:pw@host/o/r") == "ssh://git@host/o/r" && public_clone_url("git@host:o/r") == "git@host:o/r"
+    assert repo_name("https://h/o/r.git") == "r" && repo_name("https://h/o/r/") == "r" && repo_name("git@h:r.git") == "r"
+}
+
+test "a clone goes on in the background, becomes a project, and leaves nothing when it fails or is cancelled" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave11")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let cfg = store.Config.default_config()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", "", home)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let stop = std.sync.Shared.new_atomic<bool>(false)
+            defer { std.sync.Shared.release_atomic<bool>(move stop) }
+            let path = "/api/v1/projects/clone"
+            for bad in ["ext::sh -c id", "fd::3", "file://${root}/repo", "-upload-pack=id", "${root}/repo"] {
+                let refused = srv.call(ask_post(path, "{\"url\":\"${bad}\",\"name\":\"n\"}"))
+                assert refused.status == 400u16 && refused.body_text()?.contains("invalid_url")
+            }
+            assert srv.call(ask_post(path, "{\"url\":\"https://host/o/..\"}")).status == 400u16
+            assert app_events(f.hub, 0u64).is_empty() && !std.sys.Fs.exists("${home}/Projects")?
+
+            let queued = srv.call(ask_post(path, "{\"url\":\"https://me:secret@host.invalid/o/r.git\"}")).json<ProjectCloneReply>()?
+            assert queued.ok && queued.path == "${home}/Projects/r" && std.sys.Fs.exists(queued.path)?
+            assert srv.call(ask_post(path, "{\"url\":\"https://host.invalid/o/r.git\"}")).status == 409u16
+            assert srv.call(ask_post("${path}/${queued.clone_id}/cancel", "{}")).json<OkReply>()?.ok && !std.sys.Fs.exists(queued.path)?
+            assert srv.call(ask_post("${path}/${queued.clone_id}/cancel", "{}")).status == 404u16
+            let told = clone_events(f.hub, queued.clone_id)
+            assert std.text.join([e.status.clone() for e in told], " ") == "queued cancelled" && told[0].url == "https://host.invalid/o/r.git"
+            assert !run_next_clone(fx, stop)
+
+            // No URL of this machine gets this far, so these are queued by hand.
+            small_repo("${root}/repo")?
+            for (id, url) in [("good", "${root}/repo"), ("bad", "${root}/none"), ("late", "${root}/repo")] {
+                std.sys.Fs.make_dir_all("${root}/${id}")?
+                queue_clone(fx, id, url, "${root}/${id}", id == "late")
+                assert run_next_clone(fx, stop)
+            }
+            let good = clone_events(f.hub, "good")
+            assert std.text.join([e.status.clone() for e in good], " ") == "cloning completed" && good[1].path == "${root}/good"
+            let .Some(row) = stored_project(f.db, good[1].project_id) else { fail std.NotFound {} }
+            assert row.name == "good" && row.cwd == "${root}/good" && std.sys.Fs.read_text("${row.cwd}/a.txt")? == "one\n"
+            let bad = clone_events(f.hub, "bad")
+            assert std.text.join([e.status.clone() for e in bad], " ") == "cloning failed" && !bad[1].error.is_empty() && !std.sys.Fs.exists("${root}/bad")?
+            assert std.text.join([e.status.clone() for e in clone_events(f.hub, "late")], " ") == "cloning cancelled" && !std.sys.Fs.exists("${root}/late")?
+            assert store.run_store< u64>(f.db, { mut s => (s.list_projects() ?? []).len() }) == 1u64
+
+            // As the server runs it: on its own until `stop` is set, and then what still waits is given up.
+            scope {
+                let worker = fork { clone_task(cell, stop) }
+                queue_clone(fx, "live", "${root}/repo", "${root}/live")
+                let _ = wait_until({ => clone_events(f.hub, "live").len() == 2u64 })
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop) { b => b.store(true, std.sync.Ordering.Release) }
+                std.tasks.Task.join_ok(move worker)
+            }
+            assert std.text.join([e.status.clone() for e in clone_events(f.hub, "live")], " ") == "cloning completed"
+            std.sys.Fs.make_dir_all("${root}/waits")?
+            queue_clone(fx, "waits", "${root}/repo", "${root}/waits")
+            clone_task(cell, stop)
+            assert std.text.join([e.status.clone() for e in clone_events(f.hub, "waits")], " ") == "cancelled" && !std.sys.Fs.exists("${root}/waits")?
+        }
+    }
+        }
+    }
+}
+
+test "cancelling a clone ends its git at once" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, agent.NoopProcessTracker } {
+        let clones = std.sync.Shared.new_mutex<Vec<CloneJob>>([CloneJob { id: "c", url: "", path: "", name: "", is_running: true }])
+        defer { std.sync.Shared.release_mutex<Vec<CloneJob>>(move clones) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        let run = std.sys.Command { program: "/bin/sh", args: ["-c", "echo out; echo err >&2; exit 3"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 }
+        provide { CloneProcess(clones, "c", stop) } {
+            let out = std.sys.Process.run_status(run)?
+            assert out.status is .Code { code: 3u8 } && out.stdout == "out\n" && out.stderr == "err\n"
+            let slow = std.sys.Command { args: ["-c", "sleep 30"], ..run.clone() }
+            let began = std.sys.Clock.now()
+            let late = try std.sys.Process.run_status(std.sys.Command { timeout_ns: 100_000_000u64, ..slow.clone() })
+            assert late is .Err(e) && e.kind == .TimedOut
+            std.sync.Shared.with_mutex<Vec<CloneJob>, ()>(clones) { mut all => all[0].is_cancelled = true }
+            assert (try std.sys.Process.run_status(slow)).is_err()
+            assert std.sys.Clock.now() - began < 15_000_000_000u64
+        }
+    }
+}
+
+test "a file opens at its line in an editor of the list, which gets it as one argument" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave11")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let cfg = store.Config.default_config()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", "", home)?
+        defer { FalqRuntime.close(move fx) }
+        let bin = "${root}/bin"
+        std.sys.Fs.make_dir_all(bin)?
+        let file = "${root}/a $(touch owned); b.txt"
+        std.sys.write_text(file, "x")?
+        std.sys.write_text("${bin}/code", "#!/bin/sh\nprintf '%s\\n' \"$@\" > '${root}/said.part'\nmv '${root}/said.part' '${root}/said'\n")?
+        std.sys.Process.run_status(std.sys.Command { program: "chmod", args: ["755", "${bin}/code"], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 5_000_000_000u64 })?
+        fx.base_child_env = ["PATH=${bin}:/usr/bin:/bin"]
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let path = "/api/v1/shell/open-in-editor"
+            for bad in ["sh", "vim", "code --wait", "/bin/sh", "../code", "Code"] {
+                let refused = srv.call(ask_post(path, "{\"path\":\"${file}\",\"editor\":\"${bad}\"}"))
+                assert refused.status == 400u16 && refused.body_text()?.contains("unknown_editor")
+            }
+            for bad in ["", "rel.txt", "--install-extension=x", "${file}\\u0000"] {
+                assert srv.call(ask_post(path, "{\"path\":\"${bad}\",\"editor\":\"code\"}")).status == 400u16
+            }
+            assert srv.call(ask_post(path, "{\"path\":\"${root}/none\",\"editor\":\"code\"}")).status == 404u16
+            let absent = srv.call(ask_post(path, "{\"path\":\"${file}\",\"editor\":\"zed\"}")).json<OpenInEditorReply>()?
+            assert !absent.ok && absent.error == "'zed' is not installed"
+            assert !std.sys.Fs.exists("${root}/said")?
+
+            // `code` is the one that is installed.
+            let opened = srv.call(ask_post(path, "{\"path\":\"${file}\",\"line\":7}")).json<OpenInEditorReply>()?
+            assert opened.ok && opened.editor == "code"
+            assert wait_until({ => std.sys.Fs.exists("${root}/said") ?? false })
+            assert std.sys.Fs.read_text("${root}/said")? == "--goto\n${file}:7\n"
+            assert !std.sys.Fs.exists("${root}/owned")?
+            assert editor_args("zed", "/a", 3u64) == ["/a:3"] && editor_args("code", "/a", 0u64) == ["/a"]
+        }
+    }
+        }
+    }
+}
+
+test "ignored files and metadata are those of the project alone, and nothing outside it is told" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave11")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let cfg = store.Config.default_config()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", "", home)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+        } {
+            let srv = http.TestServer.new()?
+            let repo = "${root}/repo"
+            small_repo(repo)?
+            std.sys.Fs.make_dir_all("${repo}/sub dir/deep")?
+            std.sys.write_text("${repo}/sub dir/deep/secret.env", "K")?
+            std.sys.write_text("${repo}/sub dir/seen.txt", "12345")?
+            std.sys.write_text("${root}/outside", "x")?
+            std.sys.Fs.symlink("${root}/outside", "${repo}/link")?
+            save_project(f.db, "p", repo)?
+            save_project(f.db, "sub", "${repo}/sub dir")?
+            save_project(f.db, "plain", home)?
+
+            let files = srv.call(http.TestReq.get("/api/v1/projects/p/workspace/ignored-files").bearer(EDGE_KEY)).json<IgnoredFilesReply>()?
+            let names = files.paths.clone()
+            names.sort()
+            assert files.ok && !files.truncated && names == ["secret.env", "sub dir/deep/secret.env"]
+            assert srv.call(http.TestReq.get("/api/v1/projects/sub/workspace/ignored-files").bearer(EDGE_KEY)).json<IgnoredFilesReply>()?.paths == ["deep/secret.env"]
+            let plain = srv.call(http.TestReq.get("/api/v1/projects/plain/workspace/ignored-files").bearer(EDGE_KEY)).json<IgnoredFilesReply>()?
+            assert plain.ok && plain.paths.is_empty()
+            let _ = git_in(repo, ["worktree", "add", "-q", "-b", "side", "${root}/side"])?
+            std.sys.write_text("${root}/side/secret.env", "K")?
+            assert srv.call(http.TestReq.get("/api/v1/projects/p/workspace/ignored-files?cwd=${root}/side").bearer(EDGE_KEY)).json<IgnoredFilesReply>()?.paths == ["secret.env"]
+            assert srv.call(http.TestReq.get("/api/v1/projects/p/workspace/ignored-files?cwd=${home}").bearer(EDGE_KEY)).status == 403u16
+
+            let meta = "/api/v1/projects/p/workspace/metadata"
+            let file = srv.call(http.TestReq.get("${meta}?path=sub%20dir/seen.txt").bearer(EDGE_KEY)).json<WorkspaceMetadataReply>()?
+            assert file.ok && file.path == "sub dir/seen.txt" && file.exists && file.is_file && !file.is_dir && file.size_bytes == 5u64 && file.mtime_ms > 1_600_000_000_000i64
+            let dir = srv.call(http.TestReq.get("${meta}?path=sub%20dir").bearer(EDGE_KEY)).json<WorkspaceMetadataReply>()?
+            assert dir.exists && dir.is_dir && !dir.is_file
+            let none = srv.call(http.TestReq.get("${meta}?path=no/such").bearer(EDGE_KEY)).json<WorkspaceMetadataReply>()?
+            assert none.ok && !none.exists && !none.is_dir && !none.is_file && none.path == "no/such"
+            for bad in ["../outside", "sub%20dir/../../outside", "%2Fetc%2Fpasswd", "link", "a%00b"] {
+                let status = srv.call(http.TestReq.get("${meta}?path=${bad}").bearer(EDGE_KEY)).status
+                assert status == 400u16 || status == 403u16
+            }
+            assert srv.call(http.TestReq.get("${meta}?path=a.txt&cwd=${root}").bearer(EDGE_KEY)).status == 403u16
+            assert srv.call(http.TestReq.get("/api/v1/projects/nope/workspace/metadata?path=a").bearer(EDGE_KEY)).status == 404u16
+        }
+    }
+        }
+    }
+}

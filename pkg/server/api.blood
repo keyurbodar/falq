@@ -1,0 +1,1693 @@
+/// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite`, W-TinyLFU, AES-256-GCM Vault, JWT, `pkg/decimal`) and `pkg/agent`.
+namespace server
+
+@derive(std.Json)
+pub struct MermaidRequest {
+    pub diagram: str
+    pub theme: str = "light"
+}
+
+@derive(std.Json)
+pub struct MermaidReply {
+    pub ok: bool
+    pub svg: str
+}
+
+/// Every route runs on a worker pool, never on the reactor. The calls that unblock a running turn
+/// ([[CONTROL_OPERATIONS]]) have workers of their own: behind the others they could queue behind the very turns
+/// that wait for them. [[FalqEdge]] answers health and stats on the reactor.
+@derive(http.Api)
+pub shareable service FalqApi {
+    @http.get(path: "/api/v1/harnesses", body_plan: .Worker)
+    fn harnesses() -> HarnessesReply
+
+    @http.get(path: "/api/v1/models", body_plan: .Worker)
+    fn list_models() -> ModelsCatalogReply
+
+    @http.post(path: "/api/v1/models/refresh", body_plan: .Worker)
+    fn refresh_models() -> ModelsCatalogReply
+
+    @http.get(path: "/api/v1/commands", body_plan: .Worker)
+    fn commands() -> CommandsReply
+
+    @http.post(path: "/api/v1/diff", body_plan: .Worker)
+    fn diff(body: DiffRequest) -> DiffReply
+
+    /// The latest threads, without subagents and side chats unless `include_children` is set.
+    @http.get(path: "/api/v1/threads", body_plan: .Worker)
+    @http.query_params(include_children: "include_children")
+    fn list_threads(include_children: Option<bool>) -> ThreadsReply
+
+    @http.post(path: "/api/v1/threads", body_plan: .Worker)
+    fn upsert_thread(body: store.ThreadRow) -> CreateThreadReply
+
+    @http.get(path: "/api/v1/threads/{id}", body_plan: .Worker)
+    fn get_thread(id: str) -> ThreadDetailReply
+
+    @http.get(path: "/api/v1/threads/{id}/session", body_plan: .Worker)
+    fn get_thread_session(id: str) -> ThreadSessionReply
+
+    @http.delete(path: "/api/v1/threads/{id}", body_plan: .Worker)
+    fn delete_thread(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/fork", body_plan: .Worker)
+    fn fork_thread(id: str, body: ForkRequest) -> ForkReply
+
+    @http.post(path: "/api/v1/threads/{id}/send", body_plan: .Worker)
+    @http.headers(traceparent: "traceparent", tracestate: "tracestate")
+    fn send_turn(id: str, body: SendRequest, traceparent: Option<str>, tracestate: Option<str>) -> SendReply
+
+    @http.post(path: "/api/v1/threads/{id}/steer", body_plan: .Worker)
+    @http.headers(traceparent: "traceparent", tracestate: "tracestate")
+    fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply
+
+    /// The body, if any, is an [[AbortRequest]].
+    @http.post(path: "/api/v1/threads/{id}/abort", body_plan: .Worker)
+    @http.raw_body(body)
+    fn abort_turn(id: str, body: [u8]) -> OkReply
+
+    /// Ends the thread's turn at once and kills every process it started, for when it does not react to an abort.
+    @http.post(path: "/api/v1/threads/{id}/force-stop", body_plan: .Worker)
+    fn force_stop_turn(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/confirm", body_plan: .Worker)
+    fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/answer", body_plan: .Worker)
+    fn answer_question(id: str, body: QuestionAnswerRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/secret", body_plan: .Worker)
+    fn answer_secret(id: str, body: SecretAnswerRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/link-answer", body_plan: .Worker)
+    fn answer_link(id: str, body: LinkAnswerRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/handoff-answer", body_plan: .Worker)
+    fn answer_handoff(id: str, body: HandoffAnswerRequest) -> OkReply
+
+    @http.get(path: "/api/v1/turns/pending", body_plan: .Worker)
+    fn pending_turns() -> PendingTurnsReply
+
+    @http.get(path: "/api/v1/projects", body_plan: .Worker)
+    fn list_projects() -> ProjectsReply
+
+    @http.post(path: "/api/v1/projects", body_plan: .Worker)
+    fn upsert_project(body: store.ProjectRow) -> OkReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/machines", body_plan: .Worker)
+    fn list_machines() -> MachinesReply
+
+    @http.post(path: "/api/v1/machines", body_plan: .Worker)
+    fn upsert_machine(body: store.MachineRow) -> OkReply
+
+    @http.post(path: "/api/v1/machines/token", body_plan: .Worker)
+    fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply
+
+    @http.get(path: "/api/v1/machines/{id}/harnesses", body_plan: .Worker)
+    fn machine_harnesses(id: str) -> HarnessesReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/machines/{id}/git/worktree", body_plan: .Worker)
+    fn machine_git_worktree(id: str, body: MachineWorktreeRequest) -> MachineWorktreeReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/machines/{id}/fs/entries", body_plan: .Worker)
+    fn machine_fs_entries(id: str, body: MachineFsEntriesRequest) -> MachineFsEntriesReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/routines", body_plan: .Worker)
+    fn list_routines() -> http.Response
+
+    @http.post(path: "/api/v1/routines", body_plan: .Worker)
+    @http.raw_body(body)
+    fn upsert_routine(body: [u8]) -> OkReply
+
+    @http.delete(path: "/api/v1/routines/{id}", body_plan: .Worker)
+    fn delete_routine(id: str) -> OkReply fails { http.Answered }
+
+    /// Runs it now, whatever its schedule and watched output say, and even when it is switched off.
+    @http.post(path: "/api/v1/routines/{id}/run", body_plan: .Worker)
+    fn run_routine_now(id: str) -> RoutineRunReply fails { http.Answered }
+
+    /// Puts a summary in the place of all but the last messages, for the turns to come.
+    /// The body, if any, is a [[CompactRequest]].
+    @http.post(path: "/api/v1/threads/{id}/compact", body_plan: .Worker)
+    @http.raw_body(body)
+    fn compact_thread(id: str, body: [u8]) -> CompactReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/checkpoints", body_plan: .Worker)
+    fn save_checkpoint(body: store.CheckpointRow) -> OkReply
+
+    @http.post(path: "/api/v1/checkpoints/{turn_id}/undo", body_plan: .Worker)
+    fn undo_turn(turn_id: str) -> UndoReply
+
+    @http.post(path: "/api/v1/vault/set", body_plan: .Worker)
+    fn vault_set(body: VaultSetRequest) -> OkReply
+
+    @http.post(path: "/api/v1/vault/get", body_plan: .Worker)
+    fn vault_get(body: VaultGetRequest) -> VaultGetReply
+
+    @http.delete(path: "/api/v1/vault/{key}", body_plan: .Worker)
+    fn vault_del(key: str) -> OkReply
+
+    @http.get(path: "/api/v1/usage", body_plan: .Worker)
+    fn usage() -> store.UsageSummary
+
+    @http.get(path: "/api/v1/memory/core", body_plan: .Worker)
+    fn list_core_memory() -> CoreMemoryReply
+
+    @http.post(path: "/api/v1/memory/core", body_plan: .Worker)
+    fn set_core_memory(body: store.CoreMemoryBlock) -> OkReply
+
+    @http.post(path: "/api/v1/memory/archive", body_plan: .Worker)
+    fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply
+
+    @http.post(path: "/api/v1/memory/search", body_plan: .Worker)
+    fn search_memory(body: MemorySearchRequest) -> ArchivalMemoryReply
+
+    @http.post(path: "/api/v1/memory/daily", body_plan: .Worker)
+    fn append_daily_log(body: store.DailyLogRow) -> OkReply
+
+    @http.get(path: "/api/v1/memory/daily/{day}", body_plan: .Worker)
+    fn list_daily_logs(day: str) -> DailyLogsReply
+
+    @http.get(path: "/api/v1/mcp/tools", body_plan: .Worker)
+    fn mcp_gateway_view() -> agent.McpGatewayView
+
+    @http.post(path: "/api/v1/mcp/tools", body_plan: .Worker)
+    fn register_mcp_tool(body: store.McpToolRow) -> OkReply
+
+    @http.post(path: "/api/v1/mcp/search", body_plan: .Worker)
+    fn search_mcp_tools(body: McpSearchRequest) -> McpSearchReply
+
+    @http.get(path: "/api/v1/mcp/resources", body_plan: .Worker)
+    fn list_mcp_resources() -> McpResourcesReply
+
+    @http.post(path: "/api/v1/mcp/resources/read", body_plan: .Worker)
+    fn read_mcp_resource(body: McpReadResourceRequest) -> McpTextReply
+
+    @http.get(path: "/api/v1/mcp/prompts", body_plan: .Worker)
+    fn list_mcp_prompts() -> McpPromptsReply
+
+    @http.post(path: "/api/v1/mcp/prompts/get", body_plan: .Worker)
+    fn get_mcp_prompt(body: McpGetPromptRequest) -> McpTextReply
+
+    @http.get(path: "/api/v1/mcp/gateway", body_plan: .Worker)
+    fn mcp_gateway() -> McpGatewayReply
+
+    /// Begins an OAuth login to an HTTP MCP server; the user opens the `authorize_url` it answers.
+    @http.post(path: "/api/v1/mcp/{server}/oauth/start", body_plan: .Worker)
+    fn start_mcp_oauth(server: str, body: McpOAuthStartBody) -> McpOAuthStartReply
+
+    /// Where the authorization server sends the user back. The token it is traded for goes to the vault.
+    @http.get(path: "/api/v1/mcp/{server}/oauth/callback", body_plan: .Worker)
+    @http.query_params(code: "code", state: "state")
+    fn finish_mcp_oauth(server: str, code: str, state: str) -> OkReply
+
+    /// Completes an MCP OAuth login from a pasted/forwarded callback URL and seals the token in the vault.
+    @http.post(path: "/api/v1/mcp/{server}/oauth/complete", body_plan: .Worker)
+    fn complete_mcp_oauth_callback(server: str, body: McpOAuthCompleteRequest) -> OkReply
+
+    @http.get(path: "/api/v1/plugins", body_plan: .Worker)
+    fn list_plugins() -> PluginsReply
+
+    @http.post(path: "/api/v1/plugins", body_plan: .Worker)
+    fn register_plugin(body: agent.PluginManifest) -> OkReply
+
+    @http.delete(path: "/api/v1/plugins/{id}", body_plan: .Worker)
+    fn delete_plugin(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/plugins/{id}/vault/set", body_plan: .Worker)
+    fn plugin_vault_set(id: str, body: VaultSetRequest) -> OkReply
+
+    @http.post(path: "/api/v1/plugins/{id}/vault/get", body_plan: .Worker)
+    fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply
+
+    @http.post(path: "/api/v1/hooks/dispatch", body_plan: .Worker)
+    fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport
+
+    @http.get(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
+    fn list_todos(id: str) -> TodosReply
+
+    @http.post(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
+    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/search", body_plan: .Worker)
+    fn search_threads(body: ThreadSearchRequest) -> ThreadSearchReply
+
+    /// The messages of one thread that have every word of `query`, and what else in it has the whole query: thoughts, calls of
+    /// tools and their results.
+    @http.post(path: "/api/v1/threads/{id}/search", body_plan: .Worker)
+    fn search_thread_events(id: str, body: ThreadEventSearchRequest) -> ThreadEventSearchReply
+}
+
+/// Secondary operational routes (terminals, worktrees, subagents, blobs, webhooks, traces, logs,
+/// mermaid, docs, config reload, extensions, and git), split from [[FalqApi]] to keep each `@derive(http.Api)`
+/// expansion compact and composable.
+@derive(http.Api)
+pub shareable service FalqOpsApi {
+    @http.post(path: "/api/v1/terminals/pty", body_plan: .Worker)
+    fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered }
+
+    @http.get(path: "/api/v1/terminals", body_plan: .Worker)
+    fn list_terminals() -> TerminalsReply
+
+    @http.post(path: "/api/v1/terminals/open", body_plan: .Worker)
+    fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo
+
+    @http.post(path: "/api/v1/terminals/{id}/exec", body_plan: .Worker)
+    fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply
+
+    @http.post(path: "/api/v1/terminals/{id}/resize", body_plan: .Worker)
+    fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply
+
+    @http.get(path: "/api/v1/terminals/{id}/screen", body_plan: .Worker)
+    fn screen_terminal(id: str) -> TerminalScreenReply
+
+    /// Erases the screen and scrollback of a terminal, here and on every client that shows it.
+    @http.post(path: "/api/v1/terminals/{id}/clear", body_plan: .Worker)
+    fn clear_terminal(id: str) -> OkReply
+
+    @http.delete(path: "/api/v1/terminals/{id}", body_plan: .Worker)
+    fn close_terminal(id: str) -> OkReply
+
+    /// Starts the harness once to learn its models, modes, commands and capabilities. The body, if any, is a
+    /// [[HarnessProbeRequest]].
+    @http.post(path: "/api/v1/harnesses/{id}/probe", body_plan: .Worker)
+    @http.raw_body(body)
+    fn probe_harness(id: str, body: [u8]) -> HarnessStatusReply fails { http.Answered }
+
+    /// What the last probe of each harness found.
+    @http.get(path: "/api/v1/harnesses/status", body_plan: .Worker)
+    fn harness_status() -> HarnessStatusesReply
+
+    /// The skills and commands there are for work in the directory `cwd`, with a person's own and the harnesses'. Without
+    /// `cwd` those of no project.
+    @http.get(path: "/api/v1/harnesses/catalog", body_plan: .Worker)
+    @http.query_params(cwd: "cwd")
+    fn harness_catalog(cwd: Option<str>) -> HarnessCatalogReply fails { http.Answered }
+
+    /// The conversations the agent has stored for `cwd`, or for the directory of `thread_id`.
+    @http.get(path: "/api/v1/harnesses/{id}/sessions", body_plan: .Worker)
+    @http.query_params(thread_id: "thread_id", cwd: "cwd", cursor: "cursor")
+    fn harness_sessions(id: str, thread_id: Option<str>, cwd: Option<str>, cursor: Option<str>) -> agent.AcpSessionPage fails { http.Answered }
+
+    @http.post(path: "/api/v1/harnesses/{id}/sessions", body_plan: .Worker)
+    fn use_harness_session(id: str, body: HarnessSessionRequest) -> HarnessSessionReply fails { http.Answered }
+
+    @http.delete(path: "/api/v1/harnesses/{id}/sessions/{session_id}", body_plan: .Worker)
+    @http.query_params(thread_id: "thread_id")
+    fn delete_harness_session(id: str, session_id: str, thread_id: Option<str>) -> OkReply fails { http.Answered }
+
+    /// The agents of the official ACP registry whose name or description has every word of `q`.
+    @http.get(path: "/api/v1/acp-registry", body_plan: .Worker)
+    @http.query_params(q: "q")
+    fn acp_registry(q: Option<str>) -> AcpRegistryReply fails { http.Answered }
+
+    /// Configures an agent of the registry as a harness.
+    @http.post(path: "/api/v1/acp-registry/install", body_plan: .Worker)
+    fn install_acp_agent(body: AcpInstallRequest) -> AcpInstallReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/git/worktree/create", body_plan: .Worker)
+    fn worktree_create(body: WorktreeRequest) -> WorktreeReply
+
+    @http.post(path: "/api/v1/git/worktree/remove", body_plan: .Worker)
+    fn worktree_remove(body: WorktreeRequest) -> OkReply
+
+    /// The orchestrator tools for external harnesses, over MCP. The token of a turn is its only credential, so the edge
+    /// lets it through without a bearer token of the server.
+    /// A call of `html_render` holds a page of up to 2 MiB, which JSON makes longer.
+    @http.post(path: "/mcp/orchestrator", public: true, body_plan: .Worker, max_body: 8388608)
+    @http.request(req)
+    fn orchestrator_mcp(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/v1/subagents", body_plan: .Worker)
+    fn list_subagents() -> SubagentsReply
+
+    @http.post(path: "/api/v1/subagents/delegate", body_plan: .Worker)
+    fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply
+
+    @http.post(path: "/api/v1/subagents/{id}/cancel", body_plan: .Worker)
+    fn cancel_subagent(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/blobs", body_plan: .Worker, max_body: 26214400)
+    fn upload_blob(body: BlobUploadRequest) -> BlobUploadReply
+
+    @http.get(path: "/api/v1/blobs/{id}", body_plan: .Worker)
+    fn get_blob(id: str) -> BlobGetReply
+
+    @http.delete(path: "/api/v1/blobs/{id}", body_plan: .Worker)
+    fn delete_blob(id: str) -> OkReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/webhooks", body_plan: .Worker)
+    fn list_webhooks() -> WebhooksReply
+
+    @http.post(path: "/api/v1/webhooks", body_plan: .Worker)
+    fn upsert_webhook(body: store.WebhookRow) -> OkReply
+
+    @http.delete(path: "/api/v1/webhooks/{id}", body_plan: .Worker)
+    fn delete_webhook(id: str) -> OkReply
+
+    /// Delivery from an outside provider. The signature is its only credential, so the edge lets it through
+    /// without a bearer token.
+    @http.post(path: "/api/v1/webhooks/{id}", public: true, body_plan: .Worker)
+    @http.request(req)
+    fn receive_webhook(id: str, req: http.Request) -> WebhookTriggerReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/webhooks/{id}/trigger", body_plan: .Worker)
+    fn trigger_webhook(id: str, body: WebhookTriggerRequest) -> WebhookTriggerReply
+
+    @http.get(path: "/api/v1/traces", body_plan: .Worker)
+    fn list_traces() -> TracesReply
+
+    /// The latest log records, oldest first; 100 of them unless `limit` says otherwise.
+    @http.get(path: "/api/v1/logs", body_plan: .Worker)
+    @http.query_params(limit: "limit")
+    fn list_logs(limit: Option<u64>) -> LogsReply
+
+    /// Draws a flowchart, sequence, state or pie diagram. A kind that is not drawn here gets 422 `unsupported_diagram`, and a
+    /// mistake in the source 400 `invalid_diagram`.
+    @http.post(path: "/api/v1/mermaid/render", body_plan: .Worker)
+    fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/docs", body_plan: .Worker)
+    fn list_documents() -> DocumentsReply
+
+    /// The documents with every word of `q` in their title or text, last updated first; without `q` the newest.
+    @http.get(path: "/api/v1/documents/search", body_plan: .Worker)
+    fn search_documents(q: Option<str>, limit: Option<i64>) -> DocumentsReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/docs", body_plan: .Worker)
+    fn upsert_document(body: store.DocumentRow) -> DocumentReply
+
+    @http.get(path: "/api/v1/docs/{id}", body_plan: .Worker)
+    fn get_document(id: str) -> DocumentReply
+
+    @http.get(path: "/api/v1/docs/{id}/revisions", body_plan: .Worker)
+    fn list_document_revisions(id: str) -> DocumentRevisionsReply
+
+    @http.delete(path: "/api/v1/docs/{id}", body_plan: .Worker)
+    fn delete_document(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/config/reload", body_plan: .Worker)
+    fn reload_config() -> ConfigReloadReply
+
+    /// Switches an extension on or off in the user's `config.toml`.
+    @http.post(path: "/api/v1/extensions/{id}/toggle", body_plan: .Worker)
+    fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply
+
+    @http.post(path: "/api/v1/extensions/install", body_plan: .Worker)
+    fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply
+
+    @http.delete(path: "/api/v1/extensions/{id}", body_plan: .Worker)
+    fn delete_extension(id: str) -> OkReply
+
+    /// Runs a command of an extension, named `<extension>:<command>`, or just `<command>` when only one has it.
+    @http.post(path: "/api/v1/commands/{id}", body_plan: .Worker)
+    fn exec_command(id: str, body: CommandExecRequest) -> CommandExecReply
+
+    @http.post(path: "/api/v1/git/status", body_plan: .Worker)
+    fn git_status(body: GitDirRequest) -> GitStatusReply
+
+    @http.post(path: "/api/v1/git/branches", body_plan: .Worker)
+    fn git_branches(body: GitDirRequest) -> GitBranchesReply
+
+    @http.post(path: "/api/v1/git/log", body_plan: .Worker)
+    fn git_log(body: GitDirRequest) -> GitLogReply
+
+    /// The uncommitted changes, with untracked files unless only the `staged` ones are asked for; or those of a commit or
+    /// since a base.
+    @http.post(path: "/api/v1/git/diff", body_plan: .Worker)
+    fn git_diff(body: GitDirRequest) -> GitDiffReply
+
+    @http.post(path: "/api/v1/git/file-at-ref", body_plan: .Worker)
+    fn git_file_at_ref(body: GitFileAtRefRequest) -> GitFileAtRefReply
+
+    /// How far the branch is from the one it tracks, as of the last fetch.
+    @http.post(path: "/api/v1/git/upstream", body_plan: .Worker)
+    fn git_upstream(body: GitDirRequest) -> GitUpstreamReply
+
+    @http.post(path: "/api/v1/git/init", body_plan: .Worker)
+    fn git_init(body: GitDirRequest) -> OkReply
+
+    @http.post(path: "/api/v1/git/branch/create", body_plan: .Worker)
+    fn git_branch_create(body: GitBranchCreateRequest) -> OkReply
+
+    @http.post(path: "/api/v1/git/worktrees", body_plan: .Worker)
+    fn git_worktrees(body: GitDirRequest) -> GitWorktreesReply
+
+    @http.post(path: "/api/v1/git/commit", body_plan: .Worker)
+    fn git_commit(body: GitCommitRequest) -> OkReply
+}
+
+pub layer FalqApiLive(
+    db_ref: store.Store,
+    vault_key: Vec<u8>,
+    jwt_secret: str,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqApi needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
+    fn harnesses() -> HarnessesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        HarnessesReply { harnesses: installed_harnesses(fx) }
+    }
+
+    fn list_models() -> ModelsCatalogReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ModelsCatalogReply { models: cached_models(fx) ?? discover_models(fx) }
+    }
+
+    fn refresh_models() -> ModelsCatalogReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ModelsCatalogReply { models: discover_models(fx) }
+    }
+
+    fn commands() -> CommandsReply { CommandsReply { commands: agent.builtin_commands() } }
+
+    fn diff(body: DiffRequest) -> DiffReply {
+        DiffReply {
+            patch: store.unified_diff(store.DiffInput {
+                a: body.a.clone(),
+                b: body.b.clone(),
+                label_a: body.label_a.clone(),
+                label_b: body.label_b.clone(),
+            }),
+        }
+    }
+
+    fn list_threads(include_children: Option<bool>) -> ThreadsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if !(include_children ?? false) {
+            return ThreadsReply { threads: store.run_store< Vec<store.ThreadRow>>(db_ref) { mut s => s.list_top_level_threads(200i64) ?? [] } }
+        }
+        let out = store.run_store< Vec<store.ThreadRow>>(db_ref) { mut s => s.list_threads(200i64) ?? [] }
+        ThreadsReply { threads: out }
+    }
+
+    fn upsert_thread(body: store.ThreadRow) -> CreateThreadReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let clean_cwd = if !body.cwd.is_empty() && (body.machine_id.is_empty() || body.machine_id == "local") {
+            std.path.normalize(body.cwd)
+        } else {
+            body.cwd.clone()
+        }
+        let normalized = store.ThreadRow { cwd: clean_cwd, ..body.clone() }
+        let own_dir = match claim_scratch_dir(fx, normalized) {
+            .Ok(dir) => dir
+            .Err(why) => return CreateThreadReply { ok: false, error: why }
+        }
+        let asked = if own_dir.is_empty() { normalized } else { store.ThreadRow { cwd: own_dir.clone(), ..normalized } }
+        // Published before the store is free again, so events come in the order of the writes.
+        let created = store.run_store< CreateThreadReply>(db_ref) { mut s =>
+            if (try save_thread_in(mut s, asked, own_dir)) is .Err(e) { return CreateThreadReply { ok: false, error: std.text.show(e) } }
+            let stored = s.get_thread(body.id) ?? .None
+            if stored is .Some(row) { publish_whole_thread(hub, mut s, row) }
+            CreateThreadReply { ok: true, thread: stored }
+        }
+        if created.thread is .Some(t) {
+            let _ = emit_live_commit(fx, live.CommitRecord {
+                table: live.TABLE_THREADS,
+                scope: "",
+                row_id: t.id.clone(),
+                op: .Upsert,
+                changed_cols: live.COL_ALL,
+                sort_key: t.updated_at,
+                payload_json: std.json.encode(t),
+            })
+        }
+        created
+    }
+
+    fn get_thread(id: str) -> ThreadDetailReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let (row, events) = store.run_store< (Option<store.ThreadRow>, Vec<store.EventRow>)>(db_ref) { mut s =>
+            let r = s.get_thread(id) ?? .None
+            (r.clone(), if r is .Some(_) { s.list_events(id, 500i64) ?? [] } else { [] })
+        }
+        let reply = thread_detail(row, events)
+        if reply.found {
+            let (ho, fb, settled, hib) = store.run_store< (str, str, str, str)>(db_ref) { mut s =>
+                (
+                    (s.get_meta("thread_handoff:${id}") ?? .None) ?? "",
+                    (s.get_meta("thread_feedback:${id}") ?? .None) ?? "",
+                    (s.get_meta("thread_auto_settle:${id}") ?? .None) ?? "",
+                    (s.get_meta("thread_hibernated:${id}") ?? .None) ?? "",
+                )
+            }
+            reply.handoff_json = ho
+            reply.feedback_json = fb
+            reply.auto_settled_at = settled
+            reply.hibernated_at = hib
+        }
+        reply
+    }
+
+    fn get_thread_session(id: str) -> ThreadSessionReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        thread_session(fx, id)
+    }
+
+    fn delete_thread(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = abort_thread(fx, id)
+        drop_thread_checkpoints(fx, id)
+        let prev = load_thread(fx, id)
+        let cwd = if prev is .Some(t) { t.cwd.clone() } else { "" }
+        let machine_id = if prev is .Some(t) { t.machine_id.clone() } else { "" }
+        let deleted = store.run_store< Result<(), sql.Error>>(db_ref) { mut s =>
+            let done = try s.delete_thread(id)
+            if done.is_ok() {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_removed", std.json.encode(ThreadRemovedEvent { thread_id: id.clone() }))
+            }
+            done
+        }
+        close_kept_agents(fx, id)
+        forget_turn_work(fx)
+        if deleted.is_ok() {
+            drop_scratch_dir(fx, cwd, machine_id)
+            let _ = emit_live_commit(fx, live.CommitRecord {
+                table: live.TABLE_THREADS,
+                scope: "",
+                row_id: id.clone(),
+                op: .Delete,
+                changed_cols: live.COL_ALL,
+            })
+        }
+        ok_reply(deleted)
+    }
+
+    fn fork_thread(id: str, body: ForkRequest) -> ForkReply {
+        let input = store.ForkThreadInput {
+            source_id: id.clone(),
+            new_id: body.new_id.clone(),
+            title: body.title.clone(),
+            machine_id: body.machine_id.clone(),
+            cwd: body.cwd.clone(),
+            now_ms: wall_ms(),
+            forked_from_turn_id: body.up_to_turn_id.clone(),
+            is_side_chat: body.side_chat,
+        }
+        let refusal = ""
+        let forked = store.run_store< Option<store.ThreadRow>>(db_ref) { mut s =>
+            if !body.up_to_turn_id.is_empty() {
+                match last_event_of_turn(mut s, id, body.up_to_turn_id) {
+                    .Ok(seq) => { input.up_to_event_seq = seq }
+                    .Err(why) => {
+                        refusal = why
+                        return .None
+                    }
+                }
+            }
+            let made: Option<store.ThreadRow> = match try s.fork_thread(input) {
+                .Ok(row) => {
+                    if row is .None { refusal = "no thread '${id}'" }
+                    row
+                }
+                .Err(e) => {
+                    refusal = std.text.show(e)
+                    .None
+                }
+            }
+            if made is .Some(t) {
+                let _ = (try backfill_timeline(mut s, t.id)).is_ok()
+                // Its lineage tells a side chat, which thread lists leave out.
+                publish_whole_thread(hub, mut s, t)
+            }
+            made
+        }
+        ForkReply { ok: forked is .Some(_), thread: forked, error: refusal }
+    }
+
+    fn send_turn(id: str, body: SendRequest, traceparent: Option<str>, tracestate: Option<str>) -> SendReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let reply = send_from_client(fx, id, body, trace_parent(traceparent, tracestate))
+        if reply.ok && !reply.turn_id.is_empty() && !reply.deduplicated && reply.phase == "queued" {
+            let now_ms = wall_ms()
+            let _ = store.run_store< Result<i64, sql.Error>>(db_ref) { mut s =>
+                let _ = (try backfill_timeline(mut s, id)).is_ok()
+                try s.append_turn_item(store.TurnItemRow {
+                    id: "${reply.turn_id}:user",
+                    thread_id: id.clone(),
+                    turn_id: reply.turn_id.clone(),
+                    kind: "user",
+                    content: body.prompt.clone(),
+                    meta_json: "{}",
+                    attachment_ids_json: std.json.encode(body.attachment_ids),
+                    created_at: now_ms,
+                })
+            }
+        }
+        reply
+    }
+
+    fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        steer_from_user(fx, id, body.prompt, trace_parent(traceparent, tracestate), body.op_id)
+    }
+
+    fn abort_turn(id: str, body: [u8]) -> OkReply {
+        let asked = AbortRequest {}
+        if !body.is_empty() {
+            match try std.json.decode<AbortRequest>(std.text.from_utf8_lossy(body)) {
+                .Ok(a) => { asked = a }
+                .Err(_) => return OkReply { ok: false, error: "the body must be a JSON object" }
+            }
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        OkReply { ok: abort_from_user(fx, id, asked.hold_queue) }
+    }
+
+    fn force_stop_turn(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        OkReply { ok: force_stop_thread(fx, id) }
+    }
+
+    fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        decide_thread(fx, id, body)
+    }
+
+    fn answer_question(id: str, body: QuestionAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_question_thread(fx, id, body)
+    }
+
+    fn answer_secret(id: str, body: SecretAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_secret_thread(fx, vault_key.view_of(), id, body)
+    }
+
+    fn answer_link(id: str, body: LinkAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_link_thread(fx, id, body)
+    }
+
+    fn answer_handoff(id: str, body: HandoffAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_handoff_thread(fx, id, body)
+    }
+
+    fn pending_turns() -> PendingTurnsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let waiting = waiting_thread_ids(fx)
+        store.run_store< PendingTurnsReply>(db_ref) { mut s =>
+            PendingTurnsReply { turns: s.list_incomplete_turns() ?? [], pending_requests: pending_cards(mut s), waiting_thread_ids: waiting.clone() }
+        }
+    }
+
+    fn list_projects() -> ProjectsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let out = store.run_store< Vec<store.ProjectRow>>(db_ref) { mut s => s.list_projects() ?? [] }
+        ProjectsReply { projects: out }
+    }
+
+    fn upsert_project(body: store.ProjectRow) -> OkReply fails { http.Answered } {
+        if !body.ui_meta_json.is_empty() { check_json_object("ui_meta_json", body.ui_meta_json, PROJECT_UI_META_MAX_BYTES)? }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let row = store.ProjectRow { cwd: checked_root(body.cwd, is_local(body), fx.home_dir)?, ..body.clone() }
+        defer note_new_workspace(fx)
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s =>
+            let done = try s.upsert_project(row)
+            if done.is_ok() && (s.get_project(body.id) ?? .None) is .Some(saved) {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: saved }))
+            }
+            done
+        })
+    }
+
+    fn list_machines() -> MachinesReply {
+        let out = store.run_store< Vec<store.MachineRow>>(db_ref) { mut s => s.list_machines() ?? [] }
+        MachinesReply { machines: out }
+    }
+
+    fn upsert_machine(body: store.MachineRow) -> OkReply {
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.upsert_machine(body.clone()) })
+    }
+
+    fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply { mint_node_token(jwt_secret, body) }
+
+    fn machine_harnesses(id: str) -> HarnessesReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if id.is_empty() || id == "local" {
+            return HarnessesReply { harnesses: installed_harnesses(fx) }
+        }
+        let raw = try {
+            agent.NodeTunnel.call(id, realtime.TUNNEL_METHOD_HARNESSES_LIST, "{}", 5_000u64)?
+        } catch {
+            agent.NodeTunnelError { message } => fail answered(502u16, "machine_unreachable", message)
+        }
+        let decoded = try { std.json.decode<HarnessesReply>(raw)? } catch {
+            _ => fail answered(502u16, "invalid_node_reply", "remote machine returned invalid harnesses payload")
+        }
+        decoded
+    }
+
+    fn machine_git_worktree(id: str, body: MachineWorktreeRequest) -> MachineWorktreeReply fails { http.Answered } {
+        if id.is_empty() || id == "local" {
+            fail answered(400u16, "invalid_machine", "use local git endpoints for local machine")
+        }
+        let raw = try {
+            agent.NodeTunnel.call(id, realtime.TUNNEL_METHOD_GIT_WORKTREE, std.json.encode(body), 15_000u64)?
+        } catch {
+            agent.NodeTunnelError { message } => fail answered(502u16, "machine_unreachable", message)
+        }
+        try { std.json.decode<MachineWorktreeReply>(raw)? } catch {
+            _ => fail answered(502u16, "invalid_node_reply", "remote machine returned invalid worktree payload")
+        }
+    }
+
+    fn machine_fs_entries(id: str, body: MachineFsEntriesRequest) -> MachineFsEntriesReply fails { http.Answered } {
+        if id.is_empty() || id == "local" {
+            fail answered(400u16, "invalid_machine", "use local workspace entries endpoint for local machine")
+        }
+        let raw = try {
+            agent.NodeTunnel.call(id, realtime.TUNNEL_METHOD_FS_ENTRIES, std.json.encode(body), 10_000u64)?
+        } catch {
+            agent.NodeTunnelError { message } => fail answered(502u16, "machine_unreachable", message)
+        }
+        try { std.json.decode<MachineFsEntriesReply>(raw)? } catch {
+            _ => fail answered(502u16, "invalid_node_reply", "remote machine returned invalid directory payload")
+        }
+    }
+
+    fn list_routines() -> http.Response {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        list_routines_enriched_json(fx)
+    }
+
+    fn upsert_routine(body: [u8]) -> OkReply {
+        upsert_routine_enriched(db_ref, body)
+    }
+
+    fn delete_routine(id: str) -> OkReply fails { http.Answered } {
+        let gone = store.run_store< Result<bool, sql.Error>>(db_ref) { mut s =>
+            try {
+                let removed = s.delete_routine(id)?
+                let _ = (try s.ensure_workflow_engine_schema()).is_ok()
+                let params: Vec<sql.Val> = [sql.Val.Text(id.clone())]
+                let _ = (try store.db_exec("DELETE FROM routine_schedule_ext WHERE routine_id = ?1", params.view_of())).is_ok()
+                removed
+            }
+        }
+        match gone {
+            .Ok(found) => if found { OkReply { ok: true } } else { fail answered(404u16, "not_found", "no routine '${id}'") }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn run_routine_now(id: str) -> RoutineRunReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let rows = store.run_store< Vec<store.RoutineRow>>(db_ref) { mut s => s.list_routines() ?? [] }
+        for r in rows {
+            if r.id != id { continue }
+            let turn_id = run_routine(fx, r, wall_ms().to_u64(), true)
+            if turn_id.is_empty() { fail answered(409u16, "routine_failed", "the routine could not start a turn") }
+            return RoutineRunReply { ok: true, turn_id: turn_id, thread_id: if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() } }
+        }
+        fail answered(404u16, "not_found", "no routine '${id}'")
+    }
+
+    fn compact_thread(id: str, body: [u8]) -> CompactReply fails { http.Answered } {
+        let asked = CompactRequest {}
+        if !body.is_empty() {
+            asked = (try std.json.decode<CompactRequest>(std.text.from_utf8_lossy(body))).ok() ?? fail answered(400u16, "invalid_body", "the body must be a JSON object")
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        let started_ms = wall_ms()
+        publish_thread_event(fx, id, "compaction_started", std.json.encode(CompactionStartedWire { thread_id: id.clone() }))
+        // The last exchange stays as it is.
+        let compacted = provide { GuidedLlm(asked.instructions.trim()) } { maybe_compact_thread(fx.db, id, started_ms, 1u64, 1u64, 2u64) }
+        let overridden = is_compaction_overridden_since(fx.db, id, started_ms)
+        let row = store.run_store< Option<store.ThreadCompaction>>(db_ref) { mut s => s.latest_compaction(id) ?? .None }
+        let reply = CompactReply { ok: true, thread_id: id.clone(), compacted: compacted && !overridden, through_seq: if row is .Some(c) { c.through_seq } else { 0i64 }, summary: if row is .Some(c) { c.summary_text.clone() } else { "" } }
+        if !overridden {
+            publish_thread_event(fx, id, "compaction_completed", std.json.encode(reply))
+        }
+        reply
+    }
+
+    fn save_checkpoint(body: store.CheckpointRow) -> OkReply {
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.save_checkpoint(body.clone()) })
+    }
+
+    fn undo_turn(turn_id: str) -> UndoReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        undo_turn_worktree(fx, turn_id) ?? undo_turn_files(fx, turn_id)
+    }
+
+    fn vault_set(body: VaultSetRequest) -> OkReply { seal_secret(db_ref, vault_key.view_of(), body.key, body.value) }
+
+    fn vault_get(body: VaultGetRequest) -> VaultGetReply { open_secret(db_ref, vault_key.view_of(), body.key) }
+
+    fn vault_del(key: str) -> OkReply {
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.vault_del(key) })
+    }
+
+    fn usage() -> store.UsageSummary {
+        store.run_store< store.UsageSummary>(db_ref) { mut s => s.total_usage_summary() ?? no_usage() }
+    }
+
+    fn list_core_memory() -> CoreMemoryReply {
+        let out = store.run_store< Vec<store.CoreMemoryBlock>>(db_ref) { mut s => s.list_core_memory() ?? [] }
+        CoreMemoryReply { blocks: out }
+    }
+
+    fn set_core_memory(body: store.CoreMemoryBlock) -> OkReply {
+        let now_ms = wall_ms()
+        let blk = store.CoreMemoryBlock {
+            key: body.key.clone(),
+            content: body.content.clone(),
+            updated_at: if body.updated_at == 0i64 { now_ms } else { body.updated_at },
+        }
+        let saved = store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.set_core_memory(blk) }
+        if saved.is_ok() {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            announce_memory(fx, "", blk.key)
+        }
+        ok_reply(saved)
+    }
+
+    fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply {
+        let now_ms = wall_ms()
+        let ts = if body.created_at == 0i64 { now_ms } else { body.created_at }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let ok = index_memory_record(fx.db, fx.vec_cache, MemoryRecordInput {
+            id: body.id.clone(),
+            tags: body.tags.clone(),
+            content: body.content.clone(),
+            created_at: ts,
+        })
+        OkReply { ok: ok, error: if ok { "" } else { "failed to archive memory" } }
+    }
+
+    fn search_memory(body: MemorySearchRequest) -> ArchivalMemoryReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let lim: u64 = if body.limit <= 0i64 { 20u64 } else { body.limit.to_u64() }
+        let hits = recall_memory_hybrid_with_readers(fx.db, fx.vec_cache, body.query, lim)
+        let out: Vec<store.ArchivalMemoryRow> = Vec.with_capacity(hits.len())
+        for h in move hits {
+            out.push(store.ArchivalMemoryRow {
+                id: h.id,
+                tags: h.tags,
+                content: h.content,
+                created_at: h.created_at,
+            })
+        }
+        ArchivalMemoryReply { items: out }
+    }
+
+    fn append_daily_log(body: store.DailyLogRow) -> OkReply {
+        let now_ms = wall_ms()
+        let row = store.DailyLogRow {
+            id: body.id.clone(),
+            day: body.day.clone(),
+            entry: body.entry.clone(),
+            created_at: if body.created_at == 0i64 { now_ms } else { body.created_at },
+        }
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.append_daily_log(row) })
+    }
+
+    fn list_daily_logs(day: str) -> DailyLogsReply {
+        let out = store.run_store< Vec<store.DailyLogRow>>(db_ref) { mut s => s.list_daily_logs(day.clone()) ?? [] }
+        DailyLogsReply { logs: out }
+    }
+
+    fn mcp_gateway_view() -> agent.McpGatewayView {
+        agent.build_lazy_mcp_view(stored_mcp_specs(db_ref).view_of(), 10u64)
+    }
+
+    fn register_mcp_tool(body: store.McpToolRow) -> OkReply {
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.upsert_mcp_tool(body.clone()) })
+    }
+
+    fn search_mcp_tools(body: McpSearchRequest) -> McpSearchReply {
+        McpSearchReply { tools: agent.search_mcp_tools(stored_mcp_specs(db_ref).view_of(), body.query, body.limit) }
+    }
+
+    fn list_mcp_resources() -> McpResourcesReply {
+        McpResourcesReply { resources: agent.McpTools.list_resources() }
+    }
+
+    fn read_mcp_resource(body: McpReadResourceRequest) -> McpTextReply {
+        try {
+            McpTextReply { ok: true, content: agent.McpTools.read_resource(body.server, body.uri)? }
+        } catch {
+            agent.ToolError { message, .. } => McpTextReply { ok: false, error: message }
+        }
+    }
+
+    fn list_mcp_prompts() -> McpPromptsReply {
+        McpPromptsReply { prompts: agent.McpTools.list_prompts() }
+    }
+
+    fn get_mcp_prompt(body: McpGetPromptRequest) -> McpTextReply {
+        try {
+            McpTextReply { ok: true, content: agent.McpTools.get_prompt(body.server, body.name, body.args_json)? }
+        } catch {
+            agent.ToolError { message, .. } => McpTextReply { ok: false, error: message }
+        }
+    }
+
+    fn mcp_gateway() -> McpGatewayReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let specs = fallback_mcp_specs(fx.home_dir)
+        build_mcp_gateway_reply(db_ref, vault_key.view_of(), specs.view_of())
+    }
+
+    fn start_mcp_oauth(_server: str, _body: McpOAuthStartBody) -> McpOAuthStartReply {
+        McpOAuthStartReply { ok: false, error: "oauth logins are not set up here" }
+    }
+
+    fn finish_mcp_oauth(_server: str, _code: str, _state: str) -> OkReply {
+        OkReply { ok: false, error: "oauth logins are not set up here" }
+    }
+
+    fn complete_mcp_oauth_callback(server: str, body: McpOAuthCompleteRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        complete_mcp_oauth_from_url(fx, vault_key.view_of(), server, body, OAuthRoute { public_url: "", fetch_cfg: http.ClientFetchConfig {} })
+    }
+
+    fn list_plugins() -> PluginsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // Settings may hold tokens.
+        PluginsReply { plugins: [agent.PluginManifest { settings_json: "{}", ..p.clone() } for p in installed_plugins(fx, "")] }
+    }
+
+    fn register_plugin(body: agent.PluginManifest) -> OkReply {
+        if body.id.trim().is_empty() || body.id.contains(":") {
+            return OkReply { ok: false, error: "plugin id must be non-empty and must not contain ':'" }
+        }
+        let now_ms = wall_ms()
+        let raw = std.json.encode(body.clone())
+        let row = store.PluginRow { id: body.id.clone(), manifest_json: raw, updated_at: now_ms }
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.upsert_plugin(row) })
+    }
+
+    fn delete_plugin(id: str) -> OkReply {
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.delete_plugin(id) })
+    }
+
+    fn plugin_vault_set(id: str, body: VaultSetRequest) -> OkReply {
+        seal_secret(db_ref, vault_key.view_of(), agent.plugin_vault_key(id, body.key), body.value)
+    }
+
+    fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply {
+        open_secret(db_ref, vault_key.view_of(), agent.plugin_vault_key(id, body.key))
+    }
+
+    fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        dispatch_hooks(fx, installed_plugins(fx, "").view_of(), body.event, body.payload_json)
+    }
+
+    fn list_todos(id: str) -> TodosReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let rows = store.run_store< Vec<store.TodoRow>>(db_ref, { mut s =>
+            s.list_todos(id) ?? []
+        })
+        TodosReply { todos: rows }
+    }
+
+    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply {
+        let now_ms = wall_ms()
+        let done = store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.replace_todos(id, body.todos.view_of(), now_ms) }
+        if done.is_ok() {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            publish_todos(fx, id)
+        }
+        ok_reply(done)
+    }
+
+    fn search_threads(body: ThreadSearchRequest) -> ThreadSearchReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let hits = store.run_store< Vec<store.ThreadSearchHit>>(db_ref) { mut s => s.search_threads_rich(body.query, body.limit) ?? [] }
+        ThreadSearchReply {
+            threads: [h.thread.clone() for h in hits],
+            matches: [ThreadSearchMatchWire { thread: h.thread.clone(), matched_event_id: h.matched_event_id.clone(), snippet: h.snippet.clone(), rank: h.rank } for h in hits],
+        }
+    }
+
+    fn search_thread_events(id: str, body: ThreadEventSearchRequest) -> ThreadEventSearchReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ThreadEventSearchReply { matches: search_in_thread(fx, id, body) }
+    }
+}
+
+pub layer FalqOpsApiLive(
+    db_ref: store.Store,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqOpsApi needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder, tls.Tls, crypto.Crypto } {
+    fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try {
+            agent.run_live_pty(body.command, body.cwd, body.rows, body.cols, fx.base_child_env)?
+        } catch {
+            std.sys.IoError { .. } => fail http.Answered { answer: http.Response.error_json(500u16, "pty_error", "failed to run live OS PTY") }
+        }
+    }
+
+    fn list_terminals() -> TerminalsReply {
+        TerminalsReply { terminals: described_terminals(terms) }
+    }
+
+    fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo {
+        defer ring_terminals(cell)
+        lock_state<agent.TerminalHubState, agent.TerminalInfo>(terms) { mut st =>
+            st.open(body.id, body.cwd, body.rows, body.cols) ?? agent.TerminalInfo { id: body.id.clone(), cwd: body.cwd.clone(), rows: body.rows, cols: body.cols }
+        }
+    }
+
+    fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply {
+        let typed = lock_state<agent.TerminalHubState, TerminalScreenReply>(terms, { mut st =>
+            try {
+                // Write immediately under the hub lock; settled_screen waits outside the lock.
+                let scr = st.exec_in(id, body.command, 0u64)?
+                TerminalScreenReply { found: true, screen: scr }
+            } catch {
+                agent.ToolError { tool: _, message } => TerminalScreenReply { found: false, error: message }
+            }
+        })
+        ring_terminals(cell)
+        if typed.found { settled_screen(terms, id, body.timeout_ms) } else { typed }
+    }
+
+    fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply {
+        match agent.control_terminal(terms, id, .Resize { rows: body.rows, cols: body.cols }) {
+            .Ok(_) => OkReply { ok: true }
+            .Err(reason) => OkReply { ok: false, error: reason }
+        }
+    }
+
+    fn screen_terminal(id: str) -> TerminalScreenReply {
+        lock_state<agent.TerminalHubState, TerminalScreenReply>(terms, { mut st =>
+            let _ = st.pump()
+            if st.screen_plain(id) is .Some(scr) {
+                TerminalScreenReply { found: true, screen: scr }
+            } else {
+                TerminalScreenReply { found: false, error: "terminal not found" }
+            }
+        })
+    }
+
+    fn clear_terminal(id: str) -> OkReply {
+        let cleared = lock_state<agent.TerminalHubState, bool>(terms) { mut st => st.clear(id) }
+        if cleared {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            for t in described_terminals(terms) { if t.id == id { announce_terminal(fx.hub, t, "cleared") } }
+        }
+        OkReply { ok: cleared, error: if cleared { "" } else { "terminal not found" } }
+    }
+
+    fn close_terminal(id: str) -> OkReply {
+        let info: Option<agent.TerminalInfo> = .None
+        for t in described_terminals(terms) { if t.id == id { info = .Some(t.clone()) } }
+        let closed = agent.close_terminal(terms, id)
+        if closed {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            let target = info ?? agent.TerminalInfo { id: id.clone(), cwd: "", rows: 0u64, cols: 0u64, pid: 0u64, has_running_subprocess: false, label: "", status: "exited", exit_code: .None, exit_signal: .None }
+            announce_terminal(fx.hub, target, "closed")
+        }
+        OkReply { ok: closed }
+    }
+
+    fn probe_harness(id: str, body: [u8]) -> HarnessStatusReply fails { http.Answered } {
+        let asked = HarnessProbeRequest {}
+        if !body.is_empty() {
+            asked = (try std.json.decode<HarnessProbeRequest>(std.text.from_utf8_lossy(body))).ok() ?? fail answered(400u16, "invalid_body", "the body must be a JSON object")
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        probe_harness(fx, id, asked)?
+    }
+
+    fn harness_status() -> HarnessStatusesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        HarnessStatusesReply { harnesses: harness_statuses(fx) }
+    }
+
+    fn harness_catalog(cwd: Option<str>) -> HarnessCatalogReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        harness_catalog(fx, cwd ?? "")?
+    }
+
+    fn harness_sessions(id: str, thread_id: Option<str>, cwd: Option<str>, cursor: Option<str>) -> agent.AcpSessionPage fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        list_harness_sessions(fx, id, StoredSessionQuery { thread_id: thread_id.clone() ?? "", cwd: cwd.clone() ?? "", cursor: cursor.clone() ?? "" })?
+    }
+
+    fn use_harness_session(id: str, body: HarnessSessionRequest) -> HarnessSessionReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        use_harness_session(fx, id, body)?
+    }
+
+    fn delete_harness_session(id: str, session_id: str, thread_id: Option<str>) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        delete_harness_session(fx, id, session_id, thread_id ?? "")?
+        OkReply { ok: true }
+    }
+
+    fn acp_registry(q: Option<str>) -> AcpRegistryReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        search_registry(fx, q ?? "")?
+    }
+
+    fn install_acp_agent(body: AcpInstallRequest) -> AcpInstallReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        install_from_registry(fx, body)?
+    }
+
+    fn worktree_create(body: WorktreeRequest) -> WorktreeReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        add_worktree(fx, terms, body)
+    }
+
+    fn worktree_remove(body: WorktreeRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        drop_worktree(fx, body)
+    }
+
+    fn orchestrator_mcp(req: http.Request) -> http.Response {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        provide { OrchestratorDispatchLive(cell) } {
+            handle_orchestrator_mcp_http(req, fx.orchestrator_secret, wall_ms() / 1000i64)
+        }
+    }
+
+    fn list_subagents() -> SubagentsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let rows = store.run_store< Vec<store.SubagentRow>>(db_ref) { mut s => s.list_subagents() ?? [] }
+        let tasks = [subagent_record(fx, r) for r in rows]
+        let stored: Set<str> = Set.new()
+        for r in rows { let _ = stored.insert(r.task_id.clone()) }
+        lock_state<agent.SubagentHubState, SubagentsReply>(subagents) { mut st =>
+            for live in st.list() {
+                if !stored.contains(live.task_id) { tasks.push(live.clone()) }
+            }
+            SubagentsReply {
+                active: st.pool.active,
+                max_concurrent: st.pool.max_concurrent,
+                parent_woken: st.pool.parent_woken,
+                tasks: tasks.clone(),
+            }
+        }
+    }
+
+    fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let inp = agent.DelegateInput {
+            task_id: if body.task_id.is_empty() { fresh_op_id("task") } else { body.task_id.clone() },
+            parent_thread_id: body.parent_thread_id.clone(),
+            machine_id: body.machine_id.clone(),
+            prompt: body.prompt.clone(),
+            cohort_id: body.cohort_id.clone(),
+            completion_wake: if body.completion_wake == "always" { "always" } else { "settled_only" },
+        }
+        if !body.interaction_mode.is_empty() && store.InteractionMode.parse(body.interaction_mode) is .None {
+            return SubagentDelegateReply { ok: false, error: "interaction_mode must be default or plan" }
+        }
+        if !body.harness.is_empty() && body.harness != "adk" && !is_external_harness(body.harness, fx.current_config()) {
+            return SubagentDelegateReply { ok: false, error: "unknown harness '${body.harness}'" }
+        }
+        let origin = agent.TurnOptions { interaction_mode: thread_mode(fx, body.parent_thread_id), runtime_mode: thread_runtime_mode(fx, body.parent_thread_id) }
+        let extra = TaskOptions {
+            title: body.title.clone(),
+            runtime_mode: body.runtime_mode.clone(),
+            reasoning_effort: body.reasoning_effort.clone(),
+            max_steps: body.max_steps,
+            allowed_tools: body.allowed_tools.clone(),
+        }
+        try {
+            let mode = if body.interaction_mode.is_empty() { "default" } else { body.interaction_mode.clone() }
+            SubagentDelegateReply { ok: true, task: .Some(start_subagent(fx, inp, origin, body.model, body.notify_parent, body.harness, mode, extra)?) }
+        } catch {
+            agent.ToolError { tool: _, message } => SubagentDelegateReply { ok: false, error: message }
+        }
+    }
+
+    fn cancel_subagent(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        OkReply { ok: stop_subagent(fx, id) }
+    }
+
+    fn upload_blob(body: BlobUploadRequest) -> BlobUploadReply {
+        let decoded: Result<Vec<u8>, store.VaultError> = try store.base64_decode(body.base64_data)
+        let bytes = match decoded {
+            .Ok(b) => b
+            .Err(e) => return BlobUploadReply { ok: false, error: e.message }
+        }
+        let now_ms = wall_ms()
+        let saved: Result<store.BlobMeta, str> = store.run_store< Result<store.BlobMeta, str>>(db_ref, { mut s =>
+            try {
+                .Ok(s.put_blob(uploaded_mime(body.mime_type), body.filename, bytes.view_of(), now_ms)?)
+            } catch {
+                err => .Err(std.text.show(err))
+            }
+        })
+        match saved {
+            .Ok(meta) => BlobUploadReply { ok: true, meta: .Some(meta) }
+            .Err(e) => BlobUploadReply { ok: false, error: e }
+        }
+    }
+
+    fn get_blob(id: str) -> BlobGetReply {
+        let found = store.run_store< Option<store.BlobRow>>(db_ref) { mut s => s.get_blob(id) ?? .None }
+        if found is .Some(b) {
+            BlobGetReply {
+                found: true,
+                meta: .Some(b.meta),
+                base64_data: store.base64_encode(b.data.view_of()),
+            }
+        } else {
+            BlobGetReply { found: false }
+        }
+    }
+
+    fn delete_blob(id: str) -> OkReply fails { http.Answered } {
+        // Counted and deleted under one lock, so no message can take it in between.
+        let done = store.run_store< Result<bool, sql.Error>>(db_ref) { mut s =>
+            try {
+                if s.blob_reference_count(id)? > 0i64 { return .Ok(false) }
+                s.delete_blob(id)?
+                .Ok(true)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        match done {
+            .Ok(true) => OkReply { ok: true }
+            .Ok(false) => fail http.Answered { answer: http.Response.json(409u16, OkReply { ok: false, error: "blob is referenced" }) }
+            .Err(e) => OkReply { ok: false, error: std.text.show(e) }
+        }
+    }
+
+    fn list_webhooks() -> WebhooksReply {
+        let rows = store.run_store< Vec<store.WebhookRow>>(db_ref, { mut s =>
+            s.list_webhooks() ?? []
+        })
+        for row in mut rows {
+            if !row.secret.is_empty() { row.secret = REDACTED_SECRET }
+        }
+        WebhooksReply { webhooks: rows }
+    }
+
+    fn upsert_webhook(body: store.WebhookRow) -> OkReply { save_webhook(db_ref, body) }
+
+    fn delete_webhook(id: str) -> OkReply {
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.delete_webhook(id) })
+    }
+
+    fn receive_webhook(id: str, req: http.Request) -> WebhookTriggerReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        accept_delivery(fx, id, req)?
+    }
+
+    fn trigger_webhook(id: str, body: WebhookTriggerRequest) -> WebhookTriggerReply {
+        let wh_opt = store.run_store< Option<store.WebhookRow>>(db_ref, { mut s =>
+            s.get_webhook(id) ?? .None
+        })
+        let .Some(wh) = wh_opt else {
+            return WebhookTriggerReply { ok: false, error: "webhook '${id}' not found" }
+        }
+        if !wh.enabled {
+            return WebhookTriggerReply { ok: false, error: "webhook '${id}' is disabled" }
+        }
+        let payload_bytes = std.bytes.of_str(body.payload)
+        if !store.verify_webhook_hmac_sha256(wh.secret, payload_bytes.view_of(), body.signature) {
+            return WebhookTriggerReply { ok: false, error: "invalid webhook HMAC-SHA256 signature" }
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        submit_webhook_turn(fx, wh, body.payload, body.event_id)
+    }
+
+    fn list_traces() -> TracesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        TracesReply { spans: recent_traces(fx) }
+    }
+
+    fn list_logs(limit: Option<u64>) -> LogsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        LogsReply { logs: fx.telemetry.logs.recent(limit ?? 100u64) }
+    }
+
+    fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let dark = body.theme == "dark"
+        match draw_mermaid_cached(fx.web.drawn, body.diagram, dark) {
+            .Ok(reply) => reply
+            .Err(e) => fail if e.is_unsupported { answered(422u16, "unsupported_diagram", e.message) } else { answered(400u16, "invalid_diagram", e.message) }
+        }
+    }
+
+    fn search_documents(q: Option<str>, limit: Option<i64>) -> DocumentsReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let query = q ?? ""
+        let read = store.run_store< Result<Vec<store.DocumentRow>, sql.Error>>(db_ref) { mut s => try s.search_documents(query, limit ?? 20i64) }
+        match read {
+            .Ok(rows) => DocumentsReply { documents: rows }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn list_documents() -> DocumentsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let rows = store.run_store< Vec<store.DocumentRow>>(db_ref, { mut s =>
+            s.list_documents("", 100i64) ?? []
+        })
+        DocumentsReply { documents: rows }
+    }
+
+    fn upsert_document(body: store.DocumentRow) -> DocumentReply {
+        let now_ms = wall_ms()
+        let saved: Result<store.DocumentRow, str> = store.run_store< Result<store.DocumentRow, str>>(db_ref, { mut s =>
+            try {
+                .Ok(s.upsert_document(body, now_ms)?)
+            } catch {
+                err => .Err(std.text.show(err))
+            }
+        })
+        match saved {
+            .Ok(doc) => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                announce_doc(fx, doc)
+                DocumentReply { found: true, document: .Some(doc) }
+            }
+            .Err(e) => DocumentReply { found: false, error: e }
+        }
+    }
+
+    fn get_document(id: str) -> DocumentReply {
+        let found = store.run_store< Option<store.DocumentRow>>(db_ref, { mut s =>
+            s.get_document(id) ?? .None
+        })
+        if found is .Some(doc) {
+            DocumentReply { found: true, document: .Some(doc) }
+        } else {
+            DocumentReply { found: false }
+        }
+    }
+
+    fn list_document_revisions(id: str) -> DocumentRevisionsReply {
+        let rows = store.run_store< Vec<store.DocumentRevisionRow>>(db_ref, { mut s =>
+            s.list_document_revisions(id, 50i64) ?? []
+        })
+        DocumentRevisionsReply { revisions: rows }
+    }
+
+    fn delete_document(id: str) -> OkReply {
+        ok_reply(store.run_store< Result<(), sql.Error>>(db_ref) { mut s => try s.delete_document(id) })
+    }
+
+    fn reload_config() -> ConfigReloadReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
+    }
+
+    fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if body.enabled {
+            fx.lua_plugins.reset_breaker(id)
+        }
+        switch_extension(fx, id, body.enabled)
+    }
+
+    fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // Not the client in scope: that one may reach private hosts, for local model servers.
+        let done: Result<agent.ExtensionManifest, agent.ToolError> = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+            try agent.install_extension_from_source(body.source, fx.home_dir)
+        }
+        match done {
+            .Ok(e) => {
+                forget_extensions(fx)
+                ExtensionInstallReply { ok: true, id: e.id.clone(), version: e.version.clone(), path: e.path.clone() }
+            }
+            .Err(e) => ExtensionInstallReply { ok: false, error: e.message.clone() }
+        }
+    }
+
+    fn delete_extension(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try {
+            let _ = agent.remove_extension(fx.home_dir, id)?
+            forget_extensions(fx)
+            OkReply { ok: true }
+        } catch {
+            agent.CommandError { message, .. } => OkReply { ok: false, error: message }
+        }
+    }
+
+    fn exec_command(id: str, body: CommandExecRequest) -> CommandExecReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try {
+            CommandExecReply { ok: true, output: redact_json(fx, run_extension_command(cell, fx, active_plugins(fx, "").plugins.view_of(), id, body.args_json)?) }
+        } catch {
+            agent.CommandError { message, .. } => CommandExecReply { ok: false, error: redact(fx, message) }
+            agent.ToolError { message, .. } => CommandExecReply { ok: false, error: redact(fx, message) }
+        }
+    }
+
+    fn git_status(body: GitDirRequest) -> GitStatusReply {
+        let dir = git_dir(if body.cwd.is_empty() { body.dir } else { body.cwd })
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let reply = describe_git_status(fx, dir)
+        want_branch_pr(fx.db, fx.scm, dir, reply.status)
+        reply
+    }
+
+    fn git_branches(body: GitDirRequest) -> GitBranchesReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitBranchesReply { ok: true, branches: store.git_list_branches(dir)? }
+        } catch {
+            store.ScmError { message, .. } => GitBranchesReply { ok: false, error: message }
+        }
+    }
+
+    fn git_log(body: GitDirRequest) -> GitLogReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitLogReply { ok: true, commits: store.git_recent_log(dir, body.limit)? }
+        } catch {
+            store.ScmError { message, .. } => GitLogReply { ok: false, error: message }
+        }
+    }
+
+    fn git_diff(body: GitDirRequest) -> GitDiffReply {
+        let reply = read_git_diff(git_dir(body.dir), body)
+        if reply.ok { reply.patch_hash = patch_hash_of(reply.patch) }
+        reply
+    }
+
+
+    fn git_file_at_ref(body: GitFileAtRefRequest) -> GitFileAtRefReply {
+        if store.git_file_at_ref(git_dir(body.dir), body.git_ref, body.path) is .Some(text) {
+            GitFileAtRefReply { ok: true, content: text }
+        } else {
+            GitFileAtRefReply { ok: false, error: "no text file '${body.path}' at '${body.git_ref}'" }
+        }
+    }
+
+    fn git_upstream(body: GitDirRequest) -> GitUpstreamReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitUpstreamReply { ok: true, status: .Some(store.git_upstream_status(dir)?), remote_branches: store.git_list_remote_branches(dir)? }
+        } catch {
+            store.ScmError { message, .. } => GitUpstreamReply { ok: false, error: message }
+        }
+    }
+
+    fn git_init(body: GitDirRequest) -> OkReply { git_reply(store.git_init_repo(git_dir(body.dir))) }
+
+    fn git_branch_create(body: GitBranchCreateRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let dir = git_dir(body.dir)
+        if own_filters_refusal(fx, dir) is .Some(no) { return no }
+        git_reply(store.git_create_branch(dir, body.branch, body.base_ref, body.switch_to))
+    }
+
+    fn git_worktrees(body: GitDirRequest) -> GitWorktreesReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitWorktreesReply { ok: true, worktrees: store.git_list_worktrees(dir)? }
+        } catch {
+            store.ScmError { message, .. } => GitWorktreesReply { ok: false, error: message }
+        }
+    }
+
+    fn git_commit(body: GitCommitRequest) -> OkReply {
+        let dir = git_dir(body.dir)
+        try {
+            let hash = store.git_commit_all(dir, body.message, body.paths)?
+            OkReply { ok: true, error: hash }
+        } catch {
+            store.ScmError { message, .. } => OkReply { ok: false, error: message }
+        }
+    }
+}
+
+// ---- extensions ----
+
+/// Makes the next turn look for extensions again instead of waiting for the file watcher.
+priv fn forget_extensions(fx: FalqRuntime) {
+    std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+}
+
+/// Whether the extension `id` is on; `.None` when there is none.
+priv fn extension_state(fx: FalqRuntime, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    for e in installed_extensions(fx, "") {
+        if e.id == id {
+            return .Some(e.enabled)
+        }
+    }
+    .None
+}
+
+priv fn switch_extension(fx: FalqRuntime, id: str, enabled: bool) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if fx.home_dir.is_empty() {
+        return OkReply { ok: false, error: "there is no home directory with a config.toml" }
+    }
+    if extension_state(fx, id).is_none() {
+        return OkReply { ok: false, error: "extension '${id}' not found" }
+    }
+    // One at a time: each call writes back the whole file it read.
+    let saved: Result<bool, agent.ToolError> = lock_state<store.Config, Result<bool, agent.ToolError>>(fx.config_shared) { mut _cfg =>
+        try agent.set_extension_enabled_in_config(user_config_path(fx.home_dir), id, enabled)
+    }
+    if saved is .Err(e) {
+        return OkReply { ok: false, error: e.message.clone() }
+    }
+    forget_extensions(fx)
+    // Extensions are read from the files themselves, so a reload that fails over another setting does not hold this up.
+    let _ = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
+    if extension_state(fx, id) != .Some(enabled) {
+        return OkReply { ok: false, error: "saved, but '${id}' stays off: its pack or another config.toml switches it off" }
+    }
+    OkReply { ok: true }
+}
+
+/// How long the process of a `command` extension may take to answer a command.
+priv const COMMAND_TIMEOUT_MS: u64 = 15000u64
+
+/// What the entrypoint of a `command` extension gets in `FALQ_PAYLOAD` for a command.
+@derive(std.Json)
+priv struct CommandPayload {
+    pub event: str = "command"
+    pub command: str
+    pub args_json: str
+}
+
+/// The plugin that has the command `id`, and the command's name without the plugin's. A full `<plugin>:<command>` goes
+/// before a short name, which must be the only one of its kind.
+priv fn find_command(plugins: [agent.PluginManifest], id: str) -> (agent.PluginManifest, str) fails { agent.CommandError } {
+    let short: Vec<(agent.PluginManifest, str)> = []
+    for p in plugins {
+        for c in p.commands {
+            // A manifest may spell its own commands either way.
+            let name = c.id.strip_prefix("${p.id}:") ?? c.id.clone()
+            if id == "${p.id}:${name}" {
+                return (p.clone(), name)
+            }
+            if id == name && !name.contains(":") {
+                short.push((p.clone(), name))
+            }
+        }
+    }
+    if short.is_empty() {
+        fail agent.CommandError { id: id.clone(), message: "no enabled extension has a command '${id}'" }
+    }
+    if short.len() > 1u64 {
+        let full = ["${p.id}:${name}" for (p, name) in short]
+        fail agent.CommandError { id: id.clone(), message: "'${id}' could be any of ${std.text.join(full, ", ")}" }
+    }
+    short[0].clone()
+}
+
+/// Runs a command with a JSON object of arguments: in a `lua` plugin the function of its name, with `_` for `-`, and
+/// otherwise the plugin's entrypoint with a [[CommandPayload]]. It gets the vault secrets its hooks and tools get.
+priv fn run_extension_command(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, fx: FalqRuntime, plugins: [agent.PluginManifest], id: str, args_json: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.CommandError, agent.ToolError } {
+    let (p, name) = find_command(plugins, id)?
+    if !((try std.json.Value.parse(args_json)) is .Ok(args) && args.is_object()) {
+        fail agent.CommandError { id: id.clone(), message: "'args_json' must be a JSON object" }
+    }
+    let vault_env = plugin_manifest_vault_env(fx, p)
+    if p.kind == "lua" {
+        let idle_job = agent.TurnJob { turn_id: "", thread_id: "", op_id: "", prompt: "" }
+        return provide { StorePluginKv(fx.db), FalqExtensionHost(cell, idle_job, "") } {
+            fx.lua_plugins.call_tool(p, name.replace("-", "_"), args_json, vault_env)?
+        }
+    }
+    if p.entrypoint.is_empty() {
+        fail agent.CommandError { id: id.clone(), message: "extension '${p.id}' has no entrypoint to run '${name}' with" }
+    }
+    let payload = std.json.encode(CommandPayload { command: name, args_json: args_json.clone() })
+    agent.exec_plugin_entrypoint(p.entrypoint, payload, COMMAND_TIMEOUT_MS, fx.base_child_env, vault_env)?
+}

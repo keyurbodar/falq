@@ -1,0 +1,148 @@
+/// Typed server boot configuration built on Blood's `pkg/config` (`@derive(config.Config)` + `config.Loader` + `config.Origin`).
+/// Replaces scattered `std.sys.Env.var(...)` reads with one validated, secret-redacted schema and `falq config check`.
+namespace server
+
+@derive(config.Config, Show)
+pub struct BootConfig {
+    @config.Config(key: "port", env: "FALQ_PORT")
+    pub port: u16 = 4243u16
+    @config.Config(key: "db_path", env: "FALQ_DB")
+    pub db_path: str = ""
+    @config.Config(key: "data_dir", env: "FALQ_DATA_DIR")
+    pub data_dir: str = ""
+    @config.Config(key: "public_url", env: "FALQ_PUBLIC_URL")
+    pub public_url: str = ""
+    @config.Config(key: "trusted_proxies", env: "FALQ_TRUSTED_PROXIES")
+    pub trusted_proxies: str = ""
+    @config.Config(key: "tunnel_transport", env: "FALQ_TUNNEL_TRANSPORT")
+    pub tunnel_transport: str = "ws"
+    @config.Config(key: "quic_port", env: "FALQ_QUIC_PORT")
+    pub quic_port: u16 = 0u16
+    @config.Config(key: "watch_dir", env: "FALQ_WATCH_DIR")
+    pub watch_dir: str = ""
+    @config.Config(key: "trust_workspace_plugins", env: "FALQ_TRUST_WORKSPACE_PLUGINS")
+    pub trust_workspace_plugins: bool = false
+    @config.Config(key: "access_key", env: "FALQ_ACCESS_KEY")
+    pub access_key: std.Redacted<str> = std.Redacted.new("")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BootConfigEntryReport {
+    pub key: str
+    pub env: str
+    pub value: str
+    pub origin: str
+    pub redacted: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BootConfigCheckReport {
+    pub ok: bool = true
+    pub entries: Vec<BootConfigEntryReport> = []
+    pub issues: Vec<str> = []
+}
+
+priv fn format_config_origin(origin: Option<view config.Origin>) -> str {
+    match origin {
+        .None => "default"
+        .Some(o) => match o {
+            .Default { .. } => "default"
+            .File { label, .. } => "file:${label}"
+            .DotEnv { label, .. } => "dotenv:${label}"
+            .Env { name } => "env:${name}"
+            .Cli { name } => "cli:${name}"
+            .Inline { label, .. } => "inline:${label}"
+        }
+    }
+}
+
+priv fn boot_env_keys() -> Vec<str> {
+    [
+        "FALQ_PORT",
+        "FALQ_DB",
+        "FALQ_DATA_DIR",
+        "FALQ_PUBLIC_URL",
+        "FALQ_TRUSTED_PROXIES",
+        "FALQ_TUNNEL_TRANSPORT",
+        "FALQ_QUIC_PORT",
+        "FALQ_WATCH_DIR",
+        "FALQ_TRUST_WORKSPACE_PLUGINS",
+        "FALQ_ACCESS_KEY",
+    ]
+}
+
+priv fn boot_config_snapshot(dotenv_path: str = ".env") -> Result<config.Snapshot, config.Error> needs { std.sys.Fs, std.sys.Env } {
+    let env_keys = boot_env_keys()
+    try config.Loader.new()
+        .with_defaults([
+            ("port", "4243"),
+            ("db_path", ""),
+            ("data_dir", ""),
+            ("public_url", ""),
+            ("trusted_proxies", ""),
+            ("tunnel_transport", "ws"),
+            ("quic_port", "0"),
+            ("watch_dir", ""),
+            ("trust_workspace_plugins", "false"),
+            ("access_key", ""),
+        ])
+        .with_dotenv_file(dotenv_path, true)
+        .with_env_keys(env_keys.view_of())
+        .finish()
+}
+
+/// Loads `BootConfig` using Blood's `pkg/config` layered loader (`defaults < .env < env`).
+pub fn load_falq_boot_config(dotenv_path: str = ".env") -> Result<(BootConfig, config.Snapshot), config.Error> needs { std.sys.Fs, std.sys.Env } {
+    let snap = match boot_config_snapshot(dotenv_path) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    match try snap.decode<BootConfig>() {
+        .Ok(cfg) => .Ok((cfg, snap))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn origin_label(snap: config.Snapshot, env_key: str, cfg_key: str) -> str {
+    if snap.origin(env_key) is .Some(o) {
+        return format_config_origin(.Some(o))
+    }
+    format_config_origin(snap.origin(cfg_key))
+}
+
+/// Produces a diagnostic `falq config check` report with exact `config.Origin` per key and redacted secrets.
+pub fn check_falq_boot_config(dotenv_path: str = ".env") -> BootConfigCheckReport needs { std.sys.Fs, std.sys.Env } {
+    match load_falq_boot_config(dotenv_path) {
+        .Err(err) => {
+            let issues: Vec<str> = []
+            for iss in err.issues {
+                let loc = match iss.origin {
+                    .Some(o) => format_config_origin(.Some(o))
+                    .None => "unknown"
+                }
+                issues.push("${iss.key} (${loc}): ${iss.message}")
+            }
+            BootConfigCheckReport { ok: false, entries: [], issues: issues }
+        }
+        .Ok((cfg, snap)) => {
+            let has_key = !cfg.access_key.expose().trim().is_empty()
+            let entries: Vec<BootConfigEntryReport> = [
+                BootConfigEntryReport { key: "port", env: "FALQ_PORT", value: "${cfg.port}", origin: origin_label(snap, "FALQ_PORT", "port") },
+                BootConfigEntryReport { key: "db_path", env: "FALQ_DB", value: cfg.db_path.clone(), origin: origin_label(snap, "FALQ_DB", "db_path") },
+                BootConfigEntryReport { key: "data_dir", env: "FALQ_DATA_DIR", value: cfg.data_dir.clone(), origin: origin_label(snap, "FALQ_DATA_DIR", "data_dir") },
+                BootConfigEntryReport { key: "public_url", env: "FALQ_PUBLIC_URL", value: cfg.public_url.clone(), origin: origin_label(snap, "FALQ_PUBLIC_URL", "public_url") },
+                BootConfigEntryReport { key: "trusted_proxies", env: "FALQ_TRUSTED_PROXIES", value: cfg.trusted_proxies.clone(), origin: origin_label(snap, "FALQ_TRUSTED_PROXIES", "trusted_proxies") },
+                BootConfigEntryReport { key: "tunnel_transport", env: "FALQ_TUNNEL_TRANSPORT", value: cfg.tunnel_transport.clone(), origin: origin_label(snap, "FALQ_TUNNEL_TRANSPORT", "tunnel_transport") },
+                BootConfigEntryReport { key: "quic_port", env: "FALQ_QUIC_PORT", value: "${cfg.quic_port}", origin: origin_label(snap, "FALQ_QUIC_PORT", "quic_port") },
+                BootConfigEntryReport { key: "watch_dir", env: "FALQ_WATCH_DIR", value: cfg.watch_dir.clone(), origin: origin_label(snap, "FALQ_WATCH_DIR", "watch_dir") },
+                BootConfigEntryReport { key: "trust_workspace_plugins", env: "FALQ_TRUST_WORKSPACE_PLUGINS", value: "${cfg.trust_workspace_plugins}", origin: origin_label(snap, "FALQ_TRUST_WORKSPACE_PLUGINS", "trust_workspace_plugins") },
+                BootConfigEntryReport { key: "access_key", env: "FALQ_ACCESS_KEY", value: if has_key { "<redacted>" } else { "" }, origin: origin_label(snap, "FALQ_ACCESS_KEY", "access_key"), redacted: has_key },
+            ]
+            let issues: Vec<str> = []
+            if cfg.tunnel_transport != "ws" && cfg.tunnel_transport != "quic" {
+                issues.push("tunnel_transport: expected 'ws' or 'quic', got '${cfg.tunnel_transport}'")
+            }
+            BootConfigCheckReport { ok: issues.is_empty(), entries: entries, issues: issues }
+        }
+    }
+}

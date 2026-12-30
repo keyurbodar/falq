@@ -1,0 +1,562 @@
+/// Thin `apps/falq` HTTP adapter over `pkg/scm` (`scm.*`) for worktree checkpoints, cleanup,
+/// preserved branches, multi-repo scan & task-folders, `/proc` port discovery, and repo config (`9860..9869`).
+namespace server
+
+priv const ROUTE_WT_CHECKPOINTS_GET: u32 = 9860u32
+priv const ROUTE_WT_CHECKPOINTS_POST: u32 = 9861u32
+priv const ROUTE_WT_CLEANUP_PREVIEW: u32 = 9862u32
+priv const ROUTE_WT_CLEANUP_RUN: u32 = 9863u32
+priv const ROUTE_WT_PRESERVED_LIST: u32 = 9864u32
+priv const ROUTE_WT_PRESERVED_RESOLVE: u32 = 9865u32
+priv const ROUTE_MULTI_REPO_SCAN: u32 = 9866u32
+priv const ROUTE_MULTI_REPO_TASK_FOLDER: u32 = 9867u32
+priv const ROUTE_WT_PORTS: u32 = 9868u32
+priv const ROUTE_WT_CONFIG: u32 = 9869u32
+
+priv const WT_CHECKPOINT_EVENT: str = scm.WT_CHECKPOINT_EVENT
+
+priv fn is_valid_checkpoint_status(status: str) -> bool { scm.is_valid_checkpoint_status(status) }
+
+// ---- Wire Types ----
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCheckpoint {
+    pub worktree_path: str
+    pub thread_id: str = ""
+    pub comment: str = ""
+    pub status: str = "todo"
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCheckpointsReply {
+    pub ok: bool = true
+    pub checkpoints: Vec<WorktreeCheckpoint> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCheckpointUpsertReply {
+    pub ok: bool = true
+    pub checkpoint: WorktreeCheckpoint
+}
+
+@derive(std.Json, Eq, Show)
+priv struct WorktreeCheckpointReq {
+    pub worktree_path: str = ""
+    pub thread_id: str = ""
+    pub comment: str = ""
+    pub status: str = "todo"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCleanupReq {
+    pub repo_path: str = ""
+    pub older_than_days: i64 = 0i64
+    pub merged_only: bool = false
+    pub exclude_default_branch: bool = true
+    pub exclude_dirty: bool = true
+    pub force: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCleanupItem {
+    pub path: str
+    pub branch: str = ""
+    pub head_sha: str = ""
+    pub is_dirty: bool = false
+    pub is_merged: bool = false
+    pub age_days: i64 = 0i64
+    pub size_bytes: u64 = 0u64
+    pub action: str = "keep"
+    pub reason: str = ""
+    pub will_preserve_branch: bool = false
+    pub removed: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PreservedBranchRecord {
+    pub repo_path: str
+    pub branch: str
+    pub head_sha: str = ""
+    pub worktree_path: str = ""
+    pub reason: str = "unmerged commits preserved on worktree cleanup"
+    pub preserved_at_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCleanupPreviewReply {
+    pub ok: bool = true
+    pub dry_run: bool = true
+    pub repo_path: str
+    pub default_branch: str = ""
+    pub total_reclaimable_bytes: u64 = 0u64
+    pub items: Vec<WorktreeCleanupItem> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCleanupRunReply {
+    pub ok: bool = true
+    pub dry_run: bool = false
+    pub repo_path: str
+    pub default_branch: str = ""
+    pub removed_count: u64 = 0u64
+    pub reclaimed_bytes: u64 = 0u64
+    pub preserved_branches: Vec<PreservedBranchRecord> = []
+    pub items: Vec<WorktreeCleanupItem> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PreservedBranchesListReply {
+    pub ok: bool = true
+    pub branches: Vec<PreservedBranchRecord> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct PreservedBranchResolveReq {
+    pub repo_path: str = ""
+    pub branch: str = ""
+    pub action: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PreservedBranchResolveReply {
+    pub ok: bool = true
+    pub repo_path: str
+    pub branch: str
+    pub action: str
+    pub removed_from_list: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct MultiRepoScanReq {
+    pub root_path: str = ""
+    pub max_depth: u64 = 5u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiscoveredRepo {
+    pub name: str
+    pub path: str
+    pub rel_path: str
+    pub default_branch: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MultiRepoScanReply {
+    pub ok: bool = true
+    pub root_path: str
+    pub repos: Vec<DiscoveredRepo> = []
+    pub scanned_entries: u64 = 0u64
+    pub truncated: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct MultiRepoTaskFolderReq {
+    pub parent_root: str = ""
+    pub task_dir: str = ""
+    pub branch: str = ""
+    pub base_ref: str = ""
+    pub repo_paths: Vec<str> = []
+    pub shared_files: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskFolderWorktreeResult {
+    pub repo_path: str
+    pub worktree_path: str
+    pub branch: str
+    pub ok: bool = true
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MultiRepoTaskFolderReply {
+    pub ok: bool = true
+    pub task_dir: str
+    pub branch: str
+    pub worktrees: Vec<TaskFolderWorktreeResult> = []
+    pub linked_files: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProcListeningSocket {
+    pub port: u16
+    pub inode: str
+    pub is_ipv6: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiscoveredWorktreePort {
+    pub port: u16
+    pub pid: u32
+    pub command: str
+    pub worktree_path: str
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreePortsReply {
+    pub ok: bool = true
+    pub ports: Vec<DiscoveredWorktreePort> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeConfigReply {
+    pub ok: bool = true
+    pub root: str
+    pub has_falq_yaml: bool = false
+    pub falq_yaml: FalqYamlConfig
+    pub has_worktreeinclude: bool = false
+    pub worktreeinclude_rules_count: u64 = 0u64
+    pub worktreeinclude_rules: Vec<WorktreeIncludeRule> = []
+    pub layout_approved: bool = false
+    pub approved_commands: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+// ---- Converters & Meta Persistence ----
+
+priv fn to_pkg_cleanup_req(r: WorktreeCleanupReq) -> scm.WorktreeCleanupReq {
+    scm.WorktreeCleanupReq {
+        repo_path: r.repo_path.clone(), older_than_days: r.older_than_days, merged_only: r.merged_only,
+        exclude_default_branch: r.exclude_default_branch, exclude_dirty: r.exclude_dirty, force: r.force,
+    }
+}
+
+priv fn from_pkg_cleanup_item(i: scm.WorktreeCleanupItem) -> WorktreeCleanupItem {
+    WorktreeCleanupItem {
+        path: i.path.clone(), branch: i.branch.clone(), head_sha: i.head_sha.clone(), is_dirty: i.is_dirty, is_merged: i.is_merged,
+        age_days: i.age_days, size_bytes: i.size_bytes, action: i.action.clone(), reason: i.reason.clone(),
+        will_preserve_branch: i.will_preserve_branch, removed: i.removed, error: i.error.clone(),
+    }
+}
+
+priv fn from_pkg_preserved(p: scm.PreservedBranchRecord) -> PreservedBranchRecord {
+    PreservedBranchRecord {
+        repo_path: p.repo_path.clone(), branch: p.branch.clone(), head_sha: p.head_sha.clone(),
+        worktree_path: p.worktree_path.clone(), reason: p.reason.clone(), preserved_at_ms: p.preserved_at_ms,
+    }
+}
+
+priv fn load_wt_checkpoints(mut s: store.Store) -> Vec<WorktreeCheckpoint> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let raw = s.get_meta(scm.WT_CHECKPOINTS_META_KEY)?
+    match raw {
+        .Some(txt) if !txt.trim().is_empty() => (try std.json.decode<Vec<WorktreeCheckpoint>>(txt)).ok() ?? []
+        _ => []
+    }
+}
+
+priv fn save_wt_checkpoints(mut s: store.Store, list: Vec<WorktreeCheckpoint>) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    s.set_meta(scm.WT_CHECKPOINTS_META_KEY, std.json.encode(list))?
+}
+
+priv fn load_preserved_branches(mut s: store.Store) -> Vec<PreservedBranchRecord> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let raw = s.get_meta(scm.WT_PRESERVED_BRANCHES_META_KEY)?
+    match raw {
+        .Some(txt) if !txt.trim().is_empty() => (try std.json.decode<Vec<PreservedBranchRecord>>(txt)).ok() ?? []
+        _ => []
+    }
+}
+
+priv fn save_preserved_branches(mut s: store.Store, list: Vec<PreservedBranchRecord>) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    s.set_meta(scm.WT_PRESERVED_BRANCHES_META_KEY, std.json.encode(list))?
+}
+
+// ---- Exported Pure Helper ----
+
+pub fn parse_proc_net_tcp_listening(content: str, is_ipv6: bool = false) -> Vec<ProcListeningSocket> {
+    [ProcListeningSocket { port: s.port, inode: s.inode.clone(), is_ipv6: s.is_ipv6 } for s in scm.parse_proc_net_tcp_listening(content, is_ipv6)]
+}
+
+// ---- HTTP Handlers ----
+
+pub fn handle_worktree_checkpoints_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let wt_filter = query_value(req, "worktree").trim().clone()
+    let thread_filter = query_value(req, "thread_id").trim().clone()
+    let res: Result<Vec<WorktreeCheckpoint>, sql.Error> = store.run_store< Result<Vec<WorktreeCheckpoint>, sql.Error>>(fx.db) { mut s => try load_wt_checkpoints(mut s) }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(all) => {
+            let filtered: Vec<WorktreeCheckpoint> = []
+            for cp in all {
+                if !wt_filter.is_empty() && cp.worktree_path != wt_filter { continue }
+                if !thread_filter.is_empty() && cp.thread_id != thread_filter { continue }
+                filtered.push(cp.clone())
+            }
+            http.Response.json(200u16, WorktreeCheckpointsReply { ok: true, checkpoints: filtered })
+        }
+    }
+}
+
+pub fn handle_worktree_checkpoints_post(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = std.json.decode_bytes<WorktreeCheckpointReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let wt = body.worktree_path.trim().clone()
+    if wt.is_empty() { return http.Response.error_json(400u16, "bad_request", "'worktree_path' is required") }
+    let status = if body.status.trim().is_empty() { "todo" } else { body.status.trim().lower() }
+    if !scm.is_valid_checkpoint_status(status) {
+        return http.Response.error_json(400u16, "bad_request", "'status' must be todo, in-progress, in-review, or completed")
+    }
+    let cp = WorktreeCheckpoint { worktree_path: wt.clone(), thread_id: body.thread_id.trim().clone(), comment: body.comment.trim().clone(), status: status, updated_at_ms: wall_ms() }
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+        try {
+            let cur = load_wt_checkpoints(mut s)?
+            let replaced = for i in 0u64..cur.len() {
+                if cur[i].worktree_path == wt { cur[i] = cp.clone(); break true }
+            } else { false }
+            if !replaced { cur.push(cp.clone()) }
+            save_wt_checkpoints(mut s, cur)?
+        }
+    }
+    match saved {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(()) => {
+            agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, scm.WT_CHECKPOINT_EVENT, std.json.encode(cp))
+            http.Response.json(200u16, WorktreeCheckpointUpsertReply { ok: true, checkpoint: cp })
+        }
+    }
+}
+
+pub fn handle_worktree_cleanup_preview(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let body = std.json.decode_bytes<WorktreeCleanupReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    match scm.evaluate_worktree_cleanup(body.repo_path, to_pkg_cleanup_req(body), wall_ms()) {
+        .Err(msg) => http.Response.error_json(400u16, "cleanup_error", msg)
+        .Ok((default_branch, pkg_items)) => {
+            let reclaimable = 0u64
+            let items: Vec<WorktreeCleanupItem> = []
+            for it in pkg_items {
+                if it.action == "remove" { reclaimable += it.size_bytes }
+                items.push(from_pkg_cleanup_item(it))
+            }
+            http.Response.json(200u16, WorktreeCleanupPreviewReply {
+                ok: true, dry_run: true, repo_path: body.repo_path.trim().clone(),
+                default_branch: default_branch, total_reclaimable_bytes: reclaimable, items: items,
+            })
+        }
+    }
+}
+
+pub fn handle_worktree_cleanup_run(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let body = std.json.decode_bytes<WorktreeCleanupReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let outcome = match scm.execute_worktree_cleanup(to_pkg_cleanup_req(body), wall_ms()) {
+        .Err(msg) => return http.Response.error_json(400u16, "cleanup_error", msg)
+        .Ok(o) => o
+    }
+    let newly_preserved: Vec<PreservedBranchRecord> = [from_pkg_preserved(p) for p in outcome.preserved_branches]
+    if !newly_preserved.is_empty() {
+        let _ = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
+            try {
+                let cur = load_preserved_branches(mut s)?
+                for rec in newly_preserved {
+                    let exists = for j in 0u64..cur.len() {
+                        if cur[j].repo_path == rec.repo_path && cur[j].branch == rec.branch { cur[j] = rec.clone(); break true }
+                    } else { false }
+                    if !exists { cur.push(rec.clone()) }
+                }
+                save_preserved_branches(mut s, cur)?
+            }
+        }
+    }
+    http.Response.json(200u16, WorktreeCleanupRunReply {
+        ok: true, dry_run: false, repo_path: outcome.repo_path, default_branch: outcome.default_branch,
+        removed_count: outcome.removed_count, reclaimed_bytes: outcome.reclaimed_bytes,
+        preserved_branches: newly_preserved, items: [from_pkg_cleanup_item(i) for i in outcome.items],
+    })
+}
+
+pub fn handle_preserved_branches_list(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let repo_filter = query_value(req, "repo_path").trim().clone()
+    let res: Result<Vec<PreservedBranchRecord>, sql.Error> = store.run_store< Result<Vec<PreservedBranchRecord>, sql.Error>>(fx.db) { mut s => try load_preserved_branches(mut s) }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(all) => {
+            let filtered: Vec<PreservedBranchRecord> = []
+            for rec in all {
+                if !repo_filter.is_empty() && rec.repo_path != repo_filter { continue }
+                filtered.push(rec.clone())
+            }
+            http.Response.json(200u16, PreservedBranchesListReply { ok: true, branches: filtered })
+        }
+    }
+}
+
+pub fn handle_preserved_branches_resolve(
+    fx: FalqRuntime,
+    req: http.Request,
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
+    let body = std.json.decode_bytes<PreservedBranchResolveReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let repo_path = body.repo_path.trim().clone()
+    let branch = body.branch.trim().clone()
+    let action = body.action.trim().lower()
+    if !scm.is_safe_git_arg(repo_path) || !scm.is_safe_git_arg(branch) {
+        return http.Response.error_json(400u16, "bad_request", "'repo_path' and 'branch' are required")
+    }
+    if action != "keep" && action != "force-delete" {
+        return http.Response.error_json(400u16, "bad_request", "'action' must be 'keep' or 'force-delete'")
+    }
+    if action == "force-delete" {
+        if scm.force_delete_branch(repo_path, branch) is .Err((code, msg)) {
+            return http.Response.error_json(code, "git_error", msg)
+        }
+    }
+    let real_repo = (try std.sys.Fs.resolve(repo_path)).ok() ?? repo_path.clone()
+    let res: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
+        try {
+            let cur = load_preserved_branches(mut s)?
+            let next: Vec<PreservedBranchRecord> = []
+            let removed = false
+            for rec in cur {
+                if (rec.repo_path == repo_path || rec.repo_path == real_repo) && rec.branch == branch { removed = true } else { next.push(rec.clone()) }
+            }
+            if removed { save_preserved_branches(mut s, next)? }
+            removed
+        }
+    }
+    match res {
+        .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+        .Ok(removed_from_list) => http.Response.json(200u16, PreservedBranchResolveReply { ok: true, repo_path: repo_path, branch: branch, action: action, removed_from_list: removed_from_list })
+    }
+}
+
+pub fn handle_multi_repo_scan(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    let body = std.json.decode_bytes<MultiRepoScanReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let root = body.root_path.trim().clone()
+    if root.is_empty() || root.contains("\0") { return http.Response.error_json(400u16, "bad_request", "'root_path' is required") }
+    let st = (try std.sys.Fs.lstat(root)).ok()
+    if !(st is .Some(s) && s.kind == .Dir) { return http.Response.error_json(400u16, "bad_request", "'${root}' is not an existing directory") }
+    let scan = scm.scan_nested_repos(root, body.max_depth)
+    http.Response.json(200u16, MultiRepoScanReply {
+        ok: true, root_path: root,
+        repos: [DiscoveredRepo { name: r.name.clone(), path: r.path.clone(), rel_path: r.rel_path.clone(), default_branch: r.default_branch.clone() } for r in scan.repos],
+        scanned_entries: scan.scanned_entries, truncated: scan.truncated,
+    })
+}
+
+pub fn handle_multi_repo_task_folder(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    let body = std.json.decode_bytes<MultiRepoTaskFolderReq>(req.body_bytes()) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
+    }
+    let task_dir = body.task_dir.trim().clone()
+    let branch = body.branch.trim().clone()
+    let base_ref = body.base_ref.trim().clone()
+    if task_dir.is_empty() || task_dir.contains("\0") { return http.Response.error_json(400u16, "bad_request", "'task_dir' is required") }
+    if !scm.is_safe_git_arg(branch) { return http.Response.error_json(400u16, "bad_request", "valid 'branch' is required") }
+    if !base_ref.is_empty() && !scm.is_safe_git_arg(base_ref) { return http.Response.error_json(400u16, "bad_request", "invalid 'base_ref'") }
+    if body.repo_paths.is_empty() { return http.Response.error_json(400u16, "bad_request", "'repo_paths' must contain at least one repository") }
+
+    match scm.create_multi_repo_task_folder(scm.MultiRepoTaskFolderInput {
+        parent_root: body.parent_root, task_dir: task_dir.clone(), branch: branch.clone(),
+        base_ref: base_ref, repo_paths: body.repo_paths, shared_files: body.shared_files,
+    }) {
+        .Err(msg) => http.Response.error_json(500u16, "io_error", msg)
+        .Ok(res) => http.Response.json(200u16, MultiRepoTaskFolderReply {
+            ok: res.ok, task_dir: task_dir, branch: branch,
+            worktrees: [TaskFolderWorktreeResult { repo_path: w.repo_path.clone(), worktree_path: w.worktree_path.clone(), branch: w.branch.clone(), ok: w.ok, error: w.error.clone() } for w in res.worktrees],
+            linked_files: res.linked_files,
+        })
+    }
+}
+
+pub fn handle_worktree_ports_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let filter_raw = query_value(req, "worktree").trim().clone()
+    let filter_wt = if filter_raw.is_empty() { "" } else { (try std.sys.Fs.resolve(filter_raw)).ok() ?? filter_raw }
+    let known_worktrees: Vec<str> = []
+    if filter_wt.is_empty() {
+        let (projects, threads) = store.run_store< (Vec<store.ProjectRow>, Vec<store.ThreadRow>)>(fx.db) { mut s =>
+            (s.list_projects() ?? [], s.list_threads(200i64) ?? [])
+        }
+        for p in projects {
+            if !p.cwd.is_empty() {
+                let real = (try std.sys.Fs.resolve(p.cwd)).ok() ?? p.cwd.clone()
+                if !known_worktrees.contains(real) { known_worktrees.push(real) }
+            }
+        }
+        for t in threads {
+            if !t.cwd.is_empty() {
+                let real = (try std.sys.Fs.resolve(t.cwd)).ok() ?? t.cwd.clone()
+                if !known_worktrees.contains(real) { known_worktrees.push(real) }
+            }
+        }
+    }
+    let ports = [
+        DiscoveredWorktreePort { port: p.port, pid: p.pid, command: p.command.clone(), worktree_path: p.worktree_path.clone(), url: p.url.clone() }
+        for p in scm.discover_worktree_ports(known_worktrees.view_of(), filter_wt)
+    ]
+    http.Response.json(200u16, WorktreePortsReply { ok: true, ports: ports })
+}
+
+pub fn handle_worktree_config_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let root = query_value(req, "root").trim().clone()
+    if root.is_empty() || root.contains("\0") {
+        return http.Response.error_json(400u16, "bad_request", "'root' query parameter is required")
+    }
+    let loaded = scm.load_worktree_config_files(root)
+    let canonical = (try std.sys.Fs.resolve(root)).ok() ?? root.clone()
+    let approved_raw = store.run_store< Option<str>>(fx.db) { mut s =>
+        (try s.get_meta("worktree_layout_approved:${canonical}")).ok() ?? .None
+    }
+    let layout_approved = false
+    let approved_commands: Vec<str> = []
+    if approved_raw is .Some(raw_txt) && !raw_txt.trim().is_empty() {
+        layout_approved = true
+        if (try std.json.Value.parse(raw_txt)) is .Ok(v) {
+            if v.get_view("commands") is .Some(.List { items }) {
+                for item in items.view_of() {
+                    if item.as_str() is .Some(cmd) && !cmd.trim().is_empty() { approved_commands.push(cmd.clone()) }
+                }
+            }
+        }
+    }
+    let rules = [from_pkg_rule(r) for r in loaded.worktreeinclude_rules]
+    http.Response.json(200u16, WorktreeConfigReply {
+        ok: true, root: root, has_falq_yaml: loaded.has_falq_yaml, falq_yaml: from_pkg_yaml(loaded.falq_yaml),
+        has_worktreeinclude: loaded.has_worktreeinclude, worktreeinclude_rules_count: rules.len(),
+        worktreeinclude_rules: rules, layout_approved: layout_approved, approved_commands: approved_commands, warnings: loaded.warnings,
+    })
+}
+
+pub fn add_worktree_ops_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(.Get, "/api/v1/worktrees/checkpoints", ROUTE_WT_CHECKPOINTS_GET, policy)?
+    b.add(.Post, "/api/v1/worktrees/checkpoints", ROUTE_WT_CHECKPOINTS_POST, policy)?
+    b.add(.Post, "/api/v1/worktrees/cleanup/preview", ROUTE_WT_CLEANUP_PREVIEW, policy)?
+    b.add(.Post, "/api/v1/worktrees/cleanup/run", ROUTE_WT_CLEANUP_RUN, policy)?
+    b.add(.Get, "/api/v1/worktrees/preserved-branches", ROUTE_WT_PRESERVED_LIST, policy)?
+    b.add(.Post, "/api/v1/worktrees/preserved-branches/resolve", ROUTE_WT_PRESERVED_RESOLVE, policy)?
+    b.add(.Post, "/api/v1/projects/multi-repo/scan", ROUTE_MULTI_REPO_SCAN, policy)?
+    b.add(.Post, "/api/v1/projects/multi-repo/task-folder", ROUTE_MULTI_REPO_TASK_FOLDER, policy)?
+    b.add(.Get, "/api/v1/worktrees/ports", ROUTE_WT_PORTS, policy)?
+    b.add(.Get, "/api/v1/worktrees/config", ROUTE_WT_CONFIG, policy)?
+}
+
+pub fn dispatch_worktree_ops_route(
+    route_id: u32,
+    fx: FalqRuntime,
+    req: http.Request,
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    match route_id {
+        ROUTE_WT_CHECKPOINTS_GET => .Some(handle_worktree_checkpoints_get(fx, req))
+        ROUTE_WT_CHECKPOINTS_POST => .Some(handle_worktree_checkpoints_post(fx, req))
+        ROUTE_WT_CLEANUP_PREVIEW => .Some(handle_worktree_cleanup_preview(req))
+        ROUTE_WT_CLEANUP_RUN => .Some(handle_worktree_cleanup_run(fx, req))
+        ROUTE_WT_PRESERVED_LIST => .Some(handle_preserved_branches_list(fx, req))
+        ROUTE_WT_PRESERVED_RESOLVE => .Some(handle_preserved_branches_resolve(fx, req))
+        ROUTE_MULTI_REPO_SCAN => .Some(handle_multi_repo_scan(req))
+        ROUTE_MULTI_REPO_TASK_FOLDER => .Some(handle_multi_repo_task_folder(req))
+        ROUTE_WT_PORTS => .Some(handle_worktree_ports_get(fx, req))
+        ROUTE_WT_CONFIG => .Some(handle_worktree_config_get(fx, req))
+        _ => .None
+    }
+}

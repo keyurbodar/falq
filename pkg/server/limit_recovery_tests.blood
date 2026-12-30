@@ -1,0 +1,245 @@
+/// Unit and HTTP route tests for `limit_recovery.blood`.
+namespace server
+
+priv layer LimitRecoveryTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add_limit_recovery_routes(mut b, http.RoutePolicy { body_plan: .Buffer })?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        dispatch_limit_recovery_route(req.route_id, fx, req)
+            ?? http.Response.error_json(404u16, "not_found", "not found")
+    }
+}
+
+priv fn lr_test_thread(id: str, now_ms: i64) -> store.ThreadRow {
+    store.ThreadRow {
+        id: id.clone(),
+        title: "Limit Recovery Test",
+        cwd: "/tmp",
+        model: "claude-sonnet-4-5",
+        harness: "claude",
+        machine_id: "local",
+        interaction_mode: "default",
+        runtime_mode: "full-access",
+        status: "idle",
+        brief: "",
+        provider_session_ids_json: "{}",
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+}
+
+test "limit_recovery: parse_usage_limit_error detects Claude, Codex, Antigravity, OpenCode, and HTTP 429" {
+    let base_ts = std.time.parse_rfc3339("2026-12-29T10:00:00Z")?
+    let now_ms = base_ts.ns / 1_000_000i64
+
+    // 1. Claude weekly limit with relative hours + minutes.
+    let claude = parse_usage_limit_error("You've hit your weekly limit. Resets in 3h 4m.", now_ms)
+    assert claude.is_usage_limit
+    assert claude.error_code == "usage_limit_reached"
+    assert claude.reset_at_ms == now_ms + (3i64 * 3_600_000i64 + 4i64 * 60_000i64)
+    assert claude.reset_at_iso == "2026-12-29T13:04:00Z"
+
+    // 2. Relative minutes only (`resets in 45m`).
+    let rel_m = parse_usage_limit_error("Rate limit exceeded; resets in 45m", now_ms)
+    assert rel_m.is_usage_limit
+    assert rel_m.error_code == "usage_limit_reached"
+    assert rel_m.reset_at_ms == now_ms + 45i64 * 60_000i64
+    assert rel_m.reset_at_iso == "2026-12-29T10:45:00Z"
+
+    // 3. Explicit ISO-8601 timestamp.
+    let iso = parse_usage_limit_error("Out of usage credits until 2026-12-29T18:30:00Z", now_ms)
+    assert iso.is_usage_limit
+    assert iso.error_code == "usage_limit_reached"
+    assert iso.reset_at_iso == "2026-12-29T18:30:00Z"
+    assert iso.reset_at_ms > now_ms
+
+    // 4. HTTP 429 with Unix timestamp (seconds).
+    let unix_sec = (now_ms / 1_000i64) + 3_600i64
+    let http429 = parse_usage_limit_error("HTTP 429 Too Many Requests; reset_at=${unix_sec}", now_ms)
+    assert http429.is_usage_limit
+    assert http429.error_code == "usage_limit_reached"
+    assert http429.reset_at_ms == unix_sec * 1_000i64
+    assert http429.reset_at_iso == "2026-12-29T11:00:00Z"
+
+    // 5. Antigravity / OpenCode RESOURCE_EXHAUSTED without reset time.
+    let agy = parse_usage_limit_error("RESOURCE_EXHAUSTED: usage limit reached for model", now_ms)
+    assert agy.is_usage_limit
+    assert agy.error_code == "usage_limit_reached"
+    assert agy.reset_at_ms == 0i64
+    assert agy.reset_at_iso.is_empty()
+
+    // 6. Non-limit error is not flagged.
+    let normal = parse_usage_limit_error("SyntaxError: unexpected token in foo.ts", now_ms)
+    assert !normal.is_usage_limit
+    assert normal.error_code.is_empty()
+    assert normal.reset_at_ms == 0i64
+    assert normal.reset_at_iso.is_empty()
+}
+
+test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, toggle snooze, block on pending request, and override compaction" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+
+        let now_ms = wall_ms()
+        let reset_at_ms = ((now_ms / 1_000i64) + 7_200i64) * 1_000i64
+        let reset_at_iso = std.time.format_rfc3339(std.time.Timestamp { ns: reset_at_ms * 1_000_000i64 })
+        let expected_schedule = "once:${reset_at_ms / 1_000i64}"
+
+        store.run_store< ()>(f.db) { mut s =>
+            let _ = try s.upsert_thread(lr_test_thread("thr-lr-1", now_ms))
+        }
+
+        provide {
+            std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None,
+            LimitRecoveryTestApp(f.cell),
+            http.Exchange.FromApp,
+        } {
+            let srv = http.TestServer.new()?
+
+            // 1. Unknown thread returns 404.
+            let r404 = srv.call(http.TestReq.get("/api/v1/threads/no-such-thread/limit-recovery"))
+            assert r404.status == 404u16
+
+            // 2. Initial GET returns null limit_recovery.
+            let r_init = srv.call(http.TestReq.get("/api/v1/threads/thr-lr-1/limit-recovery"))
+            assert r_init.status == 200u16
+            let init_val = std.json.Value.parse(r_init.body_text()?)?
+            assert init_val.get_view("limit_recovery") is .Some(v) && v.is_null()
+
+            // 3. POST with auto_resume=true creates one-shot routine and broadcasts event.
+            let before_ev = app_events(f.hub, 0u64).len()
+            let r_resume = srv.call(
+                http.TestReq.post("/api/v1/threads/thr-lr-1/limit-recovery")
+                    .body_json("{\"run_id\":\"run-1\",\"reset_at\":\"${reset_at_iso}\",\"auto_resume\":true}")
+            )
+            assert r_resume.status == 200u16
+            let resume_val = std.json.Value.parse(r_resume.body_text()?)?
+            let lr1_val = resume_val.get_view("limit_recovery") ?? fail std.NotFound {}
+            let lr1 = std.json.decode<ThreadLimitRecovery>(lr1_val.encode())?
+            assert lr1.thread_id == "thr-lr-1"
+            assert lr1.run_id == "run-1"
+            assert lr1.auto_resume
+            assert !lr1.snooze
+            assert lr1.scheduled_routine_id == "limit-resume:thr-lr-1"
+            assert lr1.reset_at_ms == reset_at_ms
+
+            let routines_after_resume = store.run_store< Vec<store.RoutineRow>>(f.db) { mut s =>
+                s.list_routines() ?? []
+            }
+            let found_routine = for r in routines_after_resume {
+                if r.id == "limit-resume:thr-lr-1" {
+                    assert r.schedule == expected_schedule
+                    assert r.thread_id == "thr-lr-1"
+                    assert r.enabled
+                    assert r.prompt == LIMIT_RESUME_PROMPT
+                    break true
+                }
+            } else { false }
+            assert found_routine
+
+            let evs_after_resume = app_events(f.hub, 0u64)
+            assert evs_after_resume.len() > before_ev
+            let has_lr_event = for ev in evs_after_resume[before_ev..evs_after_resume.len()] {
+                if ev.event == LIMIT_RECOVERY_EVENT_NAME { break true }
+            } else { false }
+            assert has_lr_event
+
+            // 4. POST with snooze=true preserves auto_resume=true and sets thread.snoozed_until_ms.
+            let r_snooze = srv.call(
+                http.TestReq.post("/api/v1/threads/thr-lr-1/limit-recovery")
+                    .body_json("{\"run_id\":\"run-1\",\"reset_at\":\"${reset_at_iso}\",\"snooze\":true}")
+            )
+            assert r_snooze.status == 200u16
+            let snooze_val = std.json.Value.parse(r_snooze.body_text()?)?
+            let lr2_val = snooze_val.get_view("limit_recovery") ?? fail std.NotFound {}
+            let lr2 = std.json.decode<ThreadLimitRecovery>(lr2_val.encode())?
+            assert lr2.auto_resume
+            assert lr2.snooze
+            let snoozed_ms = store.run_store< i64>(f.db) { mut s =>
+                if (s.get_thread("thr-lr-1") ?? .None) is .Some(t) { t.snoozed_until_ms } else { 0i64 }
+            }
+            assert snoozed_ms == reset_at_ms
+
+            // 5. POST with auto_resume=false deletes the routine cleanly.
+            let r_cancel = srv.call(
+                http.TestReq.post("/api/v1/threads/thr-lr-1/limit-recovery")
+                    .body_json("{\"run_id\":\"run-1\",\"reset_at\":\"${reset_at_iso}\",\"auto_resume\":false}")
+            )
+            assert r_cancel.status == 200u16
+            let routines_after_cancel = store.run_store< Vec<store.RoutineRow>>(f.db) { mut s =>
+                s.list_routines() ?? []
+            }
+            let still_has_routine = for r in routines_after_cancel {
+                if r.id == "limit-resume:thr-lr-1" { break true }
+            } else { false }
+            assert !still_has_routine
+
+            // 6. Pending request blocks limit-recovery update with 409.
+            store.run_store< ()>(f.db) { mut s =>
+                let _ = try s.upsert_pending_request(store.PendingRequestRow {
+                    call_id: "call-pend-1",
+                    thread_id: "thr-lr-1",
+                    turn_id: "turn-1",
+                    kind: "approval",
+                    payload_json: "{}",
+                    created_at: now_ms,
+                })
+            }
+            let r_blocked = srv.call(
+                http.TestReq.post("/api/v1/threads/thr-lr-1/limit-recovery")
+                    .body_json("{\"run_id\":\"run-1\",\"reset_at\":\"${reset_at_iso}\",\"snooze\":false}")
+            )
+            assert r_blocked.status == 409u16
+            store.run_store< ()>(f.db) { mut s =>
+                let _ = try s.resolve_pending_request("call-pend-1")
+            }
+
+            // 7. POST with clear=true clears meta and unsnoozes thread.
+            let r_clear = srv.call(
+                http.TestReq.post("/api/v1/threads/thr-lr-1/limit-recovery")
+                    .body_json("{\"clear\":true}")
+            )
+            assert r_clear.status == 200u16
+            let r_after_clear = srv.call(http.TestReq.get("/api/v1/threads/thr-lr-1/limit-recovery"))
+            let cleared_val = std.json.Value.parse(r_after_clear.body_text()?)?
+            assert cleared_val.get_view("limit_recovery") is .Some(v) && v.is_null()
+            let snoozed_after_clear = store.run_store< i64>(f.db) { mut s =>
+                if (s.get_thread("thr-lr-1") ?? .None) is .Some(t) { t.snoozed_until_ms } else { -1i64 }
+            }
+            assert snoozed_after_clear == 0i64
+
+            // 8. POST /compaction/override emits compaction_completed with status="interrupted" & preserves history.
+            let r_override = srv.call(http.TestReq.post("/api/v1/threads/thr-lr-1/compaction/override"))
+            assert r_override.status == 200u16
+            let override_val = std.json.Value.parse(r_override.body_text()?)?
+            assert override_val.get_view("overridden") is .Some(v) && v.as_bool() == .Some(true)
+            assert override_val.get_view("status") is .Some(v) && v.as_str_view() == .Some("interrupted")
+
+            let thread_evs = std.sync.Shared.with_mutex<agent.EventHubState, Vec<agent.LiveFrame>>(f.hub) { mut h =>
+                h.catch_up(agent.thread_topic("thr-lr-1"), 0u64, "").frames
+            }
+            let has_interrupted_compact = for ev in thread_evs {
+                if ev.event == "compaction_completed" && ev.data.contains("\"status\":\"interrupted\"") && ev.data.contains("\"overridden\":true") {
+                    break true
+                }
+            } else { false }
+            assert has_interrupted_compact
+        }
+    }
+        }
+    }
+}

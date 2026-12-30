@@ -34,21 +34,21 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/orchestrator_core.blood:1636"
+          "pkg/server/orchestrator_core.blood:1636"
         ],
         "api": [
           "pkg/agent/tool_specs.blood:232"
         ],
         "ui": null,
         "tests": [
-          "apps/falq/orchestrator_core_tests.blood:424"
+          "pkg/server/orchestrator_core_tests.blood:424"
         ]
       },
-      "missing_details": "backend: `apps/falq/orchestrator_core.blood:1621-1672` (`run_read_thread`) \u2014 queries `session_events` only (`author`, `text`, `created_at`). No `seq`/position, no `itemId`, no live tool calls, no `side_chats`. ; api: `pkg/agent/tool_specs.blood:232-240` (`t3_thread_read` schema has `threadId`, `thread_id`, `environmentId`, `afterPosition`, `beforePosition`, `offset`, `limit`, `view`; **missing** `itemId`, `textOffset",
+      "missing_details": "backend: `pkg/server/orchestrator_core.blood:1621-1672` (`run_read_thread`) \u2014 queries `session_events` only (`author`, `text`, `created_at`). No `seq`/position, no `itemId`, no live tool calls, no `side_chats`. ; api: `pkg/agent/tool_specs.blood:232-240` (`t3_thread_read` schema has `threadId`, `thread_id`, `environmentId`, `afterPosition`, `beforePosition`, `offset`, `limit`, `view`; **missing** `itemId`, `textOffset",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "afterPosition"
         }
       ],
@@ -63,16 +63,16 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:1575",
-        "api": "pkg/agent/tool_specs.blood:227, apps/falq/api.blood:37",
+        "backend": "pkg/server/orchestrator_core.blood:1575",
+        "api": "pkg/agent/tool_specs.blood:227, pkg/server/api.blood:37",
         "ui": "web/packages/client-runtime/src/falq/client.ts",
-        "tests": "apps/falq/api_orch_tests.blood:328"
+        "tests": "pkg/server/api_orch_tests.blood:328"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "list_threads"
         },
         {
@@ -91,16 +91,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/orchestrator_catalog.blood:1005",
+        "backend": "pkg/server/orchestrator_catalog.blood:1005",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/orchestrator_catalog.blood:1005-1012` (`run_deferred_thread_search`), `store.search_threads_rich`. ; api: Deferred MCP `thread_search` (`orchestrator_catalog.blood:151-158`: `query`, `limit`). HTTP `POST /api/v1/threads/search` (`api.blood:232-233`), per-thread `POST /api/v1/threads/{id}/search` (`api.blood:237`). ; ui: `client.searchThreads` (`client.ts:1426`), `client.searchThreadEvents` (`clien",
+      "missing_details": "backend: `pkg/server/orchestrator_catalog.blood:1005-1012` (`run_deferred_thread_search`), `store.search_threads_rich`. ; api: Deferred MCP `thread_search` (`orchestrator_catalog.blood:151-158`: `query`, `limit`). HTTP `POST /api/v1/threads/search` (`api.blood:232-233`), per-thread `POST /api/v1/threads/{id}/search` (`api.blood:237`). ; ui: `client.searchThreads` (`client.ts:1426`), `client.searchThreadEvents` (`clien",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "thread_search"
         }
       ]
@@ -114,21 +114,21 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/orchestrator_catalog.blood:939",
+        "backend": "pkg/server/orchestrator_catalog.blood:939",
         "api": null,
         "ui": null,
-        "tests": "apps/falq/orchestrator_catalog_tests.blood:56"
+        "tests": "pkg/server/orchestrator_catalog_tests.blood:56"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "thread_launch"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog_tests.blood",
+          "file": "pkg/server/orchestrator_catalog_tests.blood",
           "pattern": "thread_launch"
         }
       ]
@@ -142,21 +142,21 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:1674, apps/falq/types.blood:81",
+        "backend": "pkg/server/orchestrator_core.blood:1674, pkg/server/types.blood:81",
         "api": "pkg/agent/tool_specs.blood:242",
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/orchestrator_core.blood:1674-1723` (`run_send_to_thread`, `steer_other_thread`). HTTP `SendRequest` (`apps/falq/types.blood:81-96`). ; api: MCP `send_to_thread` (`pkg/agent/tool_specs.blood:242-246`): has `target_thread_id`, `message`, `mode` (`auto`/`queue`/`steer`), `wait_for_reply`, `timeout_ms`, `fresh_context`, `response_schema_json`. HTTP `POST /api/v1/threads/{id}/send` (`api.blood:56`) has",
+      "missing_details": "backend: `pkg/server/orchestrator_core.blood:1674-1723` (`run_send_to_thread`, `steer_other_thread`). HTTP `SendRequest` (`pkg/server/types.blood:81-96`). ; api: MCP `send_to_thread` (`pkg/agent/tool_specs.blood:242-246`): has `target_thread_id`, `message`, `mode` (`auto`/`queue`/`steer`), `wait_for_reply`, `timeout_ms`, `fresh_context`, `response_schema_json`. HTTP `POST /api/v1/threads/{id}/send` (`api.blood:56`) has",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "send_to_thread"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/types.blood",
+          "file": "pkg/server/types.blood",
           "pattern": "SendRequest"
         }
       ]
@@ -170,16 +170,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:1725",
+        "backend": "pkg/server/orchestrator_core.blood:1725",
         "api": "pkg/agent/tool_specs.blood:247",
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/orchestrator_core.blood:1725-1738` (`run_thread_interrupt`). ; api: MCP `thread_interrupt` (`pkg/agent/tool_specs.blood:247-250`): `thread_id`, `stop_delegated_tasks`, `hold_queue`. HTTP `POST /api/v1/threads/{id}/abort` (`api.blood:65`), `/force-stop` (`api.blood:70`). ; ui: Client abort/interrupt wired. ; tests: `orchestrator_core_tests.blood:433-434`, `orchestrator_audit_tests.blood:541,661-662",
+      "missing_details": "backend: `pkg/server/orchestrator_core.blood:1725-1738` (`run_thread_interrupt`). ; api: MCP `thread_interrupt` (`pkg/agent/tool_specs.blood:247-250`): `thread_id`, `stop_delegated_tasks`, `hold_queue`. HTTP `POST /api/v1/threads/{id}/abort` (`api.blood:65`), `/force-stop` (`api.blood:70`). ; ui: Client abort/interrupt wired. ; tests: `orchestrator_core_tests.blood:433-434`, `orchestrator_audit_tests.blood:541,661-662",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "thread_interrupt"
         },
         {
@@ -198,21 +198,21 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/orchestrator_catalog.blood:980, apps/falq/api.blood:586",
+        "backend": "pkg/server/orchestrator_catalog.blood:980, pkg/server/api.blood:586",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/orchestrator_catalog.blood:980-1003` (`run_deferred_thread_fork`), `apps/falq/api.blood:586-625` (`fork_thread` with `last_event_of_turn`). ; api: HTTP `POST /api/v1/threads/{id}/fork` (`api.blood:53-54`, `types.blood:61-69`): has `new_id`, `title`, `machine_id`, `cwd`, `side_chat`, **`up_to_turn_id`**. Deferred MCP `thread_fork` (`orchestrator_catalog.blood:142-149`): **missing `up_to_turn_id` / ",
+      "missing_details": "backend: `pkg/server/orchestrator_catalog.blood:980-1003` (`run_deferred_thread_fork`), `pkg/server/api.blood:586-625` (`fork_thread` with `last_event_of_turn`). ; api: HTTP `POST /api/v1/threads/{id}/fork` (`api.blood:53-54`, `types.blood:61-69`): has `new_id`, `title`, `machine_id`, `cwd`, `side_chat`, **`up_to_turn_id`**. Deferred MCP `thread_fork` (`orchestrator_catalog.blood:142-149`): **missing `up_to_turn_id` / ",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "thread_fork"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/api.blood",
+          "file": "pkg/server/api.blood",
           "pattern": "fork_thread"
         }
       ]
@@ -226,16 +226,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/side_chat.blood:1, pkg/agent/btw_engine.blood",
+        "backend": "pkg/server/side_chat.blood:1, pkg/agent/btw_engine.blood",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/side_chat.blood:1-398` (`ask_side_question`, `list_side_topics`, `delete_side_topic`, `btw_delta`/`btw_done` SSE). `pkg/agent/btw_engine.blood`. ; api: HTTP `POST /api/v1/threads/{id}/btw`, `GET /api/v1/threads/{id}/btw`, `DELETE /api/v1/threads/{id}/btw/{topic_id}` (`api_web.blood:507-514`). Note `ask_side_question` supports `topic_id`, `model`, `allow_inject`, `max_steps`, `async_run`. ; ui: `cl",
+      "missing_details": "backend: `pkg/server/side_chat.blood:1-398` (`ask_side_question`, `list_side_topics`, `delete_side_topic`, `btw_delta`/`btw_done` SSE). `pkg/agent/btw_engine.blood`. ; api: HTTP `POST /api/v1/threads/{id}/btw`, `GET /api/v1/threads/{id}/btw`, `DELETE /api/v1/threads/{id}/btw/{topic_id}` (`api_web.blood:507-514`). Note `ask_side_question` supports `topic_id`, `model`, `allow_inject`, `max_steps`, `async_run`. ; ui: `cl",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/side_chat.blood",
+          "file": "pkg/server/side_chat.blood",
           "pattern": "/btw"
         },
         {
@@ -282,21 +282,21 @@
       "priority": "P1",
       "status": "DEAD",
       "layers": {
-        "backend": "apps/falq/side_chat.blood:401",
-        "api": "apps/falq/ext_api.blood:2305",
+        "backend": "pkg/server/side_chat.blood:401",
+        "api": "pkg/server/ext_api.blood:2305",
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/side_chat.blood:401-493` (`promote_side_chat_to_thread`). **Semantic mismatch**: promotes a **`/btw` topic** (`list_btw_topics` / `list_btw_turns`), NOT a forked `is_side_chat` thread! ; api: `POST /api/v1/threads/{id}/side-chats/{side_id}/promote` (`apps/falq/ext_api.blood:2305,2638-2648`). Conflates `/side-chats` URL (which returns forked `is_side_chat` threads at `api_web.blood:518`) with `/btw",
+      "missing_details": "backend: `pkg/server/side_chat.blood:401-493` (`promote_side_chat_to_thread`). **Semantic mismatch**: promotes a **`/btw` topic** (`list_btw_topics` / `list_btw_turns`), NOT a forked `is_side_chat` thread! ; api: `POST /api/v1/threads/{id}/side-chats/{side_id}/promote` (`pkg/server/ext_api.blood:2305,2638-2648`). Conflates `/side-chats` URL (which returns forked `is_side_chat` threads at `api_web.blood:518`) with `/btw",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/side_chat.blood",
+          "file": "pkg/server/side_chat.blood",
           "pattern": "promote_side_chat_to_thread"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/ext_api.blood",
+          "file": "pkg/server/ext_api.blood",
           "pattern": "promote_side_chat_to_thread"
         }
       ]
@@ -310,16 +310,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/api_web.blood:2435",
+        "backend": "pkg/server/api_web.blood:2435",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/api_web.blood:2435-2440` (`list_side_chats` for forked `is_side_chat` threads). `run_read_thread` does **not** return side chats or `/btw` topics. ; api: HTTP `GET /api/v1/threads/{id}/side-chats` (`api_web.blood:518`). No MCP tool returns side chats / `/btw` topics of another thread. ; ui: `environmentThreadShells.sideChatsAtom` (Mobile `ThreadScreen.tsx:766`, `ThreadSideChatsRow.tsx:1333`) lists",
+      "missing_details": "backend: `pkg/server/api_web.blood:2435-2440` (`list_side_chats` for forked `is_side_chat` threads). `run_read_thread` does **not** return side chats or `/btw` topics. ; api: HTTP `GET /api/v1/threads/{id}/side-chats` (`api_web.blood:518`). No MCP tool returns side chats / `/btw` topics of another thread. ; ui: `environmentThreadShells.sideChatsAtom` (Mobile `ThreadScreen.tsx:766`, `ThreadSideChatsRow.tsx:1333`) lists",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/api_web.blood",
+          "file": "pkg/server/api_web.blood",
           "pattern": "list_side_chats"
         }
       ]
@@ -333,7 +333,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "pkg/store/store_rows.blood:63, apps/falq/api_web.blood:111",
+        "backend": "pkg/store/store_rows.blood:63, pkg/server/api_web.blood:111",
         "api": null,
         "ui": null,
         "tests": "pkg/store/store_tests.blood:1451"
@@ -347,7 +347,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/api_web.blood",
+          "file": "pkg/server/api_web.blood",
           "pattern": "pinned"
         }
       ]
@@ -361,7 +361,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "pkg/title/falq_title.blood:380, apps/falq/turn_exec.blood:1339",
+        "backend": "pkg/title/falq_title.blood:1, pkg/server/turn_exec.blood:1339",
         "api": null,
         "ui": null,
         "tests": "pkg/title/falq_title_tests.blood"
@@ -375,7 +375,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/turn_exec.blood",
+          "file": "pkg/server/turn_exec.blood",
           "pattern": "maybe_auto_title_thread"
         }
       ]
@@ -389,12 +389,12 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "pkg/store/store.blood:63, apps/falq/sync_api.blood:67",
+        "backend": "pkg/store/store.blood:63, pkg/server/sync_api.blood:67",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `pkg/store/store.blood:63` (`last_read_seq`), `apps/falq/sync_api.blood:67-98` (`mark_thread_read`). ; api: HTTP `POST /api/v1/threads/{id}/read` (`ext_api.blood:2497`, `sync_api.blood:65-98`) + broadcasts `thread_read` on `APP_EVENTS_TOPIC`. ; ui: `client.markThreadRead` (`client.ts:2156`), `session.ts:844`, `wire.ts:4932`, `store.ts:1083`. ; tests: Backend: `sync_api_tests.blood:106-113`. **Zero** client-r",
+      "missing_details": "backend: `pkg/store/store.blood:63` (`last_read_seq`), `pkg/server/sync_api.blood:67-98` (`mark_thread_read`). ; api: HTTP `POST /api/v1/threads/{id}/read` (`ext_api.blood:2497`, `sync_api.blood:65-98`) + broadcasts `thread_read` on `APP_EVENTS_TOPIC`. ; ui: `client.markThreadRead` (`client.ts:2156`), `session.ts:844`, `wire.ts:4932`, `store.ts:1083`. ; tests: Backend: `sync_api_tests.blood:106-113`. **Zero** client-r",
       "probes": [
         {
           "type": "file_contains",
@@ -403,7 +403,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/sync_api.blood",
+          "file": "pkg/server/sync_api.blood",
           "pattern": "last_read_seq"
         }
       ]
@@ -417,7 +417,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/project_ops.blood:236",
+        "backend": "pkg/server/project_ops.blood:236",
         "api": null,
         "ui": null,
         "tests": null
@@ -426,7 +426,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/project_ops.blood",
+          "file": "pkg/server/project_ops.blood",
           "pattern": "ensure_scratch_project"
         }
       ]
@@ -440,21 +440,21 @@
       "priority": "P1",
       "status": "DEAD",
       "layers": {
-        "backend": "apps/falq/api_web.blood:981",
-        "api": "apps/falq/ext_api.blood:2303",
+        "backend": "pkg/server/api_web.blood:981",
+        "api": "pkg/server/ext_api.blood:2303",
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/api_web.blood:981-1193` (`MissingDirectoryErrorBody`, `directory_status_for`, `recover_directory_for`: `recreate`, `rebind`, `move_to_scratch`, `archive`). ; api: `GET /api/v1/projects/directory-status` & `POST /api/v1/projects/recover-directory` (`apps/falq/ext_api.blood:2303-2304,2622,2633`). ; ui: **0 callers** in `client-runtime`, `web`, or `mobile-nitro`. ; tests: **0 tests** anywhere in repo",
+      "missing_details": "backend: `pkg/server/api_web.blood:981-1193` (`MissingDirectoryErrorBody`, `directory_status_for`, `recover_directory_for`: `recreate`, `rebind`, `move_to_scratch`, `archive`). ; api: `GET /api/v1/projects/directory-status` & `POST /api/v1/projects/recover-directory` (`pkg/server/ext_api.blood:2303-2304,2622,2633`). ; ui: **0 callers** in `client-runtime`, `web`, or `mobile-nitro`. ; tests: **0 tests** anywhere in repo",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/api_web.blood",
+          "file": "pkg/server/api_web.blood",
           "pattern": "MissingDirectoryErrorBody"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/ext_api.blood",
+          "file": "pkg/server/ext_api.blood",
           "pattern": "directory_status_for"
         }
       ]
@@ -468,16 +468,16 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:615, pkg/agent/orchestrator.blood:26",
+        "backend": "pkg/server/orchestrator_core.blood:615, pkg/agent/orchestrator.blood:26",
         "api": "pkg/agent/tool_specs.blood:209",
         "ui": "web/packages/client-runtime/src/falq/wire.ts:1",
-        "tests": "apps/falq/orchestrator_core_tests.blood:28, apps/falq/orchestrator_audit_tests.blood:471, pkg/agent/orchestrator_tests.blood:1"
+        "tests": "pkg/server/orchestrator_core_tests.blood:28, pkg/server/orchestrator_audit_tests.blood:471, pkg/agent/orchestrator_tests.blood:1"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "delegate_task"
         },
         {
@@ -496,16 +496,16 @@
       "priority": "P1",
       "status": "MISSING",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:1326",
+        "backend": "pkg/server/orchestrator_core.blood:1326",
         "api": "pkg/agent/tool_specs.blood:209",
         "ui": "web/packages/shared/src/composerContextReferences.ts:528",
         "tests": null
       },
-      "missing_details": "backend: Not parsed in `parse_task` (`apps/falq/orchestrator_core.blood:1326-1402`). Only flat `model`, `harness`, `machine_id`, `reasoning_effort`, snake_case `interaction_mode`/`runtime_mode`. ; api: Absent from `TASK_OPTION_PROPS` & `delegate_task` schema (`pkg/agent/tool_specs.blood:209-219`). ; ui: Contracts/web expect T3 shape (`web/packages/shared/src/composerContextReferences.ts:528` mentions `target.environm",
+      "missing_details": "backend: Not parsed in `parse_task` (`pkg/server/orchestrator_core.blood:1326-1402`). Only flat `model`, `harness`, `machine_id`, `reasoning_effort`, snake_case `interaction_mode`/`runtime_mode`. ; api: Absent from `TASK_OPTION_PROPS` & `delegate_task` schema (`pkg/agent/tool_specs.blood:209-219`). ; ui: Contracts/web expect T3 shape (`web/packages/shared/src/composerContextReferences.ts:528` mentions `target.environm",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "delegate_task"
         },
         {
@@ -524,16 +524,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:1451",
+        "backend": "pkg/server/orchestrator_core.blood:1451",
         "api": "pkg/agent/tool_specs.blood:220",
         "ui": null,
-        "tests": "apps/falq/orchestrator_core_tests.blood:64"
+        "tests": "pkg/server/orchestrator_core_tests.blood:64"
       },
-      "missing_details": "backend: `apps/falq/orchestrator_core.blood:1451-1499`. Validates all tasks before starting first; sentinel slot `task_id: \"\"` prevents premature `settled_only` wake. **Gaps:** always async (no `mode`/`timeout_ms`); overrides per-task `cohort_id` (`orchestrator_core.blood:1471`); no `role`/`target`/`clientRequestId`. ; api: `pkg/agent/tool_specs.blood:220-224` ; ui: Subagent events only (`wire.ts:4765-4784`). No batc",
+      "missing_details": "backend: `pkg/server/orchestrator_core.blood:1451-1499`. Validates all tasks before starting first; sentinel slot `task_id: \"\"` prevents premature `settled_only` wake. **Gaps:** always async (no `mode`/`timeout_ms`); overrides per-task `cohort_id` (`orchestrator_core.blood:1471`); no `role`/`target`/`clientRequestId`. ; api: `pkg/agent/tool_specs.blood:220-224` ; ui: Subagent events only (`wire.ts:4765-4784`). No batc",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "delegate_batch"
         },
         {
@@ -552,16 +552,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:1671",
+        "backend": "pkg/server/orchestrator_core.blood:1671",
         "api": "pkg/agent/tool_specs.blood:259",
         "ui": null,
-        "tests": "apps/falq/orchestrator_core_tests.blood"
+        "tests": "pkg/server/orchestrator_core_tests.blood"
       },
-      "missing_details": "backend: `apps/falq/orchestrator_core.blood:1671-1688`. Returns `harnesses`, `models` (hard-capped at `CAPABILITY_MODELS = 100`), `machines`, `depth`, `max_depth`, `running_tasks`, `max_running_tasks`, `runtime_mode`, `interaction_mode`, `allowed_tools`. **Ignores all args** (no `environmentId` filter, no catalog `refresh`, no `search`). ; api: `pkg/agent/tool_specs.blood:259-263` (`properties: {}`) ; ui: None ; test",
+      "missing_details": "backend: `pkg/server/orchestrator_core.blood:1671-1688`. Returns `harnesses`, `models` (hard-capped at `CAPABILITY_MODELS = 100`), `machines`, `depth`, `max_depth`, `running_tasks`, `max_running_tasks`, `runtime_mode`, `interaction_mode`, `allowed_tools`. **Ignores all args** (no `environmentId` filter, no catalog `refresh`, no `search`). ; api: `pkg/agent/tool_specs.blood:259-263` (`properties: {}`) ; ui: None ; test",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "orchestrator_capabilities"
         },
         {
@@ -580,16 +580,16 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:1501",
+        "backend": "pkg/server/orchestrator_core.blood:1501",
         "api": "pkg/agent/tool_specs.blood:225",
         "ui": null,
-        "tests": "apps/falq/orchestrator_core_tests.blood:101"
+        "tests": "pkg/server/orchestrator_core_tests.blood:101"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core.blood",
+          "file": "pkg/server/orchestrator_core.blood",
           "pattern": "task_status"
         },
         {
@@ -613,7 +613,7 @@
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: **Zero occurrences** in `apps/falq/` or `pkg/`. Backend only emits `subagent_started`, `subagent_progress`, `subagent_finished` (`orchestrator_core.blood:671-675`, `turn_exec.blood:1793-1794`). ; api: Schema only in `web/packages/contracts/src/orchestratorMcp.ts:313` ; ui: Zero handling in `web/packages/client-runtime/src/falq/` ; tests: None",
+      "missing_details": "backend: **Zero occurrences** in `pkg/server/` or `pkg/`. Backend only emits `subagent_started`, `subagent_progress`, `subagent_finished` (`orchestrator_core.blood:671-675`, `turn_exec.blood:1793-1794`). ; api: Schema only in `web/packages/contracts/src/orchestratorMcp.ts:313` ; ui: Zero handling in `web/packages/client-runtime/src/falq/` ; tests: None",
       "probes": [
         {
           "type": "file_contains",
@@ -634,7 +634,7 @@
         "backend": "pkg/store/store_orch.blood:16",
         "api": null,
         "ui": null,
-        "tests": "apps/falq/orchestrator_core_tests.blood:64"
+        "tests": "pkg/server/orchestrator_core_tests.blood:64"
       },
       "missing_details": "",
       "probes": [
@@ -645,7 +645,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_core_tests.blood",
+          "file": "pkg/server/orchestrator_core_tests.blood",
           "pattern": "subagents"
         }
       ]
@@ -659,16 +659,16 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/card_tools.blood:239",
+        "backend": "pkg/server/card_tools.blood:239",
         "api": "pkg/agent/tool_specs.blood:313",
         "ui": null,
-        "tests": "apps/falq/card_tools_tests.blood:331"
+        "tests": "pkg/server/card_tools_tests.blood:331"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/card_tools.blood",
+          "file": "pkg/server/card_tools.blood",
           "pattern": "request_thread_handoff"
         },
         {
@@ -724,13 +724,13 @@
         "backend": null,
         "api": null,
         "ui": null,
-        "tests": "apps/falq/peer_links_devices_api_tests.blood:122"
+        "tests": "pkg/server/peer_links_devices_api_tests.blood:122"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/peer_links_devices_api_tests.blood",
+          "file": "pkg/server/peer_links_devices_api_tests.blood",
           "pattern": "remote_proxy"
         }
       ]
@@ -744,16 +744,16 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/card_tools.blood:214",
+        "backend": "pkg/server/card_tools.blood:214",
         "api": "pkg/agent/tool_specs.blood:308",
         "ui": null,
-        "tests": "apps/falq/card_tools_tests.blood:331"
+        "tests": "pkg/server/card_tools_tests.blood:331"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/card_tools.blood",
+          "file": "pkg/server/card_tools.blood",
           "pattern": "request_machine_link"
         },
         {
@@ -770,21 +770,21 @@
       "capability": "Environment Linking \u2014 `t3_environment_link` / `t3_environment_links` / `t3_environment_unlink` & `t3_thread_handoff` MCP tools",
       "benchmark": "T3 Code",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
-        "api": "web/packages/contracts/src/orchestratorMcp.ts:1272",
-        "ui": null,
-        "tests": null
+        "backend": [
+          "pkg/server/orchestrator_catalog.blood:700"
+        ]
       },
-      "missing_details": "backend: **Zero** backend implementation in `apps/falq/` or `pkg/`. ; api: Contracts/UI strings only (`web/packages/contracts/src/orchestratorMcp.ts:1272-1294`, `t3McpToolPresentation.ts:437-441`). ; ui: UI references `t3_environment_link` / `t3_thread_handoff` (`composerContextReferences.ts:528`). ; tests: None",
+      "missing_details": "backend: **Zero** backend implementation in `pkg/server/` or `pkg/`. ; api: Contracts/UI strings only (`web/packages/contracts/src/orchestratorMcp.ts:1272-1294`, `t3McpToolPresentation.ts:437-441`). ; ui: UI references `t3_environment_link` / `t3_thread_handoff` (`composerContextReferences.ts:528`). ; tests: None",
       "probes": [
         {
           "type": "file_contains",
-          "file": "web/packages/contracts/src/orchestratorMcp.ts",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "t3_environment_link"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h2-peerlinks-pairing-codes",
@@ -796,19 +796,19 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/peer_links_devices_api.blood:1"
+          "pkg/server/peer_links_devices_api.blood:1"
         ],
         "api": null,
         "ui": null,
         "tests": [
-          "apps/falq/peer_links_devices_api_tests.blood:1"
+          "pkg/server/peer_links_devices_api_tests.blood:1"
         ]
       },
       "missing_details": "backend: `peer_links_devices_api.blood:1906-1914` implements `/api/v1/peer-links`, `/link`, `/unlink`, `/pair-client`, `/pair-link`, `/history`, `/items/{id}`. `pair-link` (`peer_links_devices_api.blood:625-669`) **requires** `code` and `name`. ; api: REST `/api/v1/peer-links/*` ; ui: `serverAndPeers.ts:654-735` wires all methods, **BUT `peerLinks.pairLink` (`serverAndPeers.ts:718-727`) sends `{peer_id, environment_i",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/peer_links_devices_api.blood",
+          "file": "pkg/server/peer_links_devices_api.blood",
           "pattern": "pair-link"
         }
       ],
@@ -823,10 +823,10 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "pkg/agent/remote_tools.blood:190, apps/falq/tunnel_hub.blood:568, apps/falq/turn_exec.blood:2033",
+        "backend": "pkg/agent/remote_tools.blood:190, pkg/server/tunnel_hub.blood:568, pkg/server/turn_exec.blood:2033",
         "api": null,
         "ui": null,
-        "tests": "apps/falq/tunnel_hub_tests.blood:155, apps/falq-node/tunnel_client_tests.blood"
+        "tests": "pkg/server/tunnel_hub_tests.blood:155, apps/falq-node/tunnel_client_tests.blood"
       },
       "missing_details": "",
       "probes": [
@@ -837,7 +837,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/tunnel_hub.blood",
+          "file": "pkg/server/tunnel_hub.blood",
           "pattern": "falq-node"
         }
       ]
@@ -881,7 +881,7 @@
       "layers": {
         "backend": [
           "pkg/agent/bg_tasks.blood:1",
-          "apps/falq/bg_tasks_layer.blood:1"
+          "pkg/server/bg_tasks_layer.blood:1"
         ],
         "api": [
           "pkg/agent/tool_specs.blood:1"
@@ -889,7 +889,7 @@
         "ui": "web/packages/shared/src/turnFoldReplies.ts:59, web/packages/shared/src/t3McpToolPresentation.ts:260, web/packages/client-runtime/src/falq/thread.ts:398",
         "tests": [
           "pkg/agent/bg_tasks_tests.blood:1",
-          "apps/falq/bg_tasks_layer_tests.blood:1"
+          "pkg/server/bg_tasks_layer_tests.blood:1"
         ]
       },
       "missing_details": "backend: **MISSING.** No `manage_task` / `bash_read` / `bash_kill` / `bash_write` implementation. `ProcessRegistry` only exposes kill-on-turn-cancel (`pkg/agent/process_registry.blood:219-231`). `bash_write` is a dangling literal in `pkg/agent/agent.blood:270`. Only delegated-subagent `task_status`/`task_cancel` exist (`pkg/agent/tool_specs.blood:217-225`). ; api: **MISSING.** Not in `pkg/agent/tool_specs.blood` or `",
@@ -913,7 +913,7 @@
       "layers": {
         "backend": [
           "pkg/agent/bg_tasks.blood:1",
-          "apps/falq/bg_tasks_layer.blood:1"
+          "pkg/server/bg_tasks_layer.blood:1"
         ],
         "api": [
           "pkg/agent/tool_specs.blood:1"
@@ -923,7 +923,7 @@
           "pkg/agent/bg_tasks_tests.blood:1"
         ]
       },
-      "missing_details": "backend: **MISSING.** Zero backend timer engine, zero `TimerCondition` cancellation logic. (`durationSeconds` only exists for `readAloud` TTS and Android `FalqContextSensors`.) ; api: **MISSING.** Not in `pkg/agent/tool_specs.blood` or `apps/falq/orchestrator_catalog.blood`. ; ui: **MISSING.** Web + Android have zero in-turn timer UI. ; tests: **MISSING.**",
+      "missing_details": "backend: **MISSING.** Zero backend timer engine, zero `TimerCondition` cancellation logic. (`durationSeconds` only exists for `readAloud` TTS and Android `FalqContextSensors`.) ; api: **MISSING.** Not in `pkg/agent/tool_specs.blood` or `pkg/server/orchestrator_catalog.blood`. ; ui: **MISSING.** Web + Android have zero in-turn timer UI. ; tests: **MISSING.**",
       "probes": [
         {
           "type": "file_contains",
@@ -944,15 +944,15 @@
       "layers": {
         "backend": [
           "pkg/workflows/routines.blood:1",
-          "apps/falq/routine_engine.blood:1"
+          "pkg/server/routine_engine.blood:1"
         ],
-        "api": "apps/falq/api.blood:115, apps/falq/cli_json.blood:1002, pkg/agent/tool_specs.blood:50, apps/falq/orchestrator_catalog.blood:813",
+        "api": "pkg/server/api.blood:115, pkg/server/cli_json.blood:1002, pkg/agent/tool_specs.blood:50, pkg/server/orchestrator_catalog.blood:813",
         "ui": "web/packages/client-runtime/src/falq/routines.ts:1",
         "tests": [
-          "apps/falq/routine_engine_tests.blood:1"
+          "pkg/server/routine_engine_tests.blood:1"
         ]
       },
-      "missing_details": "backend: **PARTIAL.** Full engine wired into `serve.blood:89,163-194` & `turn_exec.blood:1240-1245`: `compute_next_routine_run_ms`, `is_ext_routine_due`, `disable_once_routine_before_dispatch`, `evaluate_routine_guard`, `check_and_update_routine_breaker`, `record_stateful_routine_outcome`, `resolve_routine_target_thread` (`apps/falq/routine_engine.blood:180-439`). **Missing:** IANA timezone (only integer `timezone_of",
+      "missing_details": "backend: **PARTIAL.** Full engine wired into `serve.blood:89,163-194` & `turn_exec.blood:1240-1245`: `compute_next_routine_run_ms`, `is_ext_routine_due`, `disable_once_routine_before_dispatch`, `evaluate_routine_guard`, `check_and_update_routine_breaker`, `record_stateful_routine_outcome`, `resolve_routine_target_thread` (`pkg/server/routine_engine.blood:180-439`). **Missing:** IANA timezone (only integer `timezone_of",
       "probes": [
         {
           "type": "file_contains",
@@ -972,24 +972,24 @@
       "status": "PARTIAL",
       "layers": {
         "backend": [
-          "apps/falq/api_control.blood:773",
+          "pkg/server/api_control.blood:773",
           "pkg/workflows/routines.blood:1",
-          "apps/falq/routine_engine.blood:1"
+          "pkg/server/routine_engine.blood:1"
         ],
         "api": null,
         "ui": null,
-        "tests": "apps/falq/routine_engine_tests.blood:240, apps/falq/thread_ext_api_tests.blood:257, apps/falq/workspace_watch_tests.blood:98, web/packages/client-runtime/src/falq/falqWorkflowsParity.test.ts:452"
+        "tests": "pkg/server/routine_engine_tests.blood:240, pkg/server/thread_ext_api_tests.blood:257, pkg/server/workspace_watch_tests.blood:98, web/packages/client-runtime/src/falq/falqWorkflowsParity.test.ts:452"
       },
-      "missing_details": "backend: **FULL.** `delivery_is_authentic` (`apps/falq/api_control.blood:773-798`) verifies `Stripe-Signature`, `X-Falq-Signature`, `X-Hub-Signature-256`, `Linear-Signature`, and custom `sig_header`/`sig_prefix`/`sig_encoding` (`hex`/`base64`). `evaluate_webhook_gate` (`apps/falq/routine_engine.blood:666-761`) enforces `max_delivery_age_min`, 5 filter ops (`equals`, `notEquals`, `startsWith`, `in`, `exists`, max 16 r",
+      "missing_details": "backend: **FULL.** `delivery_is_authentic` (`pkg/server/api_control.blood:773-798`) verifies `Stripe-Signature`, `X-Falq-Signature`, `X-Hub-Signature-256`, `Linear-Signature`, and custom `sig_header`/`sig_prefix`/`sig_encoding` (`hex`/`base64`). `evaluate_webhook_gate` (`pkg/server/routine_engine.blood:666-761`) enforces `max_delivery_age_min`, 5 filter ops (`equals`, `notEquals`, `startsWith`, `in`, `exists`, max 16 r",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/api_control.blood",
+          "file": "pkg/server/api_control.blood",
           "pattern": "delivery_is_authentic"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/routine_engine.blood",
+          "file": "pkg/server/routine_engine.blood",
           "pattern": "sig_header"
         }
       ]
@@ -1007,13 +1007,13 @@
           "pkg/store/workflow_store.blood:269",
           "pkg/durable/workflow_engine.blood:411",
           "pkg/workflows/executor.blood:1",
-          "apps/falq/workflow_executor.blood:1"
+          "pkg/server/workflow_executor.blood:1"
         ],
-        "api": "apps/falq/workflows_api.blood:427, apps/falq/ws.blood, apps/falq/orchestrator_mcp.blood",
+        "api": "pkg/server/workflows_api.blood:427, pkg/server/ws.blood, pkg/server/orchestrator_mcp.blood",
         "ui": "web/packages/contracts/src/rpcMethods.ts:170",
-        "tests": "pkg/store/workflow_store_tests.blood, apps/falq/workflow_executor_tests.blood:66, pkg/durable/workflow_verify_tests.blood"
+        "tests": "pkg/store/workflow_store_tests.blood, pkg/server/workflow_executor_tests.blood:66, pkg/durable/workflow_verify_tests.blood"
       },
-      "missing_details": "backend: Schema + CRUD complete (`pkg/store/workflow_store.blood:269-490`). Pure SM memoizes & returns `.Replay` (`pkg/durable/workflow_engine.blood:411-455`). Executor skips `status == \"completed\"` steps (`apps/falq/workflow_executor.blood:1132-1135`). Deterministic run ID (`workflow_engine.blood:259-264`). **GAPS:** No boot recovery sweep of `running`/`compensating` `wf_runs` (`apps/falq/serve.blood:914-916` only c",
+      "missing_details": "backend: Schema + CRUD complete (`pkg/store/workflow_store.blood:269-490`). Pure SM memoizes & returns `.Replay` (`pkg/durable/workflow_engine.blood:411-455`). Executor skips `status == \"completed\"` steps (`pkg/server/workflow_executor.blood:1132-1135`). Deterministic run ID (`workflow_engine.blood:259-264`). **GAPS:** No boot recovery sweep of `running`/`compensating` `wf_runs` (`pkg/server/serve.blood:914-916` only c",
       "probes": [
         {
           "type": "file_contains",
@@ -1035,17 +1035,17 @@
         "backend": [
           "pkg/durable/workflow_engine.blood:590",
           "pkg/store/workflow_store.blood:1",
-          "apps/falq/turn_exec.blood:1532"
+          "pkg/server/turn_exec.blood:1532"
         ],
-        "api": "apps/falq/workflows_api.blood:806, apps/falq/ws.blood",
+        "api": "pkg/server/workflows_api.blood:806, pkg/server/ws.blood",
         "ui": null,
-        "tests": "pkg/durable/durable_v2_verify_tests.blood, pkg/store/store_reform_tests.blood:54, apps/falq/workflow_executor_tests.blood:181"
+        "tests": "pkg/durable/durable_v2_verify_tests.blood, pkg/store/store_reform_tests.blood:54, pkg/server/workflow_executor_tests.blood:181"
       },
       "missing_details": "backend: Pure SM supports early-signal buffering (`WorkflowMachine.resolve_deferred` inserts missing row, `pkg/durable/workflow_engine.blood:590-614`) and `PhasedTask.wait_signal`/`deliver_signal` (`pkg/durable/durable_v2.blood:124-168`). **GAPS:** (a) SQLite `wf_resolve_deferred` runs `UPDATE ... WHERE exit_status = 'pending'` (`pkg/store/workflow_store.blood:535-555`) \u2014 early signals arriving before step creation r",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/turn_exec.blood",
+          "file": "pkg/server/turn_exec.blood",
           "pattern": "wf_on_turn_settled"
         }
       ],
@@ -1064,13 +1064,13 @@
           "pkg/durable/workflow_engine.blood:192",
           "pkg/store/workflow_store.blood:1",
           "pkg/workflows/executor.blood:1",
-          "apps/falq/workflow_executor.blood:1"
+          "pkg/server/workflow_executor.blood:1"
         ],
-        "api": "apps/falq/workflows_api.blood:986",
+        "api": "pkg/server/workflows_api.blood:986",
         "ui": null,
-        "tests": "apps/falq/workflow_executor_tests.blood:318, pkg/durable/workflow_verify_tests.blood"
+        "tests": "pkg/server/workflow_executor_tests.blood:318, pkg/durable/workflow_verify_tests.blood"
       },
-      "missing_details": "backend: Pure SM handles deterministic seeded jitter retry (`pkg/durable/workflow_engine.blood:192-227`), `suspend_on_failure` pause (`workflow_engine.blood:527-532`), and LIFO unwinding (`workflow_engine.blood:410-419`). Executor **genuinely executes** `exec` compensations in strict LIFO order (`ORDER BY seq DESC, id DESC` in `pkg/store/workflow_store.blood:843-853`, executed via `wf_exec_command` in `apps/falq/work",
+      "missing_details": "backend: Pure SM handles deterministic seeded jitter retry (`pkg/durable/workflow_engine.blood:192-227`), `suspend_on_failure` pause (`workflow_engine.blood:527-532`), and LIFO unwinding (`workflow_engine.blood:410-419`). Executor **genuinely executes** `exec` compensations in strict LIFO order (`ORDER BY seq DESC, id DESC` in `pkg/store/workflow_store.blood:843-853`, executed via `wf_exec_command` in `pkg/server/work",
       "probes": [
         {
           "type": "file_contains",
@@ -1106,10 +1106,10 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "pkg/agent/turn_runtime.blood:77, apps/falq/turn_exec.blood:744",
+        "backend": "pkg/agent/turn_runtime.blood:77, pkg/server/turn_exec.blood:744",
         "api": null,
         "ui": null,
-        "tests": "pkg/agent/turn_claim_verify_tests.blood, pkg/agent/turn_hold_verify_tests.blood, pkg/durable/durable_verify_tests.blood, apps/falq/turn_exec_tests.blood:323"
+        "tests": "pkg/agent/turn_claim_verify_tests.blood, pkg/agent/turn_hold_verify_tests.blood, pkg/durable/durable_verify_tests.blood, pkg/server/turn_exec_tests.blood:323"
       },
       "missing_details": "",
       "probes": [
@@ -1120,7 +1120,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/turn_exec.blood",
+          "file": "pkg/server/turn_exec.blood",
           "pattern": "TurnRuntime"
         }
       ]
@@ -1135,19 +1135,19 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/child_processes.blood:18",
+          "pkg/server/child_processes.blood:18",
           "pkg/workflows/reliability.blood:1",
-          "apps/falq/reliability_api.blood:1"
+          "pkg/server/reliability_api.blood:1"
         ],
-        "api": "apps/falq/reliability_api.blood",
+        "api": "pkg/server/reliability_api.blood",
         "ui": null,
-        "tests": "apps/falq/live_wire_tests.blood:256, pkg/agent/agent_scope_tests.blood:161, apps/falq/reliability_tests.blood, apps/falq/resource_guard_tests.blood"
+        "tests": "pkg/server/live_wire_tests.blood:256, pkg/agent/agent_scope_tests.blood:161, pkg/server/reliability_tests.blood, pkg/server/resource_guard_tests.blood"
       },
-      "missing_details": "backend: **Process hygiene: FULL** \u2014 `ChildJournal` records pid + `/proc` `start_ticks` + `boot_id` on disk (`apps/falq/child_processes.blood:18-62`), `reap_stale()` runs on boot before spawning (`serve.blood:914`), `end_all_children(fx, CHILD_GRACE_MS)` runs on shutdown (`serve.blood:988`) & `FalqRuntime.close` (`turn_exec.blood:565`). `BunHostMux.close` releases `StdioRpc` (`turn_exec.blood:35,570`). **Compaction: ",
+      "missing_details": "backend: **Process hygiene: FULL** \u2014 `ChildJournal` records pid + `/proc` `start_ticks` + `boot_id` on disk (`pkg/server/child_processes.blood:18-62`), `reap_stale()` runs on boot before spawning (`serve.blood:914`), `end_all_children(fx, CHILD_GRACE_MS)` runs on shutdown (`serve.blood:988`) & `FalqRuntime.close` (`turn_exec.blood:565`). `BunHostMux.close` releases `StdioRpc` (`turn_exec.blood:35,570`). **Compaction: ",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/child_processes.blood",
+          "file": "pkg/server/child_processes.blood",
           "pattern": "ChildJournal"
         }
       ],
@@ -1163,11 +1163,11 @@
       "status": "PARTIAL",
       "layers": {
         "backend": "pkg/agent/worktree_manager.blood:186, pkg/store/cow_worktree.blood:116",
-        "api": "apps/falq/worktrees.blood:83, apps/falq/orchestrator_catalog.blood:680",
+        "api": "pkg/server/worktrees.blood:83, pkg/server/orchestrator_catalog.blood:680",
         "ui": null,
         "tests": "pkg/agent/worktree_manager_tests.blood, pkg/store/cow_and_action_cache_tests.blood"
       },
-      "missing_details": "backend: `pkg/agent/worktree_manager.blood:186-229,639-676` (locked create, rollback, hardened git, leftover cleanup, submodules); `pkg/store/cow_worktree.blood:116-162` (zero-copy reflink CoW seeding) ; api: `apps/falq/worktrees.blood:83-169`; MCP `worktree_list`, `worktree_create`, `worktree_remove`, `worktree_checkpoint` (`apps/falq/orchestrator_catalog.blood:680-683,1238`) ; ui: Web: `useThreadActions.ts:71`, `Si",
+      "missing_details": "backend: `pkg/agent/worktree_manager.blood:186-229,639-676` (locked create, rollback, hardened git, leftover cleanup, submodules); `pkg/store/cow_worktree.blood:116-162` (zero-copy reflink CoW seeding) ; api: `pkg/server/worktrees.blood:83-169`; MCP `worktree_list`, `worktree_create`, `worktree_remove`, `worktree_checkpoint` (`pkg/server/orchestrator_catalog.blood:680-683,1238`) ; ui: Web: `useThreadActions.ts:71`, `Si",
       "probes": [
         {
           "type": "file_contains",
@@ -1176,7 +1176,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "worktree_list"
         }
       ]
@@ -1192,23 +1192,23 @@
       "layers": {
         "backend": [
           "pkg/scm/falq_yaml.blood:1",
-          "apps/falq/falq_yaml.blood:1",
-          "apps/falq/worktree_ops_api.blood:1"
+          "pkg/server/falq_yaml.blood:1",
+          "pkg/server/worktree_ops_api.blood:1"
         ],
         "api": null,
         "ui": null,
-        "tests": "apps/falq/falq_yaml_tests.blood:5, apps/falq/worktree_ops_tests.blood:115"
+        "tests": "pkg/server/falq_yaml_tests.blood:5, pkg/server/worktree_ops_tests.blood:115"
       },
-      "missing_details": "backend: `apps/falq/falq_yaml.blood:30-37,450,982` (bounded YAML, duplicate-key/alias guard, glob materializer); `apps/falq/worktrees.blood:200-228` (runs `setup_script` only when approved); `archive_script` **never executed**; ports via `/proc/net/tcp{,6}` (`apps/falq/worktree_ops_api.blood:1022-1226`) ; api: `GET /api/v1/worktrees/config` (`worktree_ops_api.blood:1264-1334`), `GET /api/v1/worktrees/ports` (`:1213-1",
+      "missing_details": "backend: `pkg/server/falq_yaml.blood:30-37,450,982` (bounded YAML, duplicate-key/alias guard, glob materializer); `pkg/server/worktrees.blood:200-228` (runs `setup_script` only when approved); `archive_script` **never executed**; ports via `/proc/net/tcp{,6}` (`pkg/server/worktree_ops_api.blood:1022-1226`) ; api: `GET /api/v1/worktrees/config` (`worktree_ops_api.blood:1264-1334`), `GET /api/v1/worktrees/ports` (`:1213-1",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/falq_yaml.blood",
+          "file": "pkg/server/falq_yaml.blood",
           "pattern": "falq.yaml"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/worktrees.blood",
+          "file": "pkg/server/worktrees.blood",
           "pattern": "falq.yaml"
         }
       ]
@@ -1224,17 +1224,17 @@
       "layers": {
         "backend": [
           "pkg/scm/worktree_ops.blood:1",
-          "apps/falq/worktree_ops_api.blood:1"
+          "pkg/server/worktree_ops_api.blood:1"
         ],
         "api": null,
         "ui": null,
-        "tests": "apps/falq/worktree_ops_tests.blood:269"
+        "tests": "pkg/server/worktree_ops_tests.blood:269"
       },
-      "missing_details": "backend: `apps/falq/worktree_ops_api.blood:803-990` (nested repo scan + aligned branch task-folder + shared file symlinks; uses raw `run_git_capture` instead of `store.run_hardened_git`) ; api: `POST /api/v1/projects/multi-repo/scan`, `POST /api/v1/projects/multi-repo/task-folder` (`worktree_ops_api.blood:1350-1351`) ; ui: ClientRT wired (`falqWave2b.test.ts:172,192`); **Web UI:** none; **Android UI:** none ; tests: ",
+      "missing_details": "backend: `pkg/server/worktree_ops_api.blood:803-990` (nested repo scan + aligned branch task-folder + shared file symlinks; uses raw `run_git_capture` instead of `store.run_hardened_git`) ; api: `POST /api/v1/projects/multi-repo/scan`, `POST /api/v1/projects/multi-repo/task-folder` (`worktree_ops_api.blood:1350-1351`) ; ui: ClientRT wired (`falqWave2b.test.ts:172,192`); **Web UI:** none; **Android UI:** none ; tests: ",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/worktree_ops_api.blood",
+          "file": "pkg/server/worktree_ops_api.blood",
           "pattern": "run_git_capture"
         }
       ]
@@ -1248,21 +1248,21 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/worktree_ops_api.blood:427",
+        "backend": "pkg/server/worktree_ops_api.blood:427",
         "api": null,
         "ui": null,
-        "tests": "apps/falq/worktree_ops_tests.blood:183, apps/falq/cli_json_tests.blood:125"
+        "tests": "pkg/server/worktree_ops_tests.blood:183, pkg/server/cli_json_tests.blood:125"
       },
-      "missing_details": "backend: `apps/falq/worktree_ops_api.blood:427-776` (dry-run preview, dirty/age/merged filters, saves unmerged branches in `falq_meta` `preserved_branches_json`, `keep`/`force-delete` resolve; raw `run_git_capture`, not hardened) ; api: `POST /api/v1/worktrees/cleanup/preview|run`, `GET /api/v1/worktrees/preserved-branches`, `POST .../resolve` (`worktree_ops_api.blood:1346-1349`); CLI `falq worktree preserved` (`cli_",
+      "missing_details": "backend: `pkg/server/worktree_ops_api.blood:427-776` (dry-run preview, dirty/age/merged filters, saves unmerged branches in `falq_meta` `preserved_branches_json`, `keep`/`force-delete` resolve; raw `run_git_capture`, not hardened) ; api: `POST /api/v1/worktrees/cleanup/preview|run`, `GET /api/v1/worktrees/preserved-branches`, `POST .../resolve` (`worktree_ops_api.blood:1346-1349`); CLI `falq worktree preserved` (`cli_",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/worktree_ops_api.blood",
+          "file": "pkg/server/worktree_ops_api.blood",
           "pattern": "preserved_branches_json"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/worktree_ops_tests.blood",
+          "file": "pkg/server/worktree_ops_tests.blood",
           "pattern": "keep"
         }
       ]
@@ -1285,7 +1285,7 @@
           "pkg/scm/multica_worktree_tests.blood:1"
         ]
       },
-      "missing_details": "backend: No generator or naming scheme found in `pkg/` or `apps/falq/` ; api: None ; ui: None ; tests: None",
+      "missing_details": "backend: No generator or naming scheme found in `pkg/` or `pkg/server/` ; api: None ; ui: None ; tests: None",
       "probes": [
         {
           "type": "file_contains",
@@ -1387,7 +1387,7 @@
           "pkg/scm/multica_worktree_tests.blood:1"
         ]
       },
-      "missing_details": "backend: Zero matches for `sparse` / `cone-mode` in `pkg/` or `apps/falq/` ; api: None ; ui: None ; tests: None",
+      "missing_details": "backend: Zero matches for `sparse` / `cone-mode` in `pkg/` or `pkg/server/` ; api: None ; ui: None ; tests: None",
       "probes": [
         {
           "type": "file_contains",
@@ -1415,7 +1415,7 @@
           "pkg/scm/multica_worktree_tests.blood:1"
         ]
       },
-      "missing_details": "backend: Zero matches for `resources.json` in `pkg/` or `apps/falq/` ; api: None ; ui: None ; tests: None",
+      "missing_details": "backend: Zero matches for `resources.json` in `pkg/` or `pkg/server/` ; api: None ; ui: None ; tests: None",
       "probes": [
         {
           "type": "file_contains",
@@ -1434,12 +1434,12 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "pkg/store/checkpoint_vcs.blood:9, apps/falq/turn_checkpoints.blood:96",
+        "backend": "pkg/store/checkpoint_vcs.blood:9, pkg/server/turn_checkpoints.blood:96",
         "api": null,
         "ui": null,
         "tests": "pkg/store/checkpoint_vcs_tests.blood, pkg/durable/checkpoint_sm_tests.blood"
       },
-      "missing_details": "backend: `pkg/store/checkpoint_vcs.blood:9-135` (`refs/falq/checkpoints/<sha256>/ordinal/{2n-1,2n}`, private index/quarantine objdir, clean fast path, LFS confinement); `apps/falq/turn_checkpoints.blood:96-175` ; api: Hooked into turn lifecycle (`turn_checkpoints.blood:96,143`); worktree note checkpoints (`GET/POST /api/v1/worktrees/checkpoints`) are separate metadata notes ; ui: **Web/Android:** no dedicated checkpo",
+      "missing_details": "backend: `pkg/store/checkpoint_vcs.blood:9-135` (`refs/falq/checkpoints/<sha256>/ordinal/{2n-1,2n}`, private index/quarantine objdir, clean fast path, LFS confinement); `pkg/server/turn_checkpoints.blood:96-175` ; api: Hooked into turn lifecycle (`turn_checkpoints.blood:96,143`); worktree note checkpoints (`GET/POST /api/v1/worktrees/checkpoints`) are separate metadata notes ; ui: **Web/Android:** no dedicated checkpo",
       "probes": [
         {
           "type": "file_contains",
@@ -1486,22 +1486,22 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/github_pr.blood:1",
-          "apps/falq/github_ops.blood:1",
-          "apps/falq/pr_watch_mcp.blood:1"
+          "pkg/server/github_pr.blood:1",
+          "pkg/server/github_ops.blood:1",
+          "pkg/server/pr_watch_mcp.blood:1"
         ],
         "api": null,
         "ui": "web/packages/client-runtime/src/falq/pullRequests.ts",
         "tests": [
-          "apps/falq/github_tests.blood:1",
-          "apps/falq/pr_watch_mcp_tests.blood:1"
+          "pkg/server/github_tests.blood:1",
+          "pkg/server/pr_watch_mcp_tests.blood:1"
         ]
       },
-      "missing_details": "backend: `apps/falq/github_pr.blood`, `github_ops.blood:27-30,550-655`, `github_write.blood`, `github_issues.blood:52-55` ; api: `POST /api/v1/pull-requests/{op}`, `POST /api/pull-requests/diff`, `POST /api/v1/threads/{id}/pull-requests/{op}`, `GET/POST /api/v1/github/prs/{number}/guide|artifacts|stack` ; ui: ClientRT: `web/packages/client-runtime/src/falq/pullRequests.ts` (1-RTT `view`, `pr_checks_updated`, `pull_re",
+      "missing_details": "backend: `pkg/server/github_pr.blood`, `github_ops.blood:27-30,550-655`, `github_write.blood`, `github_issues.blood:52-55` ; api: `POST /api/v1/pull-requests/{op}`, `POST /api/pull-requests/diff`, `POST /api/v1/threads/{id}/pull-requests/{op}`, `GET/POST /api/v1/github/prs/{number}/guide|artifacts|stack` ; ui: ClientRT: `web/packages/client-runtime/src/falq/pullRequests.ts` (1-RTT `view`, `pr_checks_updated`, `pull_re",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/github_pr.blood",
+          "file": "pkg/server/github_pr.blood",
           "pattern": "github_rest_get_cached"
         }
       ],
@@ -1517,20 +1517,20 @@
       "status": "PARTIAL",
       "layers": {
         "backend": null,
-        "api": "apps/falq/orchestrator_catalog.blood:301",
+        "api": "pkg/server/orchestrator_catalog.blood:301",
         "ui": null,
-        "tests": "apps/falq/orchestrator_catalog_tests.blood:363"
+        "tests": "pkg/server/orchestrator_catalog_tests.blood:363"
       },
-      "missing_details": "backend: Backend exists for most ops ; api: **Only 4 PR tools registered** in `apps/falq/orchestrator_catalog.blood:301-350,684-688`: `pull_request_list`, `pull_request_create`, `pr_review_guide`, `link_pull_request`. **MISSING MCP tools:** `pull_request_view`, `pull_request_comment`, `pull_request_review`, `pull_request_merge`, `pull_request_checkout`, `pull_request_diff`, `pull_request_stack` ; ui: N/A ; tests: `ap",
+      "missing_details": "backend: Backend exists for most ops ; api: **Only 4 PR tools registered** in `pkg/server/orchestrator_catalog.blood:301-350,684-688`: `pull_request_list`, `pull_request_create`, `pr_review_guide`, `link_pull_request`. **MISSING MCP tools:** `pull_request_view`, `pull_request_comment`, `pull_request_review`, `pull_request_merge`, `pull_request_checkout`, `pull_request_diff`, `pull_request_stack` ; ui: N/A ; tests: `ap",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "pr_review_guide"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog_tests.blood",
+          "file": "pkg/server/orchestrator_catalog_tests.blood",
           "pattern": "pr_review_guide"
         }
       ]
@@ -1547,7 +1547,7 @@
         "backend": "pkg/store/store_pr.blood:154",
         "api": null,
         "ui": null,
-        "tests": "apps/falq/github_tests.blood:262, apps/falq/wave24_tests.blood:468"
+        "tests": "pkg/server/github_tests.blood:262, pkg/server/wave24_tests.blood:468"
       },
       "missing_details": "backend: `github_view.blood:128-199` (`watch_checks`, `poll_checks`, `note_checks`) only polls in-memory `st.watched` (`PR_WATCH_IDLE_MS` eviction) and broadcasts `pr_checks_updated` SSE event to UI. **`thread_pull_requests.watch_json` (`pkg/store/store_pr.blood:154-157`) is DEAD/UNREAD** \u2014 nothing reads `watch_json` to poll or wake an agent turn! ; api: HTTP `POST /api/v1/threads/{id}/pull-requests` `watch` writes d",
       "probes": [
@@ -1558,7 +1558,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/github_tests.blood",
+          "file": "pkg/server/github_tests.blood",
           "pattern": "watch_json"
         }
       ]
@@ -1575,13 +1575,13 @@
         "backend": null,
         "api": null,
         "ui": null,
-        "tests": "apps/falq/orchestrator_catalog_tests.blood:363"
+        "tests": "pkg/server/orchestrator_catalog_tests.blood:363"
       },
-      "missing_details": "backend: `ci_logs` calls `gh run view <id> --log-failed/--log` (`orchestrator_catalog.blood:1460-1488`). **`ci_rerun` does not exist anywhere** (0 matches for `rerun` in `apps/falq/`). ; api: MCP `ci_logs` exists (`orchestrator_catalog.blood:331,687`). **`ci_rerun` MISSING.** ; ui: **Web/Android:** none for `ci_logs`/`ci_rerun` ; tests: `apps/falq/orchestrator_catalog_tests.blood:363`",
+      "missing_details": "backend: `ci_logs` calls `gh run view <id> --log-failed/--log` (`orchestrator_catalog.blood:1460-1488`). **`ci_rerun` does not exist anywhere** (0 matches for `rerun` in `pkg/server/`). ; api: MCP `ci_logs` exists (`orchestrator_catalog.blood:331,687`). **`ci_rerun` MISSING.** ; ui: **Web/Android:** none for `ci_logs`/`ci_rerun` ; tests: `pkg/server/orchestrator_catalog_tests.blood:363`",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog_tests.blood",
+          "file": "pkg/server/orchestrator_catalog_tests.blood",
           "pattern": "ci_logs"
         }
       ]
@@ -1598,13 +1598,13 @@
         "backend": null,
         "api": null,
         "ui": null,
-        "tests": "apps/falq/github_issues_tests.blood:514"
+        "tests": "pkg/server/github_issues_tests.blood:514"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/github_issues_tests.blood",
+          "file": "pkg/server/github_issues_tests.blood",
           "pattern": "github_rest_get_cached"
         }
       ]
@@ -1619,20 +1619,20 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/github_issues.blood:41",
-          "apps/falq/orchestrator_catalog.blood:1590"
+          "pkg/server/github_issues.blood:41",
+          "pkg/server/orchestrator_catalog.blood:1590"
         ],
         "api": null,
         "ui": null,
         "tests": [
-          "apps/falq/github_issues_tests.blood:1"
+          "pkg/server/github_issues_tests.blood:1"
         ]
       },
-      "missing_details": "backend: `apps/falq/github_issues.blood:41-81,757-760` + `thread_ext_api.blood:631-703` use indexed SQLite `thread_issue_links`. **SPLIT-BRAIN BUG:** MCP `run_deferred_link_issue` (`orchestrator_catalog.blood:1490-1515`) writes to `falq_meta` key `thread_linked_issues:${tid}` instead of `thread_issue_links`! ; api: Full HTTP CRUD (`GET/POST/PATCH /api/v1/github/issues*`, `.../candidates`, `.../summaries`, `.../commen",
+      "missing_details": "backend: `pkg/server/github_issues.blood:41-81,757-760` + `thread_ext_api.blood:631-703` use indexed SQLite `thread_issue_links`. **SPLIT-BRAIN BUG:** MCP `run_deferred_link_issue` (`orchestrator_catalog.blood:1490-1515`) writes to `falq_meta` key `thread_linked_issues:${tid}` instead of `thread_issue_links`! ; api: Full HTTP CRUD (`GET/POST/PATCH /api/v1/github/issues*`, `.../candidates`, `.../summaries`, `.../commen",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "thread_issue_links"
         }
       ],
@@ -1649,19 +1649,19 @@
       "layers": {
         "backend": [
           "pkg/scm/review_annotations.blood:1",
-          "apps/falq/review_annotations.blood:1"
+          "pkg/server/review_annotations.blood:1"
         ],
         "api": null,
         "ui": null,
         "tests": [
-          "apps/falq/review_annotations_tests.blood:1"
+          "pkg/server/review_annotations_tests.blood:1"
         ]
       },
-      "missing_details": "backend: `apps/falq/review_annotations.blood:1-1239`: SQLite `review_annotations` + `review_line_attributions`, git-diff hunk reanchoring (`:973-1043`), `send-batch` dispatches via `submit_turn` only when `dispatch || submit` is true (`:1071,1104`). Attribution stores `origin` (`ai`|`human`) + `turn_id` (**no `model` field**). ; api: HTTP `GET/POST/PATCH/DELETE /api/v1/review/annotations*`, `/reanchor`, `/send-batch`",
+      "missing_details": "backend: `pkg/server/review_annotations.blood:1-1239`: SQLite `review_annotations` + `review_line_attributions`, git-diff hunk reanchoring (`:973-1043`), `send-batch` dispatches via `submit_turn` only when `dispatch || submit` is true (`:1071,1104`). Attribution stores `origin` (`ai`|`human`) + `turn_id` (**no `model` field**). ; api: HTTP `GET/POST/PATCH/DELETE /api/v1/review/annotations*`, `/reanchor`, `/send-batch`",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/review_annotations.blood",
+          "file": "pkg/server/review_annotations.blood",
           "pattern": "review_annotations"
         }
       ],
@@ -1676,16 +1676,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/orchestrator_catalog.blood:1741",
+        "backend": "pkg/server/orchestrator_catalog.blood:1741",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/orchestrator_catalog.blood:1741-1761` (finds chromium/chrome on PATH) ; api: Deferred MCP tool `orchestrator_catalog.blood:470-478`; HTTP `POST /api/v1/preview/status` (`provider_preview_api.blood:1428-1445,1819`) only writes raw JSON to `meta[preview_profiles_json]` ; ui: `previewAndDevices.ts:469-488` calls `previewStatusReport` ; tests: `orchestrator_catalog_tests.blood:43`, `provider_preview_a",
+      "missing_details": "backend: `pkg/server/orchestrator_catalog.blood:1741-1761` (finds chromium/chrome on PATH) ; api: Deferred MCP tool `orchestrator_catalog.blood:470-478`; HTTP `POST /api/v1/preview/status` (`provider_preview_api.blood:1428-1445,1819`) only writes raw JSON to `meta[preview_profiles_json]` ; ui: `previewAndDevices.ts:469-488` calls `previewStatusReport` ; tests: `orchestrator_catalog_tests.blood:43`, `provider_preview_a",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "preview_status"
         }
       ]
@@ -1734,19 +1734,19 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/orchestrator_catalog.blood:2090"
+          "pkg/server/orchestrator_catalog.blood:2090"
         ],
         "api": null,
         "ui": null,
         "tests": [
-          "apps/falq/orchestrator_catalog_tests.blood:1"
+          "pkg/server/orchestrator_catalog_tests.blood:1"
         ]
       },
       "missing_details": "backend: `orchestrator_catalog.blood:1789-1823` spawns one-shot `chromium --headless=new --window-size=W,H --screenshot=PATH <url>` (no session reuse, writes arbitrary abs `output_path`) ; api: Deferred MCP tool `orchestrator_catalog.blood:495-500`; no HTTP endpoint ; ui: Presentation label only (`t3McpToolPresentation.ts`) ; tests: `orchestrator_catalog_tests.blood:43` (discovery check only)",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "path_is_confined_under"
         }
       ],
@@ -1762,8 +1762,8 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/orchestrator_catalog.blood:565",
-          "apps/falq/provider_preview_api.blood:1375"
+          "pkg/server/orchestrator_catalog.blood:565",
+          "pkg/server/provider_preview_api.blood:1375"
         ],
         "api": null,
         "ui": "web/packages/shared/src/t3McpToolPresentation.ts:300",
@@ -1773,7 +1773,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "preview_click"
         }
       ],
@@ -1805,16 +1805,16 @@
       "priority": "P1",
       "status": "DEAD",
       "layers": {
-        "backend": "apps/falq/html_render.blood:5",
+        "backend": "pkg/server/html_render.blood:5",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/html_render.blood:5-342` stores blob with `text/html; falq-html-render=1`, strict CSP `sandbox allow-scripts allow-forms; default-src 'none'; ...` (`:16`), anti-spoofing `uploaded_mime` (`:28-30`), `blob_csp` (`:33`), `inject_html_render_bootstrap` (`:96-103`) ; api: Built-in tool in `tools_layer.blood:1832` + deferred catalog `orchestrator_catalog.blood:514,705`; served at `/api/v1/blobs/{id}/raw",
+      "missing_details": "backend: `pkg/server/html_render.blood:5-342` stores blob with `text/html; falq-html-render=1`, strict CSP `sandbox allow-scripts allow-forms; default-src 'none'; ...` (`:16`), anti-spoofing `uploaded_mime` (`:28-30`), `blob_csp` (`:33`), `inject_html_render_bootstrap` (`:96-103`) ; api: Built-in tool in `tools_layer.blood:1832` + deferred catalog `orchestrator_catalog.blood:514,705`; served at `/api/v1/blobs/{id}/raw",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/html_render.blood",
+          "file": "pkg/server/html_render.blood",
           "pattern": "html_render"
         }
       ]
@@ -1829,8 +1829,8 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/orchestrator_catalog.blood:1730",
-          "apps/falq/html_render.blood:1"
+          "pkg/server/orchestrator_catalog.blood:1730",
+          "pkg/server/html_render.blood:1"
         ],
         "api": null,
         "ui": null,
@@ -1840,7 +1840,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "HTML_PREVIEW_MAX_BYTES"
         }
       ],
@@ -1857,13 +1857,13 @@
       "layers": {
         "backend": [
           "pkg/devices/adb.blood:1",
-          "apps/falq/peer_links_devices_api.blood:1"
+          "pkg/server/peer_links_devices_api.blood:1"
         ],
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/peer_links_devices_api.blood:1426-1895`: pure `adb` with strict input validation (`w4_is_valid_device_id`, `w4_is_valid_package_name`, `w4_is_valid_keycode`, `w4_sanitize_adb_text`), binary-safe screenshot via `adb pull` \u2192 `put_blob`. Actions: `tap`, `swipe`, `text`, `keyevent`, `screenshot`, `launch_app` ; api: HTTP routes `10077..10084` (`GET /api/v1/devices`, `POST configure/test-host/open/clos",
+      "missing_details": "backend: `pkg/server/peer_links_devices_api.blood:1426-1895`: pure `adb` with strict input validation (`w4_is_valid_device_id`, `w4_is_valid_package_name`, `w4_is_valid_keycode`, `w4_sanitize_adb_text`), binary-safe screenshot via `adb pull` \u2192 `put_blob`. Actions: `tap`, `swipe`, `text`, `keyevent`, `screenshot`, `launch_app` ; api: HTTP routes `10077..10084` (`GET /api/v1/devices`, `POST configure/test-host/open/clos",
       "probes": [
         {
           "type": "file_contains",
@@ -1911,7 +1911,7 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/orchestrator_catalog.blood:600"
+          "pkg/server/orchestrator_catalog.blood:600"
         ],
         "api": null,
         "ui": null,
@@ -1921,7 +1921,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "device_screenshot"
         }
       ],
@@ -1936,7 +1936,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "pkg/store/store.blood:940, apps/falq/preview_api.blood:710",
+        "backend": "pkg/store/store.blood:940, pkg/server/preview_api.blood:710",
         "api": null,
         "ui": null,
         "tests": null
@@ -1950,7 +1950,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/preview_api.blood",
+          "file": "pkg/server/preview_api.blood",
           "pattern": "ETag"
         }
       ]
@@ -1964,7 +1964,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/turn_exec.blood:1947, pkg/agent/llm_providers.blood:206, pkg/agent/claude_stream_driver.blood:102",
+        "backend": "pkg/server/turn_exec.blood:1947, pkg/agent/llm_providers.blood:206, pkg/agent/claude_stream_driver.blood:102",
         "api": null,
         "ui": null,
         "tests": null
@@ -1973,7 +1973,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/turn_exec.blood",
+          "file": "pkg/server/turn_exec.blood",
           "pattern": "agent.Attachment"
         },
         {
@@ -2027,19 +2027,19 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/cli_computer.blood:1"
+          "pkg/server/cli_computer.blood:1"
         ],
         "api": null,
         "ui": null,
         "tests": [
-          "apps/falq/cli_computer_tests.blood:1"
+          "pkg/server/cli_computer_tests.blood:1"
         ]
       },
-      "missing_details": "backend: `apps/falq/cli_computer.blood:1-698`: CLI-only (`falq computer ...`). Blocks dangerous system shortcuts (`:85-156`). **Shallow impl:** `cc_snapshot_app_lines` (`:462-477`) runs `wmctrl -lp` (window list only, NOT AT-SPI2 tree); `cc_run_action` (`:593-637`) **ignores `element_index` and `app`** and runs bare `xdotool click 1` / `type` / `key` / `click 5` ; api: **CLI-ONLY** \u2014 NOT exposed as MCP tool or HTTP A",
+      "missing_details": "backend: `pkg/server/cli_computer.blood:1-698`: CLI-only (`falq computer ...`). Blocks dangerous system shortcuts (`:85-156`). **Shallow impl:** `cc_snapshot_app_lines` (`:462-477`) runs `wmctrl -lp` (window list only, NOT AT-SPI2 tree); `cc_run_action` (`:593-637`) **ignores `element_index` and `app`** and runs bare `xdotool click 1` / `type` / `key` / `click 5` ; api: **CLI-ONLY** \u2014 NOT exposed as MCP tool or HTTP A",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/cli_computer.blood",
+          "file": "pkg/server/cli_computer.blood",
           "pattern": "cc_snapshot_app_lines"
         }
       ],
@@ -2078,22 +2078,22 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/card_tools.blood:141",
-          "apps/falq/turn_exec.blood:940"
+          "pkg/server/card_tools.blood:141",
+          "pkg/server/turn_exec.blood:940"
         ],
         "api": [
-          "apps/falq/orchestrator_catalog.blood:590"
+          "pkg/server/orchestrator_catalog.blood:590"
         ],
         "ui": null,
         "tests": [
-          "apps/falq/card_tools_tests.blood:127"
+          "pkg/server/card_tools_tests.blood:127"
         ]
       },
-      "missing_details": "backend: `apps/falq/card_tools.blood:141-179`; `apps/falq/turn_exec.blood:911-971` ; api: `pkg/agent/tool_specs.blood:300,429`; **SCHEMA DRIFT** in `apps/falq/orchestrator_catalog.blood:523` (enum `[\"env\",\"file\",\"value\"]`, drops `description`/`url`/`placeholder`/`fields`) ; ui: `client-runtime/src/falq/turns.ts:604,742`, `wire.ts:4493`, `store.ts:1277`; Web `SecretRequestCard.tsx:49-294`; Android `AgentRequestCards.t",
+      "missing_details": "backend: `pkg/server/card_tools.blood:141-179`; `pkg/server/turn_exec.blood:911-971` ; api: `pkg/agent/tool_specs.blood:300,429`; **SCHEMA DRIFT** in `pkg/server/orchestrator_catalog.blood:523` (enum `[\"env\",\"file\",\"value\"]`, drops `description`/`url`/`placeholder`/`fields`) ; ui: `client-runtime/src/falq/turns.ts:604,742`, `wire.ts:4493`, `store.ts:1277`; Web `SecretRequestCard.tsx:49-294`; Android `AgentRequestCards.t",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/card_tools.blood",
+          "file": "pkg/server/card_tools.blood",
           "pattern": "request_secret"
         }
       ],
@@ -2109,7 +2109,7 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/turn_exec.blood:940"
+          "pkg/server/turn_exec.blood:940"
         ],
         "api": null,
         "ui": null,
@@ -2119,7 +2119,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/turn_exec.blood",
+          "file": "pkg/server/turn_exec.blood",
           "pattern": "deliver_secret_side_effects"
         }
       ],
@@ -2137,13 +2137,13 @@
         "backend": null,
         "api": null,
         "ui": null,
-        "tests": "apps/falq/mcp_tools_tests.blood:381"
+        "tests": "pkg/server/mcp_tools_tests.blood:381"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/mcp_tools_tests.blood",
+          "file": "pkg/server/mcp_tools_tests.blood",
           "pattern": "redact"
         }
       ]
@@ -2186,17 +2186,17 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/projections_api.blood:130"
+          "pkg/server/projections_api.blood:130"
         ],
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/projections_api.blood:115-122` (`handle_secrets_check`) **ignores `provider` & `reference` query params** (doesn't even accept `req: http.Request`!) \u2014 only probes `op --version` & `op whoami` and returns `ok: true` ; api: `GET /api/v1/secrets/check` (`projections_api.blood:567`) ; ui: `mapping.ts:181` hardcodes `secretSourceCheck: true`; `client.ts:2353-2358` sends `?provider&reference`; `diagnost",
+      "missing_details": "backend: `pkg/server/projections_api.blood:115-122` (`handle_secrets_check`) **ignores `provider` & `reference` query params** (doesn't even accept `req: http.Request`!) \u2014 only probes `op --version` & `op whoami` and returns `ok: true` ; api: `GET /api/v1/secrets/check` (`projections_api.blood:567`) ; ui: `mapping.ts:181` hardcodes `secretSourceCheck: true`; `client.ts:2353-2358` sends `?provider&reference`; `diagnost",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/projections_api.blood",
+          "file": "pkg/server/projections_api.blood",
           "pattern": "handle_secrets_check"
         }
       ],
@@ -2212,19 +2212,19 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/thread_ext_api.blood:1"
+          "pkg/server/thread_ext_api.blood:1"
         ],
         "api": null,
         "ui": null,
         "tests": [
-          "apps/falq/thread_ext_api_tests.blood:1"
+          "pkg/server/thread_ext_api_tests.blood:1"
         ]
       },
-      "missing_details": "backend: **MISSING** \u2014 no server CRUD or restart handler in `apps/falq/` ; api: **MISSING** \u2014 no `DELETE`/`PATCH /api/v1/mcp/...`, no `POST .../restart`, no `mcp_server_update` tool in `orchestrator_catalog.blood` ; ui: Only `mcpGatewayServers` / OAuth sign-in/out (`services.ts:137-191`) ; tests: None",
+      "missing_details": "backend: **MISSING** \u2014 no server CRUD or restart handler in `pkg/server/` ; api: **MISSING** \u2014 no `DELETE`/`PATCH /api/v1/mcp/...`, no `POST .../restart`, no `mcp_server_update` tool in `orchestrator_catalog.blood` ; ui: Only `mcpGatewayServers` / OAuth sign-in/out (`services.ts:137-191`) ; tests: None",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/thread_ext_api.blood",
+          "file": "pkg/server/thread_ext_api.blood",
           "pattern": "/api/v1/mcp/servers/"
         }
       ],
@@ -2239,16 +2239,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/thread_ext_api.blood:990",
+        "backend": "pkg/server/thread_ext_api.blood:990",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/thread_ext_api.blood:990-999` scans `.claude.json`, `.codex/config.toml`, `.gemini/settings.json`, `.config/opencode/opencode.json`. **`.cursor/mcp.json` MISSING** ; api: `GET /api/v1/mcp/discovered` (`thread_ext_api.blood:1305`) & `GET /api/v1/mcp/icons` (`:1306`) ; ui: `client.ts:2844,2848`; `services.ts:192-238` (`toolsAgentMcpServers`) ; tests: `thread_ext_api_tests.blood:174-245`; `falqWave2b",
+      "missing_details": "backend: `pkg/server/thread_ext_api.blood:990-999` scans `.claude.json`, `.codex/config.toml`, `.gemini/settings.json`, `.config/opencode/opencode.json`. **`.cursor/mcp.json` MISSING** ; api: `GET /api/v1/mcp/discovered` (`thread_ext_api.blood:1305`) & `GET /api/v1/mcp/icons` (`:1306`) ; ui: `client.ts:2844,2848`; `services.ts:192-238` (`toolsAgentMcpServers`) ; tests: `thread_ext_api_tests.blood:174-245`; `falqWave2b",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/thread_ext_api.blood",
+          "file": "pkg/server/thread_ext_api.blood",
           "pattern": ".claude.json"
         }
       ]
@@ -2262,7 +2262,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/mcp_oauth_api.blood",
+        "backend": "pkg/server/mcp_oauth_api.blood",
         "api": null,
         "ui": null,
         "tests": null
@@ -2271,7 +2271,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/mcp_oauth_api.blood",
+          "file": "pkg/server/mcp_oauth_api.blood",
           "pattern": "mcp_oauth_card_vault_key"
         }
       ]
@@ -2308,16 +2308,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/thread_ext_api.blood:554",
+        "backend": "pkg/server/thread_ext_api.blood:554",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/thread_ext_api.blood:554-576`; injected in `turn_exec.blood:1706-1709` ; api: `POST /api/v1/threads/{id}/mcp-app-context` (`thread_ext_api.blood:1299`) ; ui: `client.ts:2792`; no Web/Android UI call site found ; tests: `thread_ext_api_tests.blood:33,106-109`; `falqWave2b.test.ts:136,158`",
+      "missing_details": "backend: `pkg/server/thread_ext_api.blood:554-576`; injected in `turn_exec.blood:1706-1709` ; api: `POST /api/v1/threads/{id}/mcp-app-context` (`thread_ext_api.blood:1299`) ; ui: `client.ts:2792`; no Web/Android UI call site found ; tests: `thread_ext_api_tests.blood:33,106-109`; `falqWave2b.test.ts:136,158`",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/thread_ext_api.blood",
+          "file": "pkg/server/thread_ext_api.blood",
           "pattern": "thread_mcp_app_ctx"
         }
       ]
@@ -2331,7 +2331,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "pkg/agent/mcp_gateway.blood:1, apps/falq/tools_layer.blood:1046",
+        "backend": "pkg/agent/mcp_gateway.blood:1, pkg/server/tools_layer.blood:1046",
         "api": null,
         "ui": null,
         "tests": null
@@ -2345,7 +2345,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/tools_layer.blood",
+          "file": "pkg/server/tools_layer.blood",
           "pattern": "mcp_tool_search"
         }
       ]
@@ -2359,16 +2359,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/harness_commands.blood:1",
+        "backend": "pkg/server/harness_commands.blood:1",
         "api": null,
         "ui": null,
         "tests": null
       },
-      "missing_details": "backend: `apps/falq/harness_commands.blood:1-277` (ACP, Claude `parse_claude_init_commands:75`, Pi `parse_pi_commands_response:85`, live `learn_harness_commands:123`); `skill_roots`/`command_roots` cover `falq`, `agents`, `claude`, `antigravity`, `gemini`, `codex`, `pi`, `opencode`, `cursor`, `copilot`. **Missing roots for `kiro`, `amp`, `cline`**. 30s retry: `EMPTY_COMMANDS_RETRY_MS = 30_000i64` (`harness_api.blood:",
+      "missing_details": "backend: `pkg/server/harness_commands.blood:1-277` (ACP, Claude `parse_claude_init_commands:75`, Pi `parse_pi_commands_response:85`, live `learn_harness_commands:123`); `skill_roots`/`command_roots` cover `falq`, `agents`, `claude`, `antigravity`, `gemini`, `codex`, `pi`, `opencode`, `cursor`, `copilot`. **Missing roots for `kiro`, `amp`, `cline`**. 30s retry: `EMPTY_COMMANDS_RETRY_MS = 30_000i64` (`harness_api.blood:",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/harness_commands.blood",
+          "file": "pkg/server/harness_commands.blood",
           "pattern": "skill_roots"
         }
       ]
@@ -2402,13 +2402,13 @@
         "backend": null,
         "api": null,
         "ui": null,
-        "tests": "apps/falq/usage_limits_tests.blood, web/apps/mobile-nitro/src/features/usage/usageLimitsRefresh.test.ts"
+        "tests": "pkg/server/usage_limits_tests.blood, web/apps/mobile-nitro/src/features/usage/usageLimitsRefresh.test.ts"
       },
       "missing_details": "backend: Live probes for **4/6**: Antigravity (`usage_limits.blood:1228`), Claude (`:1302,1309`), OpenCode (`:1389,1396`), Copilot (`:1443,1450`). **Codex** (`:1457-1474`): no live probe, returns cached `prev` or `unsupported (\"awaiting live codex rate limit event\")`. **Cursor** (`:1476-1494`): no live HTTP/CLI probe, reads `CURSOR_USAGE_JSON` env / cache / `unsupported` ; api: `GET /api/v1/usage/limits`, `POST .../r",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/usage_limits_tests.blood",
+          "file": "pkg/server/usage_limits_tests.blood",
           "pattern": "/usage"
         },
         {
@@ -2427,21 +2427,21 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/limit_recovery.blood:20",
+        "backend": "pkg/server/limit_recovery.blood:20",
         "api": null,
         "ui": null,
-        "tests": "apps/falq/limit_recovery_tests.blood"
+        "tests": "pkg/server/limit_recovery_tests.blood"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/limit_recovery.blood",
+          "file": "pkg/server/limit_recovery.blood",
           "pattern": "s.upsert_routine"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/limit_recovery_tests.blood",
+          "file": "pkg/server/limit_recovery_tests.blood",
           "pattern": "ThreadLimitRecovery"
         }
       ]
@@ -2456,20 +2456,20 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/api.blood:833",
-          "apps/falq/limit_recovery.blood:1"
+          "pkg/server/api.blood:833",
+          "pkg/server/limit_recovery.blood:1"
         ],
         "api": null,
         "ui": null,
         "tests": [
-          "apps/falq/limit_recovery_tests.blood:1"
+          "pkg/server/limit_recovery_tests.blood:1"
         ]
       },
       "missing_details": "backend: `compaction_started`/`compaction_completed` (`api.blood:840,845`); override calls `fx.turns.cancel_thread(thread_id)` & publishes `compaction_completed` with `overridden: true, status: \"interrupted\"` (`limit_recovery.blood:578-621`) ; api: `POST /api/v1/threads/{id}/compaction/override` (`limit_recovery.blood:628`) ; ui: `wire.ts:4608-4615`, `turns.ts:613-614,929-955`, `thread.ts:2868-2900`, `client.ts:1392-",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/api.blood",
+          "file": "pkg/server/api.blood",
           "pattern": "is_compaction_overridden_since"
         }
       ],
@@ -2484,7 +2484,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/orchestrator_catalog.blood:659",
+        "backend": "pkg/server/orchestrator_catalog.blood:659",
         "api": "pkg/agent/tool_specs.blood:24",
         "ui": null,
         "tests": null
@@ -2493,7 +2493,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
+          "file": "pkg/server/orchestrator_catalog.blood",
           "pattern": "falq_set_theme"
         },
         {
@@ -2544,7 +2544,7 @@
           "web/packages/sdk/test/sdk.test.ts:1"
         ]
       },
-      "missing_details": "backend: `pkg/ext/plugin_schema.blood:8-44` declares `tables` (`name`, `sort_col`, `columns` \u2014 no types/indexes), `preferences`, `actions`, `docs_paths`. No `queries`, `commands`, `themes`, `slots`. `apps/falq/live_ext_api.blood:791-811` stores schema in-memory only (lost on restart). `apps/falq/live_ext_api.blood:924-953` writes any valid ident pref JSON with **zero schema/kind/options validation** and **no `live_sp",
+      "missing_details": "backend: `pkg/ext/plugin_schema.blood:8-44` declares `tables` (`name`, `sort_col`, `columns` \u2014 no types/indexes), `preferences`, `actions`, `docs_paths`. No `queries`, `commands`, `themes`, `slots`. `pkg/server/live_ext_api.blood:791-811` stores schema in-memory only (lost on restart). `pkg/server/live_ext_api.blood:924-953` writes any valid ident pref JSON with **zero schema/kind/options validation** and **no `live_sp",
       "probes": [
         {
           "type": "file_contains",
@@ -2563,16 +2563,16 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/live_ext_api.blood:1",
+        "backend": "pkg/server/live_ext_api.blood:1",
         "api": "web/packages/client-runtime/src/plugins/webKernel.ts:1, web/packages/client-runtime/src/plugins/mobileSdkKernel.ts:1",
         "ui": "web/apps/web/src/plugins/sdkFactory.ts:1, web/apps/mobile-nitro/src/falq/mobileSdk.ts:1",
         "tests": "web/packages/client-runtime/src/plugins/pluginsKernel.test.ts:1"
       },
-      "missing_details": "backend: `apps/falq/live_ext_api.blood:100-110` emits `live_splice` via `fx.live_hub` + `agent.publish_live`. `live_views_post` (`:427-494`) enforces `MAX_LIVE_VIEWS=256`, seeds `WindowRow`s, returns `(epoch, seq)` cursor. `live_catchup` (`:519-542`) implements `up_to_date` / `replay` / `needs_resync`. `col_mask` accepted at `:444`. ; api: `web/packages/sdk/src/liveHooks.ts:50-112` implements view-scoped `useLiveQuer",
+      "missing_details": "backend: `pkg/server/live_ext_api.blood:100-110` emits `live_splice` via `fx.live_hub` + `agent.publish_live`. `live_views_post` (`:427-494`) enforces `MAX_LIVE_VIEWS=256`, seeds `WindowRow`s, returns `(epoch, seq)` cursor. `live_catchup` (`:519-542`) implements `up_to_date` / `replay` / `needs_resync`. `col_mask` accepted at `:444`. ; api: `web/packages/sdk/src/liveHooks.ts:50-112` implements view-scoped `useLiveQuer",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/live_ext_api.blood",
+          "file": "pkg/server/live_ext_api.blood",
           "pattern": "live_splice"
         },
         {
@@ -2591,12 +2591,12 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "pkg/ext/bun_host.blood:6, apps/falq/live_ext_api.blood:219",
+        "backend": "pkg/ext/bun_host.blood:6, pkg/server/live_ext_api.blood:219",
         "api": "scripts/falq_plugin_host.ts:1",
         "ui": null,
         "tests": "pkg/ext/ext_tests.blood:32"
       },
-      "missing_details": "backend: `pkg/ext/bun_host.blood:6` `DEFAULT_BUN_CREDITS=64`. `apps/falq/live_ext_api.blood:219-400` implements pipelined `call_bun_plugin_host` over `agent.StdioRpc` with lock released across 2ms demux polls (true 64-way concurrency) and clean `StdioRpc.close`. `handle_ext_plugin_action` (`:1039-1197`) coalesces mutations (cap `MAX_PLUGIN_ACTION_MUTATIONS=64`), commits atomically via `store.sql_commit_plugin_mutatio",
+      "missing_details": "backend: `pkg/ext/bun_host.blood:6` `DEFAULT_BUN_CREDITS=64`. `pkg/server/live_ext_api.blood:219-400` implements pipelined `call_bun_plugin_host` over `agent.StdioRpc` with lock released across 2ms demux polls (true 64-way concurrency) and clean `StdioRpc.close`. `handle_ext_plugin_action` (`:1039-1197`) coalesces mutations (cap `MAX_PLUGIN_ACTION_MUTATIONS=64`), commits atomically via `store.sql_commit_plugin_mutatio",
       "probes": [
         {
           "type": "file_contains",
@@ -2605,7 +2605,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/live_ext_api.blood",
+          "file": "pkg/server/live_ext_api.blood",
           "pattern": "BunHostMux"
         }
       ]
@@ -2647,12 +2647,12 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "pkg/ext/bun_host.blood:152, apps/falq/live_ext_api.blood:1202",
+        "backend": "pkg/ext/bun_host.blood:152, pkg/server/live_ext_api.blood:1202",
         "api": null,
         "ui": null,
         "tests": "pkg/ext/ext_tests.blood:43"
       },
-      "missing_details": "backend: **No `pkg/lua` in this repo** \u2014 lives in `pkg/ext/bun_host.blood:152-222` (calls external `lua.*`). `FalqCodeModeDispatch` (`apps/falq/live_ext_api.blood:1202-1298`) wires `list_threads`, `get_thread`, `list_modules`, `list_tasks`, `live_stats`, `list_sources`, `list_plugin_rows`, `get_plugin_prefs`, `invoke_plugin_action`. `handle_ext_codemode_lua` (`:1306-1339`) gates `uncapped` behind `fx.trust_workspace_",
+      "missing_details": "backend: **No `pkg/lua` in this repo** \u2014 lives in `pkg/ext/bun_host.blood:152-222` (calls external `lua.*`). `FalqCodeModeDispatch` (`pkg/server/live_ext_api.blood:1202-1298`) wires `list_threads`, `get_thread`, `list_modules`, `list_tasks`, `live_stats`, `list_sources`, `list_plugin_rows`, `get_plugin_prefs`, `invoke_plugin_action`. `handle_ext_codemode_lua` (`:1306-1339`) gates `uncapped` behind `fx.trust_workspace_",
       "probes": [
         {
           "type": "file_contains",
@@ -2661,7 +2661,7 @@
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/live_ext_api.blood",
+          "file": "pkg/server/live_ext_api.blood",
           "pattern": "pkg/lua"
         }
       ]
@@ -2675,16 +2675,16 @@
       "priority": "P1",
       "status": "MISSING",
       "layers": {
-        "backend": "apps/falq/tools_layer.blood:2282, pkg/agent/tool_specs.blood:106, apps/falq/openapi.blood:14, pkg/durable/plugin_lifecycle_verify_tests.blood:109",
+        "backend": "pkg/server/tools_layer.blood:2282, pkg/agent/tool_specs.blood:106, pkg/server/openapi.blood:14, pkg/durable/plugin_lifecycle_verify_tests.blood:109",
         "api": "web/packages/client-runtime/src/plugins/crashGuard.ts:5",
         "ui": null,
-        "tests": "pkg/durable/plugin_lifecycle_verify_tests.blood:336, apps/falq/ext_api_tests.blood:176, web/apps/web/src/plugins/services.test.ts, web/apps/mobile-nitro/src/falq/mobileExtensions.test.ts:440"
+        "tests": "pkg/durable/plugin_lifecycle_verify_tests.blood:336, pkg/server/ext_api_tests.blood:176, web/apps/web/src/plugins/services.test.ts, web/apps/mobile-nitro/src/falq/mobileExtensions.test.ts:440"
       },
-      "missing_details": "backend: `apps/falq/tools_layer.blood:2282` and `pkg/agent/tool_specs.blood:106,564` expose `ext_errors`. `apps/falq/openapi.blood:14` exposes `POST /api/v1/extensions/{id}/reset`. 3-crash-in-10s quarantine formally verified in `pkg/durable/plugin_lifecycle_verify_tests.blood:109-382`. ; api: `web/packages/client-runtime/src/plugins/crashGuard.ts:5-161` implements `CRASH_WINDOW_MS=10_000`, `CRASH_LIMIT=3`, debounced/",
+      "missing_details": "backend: `pkg/server/tools_layer.blood:2282` and `pkg/agent/tool_specs.blood:106,564` expose `ext_errors`. `pkg/server/openapi.blood:14` exposes `POST /api/v1/extensions/{id}/reset`. 3-crash-in-10s quarantine formally verified in `pkg/durable/plugin_lifecycle_verify_tests.blood:109-382`. ; api: `web/packages/client-runtime/src/plugins/crashGuard.ts:5-161` implements `CRASH_WINDOW_MS=10_000`, `CRASH_LIMIT=3`, debounced/",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/tools_layer.blood",
+          "file": "pkg/server/tools_layer.blood",
           "pattern": "ext_errors"
         },
         {
@@ -3016,7 +3016,7 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/ext_api.blood:2287"
+          "pkg/server/ext_api.blood:2287"
         ],
         "api": null,
         "ui": [
@@ -3382,7 +3382,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/ext_api.blood:1",
+        "backend": "pkg/server/ext_api.blood:1",
         "api": "web/packages/client-runtime/src/plugins/webSyncKernel.ts:1",
         "ui": "web/apps/web/src/plugins/extensionSync.ts:1",
         "tests": null
@@ -3405,7 +3405,7 @@
       "priority": "P2",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/ext_api.blood:935",
+        "backend": "pkg/server/ext_api.blood:935",
         "api": "web/packages/client-runtime/src/plugins/keybindingEngine.ts:1, web/packages/client-runtime/src/plugins/webSyncKernel.ts:1",
         "ui": "web/apps/web/src/plugins/keybindingEngine.ts:1, web/apps/web/src/plugins/extensionSync.ts:1",
         "tests": null
@@ -3952,7 +3952,7 @@
       "priority": "P1",
       "status": "MISSING",
       "layers": {
-        "backend": "apps/falq/limit_recovery.blood:17, apps/falq/turn_events.blood:58",
+        "backend": "pkg/server/limit_recovery.blood:17, pkg/server/turn_events.blood:58",
         "api": null,
         "ui": null,
         "tests": null
@@ -3961,12 +3961,12 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/limit_recovery.blood",
+          "file": "pkg/server/limit_recovery.blood",
           "pattern": "thread_limit_recovery_updated"
         },
         {
           "type": "file_contains",
-          "file": "apps/falq/turn_events.blood",
+          "file": "pkg/server/turn_events.blood",
           "pattern": "request_resolved"
         }
       ]
@@ -4161,7 +4161,7 @@
       "priority": "P0",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/review_annotations.blood:35, apps/falq/worktree_ops_api.blood:22, apps/falq/plugin_catalog_api.blood:45, apps/falq/reliability_api.blood:38",
+        "backend": "pkg/server/review_annotations.blood:35, pkg/server/worktree_ops_api.blood:22, pkg/server/plugin_catalog_api.blood:45, pkg/server/reliability_api.blood:38",
         "api": "web/packages/client-runtime/src/falq/orcaParity.ts:1",
         "ui": "web/apps/web/src/components/diffs/DiffAnnotationBar.tsx:194, web/packages/client-runtime/src/plugins/mobileFeatureModels.ts:1030",
         "tests": null
@@ -4194,7 +4194,7 @@
       "priority": "P1",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/openapi.blood:1, pkg/protocol/openapi_schema.blood:1",
+        "backend": "pkg/server/openapi.blood:1, pkg/protocol/openapi_schema.blood:1",
         "api": "web/packages/client-runtime/src/falq/client.ts:1",
         "ui": null,
         "tests": "scripts/audit_tool_surface.mjs:1"
@@ -4203,7 +4203,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/openapi.blood",
+          "file": "pkg/server/openapi.blood",
           "pattern": "protocol.enrich_openapi_json"
         },
         {
@@ -4228,20 +4228,20 @@
       "status": "FULL",
       "layers": {
         "backend": [
-          "apps/falq/api.blood:833",
+          "pkg/server/api.blood:833",
           "pkg/workflows/limit_recovery.blood:1",
-          "apps/falq/limit_recovery.blood:1",
-          "apps/falq/thread_snapshot.blood:55"
+          "pkg/server/limit_recovery.blood:1",
+          "pkg/server/thread_snapshot.blood:55"
         ],
         "api": "web/packages/client-runtime/src/falq/client.ts:1",
         "ui": "web/apps/web/src/components/ChatView.tsx:1",
-        "tests": "apps/falq/limit_recovery_tests.blood:1"
+        "tests": "pkg/server/limit_recovery_tests.blood:1"
       },
       "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/thread_snapshot.blood",
+          "file": "pkg/server/thread_snapshot.blood",
           "pattern": "limit_recovery"
         }
       ],
@@ -4256,7 +4256,7 @@
       "priority": "P1",
       "status": "DEAD",
       "layers": {
-        "backend": "apps/falq/api.blood:1",
+        "backend": "pkg/server/api.blood:1",
         "api": null,
         "ui": "web/apps/web/src/components/workflows/WorkflowInbox.tsx:1, web/apps/web/src/components/workflows/WorkflowDefinitionEditor.tsx:1",
         "tests": null
@@ -4301,7 +4301,7 @@
       "priority": "P0",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/main.blood:91, apps/falq/serve.blood:1",
+        "backend": "pkg/server/cli_entry.blood:91, pkg/server/serve.blood:1",
         "api": null,
         "ui": null,
         "tests": null
@@ -4310,7 +4310,7 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/serve.blood",
+          "file": "pkg/server/serve.blood",
           "pattern": "serve_quic_tunnels(qcfg, registry, terms, shared, hub, watch_stop)"
         }
       ]
@@ -4324,7 +4324,7 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/main.blood:1, pkg/store/store.blood:1",
+        "backend": "pkg/server/cli_entry.blood:1, pkg/store/store.blood:1",
         "api": null,
         "ui": null,
         "tests": "scripts/audit_zero_legacy.mjs:1"

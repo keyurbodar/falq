@@ -987,14 +987,26 @@ priv fn wave2_scan_codex_toml(path: str, mut out: Vec<Wave2DiscoveredMcpServer>)
     }
 }
 
-priv fn handle_wave2_mcp_discovered(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_wave2_mcp_discovered(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let home = wave2_resolve_home_dir(fx)
     let servers: Vec<Wave2DiscoveredMcpServer> = []
     if !home.is_empty() {
         wave2_scan_json_mcp_file(std.path.join(home, ".claude.json"), "claude", ["mcpServers"], mut servers)
         wave2_scan_codex_toml(std.path.join(std.path.join(home, ".codex"), "config.toml"), mut servers)
         wave2_scan_json_mcp_file(std.path.join(std.path.join(home, ".gemini"), "settings.json"), "gemini", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(std.path.join(home, ".gemini"), "antigravity"), "mcp_config.json"), "antigravity", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(home, ".cursor"), "mcp.json"), "cursor", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(std.path.join(home, ".codeium"), "windsurf"), "mcp_config.json"), "windsurf", ["mcpServers"], mut servers)
         wave2_scan_json_mcp_file(std.path.join(std.path.join(std.path.join(home, ".config"), "opencode"), "opencode.json"), "opencode", ["mcp", "mcpServers"], mut servers)
+    }
+    // Also scan registered project workspaces for project-local `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json`.
+    let projects = store.run_store<Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    for proj in projects {
+        let dir = proj.cwd.trim()
+        if dir.is_empty() { continue }
+        wave2_scan_json_mcp_file(std.path.join(dir, ".mcp.json"), "project", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(dir, ".cursor"), "mcp.json"), "cursor-project", ["mcpServers"], mut servers)
+        wave2_scan_json_mcp_file(std.path.join(std.path.join(dir, ".vscode"), "mcp.json"), "vscode-project", ["servers", "mcpServers"], mut servers)
     }
     http.Response.json(200u16, Wave2McpDiscoveredReply { ok: true, servers: servers })
 }

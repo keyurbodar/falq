@@ -382,13 +382,17 @@ export function useComposerMenuItems({
       const slashCommandItems = slashCommandItemsForPromptPosition(
         [
           ...builtInSlashCommandItems,
-          ...extensionCommands,
           ...visibleProviderSlashCommandItems,
           ...skillItems,
         ],
         slashCommandAtPromptStart,
       );
-      return dedupeSlashMenuItems(searchSlashCommandItems(slashCommandItems, query));
+      return dedupeSlashMenuItems([
+        ...searchSlashCommandItems(slashCommandItems, query),
+        ...extensionCommands.filter((cmd) =>
+          query.length === 0 ? true : cmd.label.toLowerCase().includes(query.toLowerCase()),
+        ),
+      ]);
     }
     if (composerTrigger.kind === "skill") {
       return searchProviderSkills(selectedProviderSkills, composerTrigger.query).map((skill) => ({

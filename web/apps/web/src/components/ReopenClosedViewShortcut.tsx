@@ -9,8 +9,8 @@ import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";
 import type { OrchestrationV2ThreadFamily } from "@falq/contracts/orchestrationV2";
 import { linkOptions, useNavigate, useParams, useRouter } from "@tanstack/react-router";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import type * as Atom from "effect/reactivity/Atom";
+import * as Effect from "effect/Effect";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useMessages, useGT } from "gt-react";
 import { useEffect, useEffectEvent, useRef } from "react";
 
@@ -24,9 +24,17 @@ import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { isPreviewFocused } from "../lib/previewFocus";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { isModelPickerOpen } from "../modelPickerVisibility";
-import { planNextReopen, reopenClosedView } from "../reopenClosedView";
 import {
+  planNextReopen,
+  issuesSearchForRestore,
+  pullRequestsSearchForRestore,
+  reopenClosedView,
+} from "../reopenClosedView";
+import {
+  ISSUES_PANEL_REF,
+  PULL_REQUESTS_PANEL_REF,
   selectActiveRightPanel,
+  selectSelectedRightPanelSurface,
   selectThreadRightPanelState,
   useRightPanelStore,
 } from "../rightPanelStore";
@@ -34,6 +42,7 @@ import { blockConfirmationShortcut } from "../shortcuts/dispatcher";
 import { serverEnvironment } from "../state/server";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readProject, readThreadShell } from "../state/entities";
+import { usePagePanelRef } from "../state/pagePanel";
 import { previewEnvironment } from "../state/preview";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { environmentShell } from "../state/shell";
@@ -46,6 +55,8 @@ import {
   resolveThreadRouteTarget,
 } from "../threadRoutes";
 import { toastManager } from "./ui/toast";
+import { readIssueListPreferences } from "./issue/issueListPreferences";
+import { readPullRequestListPreferences } from "./pullRequest/pullRequestListPreferences";
 import { readWorkflowEnvironmentIds } from "./workflows/useWorkflowEnvironmentIds";
 
 declare module "@tanstack/react-router" {
@@ -70,50 +81,36 @@ const PREVIEW_FORWARDED_COMMANDS = [
   "preview.find",
 ] as const;
 
-const REOPEN_READ_TIMEOUT_MS = 5_000;
-
-function readAtomResultWithTimeout<A>(
-  atom: Atom.Atom<AsyncResult.AsyncResult<A, unknown>>,
-  options?: { readonly suspendOnWaiting?: boolean },
-): Promise<A | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let unsubscribe: (() => void) | null = null;
-    const finish = (value: A | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      unsubscribe?.();
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish(null), REOPEN_READ_TIMEOUT_MS);
-    const check = (result: AsyncResult.AsyncResult<A, unknown>) => {
-      if (AsyncResult.isSuccess(result)) {
-        if (options?.suspendOnWaiting && result.waiting) return;
-        finish(result.value);
-      } else if (AsyncResult.isFailure(result)) {
-        finish(null);
-      }
-    };
-    unsubscribe = appAtomRegistry.subscribe(atom, check);
-    if (settled) unsubscribe();
-    else check(appAtomRegistry.get(atom));
-  });
-}
+const isGlobalPullRequests = (ref: ScopedThreadRef) =>
+  scopedThreadKey(ref) === scopedThreadKey(PULL_REQUESTS_PANEL_REF);
+const isGlobalIssues = (ref: ScopedThreadRef) =>
+  scopedThreadKey(ref) === scopedThreadKey(ISSUES_PANEL_REF);
 
 /** The runs the Workflows page can open, or null when the list does not arrive. */
-const readWorkflowRunIds = async (environmentId: EnvironmentId) => {
-  const snapshot = await readAtomResultWithTimeout(
-    serverEnvironment.workflowsLive({ environmentId, input: {} }),
+const readWorkflowRunIds = (environmentId: EnvironmentId) =>
+  Effect.runPromise(
+    AtomRegistry.getResult(
+      appAtomRegistry,
+      serverEnvironment.workflowsLive({ environmentId, input: {} }),
+    ).pipe(
+      Effect.map((snapshot) => new Set(snapshot.runs.map((run) => run.runId))),
+      Effect.timeout("5 seconds"),
+      Effect.orElseSucceed(() => null),
+    ),
   );
-  return snapshot ? new Set(snapshot.runs.map((run) => run.runId)) : null;
-};
 
 /** The thread's family, which has rows the shell leaves out, or null when it does not arrive. */
 const readThreadFamily = (ref: ScopedThreadRef) =>
-  readAtomResultWithTimeout(threadFamilies.familyAtom(ref.environmentId, ref.threadId), {
-    suspendOnWaiting: true,
-  });
+  Effect.runPromise(
+    AtomRegistry.getResult(
+      appAtomRegistry,
+      threadFamilies.familyAtom(ref.environmentId, ref.threadId),
+      { suspendOnWaiting: true },
+    ).pipe(
+      Effect.timeout("5 seconds"),
+      Effect.orElseSucceed(() => null),
+    ),
+  );
 
 type OwnerFamilies = ReadonlyMap<string, OrchestrationV2ThreadFamily | null>;
 const familyRow = (families: OwnerFamilies, ref: ScopedThreadRef) =>
@@ -142,8 +139,9 @@ export function ReopenClosedViewShortcut() {
   const previewOpen = useRightPanelStore(
     (state) => selectActiveRightPanel(state.byThreadKey, threadRef) === "preview",
   );
+  const pagePanelRef = usePagePanelRef();
   const rightPanelOpen = useRightPanelStore(
-    (state) => selectThreadRightPanelState(state.byThreadKey, threadRef).isOpen,
+    (state) => selectThreadRightPanelState(state.byThreadKey, threadRef ?? pagePanelRef).isOpen,
   );
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const hasHistory = useClosedViewStore((state) => state.entries.length > 0);
@@ -179,6 +177,16 @@ export function ReopenClosedViewShortcut() {
             ? (workflowRunIds.get(id)?.has(entry.surface.runId) ?? false)
             : true,
           shellLive: appAtomRegistry.get(environmentShell.stateValueAtom(id)).status === "live",
+          panel,
+        };
+      }
+      if (isGlobalPullRequests(ref) || isGlobalIssues(ref)) {
+        return {
+          environmentKnown: true,
+          catalogReady: true,
+          ownerExists: true,
+          sideChatExists: true,
+          shellLive: true,
           panel,
         };
       }
@@ -226,6 +234,8 @@ export function ReopenClosedViewShortcut() {
         const ref = restore.threadRef;
         const key = scopedThreadKey(ref);
         if (
+          isGlobalPullRequests(ref) ||
+          isGlobalIssues(ref) ||
           ownerFamilies.has(key) ||
           readThreadShell(ref) !== null ||
           useComposerDraftStore.getState().getDraftThreadByRef(ref) !== null
@@ -245,36 +255,68 @@ export function ReopenClosedViewShortcut() {
     }
     const drafts = useComposerDraftStore.getState();
     const ref = restore.threadRef;
+    const globalPullRequests = isGlobalPullRequests(ref);
+    const globalIssues = isGlobalIssues(ref);
     const workflowRun =
       restore.kind === "panel-tab" && restore.surface.kind === "workflow-run"
         ? restore.surface
         : null;
-    if (workflowRun) {
+    const thread = globalPullRequests || globalIssues || workflowRun ? null : readThreadShell(ref);
+    if (!workflowRun) {
+      const owner = thread ?? drafts.getDraftThreadByRef(ref) ?? familyRow(ownerFamilies, ref);
+      const project = owner
+        ? readProject(scopeProjectRef(ref.environmentId, owner.projectId))
+        : null;
+      if (
+        !(await reopenClosedView(restore, { openPreview, workspaceAvailable: project !== null }))
+      ) {
+        useClosedViewStore.getState().defer(restore.id);
+        return;
+      }
       useClosedViewStore.getState().remove(restore.id);
-      return;
     }
-    const thread = readThreadShell(ref);
-    const owner = thread ?? drafts.getDraftThreadByRef(ref) ?? familyRow(ownerFamilies, ref);
-    const project = owner
-      ? readProject(scopeProjectRef(ref.environmentId, owner.projectId))
-      : null;
-    if (
-      !(await reopenClosedView(restore, { openPreview, workspaceAvailable: project !== null }))
-    ) {
-      useClosedViewStore.getState().defer(restore.id);
-      return;
-    }
-    useClosedViewStore.getState().remove(restore.id);
+    // Workflows need a navigation to restore. Leave the entry for the next press
+    // if the user has already moved elsewhere.
     if (router.history.location !== request.location) return;
 
-    const draftId = thread === null ? drafts.getDraftIdByRef(ref) : null;
-    const destination =
-      draftId !== null
-        ? linkOptions({ to: "/draft/$draftId", params: buildDraftThreadRouteParams(draftId) })
-        : linkOptions({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+    let destination;
+    if (workflowRun) {
+      // The Workflows route opens the panel for the run it names.
+      destination = linkOptions({
+        to: "/workflows",
+        search: { env: workflowRun.environmentId, run: workflowRun.runId },
+      });
+    } else if (globalPullRequests || globalIssues) {
+      const selected = selectSelectedRightPanelSurface(
+        useRightPanelStore.getState().byThreadKey,
+        ref,
+      );
+      destination = globalPullRequests
+        ? linkOptions({
+            to: "/pull-requests",
+            search: pullRequestsSearchForRestore(readPullRequestListPreferences(), selected),
+          })
+        : linkOptions({
+            to: "/issues",
+            search: issuesSearchForRestore(readIssueListPreferences(), selected),
+          });
+    } else {
+      const draftId = thread === null ? drafts.getDraftIdByRef(ref) : null;
+      destination =
+        draftId !== null
+          ? linkOptions({ to: "/draft/$draftId", params: buildDraftThreadRouteParams(draftId) })
+          : linkOptions({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+    }
 
     const { history } = router;
-    const consumeWorkflowRun = () => {};
+    const consumeWorkflowRun = () => {
+      if (
+        workflowRun &&
+        readWorkflowEnvironmentIds().includes(EnvironmentId.make(workflowRun.environmentId))
+      ) {
+        useClosedViewStore.getState().remove(restore.id);
+      }
+    };
     if (router.buildLocation(destination).publicHref === history.location.href) {
       const { reopenedViewId } = history.location.state;
       await navigate({ ...destination, state: reopenedViewId ? { reopenedViewId } : {} });

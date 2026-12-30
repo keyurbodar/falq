@@ -48,6 +48,12 @@ const ICON_BY_KIND: Record<EnvironmentMachineKind, FunctionComponent<LucideProps
   "mac-studio": MacStudioIcon,
 };
 
+export function environmentMachineIcon(
+  kind: EnvironmentMachineKind,
+): FunctionComponent<LucideProps> {
+  return ICON_BY_KIND[kind];
+}
+
 export function EnvironmentMachineIcon({
   kind,
   ...props

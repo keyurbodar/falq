@@ -175,10 +175,12 @@ import {
   isExplicitRelativeProjectPath,
   isFilesystemBrowseQuery,
   isScratchProject,
-  isUnrepresentablePickedProjectPath,
   isUnsupportedWindowsProjectPath,
   resolveProjectPathForDispatch,
 } from "@falq/client-runtime/state/projects";
+
+const isUnrepresentablePickedProjectPath = (rawCwd: string, _platform?: string) =>
+  rawCwd.trim() !== rawCwd;
 import { resolvePastedPath } from "@falq/shared/path";
 import {
   dispatchCommandPalette,
@@ -399,7 +401,7 @@ function CommandPalettePopupMountMarker() {
   return null;
 }
 
-function CommandPaletteDialog(props: {
+export function CommandPaletteDialog(props: {
   readonly mode: SearchOverlayMode;
   readonly session: number;
   readonly openIntent: CommandPaletteOpenIntent | null;
@@ -624,7 +626,7 @@ function OpenCommandPaletteDialog(props: {
   );
   const { changeThemeItem, changeAppearanceItem } = useCommandPaletteThemeItems();
   const { item: falqModulesItem, prefDialog: falqPrefDialog } =
-    useCommandPaletteFalqModulesItem(open);
+    useCommandPaletteFalqModulesItem(true);
   const portForwardItem = useCommandPalettePortForwardItem({
     activeThread: activeThread ?? null,
     query: deferredQuery,
@@ -1105,10 +1107,14 @@ function OpenCommandPaletteDialog(props: {
           ? undefined
           : projectPickerEntries.find((entry) => entry.isPreferred);
       const projectItems = buildNewThreadInProjectItems({
-        projects: pickerProjects.filter((project) => !isScratch(project)),
+        searchScope: "project",
+        entries: projectPickerEntries,
+        isScratch: (project) =>
+          isScratchProject(project, scratchWorkspaceRootFor(project.environmentId)),
         currentProjectKey: currentEntry
           ? `${currentEntry.targetProject.environmentId}:${currentEntry.targetProject.id}`
           : null,
+        noProject: null,
         projectGroupByTargetKey,
         locationByEnvironmentId: projectEnvironmentLocationById,
         pin: projectPin,
@@ -3495,8 +3501,9 @@ function OpenCommandPaletteDialog(props: {
   };
 
   return (
-    <HostOutlet token={Tokens.CommandPalette} model={paletteModel}>
-      {() => (
+    <>
+      <HostOutlet token={Tokens.CommandPalette} model={paletteModel}>
+        {() => (
         <CommandPaletteContent
           key={`${viewStack.length}-${browseGeneration}-${isBrowsing}-${newProjectFlow ? "new-project" : (addProjectCloneFlow?.step ?? "none")}`}
           aria-label={gt`Command palette`}
@@ -3600,6 +3607,7 @@ function OpenCommandPaletteDialog(props: {
               highlight={highlight}
               pendingItemValue={pendingBrowseItemValue}
               isActionsOnly={isActionsOnly}
+              highlightsFirstRow={autoHighlightsFirstRow}
               keybindings={keybindings}
               onExecuteItem={executeItem}
               onHoverItem={(value) => {
@@ -3632,7 +3640,8 @@ function OpenCommandPaletteDialog(props: {
           </CommandPaletteThreadQueryContext>
         </CommandPaletteContent>
       )}
+      </HostOutlet>
       {falqPrefDialog}
-    </HostOutlet>
+    </>
   );
 }

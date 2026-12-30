@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { appSignInTargetForRemote } from "~/components/pullRequest/compat/source-control-clients";
+import { appSignInTargetForRemote } from "@falq/client-runtime/source-control-clients";
 import { runAtomCommand } from "@falq/client-runtime/state/runtime";
 import { getMessages, msg } from "gt-react";
 

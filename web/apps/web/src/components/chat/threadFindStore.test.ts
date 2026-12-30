@@ -79,20 +79,21 @@ describe("thread find store", () => {
     detachMain();
   });
 
-  it("closes find when the route leaves its thread", () => {
+  it("keeps find over Settings and Usage, and closes it on any other route", () => {
     setup();
     openThreadFindOnQuery(threadKey, { query: "x" });
-    retainThreadFindForRoute(threadRef);
+    retainThreadFindForRoute({ modalPage: false, threadRef });
+    retainThreadFindForRoute({ modalPage: true, threadRef: null });
     expect(useThreadFindStore.getState()).toMatchObject({ threadKey, query: "x" });
 
-    retainThreadFindForRoute(otherRef);
+    retainThreadFindForRoute({ modalPage: false, threadRef: otherRef });
     expect(useThreadFindStore.getState()).toMatchObject({ threadKey: null, query: "" });
 
     setThreadFindSelection("env-1:thread-2", "unrelated");
     openThreadFindOnQuery(threadKey, { query: "x" });
-    retainThreadFindForRoute(threadRef);
+    retainThreadFindForRoute({ modalPage: false, threadRef });
     expect(useThreadFindStore.getState()).toMatchObject({ threadKey, seed: null });
-    retainThreadFindForRoute(null);
+    retainThreadFindForRoute({ modalPage: false, threadRef: null });
     expect(useThreadFindStore.getState().threadKey).toBeNull();
   });
 
@@ -119,7 +120,7 @@ describe("thread find store", () => {
     });
 
     // The route is the main window's, so leaving its thread closes its find only.
-    retainThreadFindForRoute(null);
+    retainThreadFindForRoute({ modalPage: false, threadRef: null });
     expect(useThreadFindStore.getState().threadKey).toBeNull();
     expect(threadFindStoreOf(popoutWindow).getState().query).toBe("popout");
     useThreadPopoutStore.setState({ popouts: [] });
@@ -153,6 +154,16 @@ describe("findForMessageMatch", () => {
     const cut = "Please fix the sidebar…";
     expect(findForMessageMatch({ snippet: cut }, "fix configuracion").query).toBe("fix");
     expect(findForMessageMatch({ snippet: cut }, "fix sidebar").query).toBe("sidebar");
+  });
+
+  it("opens on a word of an exact phrase the snippet shows with Markdown marks", () => {
+    const formatted = { snippet: "A test: run _vp_ test first" };
+    const messageId = MessageId.make("message-formatted");
+    const find = findForMessageMatch({ ...formatted, messageId }, '"run vp test"');
+    expect(find.query).toBe("test");
+    expect(find.start?.near?.before).toBe("A test: run _vp_ ");
+    const literal = { snippet: "Then call **kwargs" };
+    expect(findForMessageMatch(literal, '"call **kwargs"').query).toBe("call **kwargs");
   });
 
   it("keeps touching hits of an unquoted query apart, so find keeps the query as typed", () => {

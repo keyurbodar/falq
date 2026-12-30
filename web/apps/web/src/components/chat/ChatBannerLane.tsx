@@ -1,5 +1,6 @@
 import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import type { OrchestrationV2ProviderFailureClass } from "@falq/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import type { ServerProvider } from "@falq/contracts/server";
 import type { Dispatch, SetStateAction } from "react";
 import {
@@ -16,6 +17,7 @@ export function ChatBannerLane(props: {
   environmentId: EnvironmentId;
   providerStatus: ServerProvider | null;
   providerStatusDismissalKey: string | null;
+  onOpenProviderSetup: (instanceId: ProviderInstanceId) => void;
   threadId: ThreadId;
   threadError: string | null;
   threadErrorClass: OrchestrationV2ProviderFailureClass | null;
@@ -27,6 +29,7 @@ export function ChatBannerLane(props: {
   const {
     providerStatus,
     providerStatusDismissalKey,
+    onOpenProviderSetup,
     threadId,
     threadError,
     threadErrorClass,
@@ -41,6 +44,7 @@ export function ChatBannerLane(props: {
         environmentId={props.environmentId}
         status={providerStatus}
         onDismiss={() => dismissProviderStatusBannerForSession(providerStatusDismissalKey)}
+        onOpenProviderSetup={onOpenProviderSetup}
       />
       <ThreadErrorBanner
         error={threadError}

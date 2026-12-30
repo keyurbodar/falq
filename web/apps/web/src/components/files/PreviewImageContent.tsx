@@ -1,13 +1,8 @@
 import { useMessages, useGT } from "gt-react";
-import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { MaximizeIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-react";
+import { ExpandedImageDialog } from "~/components/chat/ExpandedImageDialog";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
-
-const LazyExpandedImageDialog = lazy(() =>
-  import("~/components/chat/ExpandedImageDialog").then((mod) => ({
-    default: mod.ExpandedImageDialog,
-  })),
-);
 import { observeResize } from "~/lib/observeResize";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { cancelDetachedImage } from "../media/cancelDetachedImage";
@@ -19,7 +14,6 @@ const MIN_ZOOM = 0.05;
 
 export default function PreviewImageContent(props: {
   readonly src: string;
-  readonly thumbnailSrc?: string | undefined;
   readonly name: string;
   readonly mimeType?: string;
   readonly onError?: (message: string) => void;
@@ -31,14 +25,11 @@ export default function PreviewImageContent(props: {
   const [error, setError] = useState<string | null>(null);
   const [downloadTooLarge, setDownloadTooLarge] = useState<PreviewFailure | null>(null);
   const [loadAnyway, setLoadAnyway] = useState(false);
-  const [thumbnailFailed, setThumbnailFailed] = useState(false);
   const allowLargeFile = props.isLocalFile === true || loadAnyway || props.src.startsWith("blob:");
   const [expanded, setExpanded] = useState(false);
   const [natural, setNatural] = useState({ width: 0, height: 0, src: props.src });
   const [viewport, setViewport] = useState<{ width: number; height: number } | null>(null);
   const [zoom, setZoom] = useState<number | null>(null);
-  const useThumbnail = Boolean(props.thumbnailSrc) && !thumbnailFailed && zoom === null;
-  const displaySrc = useThumbnail ? props.thumbnailSrc! : props.src;
   const ref = useRef<HTMLDivElement>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Measure the image viewport before paint and observe resizes to keep fit-to-view scaling accurate.
   useLayoutEffect(() => {
@@ -181,7 +172,7 @@ export default function PreviewImageContent(props: {
               name={props.name}
               mimeType={props.mimeType}
               // A discarded render never mounts, so it cannot cancel a download it started.
-              src={viewport ? displaySrc : undefined}
+              src={viewport ? props.src : undefined}
               allowLargeFile={allowLargeFile}
               alt={props.name}
               className="block max-w-none"
@@ -196,23 +187,15 @@ export default function PreviewImageContent(props: {
                 setNatural({
                   width: event.currentTarget.naturalWidth,
                   height: event.currentTarget.naturalHeight,
-                  src: useThumbnail ? props.src : event.currentTarget.currentSrc,
+                  src: event.currentTarget.currentSrc,
                 })
               }
               onError={() => {
-                if (useThumbnail) {
-                  setThumbnailFailed(true);
-                  return;
-                }
                 const message = gt`Unable to load image.`;
                 setError(message);
                 props.onError?.(message);
               }}
               onDecodeError={(cause) => {
-                if (useThumbnail) {
-                  setThumbnailFailed(true);
-                  return;
-                }
                 const tooLarge = previewDownloadFailure(cause);
                 const message = previewErrorText(cause, gt`Unable to load image.`, m);
                 setDownloadTooLarge(tooLarge);
@@ -224,27 +207,25 @@ export default function PreviewImageContent(props: {
         </div>
       </div>
       {expanded ? (
-        <Suspense fallback={null}>
-          <LazyExpandedImageDialog
-            preview={{
-              images: [
-                {
-                  src: natural.src,
+        <ExpandedImageDialog
+          preview={{
+            images: [
+              {
+                src: natural.src,
+                name: props.name,
+                ...(props.mimeType ? { mimeType: props.mimeType } : {}),
+                actionsSource: {
+                  kind: "image",
                   name: props.name,
-                  ...(props.mimeType ? { mimeType: props.mimeType } : {}),
-                  actionsSource: {
-                    kind: "image",
-                    name: props.name,
-                    src: props.src,
-                    copyImageSrc: natural.src,
-                  },
+                  src: props.src,
+                  copyImageSrc: natural.src,
                 },
-              ],
-              index: 0,
-            }}
-            onClose={() => setExpanded(false)}
-          />
-        </Suspense>
+              },
+            ],
+            index: 0,
+          }}
+          onClose={() => setExpanded(false)}
+        />
       ) : null}
     </>
   );

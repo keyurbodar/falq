@@ -7,6 +7,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   createTelemetryFleet,
+  fullTelemetryTargets,
+  initialRaiseSelection,
   planTelemetryChange,
   planTelemetrySync,
   type TelemetryChoice,
@@ -64,6 +66,29 @@ describe("planTelemetryChange", () => {
       ["quiet", "same"],
       ["laptop", "offline"],
       ["old", "unsupported"],
+    ]);
+  });
+
+  it("raises only the hosts the user selected", () => {
+    const hosts = [
+      host("studio", "minimal"),
+      host("mini", "off"),
+      host("paused", "minimal", { status: { paused: true } }),
+      host("already", "full"),
+    ];
+    // A paused host is never selected for the user.
+    expect(fullTelemetryTargets(hosts).map(({ label }) => label)).toEqual(["studio", "mini"]);
+    expect([...initialRaiseSelection("minimal", "off", hosts)]).toEqual(["mini"]);
+    // Lowering this device selects no host to send more.
+    expect([...initialRaiseSelection("minimal", "full", hosts)]).toEqual([]);
+    const plan = planTelemetryChange("full", hosts, new Set([EnvironmentId.make("studio")]));
+    expect(plan.writes.map(({ host: { label }, raise }) => [label, raise])).toEqual([
+      ["studio", true],
+    ]);
+    expect(plan.unchanged.map(({ reason }) => reason)).toEqual([
+      "not_selected",
+      "not_selected",
+      "same",
     ]);
   });
 });

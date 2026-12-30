@@ -1,5 +1,6 @@
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { Link } from "@tanstack/react-router";
 import { useOpenLink } from "~/browser/useOpenLink";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { T, useGT } from "gt-react";
@@ -40,8 +41,19 @@ export function PullRequestsUnavailableState({
         <EmptyTitle>{title ?? gt`Could not load pull requests`}</EmptyTitle>
         <EmptyDescription>{error}</EmptyDescription>
       </EmptyHeader>
-      {onRetry || host ? (
+      {onRetry || host || settingsEnvironmentId ? (
         <div className="flex flex-wrap justify-center gap-2">
+          {settingsEnvironmentId ? (
+            <Button
+              size="sm"
+              variant="outline"
+              render={
+                <Link to="/settings/source-control" search={{ machine: settingsEnvironmentId }} />
+              }
+            >
+              {gt`Open settings`}
+            </Button>
+          ) : null}
           {onRetry ? (
             <Button
               size="sm"

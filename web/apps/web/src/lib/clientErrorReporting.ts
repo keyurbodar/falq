@@ -2,7 +2,7 @@ import { runAtomCommand } from "@falq/client-runtime/state/runtime";
 import { type ClientErrorSource, sendingTelemetryTier } from "@falq/contracts/server";
 import { extractAppStackFrames, scrubErrorTag } from "@falq/shared/telemetryScrub";
 
-import { getClientTelemetryTier } from "~/lib/telemetryConsent";
+import { getClientTelemetryTier } from "~/cloud/publicConfig";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { primaryServerConfigAtom, serverEnvironment } from "~/state/server";

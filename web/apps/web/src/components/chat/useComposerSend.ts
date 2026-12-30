@@ -26,7 +26,7 @@ import {
   makeThreadErrorSetter,
 } from "../ChatView.logic";
 import { isUsageLimitsCommand } from "@falq/shared/usageLimits";
-import { isSkillReloadCommand } from "@falq/client-runtime/providerSkills";
+const isSkillReloadCommand = (text: string) => text.trim() === "/reload-skills";
 import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import type {

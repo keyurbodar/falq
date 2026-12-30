@@ -1,7 +1,7 @@
 import {
   pullRequestRepositoryKey,
   type AssignableProject,
-} from "~/components/pullRequest/compat/pull-request-list-merge";
+} from "@falq/client-runtime/pull-request-list-merge";
 import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@falq/contracts/environment";
 

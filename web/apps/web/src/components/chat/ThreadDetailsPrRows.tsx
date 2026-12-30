@@ -8,15 +8,15 @@ import {
   pullRequestListLines,
   resolveThreadPullRequestChains,
   threadPullRequestKeyOf,
-} from "~/components/pullRequest/compat/thread-pull-requests";
+} from "@falq/client-runtime/thread-pull-requests";
 import { useMessages } from "gt-react";
 import type { ComponentProps, MouseEvent as ReactMouseEvent } from "react";
 
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import {
   findProjectForChangeRequest,
   findProjectOnChangeRequestHost,
-} from "~/components/pullRequest/compat/change-request-links";
+} from "@falq/client-runtime/change-request-links";
 
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useProjects, useQuietThreadShell } from "~/state/entities";

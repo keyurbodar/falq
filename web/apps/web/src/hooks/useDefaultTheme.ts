@@ -1,4 +1,7 @@
-import { newestAgentSidebarRowLayout } from "@falq/client-runtime/thread-row-layout";
+import {
+  newestAgentSidebarRowLayout,
+  sidebarRowLayoutEditedAt,
+} from "@falq/client-runtime/thread-row-layout";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -133,6 +136,14 @@ function adoptAgentSidebarRowLayout(): void {
     // Retried on the next config change or launch.
     if (pendingSidebarRowLayoutSetAt === newest.setAt) pendingSidebarRowLayoutSetAt = "";
   });
+}
+
+/** The time to store with a layout edited or reset in this client's Settings. */
+export function localSidebarRowLayoutSetAt(): string {
+  return sidebarRowLayoutEditedAt(
+    getClientSettings().sidebarRowLayoutSetAt,
+    new Date().toISOString(),
+  );
 }
 
 function adoptDefaults(): void {

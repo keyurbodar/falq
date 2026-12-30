@@ -2,8 +2,8 @@ import { T, useGT, Var } from "gt-react";
 import { ExternalLinkIcon, PaperclipIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { markdownImageSourceFragment } from "@falq/client-runtime/markdown-images";
-import { makePullRequestMediaKindAtom } from "~/components/pullRequest/compat/pull-request-markdown";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { makePullRequestMediaKindAtom } from "@falq/client-runtime/pull-request-markdown";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import { SOURCE_CONTROL_MEDIA_ASSET, type AssetResource } from "@falq/contracts/assets";
 import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";
@@ -12,6 +12,7 @@ import type { MarkdownExtensions } from "~/markdown/wordsHast";
 
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { cn } from "~/lib/utils";
+import { PULL_REQUESTS_PANEL_REF } from "~/rightPanelStore";
 
 import ChatMarkdown from "../ChatMarkdown";
 import { markdownImageSource } from "../chat/ChatMarkdownMedia";
@@ -33,9 +34,8 @@ export const PullRequestMarkdownContext = createContext<{
 } | null>(null);
 
 /** The list page panel that links in thread-less markdown open in; the Issues page provides its own. */
-export const PullRequestMarkdownPanelContext = createContext<ScopedThreadRef | undefined>(
-  undefined,
-);
+export const PullRequestMarkdownPanelContext =
+  createContext<ScopedThreadRef>(PULL_REQUESTS_PANEL_REF);
 
 const pullRequestMediaKind = makePullRequestMediaKindAtom((url, options) => fetch(url, options));
 
@@ -168,7 +168,6 @@ function PullRequestBodySegmentView({
             : {})}
         lineBreaks={lineBreaks}
         sourceControlContent
-        allowInteractiveHtmlFences={false}
         sourceControlMediaRepository={repository}
         onTaskListChange={
           onTaskListChange && segment.kind === "markdown"

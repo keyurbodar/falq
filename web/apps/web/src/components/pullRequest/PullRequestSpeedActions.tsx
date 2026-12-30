@@ -1,10 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
-import { type EnvironmentPullRequestEntry } from "~/components/pullRequest/compat/pull-request-list-merge";
+import { type EnvironmentPullRequestEntry } from "@falq/client-runtime/pull-request-list-merge";
 import { allowedPullRequestMergeMethods } from "@falq/client-runtime/pull-request-actions";
 import type { PullRequestAction, PullRequestSummary } from "@falq/contracts/pullRequest";
 import { msg, useGT, useMessages, select } from "gt-react";
 import { createContext, use, type ReactNode } from "react";
-import type { ChangeRequestTerminology } from "~/components/pullRequest/compat/source-control-clients";
+import type { ChangeRequestTerminology } from "@falq/client-runtime/source-control-clients";
 
 import { useShortcutModifierState } from "~/shortcutModifierState";
 import { pullRequestEnvironment } from "~/state/pullRequests";

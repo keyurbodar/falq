@@ -5,12 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   __resetServerAuthBootstrapForTests,
-  handlePrimaryAuthRejected,
-  onPrimaryAuthRejected,
   resolveInitialServerAuthGateState,
   submitServerAuthCredential,
   takePairingTokenFromUrl,
 } from "./environments/primary";
+import { handlePrimaryAuthRejected, onPrimaryAuthRejected } from "./environments/primary/auth";
 import { readPrimaryBearerToken, storeAccessKey } from "./environments/primary/accessKey";
 
 type TestWindow = {

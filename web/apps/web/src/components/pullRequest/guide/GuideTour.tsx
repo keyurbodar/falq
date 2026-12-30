@@ -27,7 +27,7 @@ import {
   useGuideRunStore,
   type GuideProgress,
 } from "./guideRunStore";
-import { stepTourPosition, stopFilePaths } from "~/components/pullRequest/compat/review-guide-tour";
+import { stepTourPosition, stopFilePaths } from "@falq/client-runtime/review-guide-tour";
 import { useGuideDiffFiles } from "./useGuideDiffFiles";
 
 export function GuideTour({

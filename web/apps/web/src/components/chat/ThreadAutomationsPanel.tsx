@@ -4,7 +4,7 @@ import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages, Var } from "gt-react";
 import type { MessageResolver } from "~/i18n/messages";
-import { CalendarClockIcon, PlayIcon } from "lucide-react";
+import { CalendarClockIcon, PencilIcon, PlayIcon, Settings2Icon } from "lucide-react";
 import { useState } from "react";
 import { textDirection } from "~/textDirection";
 import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
@@ -19,8 +19,8 @@ import {
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
-import { ScheduledRelativeLabel } from "./ScheduledRelativeLabel";
-import { scheduleLabel } from "./scheduledTaskLabels";
+import { ScheduledRelativeLabel } from "../settings/ScheduledRelativeLabel";
+import { scheduleLabel } from "../settings/scheduledTasksSettings.logic";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -150,6 +150,31 @@ export function ThreadAutomationsPanel(props: {
       headingId="thread-details-automations-heading"
       title={gt`Automations`}
       data-thread-automations-panel
+      actions={
+        <SharedTooltipTrigger
+          render={
+            <ThreadDetailsControl
+              size="icon-xs"
+              variant="ghost"
+              part="icon"
+              aria-label={gt`Manage scheduled tasks`}
+              onClick={() =>
+                void navigate({
+                  to: "/settings/scheduled-tasks",
+                  search: { environmentId: props.environmentId },
+                })
+              }
+            >
+              <Settings2Icon className="size-3.5" />
+            </ThreadDetailsControl>
+          }
+          label={
+            <>
+              <T>Manage scheduled tasks</T>
+            </>
+          }
+        />
+      }
     >
       <ul className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0">
         {boundTasks.map((task) => (
@@ -194,6 +219,29 @@ export function ThreadAutomationsPanel(props: {
                 {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
               </p>
             </SharedTooltipTrigger>
+            <SharedTooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  aria-label={gt`Edit ${{ title: task.title }}`}
+                  onClick={() =>
+                    void navigate({
+                      to: "/settings/scheduled-tasks",
+                      search: { environmentId: props.environmentId, taskId: task.id },
+                    })
+                  }
+                >
+                  <PencilIcon className="size-3.5" />
+                </ThreadDetailsControl>
+              }
+              label={
+                <>
+                  <T>Edit automation</T>
+                </>
+              }
+            />
             {/* Webhook tasks need a request from their URL. */}
             {task.schedule.type === "webhook" ? null : (
               <SharedTooltipTrigger

@@ -1,10 +1,16 @@
+import { errorDisplayMessage, thrownErrorMessage } from "@falq/client-runtime/errors";
 import { useRef, useSyncExternalStore, use } from "react";
 import { useSyncExternalStoreWithSelector } from "use-sync-external-store/with-selector";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { AuthSettingsWriteScope } from "@falq/contracts/auth";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type {
+  ProviderInstanceMutation,
+  ProviderInstanceId,
+} from "@falq/contracts/providerInstance";
 import {
   DEFAULT_SERVER_SETTINGS,
+  requiredScopesForServerSettingsPatch,
   ServerSettings,
   DEFAULT_CLIENT_SETTINGS,
   type ServerSettingsPatch,
@@ -14,7 +20,11 @@ import {
   type UnifiedSettings,
 } from "@falq/contracts/settings";
 import { safeErrorLogAttributes } from "@falq/client-runtime/errors";
-import { runAtomCommand } from "@falq/client-runtime/state/runtime";
+import {
+  isAtomCommandInterrupted,
+  runAtomCommand,
+  squashAtomCommandFailure,
+} from "@falq/client-runtime/state/runtime";
 import { ensureLocalApi } from "~/localApi";
 import { subscribeBrowserClientSettingsWrites } from "~/clientPersistenceStorage";
 import {
@@ -29,28 +39,29 @@ import {
   resolveModelPreferences,
 } from "@falq/shared/serverSettings";
 import * as Equal from "effect/Equal";
+import * as Struct from "effect/Struct";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { toastManager } from "~/components/ui/toast";
+import { isHostedStaticApp } from "~/hostedPairing";
 import { environmentCatalog } from "~/connection/catalog";
 import { primaryServerSettingsAtom, serverEnvironment } from "~/state/server";
+import { useEnvironments, usePrimaryEnvironment } from "~/state/environments";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useTheme } from "./useTheme";
-import { useMessages, msg } from "gt-react";
+import { type M, useMessages, msg } from "gt-react";
+import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 
 const CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE = "[CLIENT_SETTINGS]";
-// Idle terminals close immediately by default; active subprocesses still prompt in confirmTerminalClose.
-const DEFAULT_WEB_CLIENT_SETTINGS: ClientSettings = {
-  ...DEFAULT_CLIENT_SETTINGS,
-  confirmTerminalClose: false,
-};
+
+type UnifiedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
 
 const clientSettingsListeners = new Set<() => void>();
 const clientSettingsHydrationListeners = new Set<() => void>();
 type ClientSettingsHydrationStatus = "pending" | "ready" | "failed" | "retrying";
-let clientSettingsSnapshot = DEFAULT_WEB_CLIENT_SETTINGS;
+let clientSettingsSnapshot = DEFAULT_CLIENT_SETTINGS;
 let clientSettingsHydrationStatus: ClientSettingsHydrationStatus = "pending";
 let clientSettingsHydrationPromise: Promise<void> | null = null;
 let clientSettingsHydrationGeneration = 0;
@@ -99,6 +110,10 @@ export function getClientSettingsHydratedSnapshot(): boolean {
   return clientSettingsHydrationStatus === "ready";
 }
 
+function getClientSettingsHydrationStatusSnapshot(): ClientSettingsHydrationStatus {
+  return clientSettingsHydrationStatus;
+}
+
 export function subscribeClientSettingsHydration(listener: () => void): () => void {
   clientSettingsHydrationListeners.add(listener);
   void hydrateClientSettings().catch(() => undefined);
@@ -128,7 +143,7 @@ async function hydrateClientSettings(): Promise<void> {
         return;
       }
       if (persistedSettings) {
-        replaceClientSettingsSnapshot({ ...DEFAULT_WEB_CLIENT_SETTINGS, ...persistedSettings });
+        replaceClientSettingsSnapshot({ ...DEFAULT_CLIENT_SETTINGS, ...persistedSettings });
       }
       unsubscribeOtherTabClientSettings ??= subscribeBrowserClientSettingsWrites(
         refreshClientSettingsFromOtherTab,
@@ -160,7 +175,7 @@ function refreshClientSettingsFromOtherTab(): void {
   void enqueueClientSettingsPersistence(async () => {
     const persistedSettings = await ensureLocalApi().persistence.getClientSettings();
     if (persistedSettings) {
-      replaceClientSettingsSnapshot({ ...DEFAULT_WEB_CLIENT_SETTINGS, ...persistedSettings });
+      replaceClientSettingsSnapshot({ ...DEFAULT_CLIENT_SETTINGS, ...persistedSettings });
     }
   }).catch((error) => {
     console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} refresh failed`, {
@@ -241,6 +256,27 @@ export async function persistClientSettingsUpdate(
   });
 }
 
+const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettings.fields));
+
+function splitPatch(patch: UnifiedSettingsPatch): {
+  serverPatch: ServerSettingsPatch;
+  clientPatch: ClientSettingsPatch;
+} {
+  const serverPatch: Record<string, unknown> = {};
+  const clientPatch: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (SERVER_SETTINGS_KEYS.has(key)) {
+      serverPatch[key] = value;
+    } else {
+      clientPatch[key] = value;
+    }
+  }
+  return {
+    serverPatch: serverPatch as ServerSettingsPatch,
+    clientPatch: clientPatch as ClientSettingsPatch,
+  };
+}
+
 export function getClientSettings(): ClientSettings {
   return getClientSettingsSnapshot();
 }
@@ -262,7 +298,15 @@ export function useClientSettingsHydrated(): boolean {
   );
 }
 
-const getDefaultClientSettings = () => DEFAULT_WEB_CLIENT_SETTINGS;
+export function useClientSettingsHydrationStatus(): ClientSettingsHydrationStatus {
+  return useSyncExternalStore(
+    subscribeClientSettingsHydration,
+    getClientSettingsHydrationStatusSnapshot,
+    () => "pending",
+  );
+}
+
+const getDefaultClientSettings = () => DEFAULT_CLIENT_SETTINGS;
 const selectWholeClientSettings = (settings: ClientSettings) => settings;
 
 /** Structurally equal selections retain their reference and skip rendering. */
@@ -416,7 +460,17 @@ export function useUpdateEnvironmentModelPreferences(environmentId: EnvironmentI
       });
       return;
     }
-    return save({ environmentId, input: { patch: prepared } });
+    const result = await save({ environmentId, input: { patch: prepared } });
+    if (AsyncResult.isFailure(result) && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      toastManager.add({
+        type: "error",
+        title: m(msg("Model preferences not saved")),
+        description:
+          error instanceof Error ? (errorDisplayMessage(error, m) ?? error.message) : undefined,
+      });
+    }
+    return result;
   };
 }
 
@@ -509,11 +563,129 @@ export function useEnvironmentSettings<T = UnifiedSettings>(
   return useMergedSettings(serverSettings ?? DEFAULT_SERVER_SETTINGS, selector);
 }
 
+export function usePersistEnvironmentProviderInstanceMutation(environmentId: EnvironmentId) {
+  const mutateProviderInstance = useAtomCommand(serverEnvironment.mutateProviderInstance, {
+    reportFailure: false,
+  });
+  return (providerInstanceMutation: ProviderInstanceMutation, patch: ServerSettingsPatch = {}) =>
+    mutateProviderInstance({
+      environmentId,
+      input: { patch, providerInstanceMutation },
+    });
+}
+
 export function usePrimarySettings<T = UnifiedSettings>(
   selector?: (settings: UnifiedSettings) => T,
 ): T {
   const settings = useAtomValue(primaryServerSettingsAtom);
   return useMergedSettings(settings, selector);
+}
+
+export const PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE = msg(
+  "This setting is saved on a server, and the hosted app is not anchored to one. Change it from the desktop app or from the server's own address.",
+);
+
+/** Hosted clients have no primary: usePrimarySettings reads defaults and cannot write. */
+export function usePrimarySettingsAvailable(): boolean {
+  const primaryEnvironment = usePrimaryEnvironment();
+  return primaryEnvironment !== null || !isHostedStaticApp();
+}
+
+function deniedSettingsDescription(environmentLabel: string | null | undefined, m: M): string {
+  return environmentLabel == null
+    ? m(msg("This connection lacks permission to change settings on the selected environment."))
+    : m(
+        msg`This connection lacks permission to change settings on ${{ environments: environmentLabel }}.`,
+      );
+}
+
+function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
+  const m = useMessages();
+  useEnvironmentScope(environmentId, AuthSettingsWriteScope);
+  const persist = useAtomCommand(serverEnvironment.updateSettings, {
+    label: "server settings update",
+    reportFailure: false,
+  });
+  const { environments } = useEnvironments();
+  const persistServerSettings = async (
+    request: Parameters<typeof persist>[0],
+    onFailed?: () => void,
+  ) => {
+    const result = await persist(request);
+    if (result._tag === "Failure") onFailed?.();
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const label =
+        environments.find((environment) => environment.environmentId === request.environmentId)
+          ?.label ?? request.environmentId;
+      const error = squashAtomCommandFailure(result);
+      toastManager.add({
+        type: "error",
+        title: m(msg("Setting not saved")),
+        description: m(
+          msg`Could not save on ${{ label }}: ${{
+            error:
+              (error instanceof Error ? thrownErrorMessage(error, m) : null) ??
+              m(msg("The save failed. Try reconnecting and saving again.")),
+          }}`,
+        ),
+      });
+    }
+    return result;
+  };
+  const updateSettings = (
+    patch: UnifiedSettingsPatch,
+    options?: { readonly onFailed?: () => void; readonly onSaved?: () => void },
+  ) => {
+    const { serverPatch, clientPatch } = splitPatch(patch);
+
+    const canWriteServerPatch =
+      environmentId === null ||
+      requiredScopesForServerSettingsPatch(serverPatch).every((scope) =>
+        readEnvironmentScope(environmentId, scope),
+      );
+    if (Object.keys(serverPatch).length > 0 && !canWriteServerPatch) {
+      options?.onFailed?.();
+      toastManager.add({
+        type: "warning",
+        title: m(msg("Setting not saved")),
+        description: deniedSettingsDescription(
+          environments.find((target) => target.environmentId === environmentId)?.label,
+          m,
+        ),
+      });
+    }
+    if (Object.keys(serverPatch).length > 0 && canWriteServerPatch) {
+      if (environmentId) {
+        void persistServerSettings(
+          { environmentId, input: { patch: serverPatch } },
+          options?.onFailed,
+        ).then((result) => {
+          if (result._tag === "Success") options?.onSaved?.();
+        });
+      } else {
+        // Dropping the write silently leaves the control looking saved.
+        options?.onFailed?.();
+        toastManager.add({
+          type: "warning",
+          title: m(msg("Setting not saved")),
+          description: m(PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE),
+        });
+      }
+    }
+    if (Object.keys(clientPatch).length > 0) {
+      void persistClientSettingsPatch(clientPatch);
+    }
+  };
+
+  return updateSettings;
+}
+
+export function useUpdateEnvironmentSettings(environmentId: EnvironmentId | null) {
+  return useUpdateSettingsTarget(environmentId);
+}
+
+export function useUpdatePrimarySettings() {
+  return useUpdateSettingsTarget(usePrimaryEnvironment()?.environmentId ?? null);
 }
 
 export function updateClientSettings(patch: ClientSettingsPatch): Promise<void> {
@@ -522,7 +694,7 @@ export function updateClientSettings(patch: ClientSettingsPatch): Promise<void> 
 
 export function __resetClientSettingsPersistenceForTests(): void {
   clientSettingsHydrationGeneration += 1;
-  clientSettingsSnapshot = DEFAULT_WEB_CLIENT_SETTINGS;
+  clientSettingsSnapshot = DEFAULT_CLIENT_SETTINGS;
   clientSettingsHydrationStatus = "pending";
   clientSettingsHydrationPromise = null;
   clientSettingsPersistenceQueue = Promise.resolve();

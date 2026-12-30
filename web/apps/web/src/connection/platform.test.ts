@@ -1,13 +1,18 @@
 import { AuthStandardClientScopes } from "@falq/contracts/auth";
 import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type {
-  DesktopBridge,
-  DesktopSshEnvironmentBootstrap,
-  DesktopSshEnvironmentTarget,
+import {
+  PRIMARY_LOCAL_ENVIRONMENT_ID,
+  type DesktopBridge,
+  type DesktopEnvironmentBootstrap,
+  type DesktopSshEnvironmentBootstrap,
+  type DesktopSshEnvironmentTarget,
 } from "@falq/contracts/ipc";
 import { describe, expect, it } from "@effect/vitest";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import { afterEach, vi } from "vite-plus/test";
 import {
   ConnectionBlockedError,
@@ -21,7 +26,10 @@ import {
   nextRejectedSecondaryBootstrap,
   secondaryRegistrationsToRetainAfterTopologyRead,
 } from "./platform.ts";
-import { prepareDesktopSshEnvironment, provisionDesktopSshEnvironment } from "./desktopRemote.ts";
+import {
+  prepareDesktopSshEnvironment,
+  provisionDesktopSshEnvironment,
+} from "./desktopRemote.ts";
 import { APP_VERSION } from "../branding.ts";
 
 const TARGET: DesktopSshEnvironmentTarget = {
@@ -413,3 +421,4 @@ describe("desktop-local bearer cache across token changes", () => {
     expect(canReuseCachedPlatformRegistration(cached, "http://b|ws://b", 10_000)).toBe(false);
   });
 });
+

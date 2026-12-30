@@ -98,7 +98,7 @@ client.previewProfilesClear({ profile_id: profileId }).pipe(Effect.asVoid, Effec
 [WS_METHODS.previewReportProfiles]: (i) =>
 client.previewStatusReport({ profiles: i.profiles, default_profile_id: i.defaultProfileId, ...(i.recordingFrameRate !== undefined ? { recording_frame_rate: i.recordingFrameRate } : {}) }).pipe(Effect.asVoid),
 [WS_METHODS.previewReportStatus]: (i) =>
-client.previewStatusReport({ thread_id: i.threadId, tab_id: i.tabId, nav_status: i.navStatus, can_go_back: i.canGoBack, can_go_forward: i.canGoForward }).pipe(
+client.previewStatusReport({ thread_id: i.threadId, tab_id: i.tabId, ...("navStatus" in i ? { nav_status: i.navStatus, can_go_back: i.canGoBack, can_go_forward: i.canGoForward } : {}) }).pipe(
 Effect.asVoid, Effect.mapError(lookupErr(i.threadId, i.tabId)), ), [WS_METHODS.subscribePreviewEvents]: () =>
 listening<PreviewEvent>((emit) =>
 store.listenEvents((ev) => { if (ev.event !== "preview_event") return; const nowMs = store.now();

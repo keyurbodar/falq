@@ -1,4 +1,4 @@
-import { pullRequestAuthorPriority } from "~/components/pullRequest/compat/thread-pull-requests";
+import { pullRequestAuthorPriority } from "@falq/client-runtime/thread-pull-requests";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";

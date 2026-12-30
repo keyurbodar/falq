@@ -2,8 +2,9 @@ import { cbc } from "@noble/ciphers/aes.js";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { pbkdf2 } from "@noble/hashes/pbkdf2.js";
+import type JSZip from "jszip";
 
-import { type OfficeArchive, officeXmlDecoder } from "./officeArchive";
+import { officeXmlDecoder } from "./officeArchive";
 import { find, parseXml } from "./documentPreviewXml";
 import { OFFICE_PREVIEW_MAX_BYTES } from "./officePreviewProtocol";
 import { PreviewError } from "./previewFailure";
@@ -50,7 +51,7 @@ async function inflate(compressed: Uint8Array<ArrayBuffer>, size: number) {
   }
 }
 
-export async function unlockOpenDocument(archive: OfficeArchive, password?: string) {
+export async function unlockOpenDocument(archive: JSZip, password?: string) {
   const source = await archive.file("META-INF/manifest.xml")?.async("uint8array");
   if (!source?.length) return;
   const xml = parseXml(officeXmlDecoder(source).decode(source));

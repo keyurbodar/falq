@@ -31,17 +31,11 @@ import {
   TerminalIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { Fragment, lazy, Suspense } from "react";
+import { Fragment } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 import { tickLiveDuration } from "~/lib/tickTextContent";
 import { isMacPlatform } from "~/lib/utils";
-
-const LazyBackgroundWorkDetailsPanel = lazy(() =>
-  import("./BackgroundWorkDetails").then((mod) => ({ default: mod.BackgroundWorkDetailsPanel })),
-);
-const LazyBackgroundWorkDetailsTrigger = lazy(() =>
-  import("./BackgroundWorkDetails").then((mod) => ({ default: mod.BackgroundWorkDetailsTrigger })),
-);
+import { BackgroundWorkDetailsPanel, BackgroundWorkDetailsTrigger } from "./BackgroundWorkDetails";
 import { UserExclamationIcon } from "../UserExclamationIcon";
 import { Button, InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -134,7 +128,6 @@ export function goalNowItem(
     /** The driver of the thread's provider; it decides which controls the server accepts. */
     readonly driver: ProviderDriverKind | null;
     readonly isWorking: boolean;
-    readonly allowNativeGoalControls?: boolean | undefined;
     readonly onSendCommand: (text: string, failureMessage: string) => Promise<void>;
     readonly locale: string | undefined;
   },
@@ -146,7 +139,6 @@ export function goalNowItem(
     goal: input.goal,
     driver: input.driver,
     busy: isWorking,
-    allowNativeGoalControls: input.allowNativeGoalControls,
   });
   return {
     id: `goal:${input.threadId}`,
@@ -197,6 +189,7 @@ export function goalNowItem(
 export function runStopNowItem(input: {
   readonly resolve: MessageResolver;
   readonly locale: string | undefined;
+  readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly stop: RunStopPresentation;
   readonly canForceStop: boolean;
@@ -223,7 +216,7 @@ export function runStopNowItem(input: {
     actions: (
       <>
         <span
-          ref={tickLiveDuration(requestedAtMs, input.resolve, input.locale)}
+          ref={tickLiveDuration(input.environmentId, requestedAtMs, input.resolve, input.locale)}
           className="tabular-nums"
         />
         {unresponsive && input.canForceStop ? (
@@ -369,19 +362,17 @@ function backgroundWorkNowItem(
       <>
         {startedAtMs === null ? null : (
           <span
-            ref={tickLiveDuration(startedAtMs, resolve, input.locale)}
+            ref={tickLiveDuration(input.environmentId, startedAtMs, resolve, input.locale)}
             className="tabular-nums"
           />
         )}
-        <Suspense fallback={null}>
-          <LazyBackgroundWorkDetailsTrigger
-            environmentId={input.environmentId}
-            threadId={input.threadId}
-            tasks={input.tasks}
-            turnItems={input.turnItems}
-            lineLabel={forUser ? undefined : only?.task.label}
-          />
-        </Suspense>
+        <BackgroundWorkDetailsTrigger
+          environmentId={input.environmentId}
+          threadId={input.threadId}
+          tasks={input.tasks}
+          turnItems={input.turnItems}
+          lineLabel={forUser ? undefined : only?.task.label}
+        />
         {input.showStop ? (
           <InlineButton disabled={input.stopDisabled} onClick={() => void input.onStop()}>
             {input.stopping ? (
@@ -394,16 +385,14 @@ function backgroundWorkNowItem(
       </>
     ),
     details: (
-      <Suspense fallback={null}>
-        <LazyBackgroundWorkDetailsPanel
-          environmentId={input.environmentId}
-          threadId={input.threadId}
-          tasks={input.tasks}
-          turnItems={input.turnItems}
-          onOpenThread={onOpenThread}
-          lineLabel={forUser ? undefined : only?.task.label}
-        />
-      </Suspense>
+      <BackgroundWorkDetailsPanel
+        environmentId={input.environmentId}
+        threadId={input.threadId}
+        tasks={input.tasks}
+        turnItems={input.turnItems}
+        onOpenThread={onOpenThread}
+        lineLabel={forUser ? undefined : only?.task.label}
+      />
     ),
   };
 }

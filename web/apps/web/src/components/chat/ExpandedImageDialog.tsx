@@ -13,6 +13,7 @@ import {
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
+import { useCloseOnBack } from "../ui/open-popups";
 import type { ExpandedImageItem, ExpandedImagePreview } from "./ExpandedImagePreview";
 import { resolveExternalWebLinkHost } from "./externalLinkContextMenu";
 import { useAssetUrlRefresh, useAssetUrlState } from "../../assets/assetUrls";
@@ -34,11 +35,15 @@ import {
   type ImageAnnotationStatus,
 } from "./ImageAnnotationOverlay";
 import { composerFloatingLayerProps } from "./composerEventScope";
+import { useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { expandedImageKey } from "./ExpandedImagePreview";
+import { registerChatOverlay } from "./threadOverlayRetention";
 import { mediaReferenceFileName } from "@falq/client-runtime/media-reference";
 import { mediaMimeType, mediaMimeTypeFromExtension } from "@falq/shared/mediaPreview";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useOwnerWindow } from "../../lib/ownerWindow";
-export { ExpandedImageDialogHost, openExpandedImagePreview } from "./ExpandedImageDialogHost";
 
 interface ExpandedImageDialogProps {
   preview: ExpandedImagePreview;
@@ -50,10 +55,12 @@ function AttachPreviewFileButton(props: {
   readonly source: MediaActionSource;
   readonly disabled: boolean;
   readonly onAttach: AttachPreviewFile;
+  readonly itemKey: number;
 }) {
   const gt = useGT();
   const { readAttachmentFile, canReadMedia } = useMediaActions(props.source);
-  const [attaching, setAttaching] = useState(false);
+  const [attachingKeys, setAttachingKeys] = useState<ReadonlySet<number>>(() => new Set());
+  const attaching = attachingKeys.has(props.itemKey);
   const disabled = props.disabled || !canReadMedia || attaching;
   const label = gt`Add to chat`;
   return (
@@ -65,8 +72,14 @@ function AttachPreviewFileButton(props: {
           aria-disabled={disabled}
           onClick={() => {
             if (disabled) return;
-            setAttaching(true);
-            void props.onAttach(readAttachmentFile).finally(() => setAttaching(false));
+            setAttachingKeys((current) => new Set(current).add(props.itemKey));
+            void props.onAttach(readAttachmentFile).finally(() => {
+              setAttachingKeys((current) => {
+                const next = new Set(current);
+                next.delete(props.itemKey);
+                return next;
+              });
+            });
           }}
           size="icon"
           variant="media-action"
@@ -211,6 +224,10 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
   const cancelEdit = () => {
     if (!editStatus.saving) exitEdit();
   };
+  // Drawing is a layer of its own: Back leaves it first, then closes the preview.
+  useCloseOnBack(editing && !editStatus.saving, exitEdit);
+  // A save cannot be cancelled. Its own watcher takes that Back, so drawing watches again if it fails.
+  useCloseOnBack(editStatus.saving, () => {});
 
   const navigateImage = (direction: -1 | 1) => {
     if (editing) {
@@ -374,6 +391,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
               {onAttachFile ? (
                 <AttachPreviewFileButton
                   source={actionsSource}
+                  itemKey={index}
                   disabled={
                     (item.src === null && actionsSource.asset === undefined) ||
                     (!isVideo && failedImageSrc === item.src)
@@ -473,3 +491,65 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
     </Dialog>
   );
 });
+
+// Keep preview state outside ChatView to isolate dialog renders.
+type ExpandedImagePreviewState = {
+  readonly threadKey: string;
+  readonly preview: ExpandedImagePreview;
+  readonly fromTimeline: boolean;
+} | null;
+
+const expandedImagePreviewAtom = Atom.make<ExpandedImagePreviewState>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("chat:expanded-image-preview"),
+);
+
+function ownedSrc(state: ExpandedImagePreviewState): string | null {
+  const item = state?.preview.images[state.preview.index];
+  return item?.ownsSrc === true ? item.src : null;
+}
+
+// The preview owns a blob URL made for it, so whatever replaces it releases that URL.
+function setExpandedImagePreview(next: ExpandedImagePreviewState): void {
+  const previous = ownedSrc(appAtomRegistry.get(expandedImagePreviewAtom));
+  appAtomRegistry.set(expandedImagePreviewAtom, next);
+  if (previous !== null && previous !== ownedSrc(next)) URL.revokeObjectURL(previous);
+}
+
+export function openExpandedImagePreview(
+  threadKey: string,
+  preview: ExpandedImagePreview,
+  fromTimeline = false,
+): void {
+  setExpandedImagePreview({ threadKey, preview, fromTimeline });
+}
+
+function closeExpandedImagePreview(): void {
+  setExpandedImagePreview(null);
+}
+
+// Leaving the thread's route (or the chat view) drops its preview.
+registerChatOverlay((shown) => {
+  const current = appAtomRegistry.get(expandedImagePreviewAtom);
+  if (current !== null && !shown(current.threadKey)) closeExpandedImagePreview();
+});
+
+export function ExpandedImageDialogHost({
+  threadKey,
+  onAttachFile,
+}: {
+  readonly threadKey: string;
+  readonly onAttachFile?: AttachPreviewFile | undefined;
+}) {
+  const state = useAtomValue(expandedImagePreviewAtom);
+  if (state?.threadKey !== threadKey) return null;
+  const { preview, fromTimeline } = state;
+  return (
+    <ExpandedImageDialog
+      key={expandedImageKey(preview)}
+      preview={preview}
+      onClose={closeExpandedImagePreview}
+      onAttachFile={fromTimeline ? onAttachFile : undefined}
+    />
+  );
+}

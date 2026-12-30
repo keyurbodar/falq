@@ -4,15 +4,11 @@ import { EnvironmentId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas"
 
 import { promptLinkFor } from "./components/promptLinks/copyPromptLink";
 import {
-  createThreadIntentPrefetchController,
-  THREAD_PREFETCH_DEBOUNCE_MS,
-} from "./components/sidebar/useThreadIntentPrefetch";
-import {
   FALQ_BLOOD_ENGINE,
   prepareRemoteFalqConnection,
   probeRemoteFalqEndpoint,
 } from "./environments/remote/falqDetect";
-import { configuredHostedAppUrl, getHostedAppUrl, isHostedStaticApp } from "./hostedPairing";
+import { configuredHostedAppUrl, isHostedStaticApp } from "./hostedPairing";
 import { resolveActiveReferenceCopyTarget } from "./lib/copyThreadReference";
 import {
   applyFalqBtwStreamEvent,
@@ -39,7 +35,7 @@ describe("Falq active origin links (no app.t3.codes fallback)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("getHostedAppUrl uses window.location.origin and never falls back to app.t3.codes", () => {
+  it("configuredHostedAppUrl uses window.location.origin and never falls back to app.t3.codes", () => {
     vi.stubGlobal("window", {
       location: {
         origin: "https://falq.my-vps.internal:8443",
@@ -47,9 +43,8 @@ describe("Falq active origin links (no app.t3.codes fallback)", () => {
       },
     });
 
-    expect(getHostedAppUrl()).toBe("https://falq.my-vps.internal:8443");
     expect(configuredHostedAppUrl()).toBe("https://falq.my-vps.internal:8443");
-    expect(getHostedAppUrl()).not.toContain("app.t3.codes");
+    expect(configuredHostedAppUrl()).not.toContain("app.t3.codes");
     // Self-hosted Falq origin must not be treated as the hosted static app.
     expect(isHostedStaticApp()).toBe(false);
   });
@@ -226,76 +221,6 @@ describe("falq-node machines projection for Run on dropdown", () => {
     expect(
       await probeRemoteFalqEndpoint("https://t3-server.example.com", { fetch: nonFalqFetch }),
     ).toBeNull();
-  });
-});
-
-describe("50 ms sidebar hover/focus prefetch", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("debounces for 50 ms and cancels cleanly on pointer leave before 50 ms", () => {
-    vi.useFakeTimers();
-    expect(THREAD_PREFETCH_DEBOUNCE_MS).toBe(50);
-
-    const release = vi.fn();
-    const mount = vi.fn(() => release);
-    const registry = new Map();
-    const threadRef = {
-      environmentId: EnvironmentId.make("env-1"),
-      threadId: ThreadId.make("thread-1"),
-    };
-
-    const controller = createThreadIntentPrefetchController(threadRef, {
-      mount,
-      registry,
-    });
-
-    controller.schedule();
-    vi.advanceTimersByTime(49);
-    expect(mount).not.toHaveBeenCalled();
-
-    // Leaving before 50 ms cancels the pending prefetch cleanly.
-    controller.cancelOrScheduleRelease();
-    vi.advanceTimersByTime(200);
-    expect(mount).not.toHaveBeenCalled();
-    expect(release).not.toHaveBeenCalled();
-
-    // Hovering for the full 50 ms warms the snapshot.
-    controller.schedule();
-    vi.advanceTimersByTime(50);
-    expect(mount).toHaveBeenCalledTimes(1);
-
-    // Leaving after mount schedules release cleanly.
-    controller.cancelOrScheduleRelease();
-    vi.advanceTimersByTime(1_000);
-    expect(release).toHaveBeenCalledTimes(1);
-  });
-
-  it("deduplicates concurrent prefetches for the same scoped thread", () => {
-    vi.useFakeTimers();
-    const release = vi.fn();
-    const mount = vi.fn(() => release);
-    const registry = new Map();
-    const threadRef = {
-      environmentId: EnvironmentId.make("env-1"),
-      threadId: ThreadId.make("thread-dup"),
-    };
-
-    const first = createThreadIntentPrefetchController(threadRef, { mount, registry });
-    const second = createThreadIntentPrefetchController(threadRef, { mount, registry });
-
-    first.schedule();
-    second.schedule();
-    vi.advanceTimersByTime(50);
-
-    expect(mount).toHaveBeenCalledTimes(1);
-
-    first.dispose();
-    expect(release).not.toHaveBeenCalled();
-
-    second.dispose();
-    expect(release).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -58,7 +58,7 @@ export const WrappedHistory = Schema.Struct({
     }),
   ),
   /**
-   * API-price USD per thread and model, from Falq's own turns. Omitted when rates could not
+   * API-price USD per thread and model, from T3 Code's own turns. Omitted when rates could not
    * load so clients re-read later; `items` is empty when rates loaded with no priced turns.
    * `m` is omitted for unlisted models so private names never leave the machine.
    */
@@ -93,6 +93,8 @@ export const WrappedHistory = Schema.Struct({
    * from threads has it only when every thread could be read.
    */
   namesRetired: Schema.optionalKey(Schema.Literal(1)),
+  /** Set since prompts that open with a file path count. A saved year without it is read again. */
+  countsPaths: Schema.optionalKey(Schema.Literal(1)),
 });
 export type WrappedHistory = typeof WrappedHistory.Type;
 

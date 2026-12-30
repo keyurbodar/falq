@@ -4,8 +4,8 @@ ORCHESTRATION_V2_WS_METHODS, type OrchestrationV2Command, type OrchestrationV2Se
 import * as Effect from "effect/Effect"; import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer"; import * as Option from "effect/Option"; import * as Stream from "effect/Stream";
 import { RemoteEnvironmentAuthorization } from "../authorization/service.ts";
-import type { ConnectionCatalogEntry } from "../connection/catalog.ts"; import * as ConnectionDriver from "../connection/driver.ts";
-import { PrimaryConnectionTarget } from "../connection/model.ts"; import { ConnectionResolver } from "../connection/resolver.ts";
+import type { ConnectionCatalogEntry } from "../connection/catalog.ts"; import * as Connectivity from "../connection/connectivity.ts"; import * as ConnectionDriver from "../connection/driver.ts";
+import { PrimaryConnectionTarget } from "../connection/model.ts"; import { ConnectionResolver } from "../connection/resolver.ts"; import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { type RpcSession, RpcSessionFactory } from "../rpc/session.ts"; import { applyThreadStreamItem, initialThreadStreamState,
 type ThreadStreamState, } from "../state/threadStream.ts"; import type { FalqTestServer } from "./falqTestServer.ts";
 import { falqEnvironmentId } from "./mapping.ts"; import { makeFalqTransport } from "./session.ts";
@@ -22,7 +22,7 @@ authorizeDirectDpopHttp: forbidden("remote authorization"), authorizeDpopHttp: f
 rememberCheckedDescriptor: forbidden("remote authorization"), renewDpopBeforeExpiry: forbidden("remote authorization"), }), ),
 FetchHttpClient.layer.pipe( Layer.provide( Layer.succeed(FetchHttpClient.Fetch, () => { throw new Error("T3's HTTP client was used."); }), ), ), );
 export const driverLayer = ( server: FalqTestServer, key: string | null = null, storage: FalqSettingsStorage | null = null, ) =>
-ConnectionDriver.layer.pipe( Layer.provide( Layer.mergeAll( noT3, Layer.succeed( ConnectionDriver.PrimaryConnectionTransport,
+ConnectionDriver.layer.pipe( Layer.provide( Layer.mergeAll( noT3, Connectivity.layer({ status: Effect.succeed("online"), changes: Stream.empty }), ConnectionWakeups.layer({ changes: Stream.empty }), Layer.succeed( ConnectionDriver.PrimaryConnectionTransport,
 makeFalqTransport({ bearerToken: Effect.succeed(Option.fromNullishOr(key)), fetch: server.fetch, webSocket: server.webSocket, storage, }), ), ), ), );
 export const connect = Effect.gen(function* () { const driver = yield* ConnectionDriver.ConnectionDriver;
 return yield* driver.connect(entry, () => Effect.void); }); export const eventually = (check: () => void) =>

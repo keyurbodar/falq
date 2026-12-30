@@ -3,8 +3,8 @@ import {
   canEditPullRequestMaintainerEdits,
   maintainerEditsChoiceInForce,
   type MaintainerEditsChoice,
-} from "~/components/pullRequest/compat/pull-request-editing";
-import type { ChangeRequestTerminology } from "~/components/pullRequest/compat/source-control-clients";
+} from "@falq/client-runtime/pull-request-editing";
+import type { ChangeRequestTerminology } from "@falq/client-runtime/source-control-clients";
 import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";

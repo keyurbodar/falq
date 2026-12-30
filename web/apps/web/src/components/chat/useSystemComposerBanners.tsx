@@ -228,9 +228,13 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       const result = await requestRecoverDirectory({
         action,
         path: missingDirectoryStatus.path,
-        threadId: missingDirectoryStatus.threadId,
-        projectId: missingDirectoryStatus.projectId,
-        connection: osApiConnection,
+        ...(missingDirectoryStatus.threadId !== undefined
+          ? { threadId: missingDirectoryStatus.threadId }
+          : {}),
+        ...(missingDirectoryStatus.projectId !== undefined
+          ? { projectId: missingDirectoryStatus.projectId }
+          : {}),
+        ...(osApiConnection !== undefined ? { connection: osApiConnection } : {}),
       });
       setDirectoryBusyAction(null);
       if (result.ok) {

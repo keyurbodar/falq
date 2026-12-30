@@ -1,3 +1,6 @@
+import type { ManagedPolicySummary } from "@falq/contracts/managedPolicy";
+import { T, Var } from "gt-react";
+import { BuildingIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 
@@ -30,5 +33,39 @@ export function ManagedControl({
         {children}
       </span>
     </SharedTooltipTrigger>
+  );
+}
+
+/** One line of policy text with the building mark, for places a whole feature is managed. */
+export function ManagedNotice({ children }: { children: ReactNode }) {
+  return (
+    <p className="flex items-start gap-2 text-muted-foreground text-xs leading-relaxed">
+      <BuildingIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+      <span>{children}</span>
+    </p>
+  );
+}
+
+/** "This environment is managed by <organization>", linking the support page when there is one. */
+export function ManagedByOrganization({ policy }: { policy: ManagedPolicySummary }) {
+  return (
+    <ManagedNotice>
+      <T>
+        This environment is managed by <Var>{policy.organization}</Var>.
+      </T>
+      {policy.supportUrl ? (
+        <>
+          {" "}
+          <a
+            href={policy.supportUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-foreground underline underline-offset-2"
+          >
+            <T>Get help</T>
+          </a>
+        </>
+      ) : null}
+    </ManagedNotice>
   );
 }

@@ -376,7 +376,9 @@ export default function BinaryViewer(props: {
             pendingWorkerEntryRef.current = null;
             worker.postMessage(queued);
           }
-        } else setEntry(result);
+        } else if (result.type === "entry") {
+          setEntry(result);
+        }
       });
       const limit = props.allowLargeFile ? Infinity : BINARY_PREVIEW_MAX_BYTES;
       if (diskImage) {

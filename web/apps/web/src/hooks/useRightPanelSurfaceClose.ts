@@ -26,7 +26,6 @@ import {
 import { readThreadShell, waitForThreadShellRemoval } from "../state/entities";
 import { previewEnvironment } from "../state/preview";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
-import { useKnownTerminalSessions } from "../state/terminalSessions";
 import { threadEnvironment } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -50,15 +49,6 @@ export function useRightPanelSurfaceClose(input: {
     AuthPreviewOperateScope,
   );
   const terminalActions = useThreadTerminalActions(threadRef);
-  const knownTerminalSessions = useKnownTerminalSessions({
-    environmentId: threadRef?.environmentId ?? null,
-    threadId: threadRef?.threadId ?? null,
-  });
-  const hasRunningSubprocessIn = (terminalIds: readonly string[]) =>
-    knownTerminalSessions?.some(
-      (session) =>
-        terminalIds.includes(session.target.terminalId) && session.state.hasRunningSubprocess,
-    ) === true;
   const storeCloseTerminal = useTerminalUiStateStore((state) => state.closeTerminal);
   const surfaces = useRightPanelStore(
     (state) => selectThreadRightPanelState(state.byThreadKey, threadRef).surfaces,
@@ -159,18 +149,17 @@ export function useRightPanelSurfaceClose(input: {
   const closeSurfaces = (toClose: readonly RightPanelSurface[]) => {
     if (!threadRef) return;
     closeAfterAgentBrowserConfirmation(toClose, () => {
-      const terminalIds = readEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope)
-        ? toClose.flatMap((surface) => (surface.kind === "terminal" ? surface.terminalIds : []))
+      const labels = readEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope)
+        ? toClose.flatMap((surface) =>
+            surface.kind === "terminal" ? surface.terminalIds.map(labelFor) : [],
+          )
         : [];
-      const labels = terminalIds.map(labelFor);
       const [first, ...rest] = labels;
       if (first === undefined) {
         finishClose(toClose);
         return;
       }
-      void confirmTerminalClose([first, ...rest], view, {
-        hasRunningSubprocess: hasRunningSubprocessIn(terminalIds),
-      }).then((confirmed) => {
+      void confirmTerminalClose([first, ...rest], view).then((confirmed) => {
         if (confirmed) finishClose(toClose);
       });
     });
@@ -192,11 +181,11 @@ export function useRightPanelSurfaceClose(input: {
     const otherLabels = surface.terminalIds
       .filter((terminalId) => terminalId !== surface.activeTerminalId)
       .map(labelFor);
-    void confirmTerminalClose([labelFor(surface.activeTerminalId), ...otherLabels], view, {
-      hasRunningSubprocess: hasRunningSubprocessIn(surface.terminalIds),
-    }).then((confirmed) => {
-      if (confirmed) finishClose([surface]);
-    });
+    void confirmTerminalClose([labelFor(surface.activeTerminalId), ...otherLabels], view).then(
+      (confirmed) => {
+        if (confirmed) finishClose([surface]);
+      },
+    );
   });
   const closeOtherSurfaces = useStableCallback((surface: RightPanelSurface) =>
     closeSurfaces(surfaces.filter((entry) => entry.id !== surface.id)),

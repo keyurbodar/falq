@@ -10,6 +10,7 @@ import {
 import { AuthSettingsWriteScope } from "@falq/contracts/auth";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { EnvironmentSpeechModel, EnvironmentSpeechStatus } from "@falq/contracts/speech";
+import { useNavigate } from "@tanstack/react-router";
 import { CircleAlertIcon, MicIcon, RefreshCwIcon } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 
@@ -47,6 +48,7 @@ export const VoiceInputSetup = memo(function VoiceInputSetup(props: {
   const m = useMessages();
   const gt = useGT();
   const locale = useLocale();
+  const navigate = useNavigate();
   const environmentLabel = useEnvironmentLabel(props.environmentId);
   const languageName = props.language ? speechLanguageLabel(props.language, locale) : null;
   const canManage = useEnvironmentScope(props.environmentId, AuthSettingsWriteScope);
@@ -93,6 +95,11 @@ export const VoiceInputSetup = memo(function VoiceInputSetup(props: {
     model?.downloaded === undefined
       ? null
       : speechModelDownloadPercent(model.downloaded, model.size);
+  const openSettings = (hash: string) => {
+    props.onOpenChange(false);
+    void navigate({ to: "/settings/voice", hash });
+  };
+
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <WizardPopup>
@@ -233,7 +240,13 @@ export const VoiceInputSetup = memo(function VoiceInputSetup(props: {
           )}
         </WizardPanel>
         {props.step === 0 ? (
-          <WizardFooter>
+          <WizardFooter
+            leading={
+              <Button variant="ghost" onClick={() => openSettings("speech-models")}>
+                {model ? gt`Other models` : gt`Choose a model`}
+              </Button>
+            }
+          >
             {props.onRetryCatalog ? (
               <Button onClick={props.onRetryCatalog}>
                 <T>Retry loading models</T>
@@ -260,7 +273,13 @@ export const VoiceInputSetup = memo(function VoiceInputSetup(props: {
             ) : null}
           </WizardFooter>
         ) : (
-          <WizardFooter>
+          <WizardFooter
+            leading={
+              <Button variant="ghost" onClick={() => openSettings("")}>
+                <T>Voice settings</T>
+              </Button>
+            }
+          >
             <Button onClick={props.onStartRecording}>
               <MicIcon />
               <T>Start dictating</T>

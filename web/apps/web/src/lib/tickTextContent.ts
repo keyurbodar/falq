@@ -1,9 +1,12 @@
 import { type ClockStore, durationClock, secondTick } from "@falq/client-runtime/clock";
+import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { formatLiveDuration } from "@falq/shared/orchestrationTimingCopy";
 import type { MessageResolver } from "~/i18n/messages";
 import { visibleClock } from "./visibleClock";
 
+/** Counts up from a start stamped by the environment's host. */
 export function tickLiveDuration(
+  environmentId: EnvironmentId,
   startedAtMs: number,
   resolve: MessageResolver,
   locale: string | undefined,
@@ -11,7 +14,7 @@ export function tickLiveDuration(
   return tickTextContent(
     (nowMs) => formatLiveDuration(nowMs - startedAtMs, resolve, locale),
     true,
-    durationClock(startedAtMs),
+    durationClock(environmentId, startedAtMs),
   );
 }
 

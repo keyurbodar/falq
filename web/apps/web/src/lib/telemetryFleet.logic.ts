@@ -18,6 +18,7 @@ import {
   lowerTelemetryTier,
   type TelemetryTier,
 } from "@falq/contracts/settings";
+import { msg } from "gt-react";
 import * as DateTime from "effect/DateTime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -25,6 +26,25 @@ import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import type { EnvironmentPresentation } from "@falq/client-runtime/connection";
 import { type AtomCommand, runAtomCommand } from "@falq/client-runtime/state/runtime";
+
+export const TIERS = ["off", "minimal", "full"] as const satisfies ReadonlyArray<TelemetryTier>;
+
+export const TIER_LABELS = {
+  off: msg({ context: "telemetry level" })`Off`,
+  minimal: msg({ context: "telemetry level" })`Minimal`,
+  full: msg({ context: "telemetry level" })`Full`,
+};
+
+export const TIER_DESCRIPTIONS = {
+  off: msg("Sends no usage data, error reports or diagnostics."),
+  minimal: msg("Sends basic usage data, such as the providers and models you use."),
+  full: msg("Also sends error reports, performance data and custom model names."),
+} satisfies Record<TelemetryTier, string>;
+
+/** Shown before telemetry is turned off. */
+export const OFF_CONFIRMATION = msg(
+  "T3 Code is open source. Telemetry tells us how many people use it and which providers and models they use.",
+);
 
 /** A telemetry choice and when the user made it. A default nobody chose has no time. */
 export interface TelemetryChoice {
@@ -133,6 +153,28 @@ function hostsRaisedBy(
  */
 export const fullTelemetryTargets = (hosts: ReadonlyArray<TelemetryHost>) =>
   hostsRaisedBy("full", hosts).filter((host) => host.status?.paused !== true);
+
+/** The hosts a review of `tier` offers to raise. Full never raises a paused host. */
+export const reviewedRaises = (tier: TelemetryTier, hosts: ReadonlyArray<TelemetryHost>) =>
+  tier === "full" ? fullTelemetryTargets(hosts) : hostsRaisedBy(tier, hosts);
+
+/**
+ * The raised hosts a review selects at first. None when the user lowers this device, because a
+ * reduction must not raise anything by default. A paused host is never selected: its login shell
+ * can still opt it out, so the user must name it.
+ */
+export function initialRaiseSelection(
+  tier: TelemetryTier,
+  local: TelemetryTier | null,
+  hosts: ReadonlyArray<TelemetryHost>,
+): ReadonlySet<EnvironmentId> {
+  if (local !== null && isTelemetryTierBelow(tier, local)) return new Set();
+  return new Set(
+    hostsRaisedBy(tier, hosts)
+      .filter((host) => host.status?.paused !== true)
+      .map((host) => host.environmentId),
+  );
+}
 
 export type TelemetryUnchangedReason =
   | Exclude<TelemetryHostState, "editable">

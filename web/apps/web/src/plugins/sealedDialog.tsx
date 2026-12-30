@@ -76,7 +76,9 @@ function SealedRequestForm({
     const values: Record<string, string> = {};
     for (const { name } of fields) {
       const input = event.currentTarget.elements.namedItem(name);
-      if (input && "value" in input) values[name] = readSealedInputValue(input as HTMLInputElement);
+      if (input instanceof HTMLInputElement) {
+        values[name] = readSealedInputValue(input);
+      }
     }
     onDecide({ requestId: id, action: submitAction.id, values });
   };

@@ -4,8 +4,8 @@ import { createSidebarListMotion } from "~/components/Sidebar.motion";
 
 let list: HTMLUListElement;
 let motion: ReturnType<typeof createSidebarListMotion>;
-const start = (settleMs?: number) => {
-  motion = createSidebarListMotion(list, settleMs === undefined ? {} : { settleMs });
+const start = (_settleMs?: number) => {
+  motion = createSidebarListMotion(list);
   motion.update(false);
 };
 beforeEach(() => {

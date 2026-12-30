@@ -2,7 +2,7 @@ import type { FileDiffContentsLoader, FileDiffMetadata } from "@pierre/diffs";
 import {
   excerptExpansionOldContents,
   type DiffRow,
-} from "~/components/pullRequest/compat/review-guide-tour";
+} from "@falq/client-runtime/review-guide-tour";
 import type { PullRequestReviewGuideExcerpt } from "@falq/contracts/pullRequestReviewGuide";
 
 // Other hunks shift old-side context; expand against an excerpt-matching old side.

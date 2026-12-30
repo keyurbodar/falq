@@ -270,7 +270,8 @@
     "remark-parse": "^11.0.0",
     "remark-rehype": "^11.1.2",
     "unicode-segmenter": "0.17.3",
-    "unified": "^11.0.5"
+    "unified": "^11.0.5",
+    "yaml": "catalog:"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
@@ -278,6 +279,9 @@
     "@types/hast": "^3.0.5",
     "@types/node": "catalog:",
     "hast-util-to-html": "^9.0.7",
-    "vite-plus": "catalog:"
+    "vite-plus": "catalog:",
+    "@types/culori": "^4.0.0",
+    "@types/mdast": "^4.0.4",
+    "micromark-util-types": "^2.0.2"
   }
 }

@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@falq/client-runtime/state/runtime";
-import { sentMessageFromToolItem } from "@falq/shared/toolOutput";
+import { htmlRenderFromToolItem, sentMessageFromToolItem } from "@falq/shared/toolOutput";
+import type * as Effect from "effect/Effect";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { getMessages, msg } from "gt-react";
@@ -35,11 +36,9 @@ export type CitedHistoryOutcome =
   | { readonly _tag: "failed"; readonly title: string; readonly description: string }
   | { readonly _tag: "aborted" };
 
-type HistoryPageResult =
-  | { readonly _tag: "loaded" }
-  | { readonly _tag: "busy" }
-  | { readonly _tag: "noop" }
-  | { readonly _tag: "error"; readonly message: string };
+type HistoryPageResult = Effect.Success<
+  ReturnType<typeof threadEnvironment.loadEarlierHistory.run>
+>;
 
 const MAX_CITATION_PAGES = 20;
 const HISTORY_COMMAND_LABEL = "load cited thread history";
@@ -110,7 +109,9 @@ export function resolveCitationPhase(input: {
   const source = input.entries.find(
     (entry) =>
       (entry.kind === "message" && entry.message.id === input.messageId) ||
-      ((entry.kind === "sent-message" || entry.kind === "proposed-plan") &&
+      ((entry.kind === "html-render" ||
+        entry.kind === "sent-message" ||
+        entry.kind === "proposed-plan") &&
         entry.id === input.messageId),
   );
   // The history store can hold the message a render before the entries do.
@@ -119,7 +120,9 @@ export function resolveCitationPhase(input: {
   const row = input.rows.find(
     (candidate) =>
       (candidate.kind === "message" && candidate.message.id === input.messageId) ||
-      ((candidate.kind === "sent-message" || candidate.kind === "proposed-plan") &&
+      ((candidate.kind === "html-render" ||
+        candidate.kind === "sent-message" ||
+        candidate.kind === "proposed-plan") &&
         candidate.id === input.messageId),
   );
   if (row) return { _tag: "ready", rowId: row.id };
@@ -159,7 +162,8 @@ export function citedThreadSnapshot(input: {
       (item.type === "dynamic_tool" &&
         item.id === input.messageId &&
         item.status === "completed" &&
-        sentMessageFromToolItem(item) !== undefined),
+        (sentMessageFromToolItem(item) !== undefined ||
+          htmlRenderFromToolItem(item) !== undefined)),
   )?.item;
   const deferredTurnFolds = input.thread.projection.visibleTurnItems.filter(
     (row) => row.item.deferredWork?.deferredTurn === true,

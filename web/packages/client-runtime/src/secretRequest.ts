@@ -258,7 +258,7 @@ export function invalidSecretReferenceText(message: string, resolve: M = mSource
 const decodeConfigByKind = new Map(
   builtInSecretProviderDefinitions.definitions.map((definition) => [
     definition.kind,
-    Schema.decodeUnknownOption(definition.configSchema),
+    Schema.decodeUnknownOption(definition.configSchema as Schema.Decoder<unknown, never>),
   ]),
 );
 

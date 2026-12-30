@@ -16,6 +16,7 @@ import {
   USAGE_CONTRACT_VERSION,
   UsageDay,
   UsagePricing,
+  UsageReadError,
   UsageSummary,
   UsageSummaryInput,
   type UsageSource,
@@ -39,6 +40,7 @@ import { errorDisplayMessage, errorI18nMessage } from "../../src/errors/translat
 import { EnvironmentRpcSubscriptionObserver } from "../../src/rpc/client.ts";
 import { bumpMcpGatewayRevision } from "../../src/state/mcpGatewayRevision.ts";
 import { runAtomCommand } from "../../src/state/runtime.ts";
+import { refreshUsage } from "../../src/state/usage.ts";
 import * as EnvironmentServers from "../../src/state/environmentServers.ts";
 import {
   createServerEnvironmentAtoms,
@@ -1163,5 +1165,276 @@ export const Server = {
       expect(lifecycle.welcomeNotifications).toBe(lifecycle.welcomeSnapshot);
       expect(lifecycle.stream.all.length).toBe(expected.subscribeCalls);
     });
+  },
+
+  mountUsageSummary(
+    host: HostRef,
+    input: UsageSummaryInput,
+    options: {
+      readonly respond?: (input: UsageSummaryInput, requestIndex: number) => UsageSummary;
+      readonly interruptFirst?: boolean;
+      readonly gateFirst?: boolean;
+      readonly failAwaitRefresh?: boolean;
+      readonly refreshingSource?: boolean | "always";
+    } = {},
+  ): StoryStep {
+    const encodeReadError = Schema.encodeSync(UsageReadError);
+    return doStep(`configure and mount usageSummary on ${host.environmentId}`, (state) =>
+      Effect.gen(function* () {
+        const { atoms, registry } = booted(state);
+        const h = state.host(host);
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const interruptedObserved = yield* Deferred.make<void>();
+        const requests: Array<UsageSummaryInput> = [];
+        const queryAtom = atoms.usageSummary({ environmentId: host.environmentId, input });
+
+        h.setRpcHandler(WS_METHODS.serverGetUsageSummary, ({ socket, request, interrupted }) =>
+          Effect.gen(function* () {
+            const req = decodeUsageSummaryInput(request.payload);
+            requests.push(req);
+            const index = requests.length;
+
+            if (options.interruptFirst === true && index === 1) {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(interrupted).pipe(
+                Effect.ensuring(Deferred.succeed(interruptedObserved, undefined)),
+              );
+              return;
+            }
+            if (options.gateFirst === true && index === 1) {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+            }
+            if (options.failAwaitRefresh === true && req.awaitRefresh === true) {
+              return socket.sendExitFail(
+                request.id,
+                encodeReadError(
+                  new UsageReadError({ reason: "scanFailed", detail: "Cursor is down" }),
+                ),
+              );
+            }
+            if (options.respond !== undefined) {
+              return socket.sendExitSuccess(
+                request.id,
+                encodeUsageSummary(options.respond(req, index)),
+              );
+            }
+            const price =
+              h.serverConfig.settings.usagePriceOverrides["custom-model"]
+                ?.inputCostPerMillionTokens ?? 0;
+            const sources =
+              options.refreshingSource !== undefined && options.refreshingSource !== false
+                ? [
+                    {
+                      ...cursorSource(
+                        options.refreshingSource === "always" || req.awaitRefresh !== true,
+                      ),
+                      ...(req.provisional === true ? { scannedFiles: 0 } : {}),
+                    },
+                  ]
+                : [];
+            socket.sendExitSuccess(
+              request.id,
+              encodeUsageSummary(makeUsageSummary(req, price, { sources })),
+            );
+          }),
+        );
+
+        const unmount = registry.mount(queryAtom);
+        yield* Effect.addFinalizer(() => Effect.sync(() => hostCtx(state, host).usage?.unmount()));
+        hostCtx(state, host).usage = {
+          requests,
+          input,
+          queryAtom,
+          unmount,
+          started,
+          release,
+          interruptedObserved,
+          requestCountSnapshot: 0,
+          queryCacheSizeSnapshot: state.storage.queryCache.size,
+        };
+      }),
+    );
+  },
+
+  /** With `refreshRates`, runs the Usage tab's manual Refresh; without, an automatic refetch. */
+  refreshUsageSummary(
+    host: HostRef,
+    options?: { readonly refreshRates?: UsagePricing },
+  ): StoryStep {
+    return doStep(`refresh usageSummary on ${host.environmentId}`, (state) =>
+      Effect.gen(function* () {
+        const { atoms, registry } = booted(state);
+        const usage = hostCtx(state, host).usage!;
+        usage.requestCountSnapshot = usage.requests.length;
+        if (options?.refreshRates === undefined) {
+          registry.refresh(usage.queryAtom);
+          return;
+        }
+        const pricing = options.refreshRates;
+        state
+          .host(host)
+          .setRpcHandler(WS_METHODS.serverRefreshUsageRates, ({ socket, request }) =>
+            Effect.sync(() => socket.sendExitSuccess(request.id, encodeUsagePricing(pricing))),
+          );
+        yield* Effect.promise(() =>
+          refreshUsage({
+            registry,
+            server: atoms,
+            presentations: connectedPresentations,
+            environmentIds: [host.environmentId],
+            input: usage.input,
+          }),
+        );
+      }),
+    );
+  },
+
+  /**
+   * A Usage window rolls over: Refresh (clicked twice) asks for `input`, and its view mounts
+   * while the new rates are still pending. An optional unrelated window mounts during that same
+   * wait to verify it is neither blocked nor given the forced flag.
+   */
+  rollOverUsageSummary(
+    host: HostRef,
+    input: UsageSummaryInput,
+    options: {
+      readonly refreshRates: UsagePricing;
+      readonly concurrentWindow?: UsageSummaryInput;
+    },
+  ): StoryStep {
+    return doStep(`roll usageSummary over on ${host.environmentId}`, (state) =>
+      Effect.gen(function* () {
+        const { atoms, registry } = booted(state);
+        const usage = hostCtx(state, host).usage!;
+        const queryAtom = atoms.usageSummary({ environmentId: host.environmentId, input });
+        hostCtx(state, host).usage = {
+          ...usage,
+          input,
+          queryAtom,
+          requestCountSnapshot: usage.requests.length,
+        };
+        const ratesRequested = yield* Deferred.make<void>();
+        const ratesRelease = yield* Deferred.make<void>();
+        state.host(host).setRpcHandler(WS_METHODS.serverRefreshUsageRates, ({ socket, request }) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(ratesRequested, undefined);
+            yield* Deferred.await(ratesRelease);
+            socket.sendExitSuccess(request.id, encodeUsagePricing(options.refreshRates));
+          }),
+        );
+        const refresh = () =>
+          refreshUsage({
+            registry,
+            server: atoms,
+            presentations: connectedPresentations,
+            environmentIds: [host.environmentId],
+            input,
+          });
+        const refreshes = [refresh(), refresh()];
+        yield* Deferred.await(ratesRequested);
+        const unmount = registry.mount(queryAtom);
+        usage.unmount();
+        hostCtx(state, host).usage = {
+          ...hostCtx(state, host).usage!,
+          unmount,
+        };
+        if (options.concurrentWindow !== undefined) {
+          const otherAtom = atoms.usageSummary({
+            environmentId: host.environmentId,
+            input: options.concurrentWindow,
+          });
+          yield* AtomRegistry.mount(registry, otherAtom);
+          yield* awaitAtomSuccess(registry, otherAtom);
+        } else {
+          yield* Effect.yieldNow;
+        }
+        yield* Deferred.succeed(ratesRelease, undefined);
+        for (const refreshing of refreshes) yield* Effect.promise(() => refreshing);
+      }),
+    );
+  },
+
+  awaitUsageRequestStarted(
+    host: HostRef,
+    checkRequests?: (requests: ReadonlyArray<UsageSummaryInput>) => void,
+  ): StoryStep {
+    return doStep(`await usage RPC started on ${host.environmentId}`, (state) => {
+      const usage = hostCtx(state, host).usage!;
+      return Deferred.await(usage.started).pipe(Effect.map(() => checkRequests?.(usage.requests)));
+    });
+  },
+
+  releaseUsageRequest(host: HostRef): StoryStep {
+    return doStep(`release gated usage RPC on ${host.environmentId}`, (state) =>
+      Deferred.succeed(hostCtx(state, host).usage!.release, undefined).pipe(Effect.asVoid),
+    );
+  },
+
+  awaitUsageInterrupted(
+    host: HostRef,
+    options?: { readonly expectedRequests?: number },
+  ): StoryStep {
+    return expectStep(`usage RPC interrupted on ${host.environmentId}`, (state) => {
+      const usage = hostCtx(state, host).usage!;
+      return Deferred.await(usage.interruptedObserved).pipe(
+        Effect.map(() => {
+          if (options?.expectedRequests !== undefined) {
+            expect(usage.requests.length).toBe(options.expectedRequests);
+          }
+        }),
+      );
+    });
+  },
+
+  expectUsageSummary(
+    host: HostRef,
+    label: string,
+    check: (
+      summary: UsageSummary,
+      helpers: {
+        readonly requests: ReadonlyArray<UsageSummaryInput>;
+        readonly newRequests: ReadonlyArray<UsageSummaryInput>;
+        readonly queryCacheDelta: number;
+        readonly isSuccess: boolean;
+      },
+    ) => void,
+    options?: {
+      readonly awaitCached?: boolean;
+      readonly awaitMinRequests?: number;
+      readonly awaitAdditionalRequests?: number;
+      readonly awaitPredicate?: (summary: UsageSummary) => boolean;
+      readonly yieldAfter?: boolean;
+    },
+  ): StoryStep {
+    return expectStep(`${host.environmentId} usage summary: ${label}`, (state) =>
+      Effect.gen(function* () {
+        const { registry } = booted(state);
+        const usage = hostCtx(state, host).usage!;
+        const minReqs =
+          options?.awaitMinRequests ??
+          (options?.awaitAdditionalRequests === undefined
+            ? undefined
+            : usage.requestCountSnapshot + options.awaitAdditionalRequests);
+        const summary =
+          options?.awaitCached === true
+            ? yield* awaitStreamValue(registry, usage.queryAtom)
+            : yield* awaitAtomSuccess(
+                registry,
+                usage.queryAtom,
+                (v) =>
+                  (minReqs === undefined || usage.requests.length >= minReqs) &&
+                  (options?.awaitPredicate === undefined || options.awaitPredicate(v)),
+              );
+        if (options?.yieldAfter === true) yield* Effect.yieldNow;
+        check(summary, {
+          requests: usage.requests,
+          newRequests: usage.requests.slice(usage.requestCountSnapshot),
+          queryCacheDelta: state.storage.queryCache.size - usage.queryCacheSizeSnapshot,
+          isSuccess: AsyncResult.isSuccess(registry.get(usage.queryAtom)),
+        });
+      }),
+    );
   },
 };

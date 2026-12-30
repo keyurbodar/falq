@@ -1,3 +1,7 @@
+import { DEFAULT_HOSTED_APP_URL } from "@falq/shared/connectAuth";
+
+import { getPairingTokenFromUrl } from "@falq/shared/remote";
+
 export interface HostedPairingRequest {
   readonly host: string;
   readonly token: string;
@@ -6,18 +10,9 @@ export interface HostedPairingRequest {
 
 export type HostedAppChannel = "latest" | "nightly";
 
-function currentWindowOrigin(): string {
-  if (typeof window === "undefined" || !window.location?.origin) {
-    return "";
-  }
-  return window.location.origin === "null" ? "" : window.location.origin;
+export function configuredHostedAppUrl(): string {
+  return import.meta.env.VITE_HOSTED_APP_URL?.trim() || DEFAULT_HOSTED_APP_URL;
 }
-
-export function getHostedAppUrl(): string {
-  return import.meta.env.VITE_HOSTED_APP_URL?.trim() || currentWindowOrigin();
-}
-
-export const configuredHostedAppUrl = getHostedAppUrl;
 
 function configuredBackendUrl(): string {
   return import.meta.env.VITE_HTTP_URL?.trim() || import.meta.env.VITE_WS_URL?.trim() || "";
@@ -49,11 +44,34 @@ export function isHostedStaticApp(url?: URL): boolean {
     return false;
   }
 
-  const explicitHostedUrl = import.meta.env.VITE_HOSTED_APP_URL?.trim();
-  if (!explicitHostedUrl) {
-    return false;
+  const hostedOrigin = originFromUrl(configuredHostedAppUrl());
+  return hostedOrigin !== null && (url ?? new URL(window.location.href)).origin === hostedOrigin;
+}
+
+export function readHostedPairingRequest(url: URL = new URL(window.location.href)) {
+  const host = url.searchParams.get("host")?.trim() ?? "";
+  const token = getPairingTokenFromUrl(url)?.trim() ?? "";
+  const label = url.searchParams.get("label")?.trim() ?? "";
+
+  if (!host || !token) {
+    return null;
   }
 
-  const hostedOrigin = originFromUrl(explicitHostedUrl);
-  return hostedOrigin !== null && (url ?? new URL(window.location.href)).origin === hostedOrigin;
+  return {
+    host,
+    token,
+    label,
+  } satisfies HostedPairingRequest;
+}
+
+export function hasHostedPairingRequest(url: URL = new URL(window.location.href)): boolean {
+  return readHostedPairingRequest(url) !== null;
+}
+
+export function buildHostedChannelSelectionUrl(input: {
+  readonly channel: HostedAppChannel;
+}): string {
+  const url = new URL("/__t3code/channel", configuredHostedAppUrl());
+  url.searchParams.set("channel", input.channel);
+  return url.toString();
 }

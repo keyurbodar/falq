@@ -4,6 +4,7 @@ import {
   threadGroupPinnable,
   threadGroupPullRequestCount,
   threadGroups,
+  type ThreadGroupDestination,
 } from "@falq/client-runtime/state/thread-groups";
 import {
   canSnooze,
@@ -18,8 +19,9 @@ import {
 import type { TimestampFormat } from "@falq/contracts/settings";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import * as Schema from "effect/Schema";
 import { useLayoutEffect, useState } from "react";
-import { jsonCodec, useLocalStorage } from "../../hooks/useLocalStorage";
+import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { observeResize } from "~/lib/observeResize";
 import { useUiStateStore } from "../../uiStateStore";
@@ -27,7 +29,6 @@ import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Si
 import { requestCustomSnooze } from "../customSnoozeDialogStore";
 import type { ScopedProjectRef } from "@falq/contracts/environment";
 import type { ThreadGroup } from "@falq/contracts/orchestrationV2";
-import type { ProjectIconColor } from "@falq/contracts/project";
 import { T, useGT, useMessages } from "gt-react";
 import {
   AlarmClockOffIcon,
@@ -45,12 +46,10 @@ import {
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { ThreadGroupIcon } from "../ProjectFavicon";
-import { projectIconTintClassName } from "../../projectIconColors";
 import {
   animateSidebarLayoutChanges,
   resolveThreadLastVisitedAt,
   type SidebarSection,
-  type ThreadGroupDestination,
 } from "../Sidebar.logic";
 import {
   SIDEBAR_GROUP_DRAG_OFFSET,
@@ -62,7 +61,7 @@ import {
 } from "./SidebarThreadRow";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { PullRequestGlyph } from "../git/pullRequestIcons";
+import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import {
   Menu,
   MenuItem,
@@ -92,6 +91,7 @@ interface Outline {
 const HEADING_STATUS_RANK: Partial<Record<ThreadListStatus, number>> = {
   input: 0,
   approval: 1,
+  action: 2,
   request: 2,
   limited: 2,
   failed: 3,
@@ -184,12 +184,7 @@ function sidebarOutlines(
 }
 
 const COLLAPSED_GROUPS_KEY = "t3code:sidebar:collapsed-groups";
-const CollapsedGroupIds = jsonCodec<readonly string[]>((raw) => {
-  if (!Array.isArray(raw) || !raw.every((item): item is string => typeof item === "string")) {
-    throw new TypeError("Expected string array");
-  }
-  return raw;
-});
+const CollapsedGroupIds = Schema.Array(Schema.String);
 const MAX_COLLAPSED_GROUPS = 200;
 const NO_COLLAPSED_GROUPS: ReadonlyArray<string> = [];
 
@@ -267,7 +262,6 @@ export function SidebarThreadGroup(props: {
   /** Read when the menu opens: the projects and machines a new thread in the group can start in. */
   newThreadDestinations: () => readonly ThreadGroupDestination[];
   onNewThread: (projectRef: ScopedProjectRef) => void;
-  tint: ProjectIconColor | undefined;
 }) {
   const gt = useGT();
   const { group, active, collapsed, members, id, section } = props.outline;
@@ -355,12 +349,6 @@ export function SidebarThreadGroup(props: {
       // The gap above is padding: the drag preview sums row heights and ignores margins.
       className={cn(
         "group/thread-group relative flex h-9 shrink-0 list-none items-center pt-1",
-        props.tint &&
-          cn(
-            "isolate before:absolute before:inset-x-0 before:top-1 before:bottom-0 before:-z-10 before:rounded-t-md",
-            collapsed && "before:rounded-b-md",
-            projectIconTintClassName(props.tint),
-          ),
         dragging && "z-20 rounded-md bg-sidebar shadow-lg",
       )}
       style={{

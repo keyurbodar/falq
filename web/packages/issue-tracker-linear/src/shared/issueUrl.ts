@@ -1,4 +1,4 @@
-import { IssueTrackerKind } from "@falq/contracts/issue";
+import { IssueTrackerKind } from "../../../contracts/src/issue.ts";
 
 export const LINEAR_KIND = IssueTrackerKind.make("linear");
 export const LINEAR_HOST = "linear.app";

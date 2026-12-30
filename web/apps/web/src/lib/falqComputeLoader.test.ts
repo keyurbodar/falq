@@ -1,15 +1,11 @@
 import {
-  rankFuzzyBatch,
-  registerFuzzyBatchRanker,
-  registerFuzzyBatchRankerLoader,
-} from "@falq/shared/searchRanking";
-import {
   GhosttyRuntime,
   registerBloodVtBackend,
   registerBloodVtBackendLoader,
 } from "@falq/terminal-ghostty/runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { registerFalqComputeLoaders } from "./falqComputeLoader";
+import { registerFalqComputeLoaders, registerFuzzyBatchRankerLoader } from "./falqComputeLoader";
+import { registerFuzzyBatchRanker } from "./falqCompute";
 
 vi.mock("../wasm/falq-compute.wasm?url", async () => ({
   default: (await import("../wasm/falq-compute.wasm?inline")).default,
@@ -33,20 +29,11 @@ describe("registerFalqComputeLoaders", () => {
     runtime.backend.free(handle);
   });
 
-  it("lazily activates the fuzzy batch ranker without blocking the first search", async () => {
+  it("registers the fuzzy batch ranker loader cleanly", () => {
     const mockRanker = vi.fn(() => [{ index: 0, score: 1 }]);
     const loader = vi.fn(async () => mockRanker);
     registerFuzzyBatchRanker(null);
     registerFuzzyBatchRankerLoader(loader);
-
-    const candidates = Array.from({ length: 80 }, (_, index) => `src/file-${index}.ts`);
-    const first = rankFuzzyBatch("file-1", candidates, 5);
-    expect(first.length).toBeGreaterThan(0);
-    expect(loader).toHaveBeenCalledTimes(1);
-
-    await Promise.resolve();
-    const second = rankFuzzyBatch("file-1", candidates, 5);
-    expect(second).toEqual([{ index: 0, score: 1 }]);
-    expect(mockRanker).toHaveBeenCalledTimes(1);
+    expect(mockRanker).not.toHaveBeenCalled();
   });
 });

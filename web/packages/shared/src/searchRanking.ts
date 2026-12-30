@@ -22,6 +22,7 @@ export function normalizeSearchText(value: string): string {
       .replace(/(?=\p{M})[\p{Diacritic}\p{Variation_Selector}\p{scx=Arabic}]/gu, "")
       .toLowerCase()
       .replace(/ς/g, "σ")
+      .replace(/[\u2018\u2019]/g, "'")
       .replace(/\s+/g, " ")
       .trim()
   );
@@ -104,74 +105,6 @@ export function scoreSubsequenceMatch(
   }
 
   return null;
-}
-
-export interface FuzzyBatchMatch {
-  /** Position in the candidates. */
-  readonly index: number;
-  /** Lower is better. Comparable only within one ranking. */
-  readonly score: number;
-}
-
-/** Ranks every candidate in one call; `null` when it cannot take them. */
-export type FuzzyBatchRanker = (
-  needle: string,
-  candidates: readonly string[],
-  topK: number,
-) => FuzzyBatchMatch[] | null;
-
-// Below this, encoding the candidates for a native ranker costs more than scoring them here.
-const MIN_NATIVE_BATCH = 64;
-
-let nativeBatchRanker: FuzzyBatchRanker | null = null;
-let nativeBatchRankerLoader: (() => Promise<FuzzyBatchRanker | void>) | null = null;
-let loadingNativeBatchRanker = false;
-
-/** Sets the ranker for large batches; `null` ranks everything in JavaScript. */
-export function registerFuzzyBatchRanker(ranker: FuzzyBatchRanker | null): void {
-  nativeBatchRanker = ranker;
-}
-
-/** Registers a lazy loader invoked in the background on the first large batch. */
-export function registerFuzzyBatchRankerLoader(
-  loader: (() => Promise<FuzzyBatchRanker | void>) | null,
-): void {
-  nativeBatchRankerLoader = loader;
-  loadingNativeBatchRanker = false;
-}
-
-/**
- * The up to `topK` candidates that contain `needle` as a subsequence, best first; ties keep their
- * order. Case counts only when `needle` has an upper case letter.
- */
-export function rankFuzzyBatch(
-  needle: string,
-  candidates: readonly string[],
-  topK: number,
-): FuzzyBatchMatch[] {
-  if (topK <= 0) return [];
-  if (candidates.length >= MIN_NATIVE_BATCH) {
-    if (nativeBatchRanker) {
-      const ranked = nativeBatchRanker(needle, candidates, topK);
-      if (ranked) return ranked;
-    } else if (nativeBatchRankerLoader && !loadingNativeBatchRanker) {
-      loadingNativeBatchRanker = true;
-      void nativeBatchRankerLoader()
-        .then((ranker) => {
-          if (ranker) nativeBatchRanker = ranker;
-        })
-        .catch(() => {
-          loadingNativeBatchRanker = false;
-        });
-    }
-  }
-  const ignoreCase = needle === needle.toLowerCase();
-  const matches: FuzzyBatchMatch[] = [];
-  candidates.forEach((candidate, index) => {
-    const score = scoreSubsequenceMatch(ignoreCase ? candidate.toLowerCase() : candidate, needle);
-    if (score !== null) matches.push({ index, score });
-  });
-  return matches.sort((a, b) => a.score - b.score || a.index - b.index).slice(0, topK);
 }
 
 function lengthPenalty(value: string, query: string): number {

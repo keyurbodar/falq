@@ -164,3 +164,30 @@ export const reachesEnvironment = createRuntimeCommand(connectionAtomRuntime, {
       return yield* Effect.promise(() => reachesRemoteFalqEnvironment(input));
     }),
 });
+
+export const connectSshEnvironment = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:connection:connect-ssh",
+  scheduler: onboardingScheduler,
+  concurrency: {
+    mode: "serial",
+    key: (input: { readonly target: { readonly hostname?: string; readonly alias?: string } }) =>
+      JSON.stringify(input.target),
+  },
+  execute: (input: ConnectionOnboarding.SshConnectionInput) =>
+    ConnectionOnboarding.ConnectionOnboarding.pipe(
+      Effect.flatMap((onboarding) => onboarding.registerSsh(input)),
+    ),
+});
+
+export const pairRouteDirectly = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:connection:pair-route-directly",
+  scheduler: onboardingScheduler,
+  concurrency: {
+    mode: "singleFlight",
+    key: (input: ConnectionOnboarding.DirectPairingInput) => input.routeId,
+  },
+  execute: (input: ConnectionOnboarding.DirectPairingInput) =>
+    ConnectionOnboarding.ConnectionOnboarding.pipe(
+      Effect.flatMap((onboarding) => onboarding.pairDirectly(input)),
+    ),
+});

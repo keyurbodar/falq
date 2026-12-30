@@ -1,5 +1,5 @@
 import type { WorkEntryIconName } from "@falq/client-runtime/work-log/entry-icon";
-import { PullRequestGlyph } from "../git/pullRequestIcons";
+import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import type { ToolActivityIcon } from "@falq/contracts/providerRuntime";
 import { toolActivityFaviconUrl } from "@falq/shared/favicon";
 import { getProjectFaviconCacheKey } from "@falq/shared/projectFavicon";

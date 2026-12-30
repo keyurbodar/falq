@@ -2,6 +2,6 @@ import { makeSourceControlDefinitionRegistry } from "@falq/source-control-core/s
 
 export const builtInSourceControlDefinitions = makeSourceControlDefinitionRegistry([]);
 
-export function canonicalizeGitCafePullRequestUrl(url: string): string | null {
-  return null;
+export function canonicalizeGitCafePullRequestUrl(url: string): string {
+  return url;
 }

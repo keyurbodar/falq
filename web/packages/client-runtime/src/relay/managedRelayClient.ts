@@ -873,6 +873,7 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
           .unlinkEnvironment({
             headers: bearerHeaders(input.clerkToken),
             params: { environmentId: input.environmentId },
+            query: input.linkedAt === undefined ? {} : { linkedAt: input.linkedAt },
           })
           .pipe(
             Effect.mapError(relayRequestError("unlink relay environment")),

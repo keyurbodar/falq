@@ -249,7 +249,10 @@ function FilledRailFootOutlet({
     <HostOutlet
       token={Tokens.RailFoot}
       model={() => ({
-        connectionState: connectionSummary(phase),
+        connectionState: (() => {
+          const state = connectionSummary(phase);
+          return state === "online" ? "connected" : state === "offline" ? "disconnected" : state;
+        })(),
         accountLabel,
         version,
       })}

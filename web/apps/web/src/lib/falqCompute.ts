@@ -1,4 +1,21 @@
-import { registerFuzzyBatchRanker, type FuzzyBatchMatch } from "@falq/shared/searchRanking";
+export interface FuzzyBatchMatch {
+  readonly index: number;
+  readonly score: number;
+}
+
+type FuzzyBatchRanker = (
+  needle: string,
+  items: readonly string[],
+  topK: number,
+) => readonly FuzzyBatchMatch[] | null;
+
+let registeredFuzzyRanker: FuzzyBatchRanker | null = null;
+export function registerFuzzyBatchRanker(ranker: FuzzyBatchRanker | null): void {
+  registeredFuzzyRanker = ranker;
+}
+export function getRegisteredFuzzyBatchRanker(): FuzzyBatchRanker | null {
+  return registeredFuzzyRanker;
+}
 import {
   registerBloodVtBackend,
   VT_CELL_WORDS,

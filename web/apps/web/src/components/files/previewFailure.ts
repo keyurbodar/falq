@@ -1,4 +1,5 @@
 import { isZipError } from "@falq/client-runtime/zip/error";
+import * as Schema from "effect/Schema";
 import type { PreviewFailureCode } from "./previewFailureMessages";
 
 /** A preview failure that crosses a worker boundary: a code the window translates, or text from a library. */
@@ -9,25 +10,12 @@ export type PreviewFailure = {
 };
 
 /** Thrown where catalogs are not loaded (workers); the window shows `previewFailureText`. */
-export class PreviewError extends Error {
-  readonly _tag = "PreviewError" as const;
-  readonly code: PreviewFailureCode;
-  readonly sizeBytes: number | undefined;
+export class PreviewError extends Schema.TaggedError<PreviewError>()("PreviewError", {
+  code: Schema.declare((value: unknown): value is PreviewFailureCode => typeof value === "string"),
+  sizeBytes: Schema.optional(Schema.Number),
+}) {}
 
-  constructor(props: {
-    readonly code: PreviewFailureCode;
-    readonly sizeBytes?: number | undefined;
-  }) {
-    super(props.code);
-    this.name = "PreviewError";
-    this.code = props.code;
-    this.sizeBytes = props.sizeBytes;
-  }
-}
-
-export function isPreviewError(cause: unknown): cause is PreviewError {
-  return cause instanceof PreviewError;
-}
+export const isPreviewError = Schema.is(PreviewError);
 
 export function previewDownloadFailure(cause: unknown): PreviewError | null {
   return isPreviewError(cause) && cause.code === "document-too-large" ? cause : null;

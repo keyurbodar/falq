@@ -1,26 +1,17 @@
 import { isProviderDriverKind, ProviderDriverKind } from "@falq/contracts/providerInstance";
 import { AntigravitySettings, ClaudeSettings, CodexSettings } from "@falq/contracts/settings";
+import {
+  makeProviderClientRegistry,
+  type ProviderClientDefinition,
+  type ProviderClientRegistry,
+  type ProviderIcon,
+  type ProviderSignInKey,
+} from "@falq/provider-core/client";
+import * as Schema from "effect/Schema";
 
-export interface ProviderIcon {
-  readonly viewBox: string;
-  readonly fill: { readonly light: string; readonly dark: string };
-  readonly paths: ReadonlyArray<{ readonly d: string }>;
-}
+export type { ProviderClientDefinition, ProviderClientRegistry, ProviderIcon, ProviderSignInKey };
 
-export interface ProviderClientDefinition {
-  readonly driverKind: ProviderDriverKind;
-  readonly label: string;
-  readonly modelFamilies?: ReadonlyArray<string>;
-  readonly acpRegistryAgentIds?: ReadonlyArray<string>;
-  readonly settingsSchema?: unknown;
-  readonly nativeCommandsShadowSkills?: boolean;
-  readonly icon?: ProviderIcon;
-  readonly signIn?: unknown;
-  readonly environmentVariables?: ReadonlyArray<unknown>;
-  readonly advanced?: unknown;
-}
-
-export type ProviderSignInKey = string;
+const EmptyProviderSettings = Schema.Struct({});
 
 function modelShortName(name: string, families: ReadonlyArray<string>): string | undefined {
   for (const prefix of families) {
@@ -29,23 +20,6 @@ function modelShortName(name: string, families: ReadonlyArray<string>): string |
     }
   }
   return undefined;
-}
-
-export interface ProviderClientRegistry
-  extends ReadonlyMap<ProviderDriverKind, ProviderClientDefinition> {
-  readonly definitions: ReadonlyArray<ProviderClientDefinition>;
-}
-
-function makeProviderClientRegistry(
-  defs: ReadonlyArray<ProviderClientDefinition>,
-): ProviderClientRegistry {
-  const map = new Map<ProviderDriverKind, ProviderClientDefinition>() as Map<
-    ProviderDriverKind,
-    ProviderClientDefinition
-  > & { definitions: ReadonlyArray<ProviderClientDefinition> };
-  for (const def of defs) map.set(def.driverKind, def);
-  map.definitions = defs;
-  return map;
 }
 
 // OpenRouter's Ink and Cloud glyphs from https://openrouter.ai/brand.
@@ -95,10 +69,10 @@ export const providerClients = makeProviderClientRegistry([
     acpRegistryAgentIds: ["claude-acp"],
     settingsSchema: ClaudeSettings,
   },
-  { driverKind: ProviderDriverKind.make("cursor"), label: "Cursor" },
-  { driverKind: ProviderDriverKind.make("fx"), label: "FX" },
-  { driverKind: ProviderDriverKind.make("opencode"), label: "OpenCode" },
-  { driverKind: ProviderDriverKind.make("githubCopilot"), label: "GitHub Copilot" },
+  { driverKind: ProviderDriverKind.make("cursor"), label: "Cursor", settingsSchema: EmptyProviderSettings },
+  { driverKind: ProviderDriverKind.make("fx"), label: "FX", settingsSchema: EmptyProviderSettings },
+  { driverKind: ProviderDriverKind.make("opencode"), label: "OpenCode", settingsSchema: EmptyProviderSettings },
+  { driverKind: ProviderDriverKind.make("githubCopilot"), label: "GitHub Copilot", settingsSchema: EmptyProviderSettings },
   {
     driverKind: ProviderDriverKind.make("antigravity"),
     label: "Antigravity",
@@ -107,10 +81,10 @@ export const providerClients = makeProviderClientRegistry([
     settingsSchema: AntigravitySettings,
     nativeCommandsShadowSkills: true,
   },
-  { driverKind: ProviderDriverKind.make("kiro"), label: "Kiro" },
-  { driverKind: ProviderDriverKind.make("muse"), label: "Muse" },
-  { driverKind: ProviderDriverKind.make("pi"), label: "Pi" },
-  { driverKind: ProviderDriverKind.make("acpRegistry"), label: "ACP Agent" },
+  { driverKind: ProviderDriverKind.make("kiro"), label: "Kiro", settingsSchema: EmptyProviderSettings },
+  { driverKind: ProviderDriverKind.make("muse"), label: "Muse", settingsSchema: EmptyProviderSettings },
+  { driverKind: ProviderDriverKind.make("pi"), label: "Pi", settingsSchema: EmptyProviderSettings },
+  { driverKind: ProviderDriverKind.make("acpRegistry"), label: "ACP Agent", settingsSchema: EmptyProviderSettings },
 ]);
 
 export function getProviderClient(driver: string | null | undefined) {

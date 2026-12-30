@@ -16,6 +16,16 @@ export interface OfficeFileSource {
   readonly onLoadAnyway: () => void;
   readonly onLoad?: () => void;
 }
+export const OFFICE_PREVIEW_MAX_ROWS = 250_000;
+export const OFFICE_PREVIEW_MAX_COLUMNS = 1024;
+
+/** Workbook settings used by the preview worker. */
+export type WorkbookView = {
+  /** The default cell style's widest digit, in CSS pixels. */
+  readonly digitWidth: number;
+  /** The theme's heading and body fonts, which chart text names as `+mj-lt` and `+mn-lt`. */
+  readonly themeFonts: { readonly major: string; readonly minor: string };
+};
 
 export type OfficeWorkerRequest =
   | PreviewUnlock
@@ -27,6 +37,8 @@ export type OfficeWorkerRequest =
 export type NotebookCell = {
   readonly kind: "markdown" | "code" | "raw";
   readonly source: string;
+  /** Data URLs of the pictures pasted into a Markdown cell, by attachment name. */
+  readonly images?: ReadonlyMap<string, string> | undefined;
   readonly outputs: {
     readonly kind: "text" | "image" | "html";
     readonly text: string;
@@ -75,6 +87,13 @@ export type OfficeWorkerResult =
   | { readonly type: "notebook"; readonly language: string; readonly cells: NotebookCell[] }
   | ({ readonly type: "error" } & PreviewFailure)
   | {
+      readonly type: "docx" | "xlsx" | "pptx";
+      readonly bytes: ArrayBuffer;
+      readonly truncated: boolean;
+      /** For a workbook; undefined for other files. */
+      readonly view: WorkbookView | undefined;
+    }
+  | {
       readonly type: "ods";
       readonly sheets: {
         name: string | undefined;
@@ -85,6 +104,8 @@ export type OfficeWorkerResult =
         /** Zero-based sheet positions of the rows and columns shown, when some are hidden. */
         rowIndexes: number[] | undefined;
         columnIndexes: number[] | undefined;
+        /** Visible row and column offsets of signed numeric values. */
+        signedNumberColumns: Partial<Record<number, number[]>>;
       }[];
     }
   | {

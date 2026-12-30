@@ -9,12 +9,16 @@ import {
   type ReactNode,
 } from "react";
 
-import type { ThreadSyncPhase } from "@falq/client-runtime/state/threads";
+import {
+  threadErrorText,
+  type ThreadSyncError,
+  type ThreadSyncPhase,
+} from "@falq/client-runtime/state/threads";
 
 import { observeResize } from "~/lib/observeResize";
 import { threadSyncLabel } from "../../threadSync";
 import { cn } from "~/lib/utils";
-import { msg, useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 
 interface ThreadNowDisclosureState {
   readonly open: boolean;
@@ -112,32 +116,31 @@ function ThreadNowLine({
 
 export function ThreadSyncStatus({
   phase,
-  staleThread = false,
-  onRecoverStaleThread,
+  loadError,
 }: {
   readonly phase: ThreadSyncPhase;
-  readonly staleThread?: boolean;
-  readonly onRecoverStaleThread?: (() => void) | undefined;
+  /** Why the thread has no messages to show; null once any have loaded. */
+  readonly loadError: ThreadSyncError | null;
 }) {
+  const gt = useGT();
   const m = useMessages();
   return (
     <div
       className={cn(lineClassName, "pb-0")}
       role={phase === "failed" ? "alert" : "status"}
-      data-composer-sync-status={staleThread ? "stale" : phase}
+      data-composer-sync-status={phase}
     >
       {phase === "failed" ? <CircleAlertIcon aria-hidden /> : <RefreshCwIcon aria-hidden />}
-      <span className="truncate">{threadSyncLabel(phase, m, { staleThread })}</span>
-      {staleThread && onRecoverStaleThread ? (
-        <button
-          type="button"
-          data-slot="inline-button"
-          onClick={onRecoverStaleThread}
-          className="ms-1.5 shrink-0 font-medium text-foreground underline underline-offset-2 hover:text-foreground/80"
-        >
-          {m(msg("Start fresh"))}
-        </button>
-      ) : null}
+      {loadError === null ? (
+        <span className="truncate">{threadSyncLabel(phase, m)}</span>
+      ) : (
+        <span dir="auto" className="min-w-0 wrap-break-word">
+          {gt`Could not load conversation`}{" "}
+          <span className="ms-0.5 text-muted-foreground/60 light:text-muted-foreground/80">
+            {threadErrorText(loadError, m)}
+          </span>
+        </span>
+      )}
     </div>
   );
 }

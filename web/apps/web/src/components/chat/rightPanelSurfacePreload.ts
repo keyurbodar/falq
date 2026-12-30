@@ -11,28 +11,33 @@ export function preloadPullRequestDetailPanel(): void {
   preloadChunk(loadPullRequestDetailPanel);
 }
 
+export const DiffPanel = lazyPanel(async () => ({
+  default: (await import("../DiffPanel")).default,
+}));
+export const preloadDiffPanel = DiffPanel.preload;
+
+export const FilePreviewPanel = lazyPanel(async () => ({
+  default: (await import("../files/FilePreviewPanel")).default,
+}));
+export const preloadFilePreviewPanel = FilePreviewPanel.preload;
+
+export const IssueDetailPanel = lazyPanel(async () => ({
+  default: (await import("../issue/IssueDetailPanel")).IssueDetailPanel,
+}));
+export const preloadIssueDetailPanel = IssueDetailPanel.preload;
+
 export const ThreadPullRequestsPanel = lazyPanel(async () => ({
   default: (await import("../pullRequest/ThreadPullRequestsPanel")).ThreadPullRequestsPanel,
 }));
 export const preloadThreadPullRequestsPanel = ThreadPullRequestsPanel.preload;
 
-export const FilePreviewPanel = lazyPanel(() => import("../files/FilePreviewPanel"));
-export const preloadFilePreviewPanel = FilePreviewPanel.preload;
-
-export const DiffPanel = lazyPanel(() => import("../DiffPanel"));
-export const preloadDiffPanel = DiffPanel.preload;
-
 export function preloadRightPanelSurface(kind: RightPanelSurface["kind"]): void {
   switch (kind) {
-    case "files":
-    case "file":
-      preloadFilePreviewPanel();
-      return;
-    case "diff":
-      preloadDiffPanel();
-      return;
     case "pull-request":
       preloadPullRequestDetailPanel();
+      return;
+    case "issue":
+      preloadIssueDetailPanel();
       return;
     case "pull-requests":
       preloadThreadPullRequestsPanel();

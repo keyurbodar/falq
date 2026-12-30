@@ -11,6 +11,7 @@ export type ThreadActionMenuId =
   | "popout"
   | "new-thread-on-branch"
   | "turn-into-project"
+  | "project-settings"
   | "pin"
   | "unpin"
   | "settle"
@@ -27,6 +28,7 @@ export type ThreadActionMenuId =
   | "mark-unread"
   | "organize"
   | "hand-off"
+  | "share-guest"
   | "move-workspace"
   | "continue-elsewhere"
   | "copy"
@@ -40,12 +42,18 @@ export type ThreadActionMenuId =
 /** `group` opens the dialog. `group:<id>` joins that group. `groups` is the submenu itself. */
 export type GroupMenuId = "groups" | "group" | `group:${string}` | "ungroup";
 
-export type DraftActionMenuId = "copy" | "copy-path" | "copy-branch" | "discard";
+export type DraftActionMenuId =
+  | "copy"
+  | "copy-path"
+  | "copy-branch"
+  | "project-settings"
+  | "discard";
 
 export function buildDraftActionMenuItems(
   options: {
     readonly hasPath: boolean;
     readonly hasBranch: boolean;
+    readonly hasProject: boolean;
   },
   resolve: MessageResolver = mSource,
 ): ReadonlyArray<ContextMenuItem<DraftActionMenuId>> {
@@ -76,6 +84,15 @@ export function buildDraftActionMenuItems(
           : []),
       ],
     },
+    ...(options.hasProject
+      ? [
+          {
+            id: "project-settings" as const,
+            label: resolve(msg("Project settings")),
+            icon: "settings",
+          },
+        ]
+      : []),
     {
       id: "discard",
       label: resolve(msg("Discard draft")),
@@ -118,6 +135,8 @@ export interface ThreadActionMenuState {
     readonly titleRegeneration: boolean;
   };
   readonly snoozePresets: ReadonlyArray<SnoozePreset>;
+  /** Guest links need their own grant, so the caller checks it instead of `canOperate`. */
+  readonly canShareWithGuest?: boolean;
   /** The thread's machine offers links, this client may move threads, and no move is under way. */
   readonly canContinueElsewhere?: boolean;
   readonly canMoveWorkspace?: boolean;
@@ -151,7 +170,9 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "hand-off",
     "popout",
     "new-thread-on-branch",
+    "project-settings",
     "mark-unread",
+    "share-guest",
     "copy",
     "copy-path",
     "copy-branch",
@@ -161,8 +182,8 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
 }
 
 /**
- * The server marks unread against the latest run's completion, but a stopped run and a scheduled
- * check that said nothing never read as unread, so neither can be marked unread.
+ * A stopped run and a scheduled check that said nothing have no result of their own to mark
+ * unread, so the menus leave the action out after one.
  */
 export function canMarkLatestRunUnread(
   run: { readonly status: string; readonly completedAt?: string | null } | null | undefined,
@@ -345,11 +366,14 @@ function lockForReadOnly(
   });
 }
 
-/**
- * The sidebar row menu: text only, in four groups (status, edit and organize, transfer and copy,
- * remove). Header-only actions such as New thread on branch and Auto-settle stay in the thread
- * header and command palette, and project settings and filters stay in the project controls.
- */
+function newThreadOnBranchItem(branch: string, resolve: MessageResolver) {
+  return {
+    id: "new-thread-on-branch" as const,
+    label: resolve(msg`New thread on ${{ branch }}`),
+  };
+}
+
+/** The sidebar row menu uses text only. Project settings and filters live in the project controls. */
 export function buildSidebarThreadMenuItems(
   state: SidebarThreadMenuState,
   resolve: MessageResolver = mSource,
@@ -439,6 +463,9 @@ export function buildSidebarThreadMenuItems(
           },
         ]
       : []),
+    ...(state.canShareWithGuest
+      ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest…")) }]
+      : []),
   ];
   const groupedItems = joinMenuGroups([
     status,
@@ -468,6 +495,7 @@ export function buildSidebarThreadMenuItems(
       ),
     ],
     [
+      ...(state.branch ? [newThreadOnBranchItem(state.branch, resolve)] : []),
       ...(state.canPopout
         ? [
             {
@@ -539,13 +567,7 @@ export function buildThreadActionMenuItems(
         ]
       : []),
     ...(state.branch
-      ? [
-          {
-            id: "new-thread-on-branch" as const,
-            label: resolve(msg`New thread on ${{ branch: state.branch }}`),
-            icon: "message-square-plus",
-          },
-        ]
+      ? [{ ...newThreadOnBranchItem(state.branch, resolve), icon: "message-square-plus" }]
       : []),
     ...(state.supports.pinning
       ? [
@@ -602,6 +624,9 @@ export function buildThreadActionMenuItems(
       : []),
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")), icon: "mail-open" }]
+      : []),
+    ...(state.canShareWithGuest
+      ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest")), icon: "user-plus" }]
       : []),
     ...(state.canMoveWorkspace
       ? [
@@ -667,6 +692,7 @@ export function buildThreadActionMenuItems(
       icon: "copy",
       children: copyChildren(state.branch, resolve),
     },
+    { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },
     {
       id: "archive",
       label: resolve(msg("Archive thread")),

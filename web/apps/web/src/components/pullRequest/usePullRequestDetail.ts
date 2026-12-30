@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { resolvePullRequestDetailChecks } from "~/components/pullRequest/compat/pull-request-checks";
+import { resolvePullRequestDetailChecks } from "@falq/client-runtime/pull-request-checks";
 import { pullRequestPendingEditsFor } from "@falq/client-runtime/state/pull-requests";
 import { AuthSourceControlWriteScope } from "@falq/contracts/auth";
 import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";

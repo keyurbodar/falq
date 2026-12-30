@@ -113,7 +113,7 @@ export function issueLabelsAfterPicks(
   return [...names.filter((name) => !removed.has(name)), ...add.map((label) => label.name)];
 }
 
-export const issueAssigneeHeld = (detail: Assigned, candidate: IssueAssigneeCandidate) =>
+const issueAssigneeHeld = (detail: Assigned, candidate: IssueAssigneeCandidate) =>
   detail.assignees.some((actor) => sameLogin(actor, candidate));
 
 /** A single-assignee draft holds just the last choice, including an explicit uncheck. */

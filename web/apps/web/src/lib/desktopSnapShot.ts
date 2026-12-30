@@ -2,6 +2,11 @@ import type { DesktopBridge } from "@falq/contracts/ipc";
 
 const SNAP_SHOT_FOCUS_EVENT = "t3code:focus-composer";
 
+export function dispatchSnapShotComposerFocus(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new Event(SNAP_SHOT_FOCUS_EVENT));
+}
+
 export function subscribeSnapShotComposerFocus(listener: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   window.addEventListener(SNAP_SHOT_FOCUS_EVENT, listener);

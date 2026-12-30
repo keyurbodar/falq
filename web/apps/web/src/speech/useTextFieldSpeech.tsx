@@ -41,6 +41,7 @@ export function useTextFieldSpeech(input: {
     label: input.label,
     persistentDraft: input.persistentDraft,
     disabled: input.disabled,
+    offerSetup: false,
     readsActivity: false,
     readDraft: () => {
       const field = latest.current.textareaRef.current;
@@ -65,7 +66,6 @@ export function useTextFieldSpeech(input: {
     speech,
     disabled: input.disabled ?? false,
     terminalOpen: false,
-    modelPickerOpen: false,
     targetRef: input.textareaRef,
   });
   return { ...speech, ownerKey: input.ownerKey, shortcutLabel };

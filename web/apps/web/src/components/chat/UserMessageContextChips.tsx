@@ -4,7 +4,7 @@ import type { MessageResolver } from "~/i18n/messages";
 import { useNativeFileDrag } from "../../useNativeFileDrag";
 import { resolvePathLinkTarget } from "@falq/shared/fileLinks";
 import { documentChipKindForFileName } from "~/pierre-icons";
-import { PullRequestGlyph } from "../git/pullRequestIcons";
+import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { ReadOnlySourcePreview } from "../files/AttachmentFilePreview";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { readThreadShell } from "~/state/entities";

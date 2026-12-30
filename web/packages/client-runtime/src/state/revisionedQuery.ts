@@ -24,7 +24,7 @@ const lastReadOf = (lastRead: LastRead, registry: AtomRegistry.AtomRegistry) => 
 // A query's own node can go with its last reader while the atom it takes its value from
 // (an environment query's cache, on an idle TTL) still holds the value. `has` finds it there.
 const isCached = (registry: AtomRegistry.AtomRegistry, query: Atom.Atom<unknown>) =>
-  registry.has(query);
+  registry.getNodes().has(query);
 
 const isWaiting = (value: unknown) => AsyncResult.isAsyncResult(value) && value.waiting;
 

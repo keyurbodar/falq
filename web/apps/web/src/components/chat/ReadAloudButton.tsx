@@ -1,11 +1,11 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { useGT } from "gt-react";
 import { Volume2Icon } from "lucide-react";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { ReadAloudSettings } from "@falq/contracts/readAloud";
 import { useClientSettings } from "../../hooks/useSettings";
 import { readAloudButtonAction } from "@falq/client-runtime/read-aloud";
-import { getLoadedReadAloud, loadReadAloud, type LoadedReadAloud } from "./ReadAloudLazy";
+import { readAloudController, warmReadAloud } from "../../speech/readAloud";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
@@ -13,8 +13,8 @@ import { threadLinkOrigins } from "./MarkdownThreadLink";
 
 /** Shows `title` and the error when reading message `id` failed. */
 export function toastReadAloudError(id: string, title: string) {
-  const result = getLoadedReadAloud()?.readAloud.readAloudController.getSnapshot();
-  if (result?.id === id && result.status === "error")
+  const result = readAloudController.getSnapshot();
+  if (result.id === id && result.status === "error")
     toastManager.add({ type: "error", title, description: result.error });
 }
 
@@ -29,26 +29,7 @@ type ReadAloudButtonProps = {
 export function ReadAloudButton(props: ReadAloudButtonProps) {
   const settings = useClientSettings((value) => value.readAloud);
   if (settings.provider === "off") return null;
-  return <LazyEnabledReadAloudButton {...props} settings={settings} />;
-}
-
-function LazyEnabledReadAloudButton(props: ReadAloudButtonProps & { settings: ReadAloudSettings }) {
-  const [mod, setMod] = useState<LoadedReadAloud | null>(getLoadedReadAloud);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Loads the read-aloud module lazily once read-aloud is enabled.
-  useEffect(() => {
-    if (mod) return;
-    let active = true;
-    void loadReadAloud()
-      .then((loaded) => {
-        if (active) setMod(loaded);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [mod]);
-  if (!mod) return null;
-  return <EnabledReadAloudButton {...props} mod={mod} />;
+  return <EnabledReadAloudButton {...props} settings={settings} />;
 }
 
 function EnabledReadAloudButton({
@@ -57,9 +38,7 @@ function EnabledReadAloudButton({
   settings,
   environmentId,
   windowsDrivePaths,
-  mod,
-}: ReadAloudButtonProps & { settings: ReadAloudSettings; mod: LoadedReadAloud }) {
-  const { readAloudController, warmReadAloud } = mod.readAloud;
+}: ReadAloudButtonProps & { settings: ReadAloudSettings }) {
   const action = useSyncExternalStore(readAloudController.subscribe, () =>
     readAloudButtonAction(readAloudController.getSnapshot(), id),
   );

@@ -1,5 +1,15 @@
-import { registerFuzzyBatchRankerLoader } from "@falq/shared/searchRanking";
 import { registerBloodVtBackendLoader } from "@falq/terminal-ghostty/runtime";
+
+type FuzzyBatchRankerLoader = (() => Promise<unknown>) | null;
+let fuzzyRankerLoader: FuzzyBatchRankerLoader = null;
+
+export function registerFuzzyBatchRankerLoader(loader: FuzzyBatchRankerLoader): void {
+  fuzzyRankerLoader = loader;
+}
+
+export function getRegisteredFuzzyBatchRankerLoader(): FuzzyBatchRankerLoader {
+  return fuzzyRankerLoader;
+}
 
 /**
  * Registers lazy loaders for `falq-compute.wasm` without eagerly fetching the WASM binary at boot.

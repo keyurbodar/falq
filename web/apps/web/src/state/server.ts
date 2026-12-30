@@ -13,34 +13,26 @@ import {
   presentConnectionState,
   type EnvironmentPresentation,
 } from "@falq/client-runtime/connection";
-import {
-  createServerEnvironmentAtoms,
-  nudgeReconnectDuringUpdateRestart,
-} from "@falq/client-runtime/state/server";
+import { createServerEnvironmentAtoms } from "@falq/client-runtime/state/server";
+import { createOutdatedServerUpdateCommand } from "@falq/client-runtime/state/outdatedServerUpdate";
 import { createEnvironmentServerConfigsAtom } from "@falq/client-runtime/state/shell";
 import { mergeWithDefaultKeybindings } from "@falq/shared/keybindings";
-import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as Stream from "effect/Stream";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
+import { isConnectedWithConfig } from "../components/settings/scopedSettings";
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
-import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentAtomList } from "./environmentAtomList";
 import { primaryEnvironmentIdAtom, localEnvironmentIdAtom } from "./primaryEnvironment";
 import { environmentSession } from "./session";
 import { reuseProvidersIgnoringCheckedAt } from "./serverProviders.logic";
 import {
-  reuseProviderUpdateCandidates,
   type ProviderUpdateCandidate,
-} from "../components/ProviderUpdateLaunchNotification.logic";
-
-const isConnectedWithConfig = (
-  environment: Pick<EnvironmentPresentation, "connection" | "serverConfig">,
-) => environment.connection.phase === "connected" && environment.serverConfig !== null;
+  uncheckedProviderNames,
+} from "@falq/client-runtime/provider-update-all";
+import { reuseProviderUpdateCandidates } from "../components/ProviderUpdateLaunchNotification.logic";
 
 export const serverEnvironment = createServerEnvironmentAtoms(connectionAtomRuntime, {
   initialConfigValueAtom: environmentSession.initialConfigValueAtom,
@@ -50,6 +42,7 @@ export const environmentUpdateStatesAtom = environmentAtomList(
   "web-environment-update-states",
   serverEnvironment.updateStateAtom,
 );
+export const updateOutdatedServer = createOutdatedServerUpdateCommand(connectionAtomRuntime);
 export const environmentServerConfigsAtom = createEnvironmentServerConfigsAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   serverConfigValueAtom: serverEnvironment.configValueAtom,
@@ -245,9 +238,9 @@ export const themeServerSettingsAtom = Atom.make(
   (get): ServerSettings => get(themeServerConfigAtom)?.settings ?? DEFAULT_SERVER_SETTINGS,
 ).pipe(Atom.withLabel("web-theme-server-settings"));
 
-function sameProviderMaps(
-  left: ReadonlyMap<EnvironmentId, ReadonlyArray<ServerProvider>>,
-  right: ReadonlyMap<EnvironmentId, ReadonlyArray<ServerProvider>>,
+function sameProviderMaps<T>(
+  left: ReadonlyMap<EnvironmentId, T>,
+  right: ReadonlyMap<EnvironmentId, T>,
 ): boolean {
   if (left.size !== right.size) return false;
   for (const [environmentId, providers] of left) {
@@ -304,6 +297,26 @@ export const providerUpdateCandidatesByEnvironmentAtom = Atom.make((get) => {
   return previous !== null && sameProviderMaps(previous, next) ? previous : next;
 }).pipe(Atom.withLabel("web-provider-update-candidates-by-environment"));
 
+// A string per environment, so usage, model and progress pushes do not re-render its readers.
+const environmentUncheckedProvidersAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get): string =>
+    uncheckedProviderNames(
+      get(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS,
+    ),
+  ).pipe(Atom.withLabel(`web-unchecked-providers:${environmentId}`)),
+);
+
+/** Providers T3 Code could update, by environment, whose latest version it could not look up. */
+export const uncheckedProvidersByEnvironmentAtom = Atom.make((get) => {
+  const next = new Map<EnvironmentId, string>();
+  for (const environmentId of get(environmentCatalog.catalogValueAtom).entries.keys()) {
+    const names = get(environmentUncheckedProvidersAtom(environmentId));
+    if (names !== "") next.set(environmentId, names);
+  }
+  const previous = Option.getOrNull(get.self<ReadonlyMap<EnvironmentId, string>>());
+  return previous !== null && sameProviderMaps(previous, next) ? previous : next;
+}).pipe(Atom.withLabel("web-unchecked-providers-by-environment"));
+
 export const providersByEnvironmentIgnoringCheckedAtAtom = Atom.make((get) => {
   const next = new Map<EnvironmentId, ReadonlyArray<ServerProvider>>();
   for (const environmentId of get(environmentCatalog.catalogValueAtom).entries.keys()) {
@@ -328,6 +341,16 @@ export function latestProviderCheckedAt(
   );
 }
 
+export const providerManualRefreshStampAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make<{
+    readonly refreshedAt: string;
+    readonly serverCheckedAt: string | null;
+  } | null>(null).pipe(
+    Atom.keepAlive,
+    Atom.withLabel(`web-provider-manual-refresh-stamp:${environmentId}`),
+  ),
+);
+
 export function createProviderLastCheckedAtAtom(
   providersAtom: Atom.Atom<ReadonlyArray<Pick<ServerProvider, "checkedAt">> | null>,
   manualRefreshStampAtom: Atom.Atom<{
@@ -347,18 +370,9 @@ export function createProviderLastCheckedAtAtom(
   });
 }
 
-export function startUpdateRestartReconnectNudge(environmentId: EnvironmentId): () => void {
-  return Effect.runCallback(
-    nudgeReconnectDuringUpdateRestart({
-      stateChanges: AtomRegistry.toStream(
-        appAtomRegistry,
-        environmentCatalog.stateAtom(environmentId),
-      ).pipe(
-        Stream.map((state) => AsyncResult.getOrElse(state, () => AVAILABLE_CONNECTION_STATE)),
-      ),
-      retryNow: environmentCatalog.retryNow
-        .run(appAtomRegistry, environmentId)
-        .pipe(Effect.ignoreCause),
-    }),
-  );
-}
+export const providerLastCheckedAtAtom = Atom.family((environmentId: EnvironmentId) =>
+  createProviderLastCheckedAtAtom(
+    serverEnvironment.providersValueAtom(environmentId),
+    providerManualRefreshStampAtom(environmentId),
+  ).pipe(Atom.withLabel(`web-provider-last-checked-at:${environmentId}`)),
+);

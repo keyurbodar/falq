@@ -10,13 +10,15 @@ import { getThemeDefinition } from "../themePalette";
 import {
   ADDON_ICON_CLASS,
   ITEM_ICON_CLASS,
+  type CommandPaletteActionItem,
   type CommandPaletteSubmenuItem,
 } from "./CommandPalette.logic";
+import { toggleThemeEditorForTheme } from "./settings/themeEditorStore";
 import {
   STANDARD_THEME_CARDS,
   getThemeCardDefinition,
   ThemePreviewCircle,
-} from "./ThemePreviewCircles";
+} from "./settings/ThemePreviewCircles";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 
 export const APPEARANCE_OPTIONS = [
@@ -154,5 +156,21 @@ export function useCommandPaletteThemeItems() {
     ],
   };
 
-  return { changeThemeItem, changeAppearanceItem };
+  const themeEditorItem: CommandPaletteActionItem = {
+    kind: "action",
+    value: "action:theme-editor",
+    searchTerms: ["theme", "appearance", "colors", "palette", "customize"],
+    title: gt`Toggle theme editor`,
+    icon: <PaletteIcon className={ITEM_ICON_CLASS} />,
+    shortcutCommand: "themeEditor.toggle",
+    run: async () => {
+      toggleThemeEditorForTheme({
+        theme,
+        themeHalves,
+        initialAppearance: resolvedTheme,
+      });
+    },
+  };
+
+  return { changeThemeItem, changeAppearanceItem, themeEditorItem };
 }

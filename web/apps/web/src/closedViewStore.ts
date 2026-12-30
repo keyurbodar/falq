@@ -62,6 +62,7 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
   switch (surface.kind) {
     case "diff":
     case "files":
+    case "pull-requests":
     case "subagents":
       return surface.id === surface.kind;
     case "preview":
@@ -73,12 +74,42 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
         Number.isSafeInteger(surface.revealRequestId) &&
         (surface.attachment === undefined || isAttachment(surface.attachment))
       );
+    case "device":
+      return (
+        (surface.title === undefined || typeof surface.title === "string") &&
+        (surface.target === undefined ||
+          (surface.target !== null &&
+            typeof surface.target.hostId === "string" &&
+            typeof surface.target.deviceId === "string" &&
+            typeof surface.target.name === "string" &&
+            (surface.target.platform === "ios" || surface.target.platform === "android")))
+      );
     case "thread":
       return typeof surface.threadId === "string" && surface.id === `thread:${surface.threadId}`;
     case "linked-thread":
       return (
         (surface.title === null || typeof surface.title === "string") &&
         decodeLinkedThreadSurface(surface)?.id === surface.id
+      );
+    case "pull-request":
+      return (
+        typeof surface.projectId === "string" &&
+        typeof surface.repository === "string" &&
+        Number.isSafeInteger(surface.number) &&
+        surface.number > 0 &&
+        (surface.environmentId === undefined || typeof surface.environmentId === "string") &&
+        (surface.host === undefined || typeof surface.host === "string") &&
+        (surface.url === undefined || typeof surface.url === "string")
+      );
+    case "issue":
+      return (
+        typeof surface.projectId === "string" &&
+        typeof surface.tracker === "string" &&
+        typeof surface.scope === "string" &&
+        typeof surface.key === "string" &&
+        (surface.environmentId === undefined || typeof surface.environmentId === "string") &&
+        (surface.host === undefined || typeof surface.host === "string") &&
+        (surface.url === undefined || typeof surface.url === "string")
       );
     case "workflow-run":
       return (

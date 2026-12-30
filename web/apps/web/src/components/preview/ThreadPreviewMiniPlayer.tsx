@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@falq/client-runtime/errors";
 
 import type { ScopedThreadRef } from "@falq/contracts/environment";
@@ -36,6 +37,7 @@ import { cn } from "~/lib/utils";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import {
   type PreviewMiniPlayerSize,
+  type PreviewMiniPlayerSource,
   type PreviewMiniPlayerState,
   browserMiniPlayerSource,
   previewMiniPlayerSourceKey,
@@ -44,7 +46,10 @@ import {
 } from "~/previewMiniPlayerStore";
 import { whenPreviewTabKnown } from "~/previewStateStore";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { useDeviceState } from "~/state/device";
 
+import { deviceStreamScreenAtom } from "../device/deviceStreamScreen";
+import { DeviceStreamView } from "../device/DeviceStreamView";
 import { previewBridge } from "./previewBridge";
 import { PreviewUnreachable } from "./PreviewUnreachable";
 import { showPreviewPopup } from "./showPreviewPopup";
@@ -57,10 +62,15 @@ import {
   PREVIEW_MINI_PLAYER_CORNER_RADIUS,
   PREVIEW_MINI_PLAYER_WEBVIEW_Z_INDEX,
   type PreviewMiniPlayerFrame,
+  type PreviewMiniPlayerSourceSize,
+  resolveDeviceMiniPlayerCornerRadius,
+  resolveDeviceMiniPlayerSourceSize,
 } from "./previewMiniPlayerLayout";
 import {
+  miniPlayerDeviceViewId,
   streamedSourceKey,
   useBrowserMiniPlayerSource,
+  useControlBarHeight,
   useHeldSourceSize,
   useStreamedSourceSize,
 } from "./threadPreviewMiniPlayerState";
@@ -70,6 +80,8 @@ interface Props {
   readonly threadRef: ScopedThreadRef;
   readonly miniPlayer: PreviewMiniPlayerState;
 }
+
+const frameCornerRadius = () => PREVIEW_MINI_PLAYER_CORNER_RADIUS;
 
 const RESIZE_HANDLES: ReadonlyArray<{
   readonly direction: BrowserViewportResizeDirection;
@@ -86,11 +98,19 @@ const RESIZE_HANDLES: ReadonlyArray<{
 ];
 
 export function ThreadPreviewMiniPlayer({ threadRef, miniPlayer }: Props) {
-  return (
+  const { source } = miniPlayer;
+  return source.kind === "browser" ? (
     <BrowserMiniPlayer
-      key={miniPlayer.source.tabId}
+      key={source.tabId}
       threadRef={threadRef}
-      tabId={miniPlayer.source.tabId}
+      tabId={source.tabId}
+      miniPlayer={miniPlayer}
+    />
+  ) : (
+    <DeviceMiniPlayer
+      key={previewMiniPlayerSourceKey(source)}
+      threadRef={threadRef}
+      source={source}
       miniPlayer={miniPlayer}
     />
   );
@@ -218,6 +238,7 @@ function BrowserMiniPlayer({
                   true,
                 )
               }
+              onControlBarHeight={(height) => useControlBarHeight.setState(height, true)}
               onPopup={(popupTabId) =>
                 foreign
                   ? whenPreviewTabKnown(threadRef, popupTabId, () =>
@@ -262,6 +283,65 @@ function BrowserMiniPlayer({
   );
 }
 
+function DeviceMiniPlayer({
+  threadRef,
+  source,
+  miniPlayer,
+}: Props & { readonly source: Extract<PreviewMiniPlayerSource, { kind: "device" }> }) {
+  const gt = useGT();
+  const { state: deviceState } = useDeviceState(threadRef.environmentId);
+  const viewId = miniPlayerDeviceViewId(threadRef, source);
+  const screen = useAtomValue(deviceStreamScreenAtom(viewId));
+  const sourceSize = resolveDeviceMiniPlayerSourceSize(source.platform, screen);
+  const device = deviceState.devices.find(
+    (entry) => entry.hostId === source.hostId && entry.id === source.deviceId,
+  );
+  const host = deviceState.hosts.find((entry) => entry.id === source.hostId);
+  const hostLabel = host?.label ?? gt`Device host`;
+  const cornerRadius = (player: PreviewMiniPlayerSize) =>
+    resolveDeviceMiniPlayerCornerRadius(source.platform, player);
+
+  const openInPanel = () => {
+    usePreviewMiniPlayerStore.getState().close(threadRef);
+    useRightPanelStore.getState().openDevice(threadRef, {
+      hostId: source.hostId,
+      deviceId: source.deviceId,
+      platform: source.platform,
+      name: source.name,
+    });
+  };
+
+  return (
+    <MiniPlayerShell
+      threadRef={threadRef}
+      miniPlayer={miniPlayer}
+      sourceSize={sourceSize}
+      label={gt`Floating device preview`}
+      onOpenInPanel={openInPanel}
+      cornerRadius={cornerRadius}
+    >
+      {() => (
+        <div
+          className="pointer-events-auto absolute inset-0 overflow-hidden rounded-[inherit]"
+          style={{ zIndex: PREVIEW_MINI_PLAYER_WEBVIEW_Z_INDEX }}
+        >
+          <DeviceStreamView
+            environmentId={threadRef.environmentId}
+            platform={source.platform}
+            deviceId={source.deviceId}
+            hostId={source.hostId}
+            deviceName={device?.name ?? source.name}
+            deviceDescription={`${hostLabel} · ${device?.version ?? source.platform}`}
+            visible
+            viewId={viewId}
+            serveSimOnly={host?.kind === "simlock"}
+          />
+        </div>
+      )}
+    </MiniPlayerShell>
+  );
+}
+
 /** Match native clipping and DOM radii to align their separately composited edges. */
 function MiniPlayerShell({
   threadRef,
@@ -271,16 +351,18 @@ function MiniPlayerShell({
   onOpenInPanel,
   pillActions,
   recording = false,
+  cornerRadius = frameCornerRadius,
   children,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly miniPlayer: PreviewMiniPlayerState;
-  readonly sourceSize: PreviewMiniPlayerSize;
+  readonly sourceSize: PreviewMiniPlayerSourceSize;
   readonly label: string;
   /** Absent for another thread's browser, which the host's panel cannot hold. */
   readonly onOpenInPanel: (() => void) | undefined;
   readonly pillActions?: ReactNode;
   readonly recording?: boolean;
+  readonly cornerRadius?: (frame: PreviewMiniPlayerSize) => number;
   readonly children: (frame: PreviewMiniPlayerFrame) => ReactNode;
 }) {
   const gt = useGT();
@@ -308,7 +390,7 @@ function MiniPlayerShell({
   const heldSourceKey = streamedSourceKey(threadRef, sourceKey);
   const frame = canvas?.previewKey === sourceKey ? canvas.layout.frame : null;
 
-  const radius = PREVIEW_MINI_PLAYER_CORNER_RADIUS;
+  const radius = frame ? cornerRadius(frame) : PREVIEW_MINI_PLAYER_CORNER_RADIUS;
   const pillInset = Math.max(8, Math.round(radius * 0.55));
 
   const close = () => {

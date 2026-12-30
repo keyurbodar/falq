@@ -6,10 +6,10 @@ import { useThreadPopoutStore } from "./threadPopoutStore";
 type ConfirmDialogRequestOptions = ConfirmDialogOptions & {
   /** Scrolls between the question and the buttons. */
   readonly details?: ReactNode;
-  /** `details` as plain text, for the dialog that shows only text. */
-  readonly detailsText?: string;
-  /** Renders in the extension-proof sealed dialog when extensions are active. */
-  readonly sealed?: boolean;
+  /** Plain-text detail shown in sealed dialogs while extensions are active. */
+  readonly detailsText?: string | undefined;
+  /** Route through the sealed prompt surface when extensions are active. */
+  readonly sealed?: boolean | undefined;
 };
 
 type Confirmation = {
@@ -26,11 +26,11 @@ type ConfirmDialogState =
   | { readonly status: "idle" }
   | (Confirmation & { readonly status: "confirming" | "closing" });
 
-let lastConfirmationId = 0;
 const idleState: ConfirmDialogState = { status: "idle" };
 
 function createConfirmDialogQueue() {
   let state: ConfirmDialogState = idleState;
+  let nextId = 1;
   const pending: Array<Confirmation & { resolve: (confirmed: boolean) => void }> = [];
   const listeners = new Set<() => void>();
 
@@ -42,8 +42,8 @@ function createConfirmDialogQueue() {
   function showNext() {
     const next = pending[0];
     if (!next) return publish(idleState);
-    const { resolve: _resolve, ...confirmation } = next;
-    publish({ status: "confirming", ...confirmation });
+    const { id, message, variant, initialFocus, details, detailsText, sealed } = next;
+    publish({ status: "confirming", id, message, variant, initialFocus, details, detailsText, sealed });
   }
 
   function reset() {
@@ -64,13 +64,13 @@ function createConfirmDialogQueue() {
       if (listeners.size === 0) return undefined;
       return new Promise<boolean>((resolve) => {
         pending.push({
-          id: ++lastConfirmationId,
+          id: nextId++,
           message,
           variant: options?.variant ?? "default",
           initialFocus: options?.initialFocus,
           details: options?.details,
           detailsText: options?.detailsText,
-          sealed: options?.sealed === true,
+          sealed: options?.sealed ?? false,
           resolve,
         });
         if (state.status === "idle") showNext();

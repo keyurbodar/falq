@@ -1,12 +1,12 @@
 import type { PullRequestContextMetadata } from "@falq/contracts/composerContext";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import { useGT, useMessages, select } from "gt-react";
 import { ArrowRightIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
 
-import { changeRequestTermKind } from "./git/changeRequestTerm";
-import { resolvePullRequestState } from "./git/pullRequestPresentation";
+import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
+import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 
 export function PullRequestContextDetails({ metadata }: { metadata: PullRequestContextMetadata }) {
   const gt = useGT();

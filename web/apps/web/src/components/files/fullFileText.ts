@@ -1,18 +1,26 @@
 import { useAtomValue } from "@effect/atom-react";
 import { createLegacyTextEncodingDetector } from "@falq/shared/filePreview";
-import { splitMarkdown, type SplitMarkdown } from "@falq/shared/markdownChunks";
+import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Stream from "effect/Stream";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import { useState } from "react";
 
+import { connectionAtomRuntime } from "~/connection/runtime";
 import { useClientSettings } from "~/hooks/useSettings";
 
 import { FULL_TEXT_MAX_BYTES, RENDERED_MAX_LINES } from "./largeTextProtocol";
+import { markdownPieces, type MarkdownPiece } from "./markdownPieces";
 
 // A slow download swaps in what has arrived this often, so the reader is not left at 1 MB.
-const SWAP_INTERVAL_MS = 1_000;
+const SWAP_INTERVAL = "1 second";
 // Switching back to a recently closed file reuses its text instead of downloading it again.
 const RECENT_FILE_TTL_MS = 60_000;
 
-export interface Downloaded {
+interface Downloaded {
   readonly text: string;
   readonly lines: number;
   readonly cr: boolean;
@@ -57,129 +65,49 @@ function decodeLegacy(chunks: ReadonlyArray<Uint8Array>): string | null {
   return strict(detector.encoding());
 }
 
-/**
- * A file's text so far, yielding at most once per interval and ending at its whole text or past a
- * cap. Uses native `fetch` directly (no Effect HTTP tracer spans) so signed asset URLs stay out of
- * traces.
- */
-export async function* downloadText(
-  src: string,
-  options?: {
-    readonly signal?: AbortSignal;
-    readonly fetchImpl?: typeof fetch;
-    readonly swapIntervalMs?: number;
-  },
-): AsyncGenerator<Downloaded, void, void> {
-  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
-  const swapIntervalMs = options?.swapIntervalMs ?? SWAP_INTERVAL_MS;
-  const response = await fetchFn(src, {
-    cache: "no-store",
-    ...(options?.signal ? { signal: options.signal } : {}),
+// UTF-8 as it arrives, dropping a leading BOM as the 1 MB preview read does. Once the download
+// ends, text with replacement characters that reads as GBK or CP949 is swapped for that text.
+const decodeText = <E, R>(bytes: Stream.Stream<Uint8Array, E, R>) =>
+  Stream.suspend(() => {
+    const chunks: Array<Uint8Array> = [];
+    let replaced = false;
+    return bytes.pipe(
+      Stream.tap((chunk) => Effect.sync(() => chunks.push(chunk))),
+      Stream.decodeText,
+      Stream.tap((text) => Effect.sync(() => (replaced ||= text.includes("\uFFFD")))),
+      Stream.concat(
+        Stream.suspend(() => {
+          const whole = replaced ? decodeLegacy(chunks) : null;
+          return whole === null ? Stream.empty : Stream.make({ whole });
+        }),
+      ),
+    );
   });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
-  const reader = response.body?.getReader();
-  const chunks: Array<Uint8Array> = [];
-  const decoder = new TextDecoder("utf-8", { ignoreBOM: false });
-  let file = EMPTY;
-  let replaced = false;
-  let lastYieldAt = Date.now();
-  let dirty = false;
 
-  if (reader) {
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        chunks.push(value);
-        const text = decoder.decode(value, { stream: true });
-        if (text.length > 0) {
-          replaced ||= text.includes("\uFFFD");
-          file = append(text, file);
-          dirty = true;
-          if (tooLarge(file)) {
-            await reader.cancel().catch(() => undefined);
-            yield file;
-            return;
-          }
-          const now = Date.now();
-          if (now - lastYieldAt >= swapIntervalMs) {
-            yield file;
-            lastYieldAt = now;
-            dirty = false;
-          }
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  } else {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > 0) {
-      chunks.push(bytes);
-      const text = decoder.decode(bytes, { stream: true });
-      if (text.length > 0) {
-        replaced ||= text.includes("\uFFFD");
-        file = append(text, file);
-        dirty = true;
-      }
-    }
-  }
-
-  const tail = decoder.decode();
-  if (tail.length > 0) {
-    replaced ||= tail.includes("\uFFFD");
-    file = append(tail, file);
-    dirty = true;
-  }
-  if (!tooLarge(file) && replaced) {
-    const whole = decodeLegacy(chunks);
-    if (whole !== null) {
-      file = append(whole);
-      dirty = true;
-    }
-  }
-  if (dirty || file === EMPTY) {
-    yield file;
-  }
-}
-
-type FullFileDownloadState =
-  | { readonly status: "loading" }
-  | { readonly status: "progress"; readonly file: Downloaded }
-  | { readonly status: "done"; readonly file: Downloaded }
-  | { readonly status: "failed" };
+/** A file's text so far, at most once per interval, ending at its whole text or past a cap. */
+export const downloadText = (src: string) =>
+  HttpClient.get(src).pipe(
+    Effect.flatMap(HttpClientResponse.filterStatusOk),
+    Effect.map((response) => response.stream),
+    Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
+    // The asset token is a path segment, which span URL redaction keeps.
+    Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+    Stream.unwrap,
+    decodeText,
+    Stream.scan(
+      () => EMPTY,
+      (file, part) => (typeof part === "string" ? append(part, file) : append(part.whole)),
+    ),
+    Stream.takeUntil(tooLarge),
+    Stream.groupedWithin(Number.MAX_SAFE_INTEGER, SWAP_INTERVAL),
+    Stream.map((swaps) => swaps[swaps.length - 1]!),
+  );
 
 /** `src` is the asset URL with its revision, so a changed file downloads again. */
 const fullFileTextAtom = Atom.family((src: string) =>
-  Atom.make<FullFileDownloadState>((get) => {
-    const controller = new AbortController();
-    get.addFinalizer(() => controller.abort());
-    void (async () => {
-      let latest = EMPTY;
-      try {
-        for await (const file of downloadText(src, { signal: controller.signal })) {
-          if (controller.signal.aborted) return;
-          latest = file;
-          if (tooLarge(file)) {
-            get.setSelf({ status: "done", file });
-            return;
-          }
-          get.setSelf({ status: "progress", file });
-        }
-        if (!controller.signal.aborted) {
-          get.setSelf({ status: "done", file: latest });
-        }
-      } catch {
-        if (!controller.signal.aborted) {
-          get.setSelf({ status: "failed" });
-        }
-      }
-    })();
-    return { status: "loading" };
-  }).pipe(Atom.setIdleTTL(RECENT_FILE_TTL_MS), Atom.withLabel(`full-file-text:${src}`)),
+  connectionAtomRuntime
+    .atom(downloadText(src))
+    .pipe(Atom.setIdleTTL(RECENT_FILE_TTL_MS), Atom.withLabel(`full-file-text:${src}`)),
 );
 
 export type FullFileText =
@@ -189,25 +117,25 @@ export type FullFileText =
 
 /** A file past the 1 MB read: the preview at once, then the full file as it downloads. */
 export function useFullFileText(src: string, preview: string): FullFileText {
-  const state = useAtomValue(fullFileTextAtom(src));
-  if (state.status === "failed") return "failed";
-  if (state.status === "loading") return { text: preview, done: false };
-  if (tooLarge(state.file)) return "too-large";
-  if (state.status === "done") return { text: state.file.text, done: true };
+  const result = useAtomValue(fullFileTextAtom(src));
+  if (AsyncResult.isFailure(result)) return "failed";
+  if (!AsyncResult.isSuccess(result)) return { text: preview, done: false };
+  if (tooLarge(result.value)) return "too-large";
+  if (!result.waiting) return { text: result.value.text, done: true };
   // Whole lines only, so the last row does not flicker as it fills in; the first swap can still
   // hold less than the preview already shows.
-  const raw = state.file.text;
+  const raw = result.value.text;
   const text = raw.slice(0, Math.max(raw.lastIndexOf("\n"), raw.lastIndexOf("\r")) + 1);
   return { text: text.length >= preview.length ? text : preview, done: false };
 }
 
-/** The finished text's Markdown pieces, kept as long as its text; splitting 12 MB takes 0.5 s. */
+/** The finished text's Markdown pieces, kept as long as its text; parsing 12 MB takes over 100 ms. */
 const makeFullFileMarkdownAtom = (math: boolean) =>
   Atom.family((src: string) =>
     Atom.make((get) => {
-      const state = get(fullFileTextAtom(src));
-      return state.status === "done" && !tooLarge(state.file)
-        ? splitMarkdown(state.file.text, undefined, { math, mathHtmlBlocks: true })
+      const result = get(fullFileTextAtom(src));
+      return AsyncResult.isSuccess(result) && !result.waiting && !tooLarge(result.value)
+        ? markdownPieces(result.value.text, math)
         : null;
     }).pipe(Atom.setIdleTTL(RECENT_FILE_TTL_MS), Atom.withLabel(`full-file-markdown:${src}`)),
   );
@@ -216,9 +144,13 @@ const fullFileMarkdownAtoms = {
   text: makeFullFileMarkdownAtom(false),
 };
 
-/** Markdown pieces of the text so far; a finished file's are split once and kept. */
-export function useFullFileMarkdown(src: string, text: string): SplitMarkdown {
+/** Markdown pieces of the text so far; a finished file is parsed once and kept. */
+export function useFullFileMarkdown(src: string, text: string): readonly MarkdownPiece[] {
   const math = useClientSettings((settings) => settings.mathRenderingEnabled);
-  const atom = fullFileMarkdownAtoms[math ? "math" : "text"](src);
-  return useAtomValue(atom) ?? splitMarkdown(text, undefined, { math, mathHtmlBlocks: true });
+  const finished = useAtomValue(fullFileMarkdownAtoms[math ? "math" : "text"](src));
+  // A parse reads all the text so far, so a download shows more only once it has doubled.
+  const [parsed, setParsed] = useState(text);
+  const next = text.length >= 2 * parsed.length ? text : parsed;
+  if (next !== parsed) setParsed(next);
+  return finished ?? markdownPieces(next, math);
 }

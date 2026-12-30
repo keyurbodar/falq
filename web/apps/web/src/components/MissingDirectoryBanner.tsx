@@ -214,9 +214,9 @@ export function MissingDirectoryBanner({
     const result = await recoverDirectory({
       action: "recreate",
       path: normalizedPath,
-      projectId,
-      threadId,
-      connection,
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(threadId !== undefined ? { threadId } : {}),
+      ...(connection !== undefined ? { connection } : {}),
     });
     setBusyAction(null);
     if (result.ok) {
@@ -239,9 +239,9 @@ export function MissingDirectoryBanner({
       action: "relocate",
       path: normalizedPath,
       newPath: target,
-      projectId,
-      threadId,
-      connection,
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(threadId !== undefined ? { threadId } : {}),
+      ...(connection !== undefined ? { connection } : {}),
     });
     setBusyAction(null);
     if (result.ok) {

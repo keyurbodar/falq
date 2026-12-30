@@ -14,17 +14,11 @@ const cMaps = import.meta.glob<string>("../../../node_modules/pdfjs-dist/cmaps/*
   import: "default",
   eager: true,
 });
-const wasm = import.meta.glob<string>(
-  [
-    "../../../node_modules/pdfjs-dist/wasm/*.{wasm,js}",
-    "!../../../node_modules/pdfjs-dist/wasm/quickjs-eval.wasm",
-  ],
-  {
-    query: "?url",
-    import: "default",
-    eager: true,
-  },
-);
+const wasm = import.meta.glob<string>("../../../node_modules/pdfjs-dist/wasm/*.{wasm,js}", {
+  query: "?url",
+  import: "default",
+  eager: true,
+});
 
 export async function readPdfBinaryAsset(
   url: string,

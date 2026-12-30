@@ -24,9 +24,6 @@ export const browserTraceUploadAtom = Atom.make((get) => {
   if (connection?.phase !== "connected") return null;
   const config = get(environmentSession.initialConfigValueAtom(id));
   if (!config) return null;
-  // A host that records no traces has nowhere to put the browser's.
-  const { localTracingEnabled, otlpTracesEnabled } = config.observability;
-  if (!localTracingEnabled && !otlpTracesEnabled) return null;
   if (
     get(environmentShell.statusAtom(id)) !== "live" &&
     Option.isNone(get(environmentShell.stateValueAtom(id)).error)

@@ -491,7 +491,10 @@ export function nextRejectedSecondaryBootstrap(
   return { signature, retryAtEpochMs: nowEpochMs + delayMs, delayMs };
 }
 
-function isRejectedBootstrapCredentialError(error: ConnectionAttemptError): boolean {
+function isRejectedBootstrapCredentialError(error: {
+  readonly _tag: string;
+  readonly reason?: string;
+}): boolean {
   return error._tag === "ConnectionBlockedError" && error.reason === "authentication";
 }
 

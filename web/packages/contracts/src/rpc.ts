@@ -374,6 +374,7 @@ import {
   PreviewStopLocalServerError,
   PreviewStopLocalServerInput,
   PreviewOpenInput,
+  PreviewReportOffscreenInput,
   PreviewReportStatusInput,
   PreviewResizeInput,
   PreviewAdjustInput,
@@ -2288,7 +2289,7 @@ const WsPreviewReportProfilesRpc = Rpc.make(WS_METHODS.previewReportProfiles, {
 });
 
 const WsPreviewReportStatusRpc = Rpc.make(WS_METHODS.previewReportStatus, {
-  payload: PreviewReportStatusInput,
+  payload: Schema.Union([PreviewReportStatusInput, PreviewReportOffscreenInput]),
   error: Schema.Union([PreviewError, EnvironmentAuthorizationError]),
 });
 
@@ -3098,29 +3099,3 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
 ).middleware(RpcScopeAuthorization);
-
-const WS_RPC_STREAM_METHODS: ReadonlySet<string> = new Set([
-  WS_METHODS.subscribeServerConfig,
-  WS_METHODS.subscribeServerLifecycle,
-  WS_METHODS.subscribeTerminalMetadata,
-  WS_METHODS.subscribeVcsStatus,
-  WS_METHODS.subscribeVcsBranch,
-  WS_METHODS.subscribeProjectClones,
-  WS_METHODS.subscribeWorktreeSetup,
-  WS_METHODS.subscribeAuthAccess,
-  WS_METHODS.subscribeResourceTelemetry,
-  ORCHESTRATION_V2_WS_METHODS.subscribeShell,
-  ORCHESTRATION_V2_WS_METHODS.subscribeThread,
-  ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
-  ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
-  ORCHESTRATION_V2_WS_METHODS.searchThreadStream,
-]);
-
-const WS_RPC_UNARY_METHODS: ReadonlySet<string> = new Set(Object.values(WS_METHODS));
-
-export const wsRpcMethodKind = (method: string): "unary" | "stream" | undefined =>
-  WS_RPC_STREAM_METHODS.has(method)
-    ? "stream"
-    : WS_RPC_UNARY_METHODS.has(method)
-      ? "unary"
-      : undefined;

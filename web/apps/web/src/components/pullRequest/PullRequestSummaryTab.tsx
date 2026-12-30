@@ -1,36 +1,11 @@
 import { pullRequestCommentPreview } from "./pullRequestMarkdown.logic";
-import { parsePullRequestAnchor } from "~/components/pullRequest/compat/pullRequestAnchor";
+import { parsePullRequestAnchor } from "@falq/shared/pullRequestAnchor";
 import { holdLinkedNodeInView, holdScrollTop } from "./holdLinkedNodeInView";
 import { useAtomValue } from "@effect/atom-react";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
-import type { WorkflowRunsAboutInput } from "@falq/contracts/workflow";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+import { workflowRunsAboutPullRequest } from "@falq/client-runtime/workflows";
 import { useAtomCommand } from "~/state/use-atom-command";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-
-function workflowRunsAboutPullRequest(
-  ref: Pick<PullRequestRef, "projectId" | "repository" | "number"> & {
-    readonly host?: string | undefined;
-  },
-  url: string,
-): WorkflowRunsAboutInput {
-  let host = ref.host;
-  if (host === undefined || host === "") {
-    try {
-      host = new URL(url).hostname;
-    } catch {
-      host = undefined;
-    }
-  }
-  return {
-    subject: url,
-    pullRequest: {
-      projectId: ref.projectId,
-      repository: ref.repository,
-      number: ref.number,
-      ...(host === undefined || host === "" ? {} : { host }),
-    },
-  };
-}
 import type { ScopedThreadRef } from "@falq/contracts/environment";
 import {
   type PullRequestComment,
@@ -49,6 +24,7 @@ import {
   TagIcon,
   UsersIcon,
 } from "lucide-react";
+import * as Schema from "effect/Schema";
 import { msg, T, useGT, useMessages, Var, plural, part, select, type Msg } from "gt-react";
 import {
   memo,
@@ -63,7 +39,7 @@ import {
 import { type MessageResolver } from "~/i18n/messages";
 
 import { pullRequestEnvironment } from "~/state/pullRequests";
-import { jsonCodec, useLocalStorage } from "~/hooks/useLocalStorage";
+import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
 import { LRUCache } from "~/lib/lruCache";
@@ -72,7 +48,7 @@ import { RelativeTime } from "~/components/RelativeTime";
 import { useClientSettings } from "~/hooks/useSettings";
 import { formatFullTimestamp } from "~/timestampFormat";
 
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { PullRequestEditButton } from "./PullRequestEditButton";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import {
@@ -113,6 +89,7 @@ import {
   pullRequestReviewOutcome,
   visibleBody,
   type PullRequestChatSubject,
+  type PullRequestCodeReveal,
   type PullRequestConversationItem,
   type PullRequestFinding,
 } from "./pullRequestDetail.logic";
@@ -123,7 +100,7 @@ import {
   settleDescriptionSave,
   startDescriptionSave,
   type DescriptionDraft,
-} from "~/components/pullRequest/compat/pull-request-editing";
+} from "@falq/client-runtime/pull-request-editing";
 import { setMarkdownTaskChecked } from "@falq/shared/markdownTaskEdits";
 import { PullRequestMarkdown } from "./PullRequestMarkdown";
 import { PullRequestCommentBody } from "./PullRequestCommentBody";
@@ -134,8 +111,9 @@ import {
   pullRequestCompletionScope,
 } from "./PullRequestMarkdownTextarea";
 import { PullRequestReactionBar } from "./PullRequestReactions";
-import { isGitLabApprovalWithdrawal } from "~/components/pullRequest/compat/pull-request-activity-filter";
-import { canReactPullRequestComment } from "~/components/pullRequest/compat/pull-request-reactions";
+import { isGitLabApprovalWithdrawal } from "@falq/client-runtime/pull-request-activity-filter";
+import { canReactPullRequestComment } from "@falq/client-runtime/pull-request-reactions";
+import { reviewThreadDiffFocus } from "@falq/client-runtime/review-guide-tour";
 import { PullRequestResolveThreadButton } from "./PullRequestResolveThreadButton";
 import { PullRequestConversationGhost } from "./PullRequestGhosts";
 import { sectionCollapseAnchorScrollTop } from "./pullRequestSummaryScroll.logic";
@@ -204,20 +182,39 @@ function CommentIdentity({
   );
 }
 
+type OpenFile = (path: string, at?: PullRequestCodeReveal["at"]) => void;
+
 function CommentLocation({
   comment,
   thread,
+  onOpenFile,
 }: {
   comment: PullRequestComment;
   thread: PullRequestConversationThread | undefined;
+  onOpenFile: OpenFile | undefined;
 }) {
+  const gt = useGT();
   const path = thread?.path ?? comment.path;
   if (!path) return null;
   const label = `${path}${thread?.line ? `:${thread.line}` : ""}`;
   return (
     <div className="mt-2 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-      <SharedTooltipTrigger render={<span className="truncate font-mono" />} label={label}>
-        {label}
+      <SharedTooltipTrigger
+        render={
+          onOpenFile ? (
+            <InlineButton
+              tone="muted"
+              className="min-w-0 shrink"
+              aria-label={gt`Open ${{ path: label }} in Code`}
+              onClick={() => onOpenFile(path, thread && reviewThreadDiffFocus(thread))}
+            />
+          ) : (
+            <span className="flex min-w-0" />
+          )
+        }
+        label={label}
+      >
+        <span className="truncate font-mono font-normal">{label}</span>
       </SharedTooltipTrigger>
       {thread?.isOutdated ? (
         <span className="shrink-0">
@@ -347,6 +344,7 @@ function CollapsedComment({
   replies = null,
   moreReplies = null,
   onAddToChat,
+  onOpenFile,
   openKey,
 }: {
   comment: PullRequestComment;
@@ -361,6 +359,7 @@ function CollapsedComment({
   replies?: ReactNode;
   moreReplies?: ReactNode;
   onAddToChat?: (() => void) | undefined;
+  onOpenFile: OpenFile | undefined;
   openKey: string;
 }) {
   const gt = useGT();
@@ -403,7 +402,7 @@ function CollapsedComment({
             {onAddToChat ? <AddToChatButton onClick={onAddToChat} /> : null}
             {reactionBar}
           </div>
-          <CommentLocation comment={comment} thread={thread} />
+          <CommentLocation comment={comment} thread={thread} onOpenFile={onOpenFile} />
           {!open && body ? (
             <CollapsibleTrigger
               dir={markdownProseDirection(body)}
@@ -546,21 +545,8 @@ interface SummaryView {
 const summaryViewByScopeKey = new Map<string, SummaryView>();
 
 const COMMENT_FILTER_STORAGE_KEY = "t3code:pull-request-comment-filter:v1";
-interface CommentFilter {
-  readonly bots: boolean;
-  readonly resolved: boolean;
-}
-const CommentFilterSchema = jsonCodec<CommentFilter>((raw) => {
-  if (typeof raw !== "object" || raw === null) {
-    throw new TypeError("Expected CommentFilter object");
-  }
-  const { bots, resolved } = raw as { bots?: unknown; resolved?: unknown };
-  if (typeof bots !== "boolean" || typeof resolved !== "boolean") {
-    throw new TypeError("Expected boolean bots and resolved fields");
-  }
-  return { bots, resolved };
-});
-const DEFAULT_COMMENT_FILTER: CommentFilter = { bots: false, resolved: false };
+const CommentFilterSchema = Schema.Struct({ bots: Schema.Boolean, resolved: Schema.Boolean });
+const DEFAULT_COMMENT_FILTER: typeof CommentFilterSchema.Type = { bots: false, resolved: false };
 
 // Memoized: it renders every comment, and the panel re-renders on each query state change.
 export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
@@ -580,6 +566,7 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
   fixCheckLabel: requestedFixCheckLabel,
   onFixFinding,
   onAddToChat,
+  onOpenFile,
   onRefresh,
   onRefreshChecks = onRefresh,
 }: {
@@ -602,6 +589,8 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
   onFixFinding?: (finding: PullRequestFinding) => void;
   /** Absent where there is no composer beside the panel to add a remark to. */
   onAddToChat?: (subject: PullRequestChatSubject) => void;
+  /** Absent where the host serves no diff, so there is no Code tab to open. */
+  onOpenFile?: OpenFile;
   onRefresh: () => void;
   onRefreshChecks?: () => void;
 }) {
@@ -741,7 +730,8 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
   const editingCommentId = commentScope?.pullRequest === detail.url ? commentScope.commentId : null;
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const location = parsePullRequestAnchor(revealUrl);
+  // An artifacts link only stays on Summary when there is no Artifacts tab.
+  const location = parsePullRequestAnchor(revealUrl, false);
   const nextChecksReveal = location?.kind === "checks" ? 1 : 0;
   const nextDescriptionReveal = location?.kind === "summary" && location.anchor !== "top" ? 1 : 0;
   const [reveals, setReveals] = useState(() => ({
@@ -841,7 +831,10 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
   };
   const saveBody = async (body: string) => {
     if (descriptionSaving) return;
-    if (await saveDescription(body)) setBodyScope(null);
+    const savedPullRequestUrl = detail.url;
+    if (await saveDescription(body)) {
+      setBodyScope((current) => (current?.url === savedPullRequestUrl ? null : current));
+    }
   };
   const toggleTask = ({ markerOffset, checked }: { markerOffset: number; checked: boolean }) => {
     const body = setMarkdownTaskChecked(description, markerOffset, checked);
@@ -872,7 +865,9 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
         toastManager.add({ type: "error", title: resolve(msg("Could not save the comment")) });
         return;
       }
-      setCommentScope(null);
+      setCommentScope((current) =>
+        current?.pullRequest === detail.url && current.commentId === comment.id ? null : current,
+      );
       onRefresh();
     },
   };
@@ -962,7 +957,7 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
         </div>
         {reply ? null : (
           <div className="px-3">
-            <CommentLocation comment={comment} thread={thread} />
+            <CommentLocation comment={comment} thread={thread} onOpenFile={onOpenFile} />
           </div>
         )}
         {body === null && !canEditPullRequestComment(detail, comment) ? null : (
@@ -1008,6 +1003,7 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
           replies={replies}
           moreReplies={moreReplies}
           onAddToChat={onAddToChat && chat !== null ? () => onAddToChat(chat) : undefined}
+          onOpenFile={onOpenFile}
           reactionBar={reactionBarFor(comment)}
           resolveButton={resolveButtonFor(thread)}
           openKey={`${commentEditing.viewKey}:${item.kind}:${item.id}`}

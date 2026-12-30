@@ -9,8 +9,8 @@ import { summarizeChangedFiles } from "@falq/shared/changedFileKind";
 import { isTemporaryWorktreeBranch } from "@falq/shared/git";
 import { mSource, msg, select } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
-import { changeRequestTermKind } from "./git/changeRequestTerm";
-import type { ChangeRequestTerminology } from "~/components/pullRequest/compat/source-control-clients";
+import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
+import type { ChangeRequestTerminology } from "@falq/client-runtime/source-control-clients";
 import {
   changeRequestTerminologyFor,
   type DefaultBranchActionDialogCopy,

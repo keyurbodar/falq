@@ -1,6 +1,6 @@
 import { msg } from "gt-react";
 import { MarkedText, translatableMessage } from "@falq/client-runtime/errors";
-import type { DpopProof } from "@falq/client-runtime/relay";
+import { DpopProof } from "@falq/client-runtime/relay";
 import { computeDpopJwkThumbprint, DpopPublicJwk } from "@falq/shared/dpop";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -150,7 +150,10 @@ export const loadOrCreateProofKey = Effect.fn("dpop.loadOrCreateProofKey")(funct
             browserKey.privateKey,
             Uint8Array.from(signingInput),
           ),
-        catch: (cause) => dpopError(msg("Could not sign DPoP proof."), cause),
+        catch: (cause) =>
+          new DpopProof.DpopProofError({
+            message: `Could not sign DPoP proof: ${String(cause)}`,
+          }),
       }).pipe(Effect.map((signature) => new Uint8Array(signature))),
   } satisfies DpopProof.DpopProofKey;
 });

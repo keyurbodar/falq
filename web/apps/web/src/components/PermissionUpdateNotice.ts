@@ -1,9 +1,11 @@
 import { sessionHasLegacyPermissions } from "@falq/contracts/auth";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { AnyRouter } from "@tanstack/react-router";
 import { msg } from "gt-react";
+import * as Schema from "effect/Schema";
 import * as Atom from "effect/reactivity/Atom";
 
-import { booleanCodec, getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
+import { getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
 import type { MessageResolver } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSummaries } from "../state/presentation";
@@ -40,6 +42,7 @@ const dismissalKey = (environmentId: EnvironmentId) =>
 
 /** Shows the notice and returns a withdraw that closes it without recording a dismissal. */
 function showPermissionNotice(
+  router: AnyRouter,
   { environmentId, label }: LegacyPermissionEnvironment,
   m: MessageResolver,
 ) {
@@ -48,7 +51,7 @@ function showPermissionNotice(
   const persistDismissal = () => {
     if (withdrawn) return;
     try {
-      setLocalStorageItem(key, true, booleanCodec);
+      setLocalStorageItem(key, true, Schema.Boolean);
     } catch {}
   };
   const dismiss = () => {
@@ -64,7 +67,18 @@ function showPermissionNotice(
     ),
     timeout: 0,
     onClose: persistDismissal,
-    actionProps: { children: m(msg("Dismiss")), onClick: dismiss },
+    actionProps: {
+      children: m(msg("Open Sharing & access")),
+      onClick: () => {
+        dismiss();
+        void router.navigate({ to: "/settings/access" });
+      },
+    },
+    data: {
+      actionLayout: "stacked-end",
+      secondaryActionProps: { children: m(msg("Dismiss")), onClick: dismiss },
+      secondaryActionVariant: "ghost",
+    },
   });
   return () => {
     withdrawn = true;
@@ -76,7 +90,7 @@ function showPermissionNotice(
  * Asks once per environment, until dismissed, to re-pair a connection that predates scoped
  * permissions. Removing it, or pairing it again with scoped permissions, withdraws its notice.
  */
-export function startPermissionUpdateNotices(m: MessageResolver): () => void {
+export function startPermissionUpdateNotices(router: AnyRouter, m: MessageResolver): () => void {
   const shown = new Map<EnvironmentId, () => void>();
   const stopShowing = appAtomRegistry.subscribe(
     legacyPermissionEnvironmentsAtom,
@@ -84,10 +98,10 @@ export function startPermissionUpdateNotices(m: MessageResolver): () => void {
       for (const environment of environments) {
         if (shown.has(environment.environmentId)) continue;
         try {
-          if (getLocalStorageItem(dismissalKey(environment.environmentId), booleanCodec))
+          if (getLocalStorageItem(dismissalKey(environment.environmentId), Schema.Boolean))
             continue;
         } catch {}
-        shown.set(environment.environmentId, showPermissionNotice(environment, m));
+        shown.set(environment.environmentId, showPermissionNotice(router, environment, m));
       }
     },
     { immediate: true },

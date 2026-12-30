@@ -5,7 +5,7 @@ import { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
 import { useMessages } from "gt-react";
 import * as Atom from "effect/reactivity/Atom";
 import * as Schema from "effect/Schema";
-import { savedPullRequestStack } from "~/components/pullRequest/compat/pull-request-stack";
+import { savedPullRequestStack } from "@falq/client-runtime/pull-request-stack";
 import { pullRequestStackView } from "../components/pullRequest/pullRequestStackSnapshot";
 import { pullRequestStackAtom } from "./pullRequests";
 import { useEnvironmentQuery } from "./query";

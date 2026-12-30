@@ -46,10 +46,8 @@ import {
 } from "@falq/client-runtime/state/project-grouping";
 import { useUiStateStore } from "../uiStateStore";
 import { browserTraceUploadAtom } from "../state/browserTraceUpload";
-import {
-  onPrimaryAuthRejected,
-  resolveInitialServerAuthGateState,
-} from "../environments/primary";
+import { resolveInitialServerAuthGateState } from "../environments/primary";
+import { onPrimaryAuthRejected } from "../environments/primary/auth";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
 import { isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";

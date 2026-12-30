@@ -1,4 +1,6 @@
+import "../../browserPolyfills";
 import { previewUnlock } from "./previewUnlock";
+import type { Database } from "sql.js";
 
 import { boundedZip } from "@falq/client-runtime/zip/bounded-zip";
 import {
@@ -6,6 +8,7 @@ import {
   ARCHIVE_MAX_ENTRIES,
   ARCHIVE_MAX_RATIO,
   BINARY_PREVIEW_MAX_BYTES,
+  SQLITE_PAGE_SIZE,
   type ArchiveEntry,
   type BinaryWorkerRequest,
   type BinaryWorkerResult,
@@ -13,11 +16,14 @@ import {
 import { isPreviewError, previewFailure, PreviewError } from "./previewFailure";
 import { bytesSource, httpByteSource, listDiskImage, type DiskImageListing } from "./diskImage";
 
+let database: Database | null = null;
+let tables: string[] = [];
 // Entries over the preview limit keep only their size, so their payload is never copied.
 let files = new Map<string, Uint8Array<ArrayBuffer> | number>();
 let diskImage: DiskImageListing | null = null;
 let activeEntry: { readonly id: number; readonly controller: AbortController } | null = null;
 const reply = (result: BinaryWorkerResult) => self.postMessage(result, { transfer: [] });
+const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 
 async function gunzipMember(bytes: Uint8Array<ArrayBuffer>, limit: number) {
   // A stream over the view, not a Blob, so each attempt does not copy the rest of the file.
@@ -269,6 +275,41 @@ async function handle(input: Exclude<BinaryWorkerRequest, { type: "unlock" }>, p
     }
     return;
   }
+  if (input.type === "rows") {
+    if (
+      !database ||
+      !tables.includes(input.table) ||
+      !Number.isSafeInteger(input.page) ||
+      input.page < 0
+    )
+      throw new PreviewError({ code: "table-unavailable" });
+    const columns =
+      database
+        .exec(`PRAGMA table_xinfo(${quote(input.table)})`)[0]
+        ?.values.filter((row) => row[6] !== 1)
+        .map((row) => String(row[1]))
+        .slice(0, 50) ?? [];
+    const fields = columns.map((name) => {
+      const field = quote(name);
+      return `CASE WHEN typeof(${field}) = 'blob' THEN length(${field}) ELSE substr(CAST(${field} AS TEXT), 1, 1024) END`;
+    });
+    const result = database.exec(
+      `SELECT ${fields.join(",")} FROM ${quote(input.table)} LIMIT ${SQLITE_PAGE_SIZE} OFFSET ${input.page * SQLITE_PAGE_SIZE}`,
+    )[0];
+    reply({
+      type: "rows",
+      table: input.table,
+      page: input.page,
+      columns,
+      rows:
+        result?.values.map((row) =>
+          row.map((cell) =>
+            cell === null ? "NULL" : typeof cell === "number" ? { blob: cell } : String(cell),
+          ),
+        ) ?? [],
+    });
+    return;
+  }
   if ("src" in input) {
     const source = await httpByteSource(
       input.src,
@@ -283,57 +324,93 @@ async function handle(input: Exclude<BinaryWorkerRequest, { type: "unlock" }>, p
     });
     return;
   }
-  files = new Map();
-  let entries: ArchiveEntry[];
-  if (
-    /\.(zip|jar)$/i.test(input.name) ||
-    (input.bytes.byteLength >= 4 &&
-      [0x04034b50, 0x06054b50].includes(new DataView(input.bytes).getUint32(0, true)))
-  ) {
-    const archive = await boundedZip(input.bytes, BINARY_PREVIEW_MAX_BYTES, {
-      password,
-      maxFileBytes: Infinity,
-      totalLimit: Math.max(BINARY_PREVIEW_MAX_BYTES, input.bytes.byteLength),
-    });
-    entries = [...archive].map(([path, file]) => {
-      files.set(path, file.bytes);
-      return {
-        path,
-        size: file.bytes.length,
-        directory: file.directory,
-        // ZIP stores wall-clock time without a zone, while JSZip reads those fields as UTC.
-        // Omitting "Z" marks the timestamp as wall-clock so the viewer formats its calendar date.
-        // DOS dates start in 1980; an unset (all zero) field reads as 30 Nov 1979, so it has none.
-        modified:
-          Number.isNaN(file.date.getTime()) || file.date.getUTCFullYear() < 1980
-            ? null
-            : file.date.toISOString().slice(0, -1),
-      };
-    });
-  } else if (
-    /\.(gz|tgz)$/i.test(input.name) ||
-    (input.bytes.byteLength >= 2 && new DataView(input.bytes).getUint16(0) === 0x1f8b)
-  ) {
-    const bytes = await gunzip(input.bytes);
-    if (/\.(tar\.gz|tgz)$/i.test(input.name)) entries = tarEntries(bytes);
-    else {
-      const path = input.name.replace(/\.gz$/i, "") || "contents";
-      if (/\.tar$/i.test(path) || startsWithTarHeader(bytes)) entries = tarEntries(bytes);
-      else {
-        files.set(path, bytes);
-        entries = [{ path, size: bytes.length, directory: false, modified: null }];
+  if (input.kind === "sqlite") {
+    const [{ default: initSqlJs }, { default: wasmUrl }] = await Promise.all([
+      import("sql.js"),
+      import("sql.js/dist/sql-wasm.wasm?url"),
+    ]);
+    const SQL = await initSqlJs({ locateFile: () => wasmUrl });
+    database = new SQL.Database(new Uint8Array(input.bytes));
+    database.run("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;");
+    tables =
+      database
+        .exec(
+          "SELECT name FROM sqlite_schema WHERE type='table' AND substr(name, 1, 7) != 'sqlite_' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name LIMIT 101",
+        )[0]
+        ?.values.map((row) => String(row[0])) ?? [];
+    if (tables.length > 100) throw new PreviewError({ code: "database-too-many-tables" });
+    const countRows = (name: string) => {
+      const table = quote(name);
+      try {
+        return database!.exec(`SELECT count(*) FROM ${table}`);
+      } catch (cause) {
+        // Only the app that wrote the file has its custom collations, so skip the indexes that need one.
+        if (cause instanceof Error && /no such collation sequence/i.test(cause.message)) {
+          return database!.exec(`SELECT count(*) FROM ${table} NOT INDEXED`);
+        }
+        throw cause;
       }
-    }
-  } else if (
-    input.bytes.byteLength >= 512 &&
-    new DataView(input.bytes, input.bytes.byteLength - 512).getUint32(0) === 0x6b6f6c79
-  ) {
-    // A disk image whose name did not say so ends in a UDIF "koly" trailer.
-    diskImage = await listDiskImage(bytesSource(new Uint8Array(input.bytes)));
-    reply({ type: "archive", entries: diskImage.entries, volume: diskImage.volume });
-    return;
-  } else entries = tarEntries(new Uint8Array(input.bytes));
-  reply({ type: "archive", entries });
+    };
+    reply({
+      type: "sqlite",
+      tables: tables.map((name) => ({
+        name,
+        count: Number(countRows(name)[0]?.values[0]?.[0] ?? 0),
+      })),
+    });
+  } else {
+    files = new Map();
+    let entries: ArchiveEntry[];
+    if (
+      /\.(zip|jar)$/i.test(input.name) ||
+      (input.bytes.byteLength >= 4 &&
+        [0x04034b50, 0x06054b50].includes(new DataView(input.bytes).getUint32(0, true)))
+    ) {
+      const archive = await boundedZip(input.bytes, BINARY_PREVIEW_MAX_BYTES, {
+        password,
+        maxFileBytes: Infinity,
+        totalLimit: Math.max(BINARY_PREVIEW_MAX_BYTES, input.bytes.byteLength),
+      });
+      entries = [...archive].map(([path, file]) => {
+        files.set(path, file.bytes);
+        return {
+          path,
+          size: file.bytes.length,
+          directory: file.directory,
+          // ZIP stores wall-clock time without a zone, while JSZip reads those fields as UTC.
+          // Omitting "Z" marks the timestamp as wall-clock so the viewer formats its calendar date.
+          // DOS dates start in 1980; an unset (all zero) field reads as 30 Nov 1979, so it has none.
+          modified:
+            Number.isNaN(file.date.getTime()) || file.date.getUTCFullYear() < 1980
+              ? null
+              : file.date.toISOString().slice(0, -1),
+        };
+      });
+    } else if (
+      /\.(gz|tgz)$/i.test(input.name) ||
+      (input.bytes.byteLength >= 2 && new DataView(input.bytes).getUint16(0) === 0x1f8b)
+    ) {
+      const bytes = await gunzip(input.bytes);
+      if (/\.(tar\.gz|tgz)$/i.test(input.name)) entries = tarEntries(bytes);
+      else {
+        const path = input.name.replace(/\.gz$/i, "") || "contents";
+        if (/\.tar$/i.test(path) || startsWithTarHeader(bytes)) entries = tarEntries(bytes);
+        else {
+          files.set(path, bytes);
+          entries = [{ path, size: bytes.length, directory: false, modified: null }];
+        }
+      }
+    } else if (
+      input.bytes.byteLength >= 512 &&
+      new DataView(input.bytes, input.bytes.byteLength - 512).getUint32(0) === 0x6b6f6c79
+    ) {
+      // A disk image whose name did not say so ends in a UDIF "koly" trailer.
+      diskImage = await listDiskImage(bytesSource(new Uint8Array(input.bytes)));
+      reply({ type: "archive", entries: diskImage.entries, volume: diskImage.volume });
+      return;
+    } else entries = tarEntries(new Uint8Array(input.bytes));
+    reply({ type: "archive", entries });
+  }
 }
 
 const receive = previewUnlock(handle, reply, "preview-failed");

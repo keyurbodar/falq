@@ -29,17 +29,13 @@ import {
   type ProjectContentMatch,
   type ProjectEntry,
   type ProjectEntryKind,
-  type ProjectListEntriesResult,
 } from "@falq/contracts/project";
 import { messageSearchTokens } from "@falq/shared/paletteSearch";
 import { normalizeThreadSearchQuery } from "@falq/shared/String";
-import { projectFileWriteRevision } from "@falq/client-runtime/state/projects";
-import { PATH_QUERY_PREFIX_PATTERN, rankFuzzyBatch } from "@falq/shared/searchRanking";
 import { mergeBranchRefPages, type VcsRefTarget } from "@falq/client-runtime/state/vcs";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
@@ -57,10 +53,6 @@ import { vcsEnvironment } from "./vcs";
 
 const PROJECT_PATH_SEARCH_DEBOUNCE_MS = 120;
 const COMPOSER_PATH_SEARCH_LIMIT = 80;
-// Larger workspaces are searched by the server, which does not send their listing for it.
-const LOCAL_PATH_SEARCH_MAX_ENTRIES = 20_000;
-// A mention opened this long after the last read shows that listing and reads it again.
-const LOCAL_PATH_LISTING_FRESH_MS = 5_000;
 const PROJECT_CONTENT_SEARCH_DEBOUNCE_MS = 120;
 const PROJECT_CONTENT_SEARCH_LIMIT = 500;
 const PROJECT_CONTENT_SEARCH_SCAN_RETRY_MS = 30_000;
@@ -102,8 +94,14 @@ const threadSearch = createThreadSearchResultsAtomFamily({
   labelPrefix: "web:thread-search",
 });
 
-export function useDebouncedValue<A>(value: A, delayMs: number): A {
+/** A value `isCleared` accepts skips the delay, so typing again at once cannot revive the old one. */
+export function useDebouncedValue<A>(
+  value: A,
+  delayMs: number,
+  isCleared?: (value: A) => boolean,
+): A {
   const [debounced, setDebounced] = useState(value);
+  if (isCleared?.(value) && !isCleared(debounced)) setDebounced(value);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounce timer that publishes the value after delayMs
   useEffect(() => {
@@ -401,7 +399,11 @@ export function useProjectPathSearch(
     kind: target.kind,
     imageOnly: target.imageOnly,
   };
-  const debouncedTarget = useDebouncedValue(normalizedTarget, PROJECT_PATH_SEARCH_DEBOUNCE_MS);
+  const debouncedTarget = useDebouncedValue(
+    normalizedTarget,
+    PROJECT_PATH_SEARCH_DEBOUNCE_MS,
+    allowEmptyQuery ? undefined : ({ query }) => !query,
+  );
   const fileAccess = useFilesystemReadAccess(debouncedTarget.environmentId, resolve);
   const { canReadFiles } = fileAccess;
   const searchTarget =
@@ -440,7 +442,9 @@ export function useProjectPathSearch(
     readonly data: NonNullable<typeof result.data>;
     readonly target: typeof debouncedTarget;
   } | null>(null);
-  if (result.data !== null && sourceKey !== null && settled?.data !== result.data) {
+  if (!allowEmptyQuery && !normalizedTarget.query) {
+    if (settled !== null) setSettled(null);
+  } else if (result.data !== null && sourceKey !== null && settled?.data !== result.data) {
     setSettled({ sourceKey, data: result.data, target: debouncedTarget });
   }
   const kept =
@@ -469,113 +473,18 @@ export function useProjectPathSearch(
   };
 }
 
-interface SearchableListing {
-  readonly entries: ReadonlyArray<ProjectEntry>;
-  readonly paths: ReadonlyArray<string>;
-}
-
-const searchableListings = new WeakMap<ProjectListEntriesResult, SearchableListing | null>();
-
-/** The listing's paths, or null when it is not the whole workspace and the server must search. */
-function searchableListing(result: ProjectListEntriesResult): SearchableListing | null {
-  const known = searchableListings.get(result);
-  if (known !== undefined) return known;
-  // A server can answer with the top folder alone, which looks like a small workspace.
-  const isShallow =
-    result.entries.some((entry) => entry.kind === "directory") &&
-    !result.entries.some((entry) => entry.path.includes("/"));
-  let listing: SearchableListing | null = null;
-  if (!result.truncated && !isShallow && result.entries.length <= LOCAL_PATH_SEARCH_MAX_ENTRIES) {
-    const entries = result.entries.filter((entry) => entry.ignored !== true);
-    listing = { entries, paths: entries.map((entry) => entry.path) };
-  }
-  searchableListings.set(result, listing);
-  return listing;
-}
-
-/**
- * The whole listing of a workspace. The query under it stays cached between mentions; opening one
- * reads it again behind what it shows, and so does a file saved from the app.
- */
-const workspaceListingAtom = Atom.family((key: string) => {
-  const [environmentId, cwd] = JSON.parse(key) as [EnvironmentId, string];
-  return Atom.readable(
-    (get) => {
-      const query = projectEnvironment.listEntries({ environmentId, input: { cwd } });
-      const { registry } = get;
-      const result = get(query);
-      let active = true;
-      get.addFinalizer(() => {
-        active = false;
-      });
-      get.subscribe(projectFileWriteRevision(environmentId, cwd), () => registry.refresh(query));
-      if (
-        Option.isNone(get.self()) &&
-        result._tag === "Success" &&
-        !result.waiting &&
-        Date.now() - result.timestamp > LOCAL_PATH_LISTING_FRESH_MS
-      ) {
-        // Deferred: this builds while React renders, where a refresh may not notify readers.
-        queueMicrotask(() => {
-          if (active) registry.refresh(query);
-        });
-      }
-      return result;
-    },
-    (refresh) => refresh(projectEnvironment.listEntries({ environmentId, input: { cwd } })),
-  ).pipe(Atom.withLabel(`web:workspace-listing:${key}`));
-});
-
-/** Null when the listing cannot answer: nothing to rank by, or no match it may be too old to have. */
-function searchListing(
-  result: ProjectListEntriesResult | null,
-  query: string,
-): ReadonlyArray<ProjectEntry> | null {
-  const needle = query.replace(PATH_QUERY_PREFIX_PATTERN, "");
-  // The server ranks an empty query by recent use.
-  const listing = needle === "" || result === null ? null : searchableListing(result);
-  if (listing === null) return null;
-  const matches = rankFuzzyBatch(needle, listing.paths, COMPOSER_PATH_SEARCH_LIMIT);
-  return matches.length === 0 ? null : matches.map(({ index }) => listing.entries[index]!);
-}
-
-/** Answers from the workspace's listing in the same render once that is loaded, else the server. */
 export function useComposerPathSearch(
   target: ComposerPathSearchTarget,
   providedResolve?: MessageResolver,
 ) {
   const currentMessages = useMessages();
   const resolve = providedResolve ?? currentMessages;
-  const { environmentId, cwd } = target;
-  const query = target.query == null ? null : target.query.trim();
-  const { canReadFiles } = useFilesystemReadAccess(environmentId, resolve);
-  const listing = useEnvironmentQuery(
-    canReadFiles && environmentId !== null && cwd !== null && query !== null
-      ? workspaceListingAtom(JSON.stringify([environmentId, cwd]))
-      : null,
-    resolve,
-  );
-  const entries = query === null ? null : searchListing(listing.data, query);
-  const server = useProjectPathSearch(
-    entries === null ? target : { ...target, query: null },
+  return useProjectPathSearch(
+    target,
     COMPOSER_PATH_SEARCH_LIMIT,
     { allowEmptyQuery: true },
     resolve,
   );
-  const refresh = () => {
-    listing.refresh();
-    server.refresh();
-  };
-  if (entries === null) return { ...server, refresh };
-  return {
-    entries,
-    error: null,
-    isPending: false,
-    searchedTarget: { environmentId, cwd, query, kind: undefined, imageOnly: undefined },
-    searchedQuery: query ?? "",
-    truncated: entries.length === COMPOSER_PATH_SEARCH_LIMIT,
-    refresh,
-  };
 }
 
 interface ProjectContentSearchTarget {
@@ -601,7 +510,11 @@ export function useProjectContentSearch(
   const query = target.query;
   const hasQuery = query.trim().length > 0;
   const queryTooLong = query.length > PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH;
-  const debouncedQuery = useDebouncedValue(query, PROJECT_CONTENT_SEARCH_DEBOUNCE_MS);
+  const debouncedQuery = useDebouncedValue(
+    query,
+    PROJECT_CONTENT_SEARCH_DEBOUNCE_MS,
+    (value) => !value.trim(),
+  );
   const result = useEnvironmentQuery(
     canReadFiles &&
       target.environmentId !== null &&
@@ -636,7 +549,9 @@ export function useProjectContentSearch(
     readonly sourceKey: string;
     readonly data: NonNullable<typeof result.data>;
   } | null>(null);
-  if (result.data !== null && settled?.data !== result.data) {
+  if (!hasQuery) {
+    if (settled !== null) setSettled(null);
+  } else if (result.data !== null && settled?.data !== result.data) {
     setSettled({ sourceKey, data: result.data });
   }
   const shownData =

@@ -48,6 +48,13 @@ export function getCommandPaletteReturnFocus(): HTMLElement | boolean {
   return element?.isConnected && !element.matches(":disabled") ? element : true;
 }
 
+/** The element the palette opened from, while focus is still inside the palette. */
+export function getCommandPaletteOpener(): HTMLElement | null {
+  const active = document.activeElement;
+  if (!returnFocus || !active?.closest("[data-command-palette]")) return null;
+  return returnFocus.element;
+}
+
 let mountedPopups = 0;
 
 /** True while the palette popup is on screen, including its closing animation. */

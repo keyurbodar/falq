@@ -627,11 +627,21 @@ function readParsedThreadDestination(destination: string, decoded: string) {
   return match?.groups?.customHref ? readDestination(source, match).href : match?.groups?.angleHref;
 }
 
+export interface ParsedThreadLinks {
+  readonly markdown: string;
+  readonly spans: ReadonlyArray<{
+    readonly start: number;
+    readonly end: number;
+    readonly link: ThreadLink;
+  }>;
+}
+
 /** Rewrites each link outside code `replace` answers for. `label` is a Markdown link's own text. */
 export function replaceThreadLinks(
-  markdown: string,
+  input: string | ParsedThreadLinks,
   replace: (link: ThreadLink, label: string | undefined) => string | undefined,
 ): string {
+  const markdown = typeof input === "string" ? input : input.markdown;
   if (!hasThreadLinks(markdown)) return markdown;
   // A leading BOM is not content: Markdown blocks such as fences start after it.
   if (markdown.startsWith("\uFEFF"))

@@ -1,4 +1,4 @@
-import { filePreviewResponseSize } from "@falq/client-runtime/file-preview-size";
+import { filePreviewResponseSize } from "@falq/client-runtime/file-preview";
 import { createCsvPreviewDetector, parseDelimitedPreview } from "@falq/shared/delimitedPreview";
 import {
   createLegacyTextEncodingDetector,

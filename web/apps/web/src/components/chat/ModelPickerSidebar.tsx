@@ -2,7 +2,7 @@ import { Toolbar } from "@base-ui/react/toolbar";
 import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import { memo, type Dispatch, type SetStateAction, useLayoutEffect, useRef, useState } from "react";
 import { msg, T, useMessages } from "gt-react";
-import { StarIcon } from "lucide-react";
+import { PlusIcon, StarIcon } from "lucide-react";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "~/lib/utils";
@@ -150,6 +150,8 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
   disabledInstanceIds?: ReadonlySet<ProviderInstanceId>;
   selectableUnavailableInstanceIds?: ReadonlySet<ProviderInstanceId>;
   getDisabledInstanceTooltip?: (entry: ProviderInstanceEntry) => string;
+  /** Pins an Add provider action under the scrolling provider list. */
+  onAddProvider?: () => void;
 }) {
   const m = useMessages();
   const showFavorites = props.showFavorites ?? true;
@@ -171,7 +173,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
     }
     setSelectedIndicatorTop(selectedItem.offsetTop + selectedItem.offsetHeight / 2 - 10);
   }, [
-    // Adding, removing or reordering providers moves the selected item, so the indicator re-measures.
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- adding, removing or reordering providers moves the selected item, so the indicator re-measures
     props.instanceEntries,
     props.selectedInstanceId,
     showFavorites,
@@ -249,6 +251,34 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
           ))}
         </div>
       </div>
+      {props.onAddProvider ? (
+        <div className="shrink-0 p-1 pt-0">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Toolbar.Button
+                  className={cn(
+                    RAIL_BUTTON_CLASS_NAME,
+                    "text-muted-foreground hover:text-foreground focus-visible:text-foreground",
+                  )}
+                  onClick={props.onAddProvider}
+                  type="button"
+                  aria-label={m(msg("Add provider"))}
+                >
+                  <PlusIcon className="size-5 shrink-0" aria-hidden />
+                </Toolbar.Button>
+              }
+            />
+            <TooltipPopup
+              side={PICKER_TOOLTIP_SIDE}
+              sideOffset={PICKER_TOOLTIP_SIDE_OFFSET}
+              align="center"
+            >
+              <T>Add provider</T>
+            </TooltipPopup>
+          </Tooltip>
+        </div>
+      ) : null}
     </Toolbar.Root>
   );
 });

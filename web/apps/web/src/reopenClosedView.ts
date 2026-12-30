@@ -1,8 +1,12 @@
+import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+
 import type { OpenPreviewMutation } from "./browser/openFileInPreview";
 import type { ClosedView, ClosedViewEntry } from "./closedViewStore";
 import { openPreviewSession } from "./components/preview/openPreviewSession";
 import {
+  openPanelInPlace,
   rightPanelHostRef,
+  type RightPanelSurface,
   selectThreadRightPanelState,
   type ThreadRightPanelState,
   useRightPanelStore,
@@ -49,6 +53,42 @@ export function planNextReopen(
   return { drop, restore: null };
 }
 
+export function pullRequestsSearchForRestore<S extends object>(
+  preferences: S,
+  selected: RightPanelSurface | null,
+) {
+  if (selected?.kind !== "pull-request") return preferences;
+  return {
+    ...preferences,
+    repository: selected.repository,
+    number: selected.number,
+    selectedProjectId: selected.projectId as ProjectId,
+    ...(selected.host === undefined ? {} : { selectedHost: selected.host }),
+    ...(selected.environmentId === undefined
+      ? {}
+      : { selectedEnvironmentId: selected.environmentId as EnvironmentId }),
+  };
+}
+
+export function issuesSearchForRestore<S extends object>(
+  preferences: S,
+  selected: RightPanelSurface | null,
+) {
+  if (selected?.kind !== "issue") return preferences;
+  return {
+    ...preferences,
+    ...(selected.environmentId === undefined
+      ? {}
+      : { selectedEnvironmentId: selected.environmentId as EnvironmentId }),
+    selectedProjectId: selected.projectId as ProjectId,
+    ...(selected.host === undefined ? {} : { selectedHost: selected.host }),
+    tracker: selected.tracker,
+    scope: selected.scope,
+    key: selected.key,
+  };
+}
+
+/** Opens the view where it was and leaves the user in place: going there is the caller's. */
 export async function reopenClosedView(
   view: ClosedView,
   options: {
@@ -73,12 +113,21 @@ export async function reopenClosedView(
         : { colorScheme: view.snapshot.colorScheme }),
     });
     if (result._tag === "Failure") return false;
-    panels.openBrowser(ref, result.value.tabId);
+    openPanelInPlace(() => panels.openBrowser(ref, result.value.tabId));
     return true;
   }
+  return openPanelInPlace(() => reopenPanelTab(view, options.workspaceAvailable));
+}
+
+function reopenPanelTab(
+  view: Extract<ClosedView, { kind: "panel-tab" }>,
+  workspaceAvailable: boolean,
+): boolean {
+  const panels = useRightPanelStore.getState();
+  const ref = view.threadRef;
   const surface = view.surface;
   if (
-    !options.workspaceAvailable &&
+    !workspaceAvailable &&
     (surface.kind === "files" || (surface.kind === "file" && !surface.attachment))
   )
     return false;
@@ -107,8 +156,17 @@ export async function reopenClosedView(
       }
       break;
     }
+    case "device":
+      if (surface.target) {
+        panels.openDevice(ref, surface.target);
+        if (surface.title) panels.renameDevice(ref, surface.id, surface.title, surface.title);
+      } else panels.open(ref, "device");
+      break;
     case "pull-request":
       panels.openPullRequest(ref, surface);
+      break;
+    case "issue":
+      panels.openIssue(ref, surface);
       break;
     case "thread":
       panels.openThread(ref, surface.threadId);

@@ -5,9 +5,10 @@ import { useFormattingLocale } from "~/i18n/I18nProvider";
 import type { OfficePreviewKind } from "@falq/shared/filePreview";
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
-import { useEffectEvent, lazy, Suspense, useContext, useEffect, useRef, useState } from "react";
+import { useEffectEvent, useContext, useEffect, useRef, useState } from "react";
 
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { lazyPanel } from "~/lib/lazyPanel";
 
 import VirtualTablePreview from "./VirtualTablePreview";
 import { PreviewPositionKey } from "./previewPosition";
@@ -35,14 +36,14 @@ import { readBoundedDocument } from "./readBoundedDocument";
 import { previewDownloadFailure, type PreviewFailure } from "./previewFailure";
 import { previewErrorText, previewFailureText } from "./previewFailureMessages";
 
-const EpubViewer = lazy(() => import("./EpubViewer"));
-const DocumentPages = lazy(() => import("./DocumentPages"));
-const NotebookPreview = lazy(() => import("./NotebookPreview"));
+const EpubViewer = lazyPanel(() => import("./EpubViewer"), <FileSurfaceLoading />);
+const DocumentPages = lazyPanel(() => import("./DocumentPages"), <FileSurfaceLoading />);
+const NotebookPreview = lazyPanel(() => import("./NotebookPreview"), <FileSurfaceLoading />);
 
 type Workbook = Extract<OfficeWorkerResult, { type: "ods" }>;
 
 export default function OfficeViewer(
-  props: OfficeFileSource & { readonly kind: OfficePreviewKind },
+  props: OfficeFileSource & { readonly kind: Exclude<OfficePreviewKind, "docx" | "xlsx" | "pptx"> },
 ) {
   const gt = useGT();
   const messages = useMessages();
@@ -83,9 +84,8 @@ export default function OfficeViewer(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the Office fetch, preparation worker, and timeout for this source and release them on cleanup.
   useEffect(() => {
     const controller = new AbortController();
-    const worker = new Worker(new URL("./previewArchive.worker.ts", import.meta.url), {
+    const worker = new Worker(new URL("./officePreview.worker.ts", import.meta.url), {
       type: "module",
-      name: "office",
     });
     workerRef.current = worker;
     const fail = (message: string) => {
@@ -218,23 +218,16 @@ export default function OfficeViewer(
         }}
       />
     );
-  if (notebook)
-    return (
-      <Suspense fallback={<FileSurfaceLoading />}>
-        <NotebookPreview notebook={notebook} sizeBytes={fileSize} />
-      </Suspense>
-    );
+  if (notebook) return <NotebookPreview notebook={notebook} sizeBytes={fileSize} />;
   if (epub)
     return (
-      <Suspense fallback={<FileSurfaceLoading />}>
-        <EpubViewer
-          name={props.name}
-          book={epub}
-          response={epubPage}
-          sizeBytes={fileSize}
-          loadPage={loadEpubPage}
-        />
-      </Suspense>
+      <EpubViewer
+        name={props.name}
+        book={epub}
+        response={epubPage}
+        sizeBytes={fileSize}
+        loadPage={loadEpubPage}
+      />
     );
   const sheet = workbook?.sheets[page];
   const copyText = sheetCopy?.sheet === page ? sheetCopy.text : undefined;
@@ -354,13 +347,11 @@ export default function OfficeViewer(
           <FileSurfaceNotice>
             <T>Text and images. Layout and embedded objects may differ from the original.</T>
           </FileSurfaceNotice>
-          <Suspense fallback={<FileSurfaceLoading />}>
-            <DocumentPages
-              html={documentPage.html}
-              name={`${props.name}: ${pageTitle(page)}`}
-              details={`${documentDetails}${sizeDetails}`}
-            />
-          </Suspense>
+          <DocumentPages
+            html={documentPage.html}
+            name={`${props.name}: ${pageTitle(page)}`}
+            details={`${documentDetails}${sizeDetails}`}
+          />
         </>
       ) : sheet ? (
         <>
@@ -390,6 +381,7 @@ export default function OfficeViewer(
                 columns={sheet.columns}
                 rowIndexes={sheet.rowIndexes}
                 columnIndexes={sheet.columnIndexes}
+                signedNumberColumns={sheet.signedNumberColumns}
                 {...(copyText === undefined
                   ? {}
                   : { onCopyAll: (clipboard) => clipboard.setData("text/plain", copyText) })}

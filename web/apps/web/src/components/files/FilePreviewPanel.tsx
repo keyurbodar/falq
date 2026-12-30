@@ -133,7 +133,8 @@ import { breadcrumbPathOf, retainedBreadcrumbTrail, trailChildOf } from "./fileP
 import { ChunkedMarkdown } from "./ChunkedMarkdown";
 import { createPositionMemory, PreviewPositionKey, previewPositionKey } from "./previewPosition";
 import type { FalqMarkdownOutlineHeading } from "@falq/client-runtime/falq";
-import { type MarkdownChunk, splitMarkdown } from "@falq/shared/markdownChunks";
+import { markdownPieces } from "./markdownPieces";
+import { type MarkdownPiece, splitMarkdown } from "@falq/shared/markdownChunks";
 import {
   fetchFalqWorkspaceMarkdownChunks,
   fetchFalqWorkspaceMarkdownOutline,
@@ -343,7 +344,6 @@ function WorkspaceImagePreview(props: {
         <PreviewImage
           key={imageUrl}
           src={imageUrl}
-          thumbnailSrc={thumbnailUrl}
           name={props.alt}
           isLocalFile={isLocalFile}
         />
@@ -1155,6 +1155,7 @@ function EditableFileSurface({
   const handleEditChange = ({
     file,
     editor,
+    changes,
     lineAnnotations: nextLineAnnotations,
   }: EditorChangeEvent<"file", FileCommentAnnotationGroup, undefined>) => {
     // The editor uses one line ending throughout. Undoing back to the loaded text must
@@ -1170,8 +1171,12 @@ function EditableFileSurface({
     setEditedContents(nextContents);
     setProjectFileQueryData(environmentId, cwd, relativePath, nextContents, contents);
     changeFileSaveSession(saveTarget, nextContents);
-    if (!nextLineAnnotations) return;
-    const remapped = remapFileCommentAnnotations(nextLineAnnotations);
+    const editedText = editor.getEditState()?.document;
+    if (!nextLineAnnotations || !editedText) return;
+    const remapped =
+      nextLineAnnotations === lineAnnotations
+        ? lineAnnotations
+        : remapFileCommentAnnotations(nextLineAnnotations, lineAnnotations, changes, editedText);
     // The editor hands back the array it was given until an edit moves an annotation.
     setLineAnnotations((current) => (current === nextLineAnnotations ? current : remapped));
     for (const annotation of remapped) {
@@ -1544,7 +1549,7 @@ function RenderedMarkdownSurface({
   const [copiedCodeBlock, setCopiedCodeBlock] = useState<string | null>(null);
   const [serverChunks, setServerChunks] = useState<{
     readonly key: string;
-    readonly chunks: readonly MarkdownChunk[];
+    readonly pieces: readonly MarkdownPiece[];
     readonly definitions: string;
   } | null>(null);
   const hasFootnoteDefinitions = /[^\n]*\[\^/.test(contents);
@@ -1583,9 +1588,10 @@ function RenderedMarkdownSurface({
           if (reply.frontmatter.length === 0 && reply.chunks.length > 0) {
             setServerChunks({
               key: serverChunksKey,
-              chunks: reply.chunks.map((chunk) => ({
+              pieces: reply.chunks.map((chunk) => ({
                 text: chunk.text,
                 lines: Math.max(1, chunk.end_line - chunk.start_line + 1),
+                definitions: [],
               })),
               definitions: reply.definitions,
             });
@@ -1747,8 +1753,11 @@ function RenderedMarkdownSurface({
     serverChunksKey !== null && serverChunks?.key === serverChunksKey ? serverChunks : null;
   const split =
     activeServerChunks !== null
-      ? { chunks: activeServerChunks.chunks, definitions: activeServerChunks.definitions }
-      : splitMarkdown(contents, undefined, { math, mathHtmlBlocks: true });
+      ? {
+          pieces: activeServerChunks.pieces,
+          definitions: activeServerChunks.definitions,
+        }
+      : splitMarkdown(contents);
 
   return (
     <div ref={surfaceRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1803,7 +1812,8 @@ function RenderedMarkdownSurface({
         </div>
       ) : (
         <ChunkedMarkdown
-          {...split}
+          text={contents}
+          pieces={markdownPieces(contents, math)}
           cwd={cwd}
           relativePath={relativePath}
           threadRef={threadRef}

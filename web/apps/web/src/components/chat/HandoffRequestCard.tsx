@@ -27,7 +27,7 @@ import { canMoveThreadsAtom, threadHandoffEnvironment } from "~/state/threadHand
 import { useAtomCommand } from "~/state/use-atom-command";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
-import { LinkAccessPicker } from "./LinkAccessPicker";
+import { LinkAccessPicker } from "../settings/LinkAccessPicker";
 import { useHandoffProject } from "./useHandoffProject";
 import { WorkLogRow } from "./WorkLog";
 

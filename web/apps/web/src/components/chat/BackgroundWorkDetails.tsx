@@ -63,49 +63,51 @@ function buildBackgroundSections(
         return kind.replaceAll("_", " ");
     }
   };
-  return tasks.map((task) => {
-    const itemKey = task.nativeItemId ?? task.taskId;
-    const item = turnItems.findLast((candidate) =>
-      task.itemId === undefined
-        ? candidate.id === itemKey ||
-          candidate.nativeItemRef?.nativeId === itemKey ||
-          (task.kind === "subagent" &&
-            candidate.type === "subagent" &&
-            candidate.subagentId === task.taskId)
-        : candidate.id === task.itemId,
-    );
-    const command = task.command ?? (item?.type === "command_execution" ? item.input : undefined);
-    const description = task.description?.trim();
-    const describedApart = !!description && description !== command?.trim();
-    const title = describedApart
-      ? description
-      : command
-        ? gt({ context: "title of a background shell command" })`Command`
-        : kindLabel(task.kind);
-    const outputItemId =
-      streamsOutput && item?.type === "command_execution" && item.status === "running"
-        ? item.id
-        : undefined;
-    const agent = task.kind === "subagent" && item?.type === "subagent" ? item : undefined;
-    const childThreadId =
-      task.kind === "subagent" ? (task.childThreadId ?? agent?.childThreadId) : undefined;
-    const addsToLine =
-      (describedApart && description !== lineLabel) ||
-      (!!command && command.trim() !== lineLabel) ||
-      !!childThreadId ||
-      !!agent;
-    return {
-      task,
-      item,
-      command,
-      commandAsTitle: !!command && !describedApart,
-      title,
-      outputItemId,
-      childThreadId,
-      agent,
-      addsToLine,
-    };
-  });
+  return tasks
+    .filter((task) => !isPullRequestWatchTask(task))
+    .map((task) => {
+      const itemKey = task.nativeItemId ?? task.taskId;
+      const item = turnItems.findLast((candidate) =>
+        task.itemId === undefined
+          ? candidate.id === itemKey ||
+            candidate.nativeItemRef?.nativeId === itemKey ||
+            (task.kind === "subagent" &&
+              candidate.type === "subagent" &&
+              candidate.subagentId === task.taskId)
+          : candidate.id === task.itemId,
+      );
+      const command = task.command ?? (item?.type === "command_execution" ? item.input : undefined);
+      const description = task.description?.trim();
+      const describedApart = !!description && description !== command?.trim();
+      const title = describedApart
+        ? description
+        : command
+          ? gt({ context: "title of a background shell command" })`Command`
+          : kindLabel(task.kind);
+      const outputItemId =
+        streamsOutput && item?.type === "command_execution" && item.status === "running"
+          ? item.id
+          : undefined;
+      const agent = task.kind === "subagent" && item?.type === "subagent" ? item : undefined;
+      const childThreadId =
+        task.kind === "subagent" ? (task.childThreadId ?? agent?.childThreadId) : undefined;
+      const addsToLine =
+        (describedApart && description !== lineLabel) ||
+        (!!command && command.trim() !== lineLabel) ||
+        !!childThreadId ||
+        !!agent;
+      return {
+        task,
+        item,
+        command,
+        commandAsTitle: !!command && !describedApart,
+        title,
+        outputItemId,
+        childThreadId,
+        agent,
+        addsToLine,
+      };
+    });
 }
 
 function BackgroundWorkBranchRow({
@@ -230,6 +232,7 @@ function BackgroundWorkDetailsContent(
   const streamsOutput = useCommandOutputStreaming(props.environmentId);
   const parentRef = scopeThreadRef(props.environmentId, props.threadId);
   const requests = useChildThreadInputs(parentRef);
+  const watches = props.tasks.filter(isPullRequestWatchTask);
   const sections = buildBackgroundSections(
     props.tasks,
     props.turnItems,
@@ -254,13 +257,8 @@ function BackgroundWorkDetailsContent(
       return { ...row, action };
     })
     .sort((a, b) => Number(!!b.action) - Number(!!a.action));
-  const watchedPrTasks = sections
-    .filter((row) => isPullRequestWatchTask(row.task))
-    .map((row) => row.task);
-  const other = sections.filter(
-    (row) => row.task.kind !== "subagent" && !isPullRequestWatchTask(row.task),
-  );
-  const showSubagentsHeading = other.length > 0 || watchedPrTasks.length > 0;
+  const other = sections.filter((row) => row.task.kind !== "subagent");
+  const showSubagentsHeading = other.length > 0 || watches.length > 0;
   return (
     <div
       id={props.panelId}
@@ -282,7 +280,8 @@ function BackgroundWorkDetailsContent(
                 {gt`Subagents`}
               </h3>
               {agents.map(({ task, agent, title, childThreadId, action }, index) => {
-                const isLast = index === agents.length - 1 && other.length === 0;
+                const isLast =
+                  index === agents.length - 1 && other.length === 0 && watches.length === 0;
                 const row = !agent ? (
                   <PendingSubagentRow
                     environmentId={props.environmentId}
@@ -311,9 +310,6 @@ function BackgroundWorkDetailsContent(
               })}
             </section>
           ) : null}
-          {watchedPrTasks.length > 0 ? (
-            <WatchedPullRequests threadRef={parentRef} tasks={watchedPrTasks} />
-          ) : null}
           {other.length > 0 ? (
             <section
               aria-label={
@@ -321,10 +317,11 @@ function BackgroundWorkDetailsContent(
               }
             >
               {other.map(({ task, title, command, commandAsTitle, outputItemId, item }, index) => {
-                const isLast = index === other.length - 1;
+                const isLast = index === other.length - 1 && watches.length === 0;
                 const waiting = item?.status === "waiting" || backgroundWorkHoldsCompletion([task]);
                 const status = (
                   <BackgroundWorkStatus
+                    environmentId={props.environmentId}
                     label={
                       waiting
                         ? gt({ context: "status of background work" })`Waiting`
@@ -372,6 +369,11 @@ function BackgroundWorkDetailsContent(
                 );
               })}
             </section>
+          ) : null}
+          {watches.length > 0 ? (
+            <div className="ps-6">
+              <WatchedPullRequests threadRef={parentRef} tasks={watches} />
+            </div>
           ) : null}
         </div>
       </div>

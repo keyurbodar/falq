@@ -1,5 +1,5 @@
 import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@falq/contracts/environment";
+import type { EnvironmentMachineKind, WorktreeSubmodules } from "@falq/contracts/environment";
 import type { VcsRef } from "@falq/contracts/git";
 import { gitCommandErrorDetail, thrownErrorMessage } from "@falq/client-runtime/errors";
 import type { ThreadStructureRuntime } from "@falq/client-runtime/state/shell";
@@ -25,7 +25,6 @@ export interface EnvironmentOption {
   isPrimary: boolean;
   pinned?: boolean;
   machine: EnvironmentMachineKind;
-  status?: "online" | "offline";
 }
 
 /** "Add to another machine" stays muted until hovered: easy to find, quieter than the machines. */
@@ -87,14 +86,15 @@ export function shouldShowComposerContextStrip(input: {
   isDraftHeroState: boolean;
   persistInActiveThreads: boolean;
   hasActiveProject: boolean;
-  isGitRepo: boolean;
+  workspaceModesOffered: boolean;
   showEnvironmentIndicator: boolean;
 }): boolean {
   // A new thread always shows the strip, since it names the permissions the first send uses.
   return (
     input.hasActiveProject &&
     (input.isDraftHeroState ||
-      (input.persistInActiveThreads && (input.isGitRepo || input.showEnvironmentIndicator)))
+      (input.persistInActiveThreads &&
+        (input.workspaceModesOffered || input.showEnvironmentIndicator)))
   );
 }
 
@@ -114,6 +114,12 @@ export function resolveContextStripLabelsCompact(input: {
 export function resolveEnvModeLabel(mode: EnvMode, resolve: MessageResolver = mSource): string {
   return mode === "worktree" ? resolve(msg("New worktree")) : resolve(msg("Current checkout"));
 }
+
+export const WORKTREE_SUBMODULES_LABELS: Record<WorktreeSubmodules, string> = {
+  recursive: msg("Recursive"),
+  "top-level": msg("Top level only"),
+  none: msg("Skip"),
+};
 
 export function resolveCurrentWorkspaceLabel(
   activeWorktreePath: string | null,
@@ -244,7 +250,7 @@ export interface BranchHold {
   readonly environmentId: EnvironmentId;
   /**
    * Each checkout the thread can show before it catches up, with the branch its status reported
-   * before the switch. A move from a worktree to the project root lists both.
+   * before the switch. A draft's move from a worktree to the project root lists both.
    */
   readonly checkouts: ReadonlyArray<{ readonly cwd: string; readonly replaces: string | null }>;
 }
@@ -267,16 +273,6 @@ export function isBranchHoldCurrent(
       (checkout) => checkout.cwd === current.cwd && checkout.replaces === current.canonicalBranch,
     )
   );
-}
-
-/**
- * The base a New worktree thread gets without the user picking one. Only a listed ref qualifies:
- * during a clone the status names an unborn HEAD that no ref backs.
- */
-export function resolveDefaultWorktreeBaseBranch(
-  refs: ReadonlyArray<Pick<VcsRef, "name" | "isDefault" | "current">>,
-): string | null {
-  return (refs.find((ref) => ref.isDefault) ?? refs.find((ref) => ref.current))?.name ?? null;
 }
 
 export function resolveBranchTriggerLabel(
@@ -430,4 +426,10 @@ export function shouldIncludeBranchPickerItem(input: {
     sanitizedQuery !== normalizedQuery &&
     refSearchMatches(itemValue, sanitizedQuery)
   );
+}
+
+export function resolveDefaultWorktreeBaseBranch(
+  refs: ReadonlyArray<{ readonly name: string; readonly isDefault?: boolean }>,
+): string | null {
+  return refs.find((ref) => ref.isDefault)?.name ?? refs[0]?.name ?? null;
 }

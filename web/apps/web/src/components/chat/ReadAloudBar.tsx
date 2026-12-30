@@ -1,11 +1,16 @@
-import { READ_ALOUD_SPEEDS, type ReadAloudSettings } from "@falq/contracts/readAloud";
+import { READ_ALOUD_SPEEDS } from "@falq/contracts/readAloud";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useGT } from "gt-react";
 import { ArrowDownIcon, ArrowUpIcon, PauseIcon, PlayIcon, SquareIcon } from "lucide-react";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
-import { getLoadedReadAloud, loadReadAloud, type LoadedReadAloud } from "./ReadAloudLazy";
+import { readAloudController } from "../../speech/readAloud";
+import {
+  readAloudAway,
+  returnToReadAloud,
+  subscribeReadAloudAway,
+} from "../../speech/readAloudHighlight";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -15,34 +20,6 @@ import { VoiceWaveform } from "./VoiceInputPill";
 
 /** Tucked above the composer while a reply is read: what it is doing, how loud, how fast. */
 export function ReadAloudBar() {
-  const settings = useClientSettings((value) => value.readAloud);
-  const [mod, setMod] = useState<LoadedReadAloud | null>(getLoadedReadAloud);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Loads the read-aloud module lazily once read-aloud is enabled.
-  useEffect(() => {
-    if (settings.provider === "off" || mod) return;
-    let active = true;
-    void loadReadAloud()
-      .then((loaded) => {
-        if (active) setMod(loaded);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [settings.provider, mod]);
-  if (!mod) return null;
-  return <LoadedReadAloudBar mod={mod} settings={settings} />;
-}
-
-function LoadedReadAloudBar({
-  mod,
-  settings,
-}: {
-  readonly mod: LoadedReadAloud;
-  readonly settings: ReadAloudSettings;
-}) {
-  const { readAloudController } = mod.readAloud;
-  const { readAloudAway, returnToReadAloud, subscribeReadAloudAway } = mod.highlight;
   const view = useOwnerWindow();
   const gt = useGT();
   const speedFormat = new Intl.NumberFormat(useFormattingLocale());
@@ -51,6 +28,7 @@ function LoadedReadAloudBar({
     readAloudController.getSnapshot,
   );
   const away = useSyncExternalStore(subscribeReadAloudAway, readAloudAway);
+  const settings = useClientSettings((value) => value.readAloud);
   const shown =
     state.status === "loading" || state.status === "playing" || state.status === "paused";
   const [level, setLevel] = useState(0);

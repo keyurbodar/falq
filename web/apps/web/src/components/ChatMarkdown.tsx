@@ -2165,7 +2165,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
 
     const { code } = codeBlock;
     const language = extractFenceLanguage(codeBlock.className);
-    const meta = extractPreCodeMeta(node);
+    const meta = extractPreCodeMeta(node, text);
     const isClosed = () => isClosedCodeFence(node, text, code);
     return (
       <HostOutlet
@@ -2271,6 +2271,7 @@ function MarkdownFence({
     return (
       <MarkdownMermaidCodeBlock
         code={code}
+        language={language}
         fenceTitle={fenceTitle}
         theme={resolvedTheme}
         isStreaming={isStreaming && !isClosed()}
@@ -2536,7 +2537,7 @@ const MarkdownSource = memo(function MarkdownSource({
   cache: boolean;
 }) {
   const render = markdownRenderer(markdown);
-  const entry = render.parse(text, offset, cache);
+  const entry = render.parse(text, offset);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Caching during render would make React Compiler rebuild the element when `cache` flips.
   useEffect(() => {
     if (cache) render.remember(entry);

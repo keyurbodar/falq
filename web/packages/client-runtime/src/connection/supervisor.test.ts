@@ -90,6 +90,7 @@ it.effect("a resume does not adopt a route withdrawn while its replacement conne
                   client: {} as WsRpcProtocolClient,
                   initialConfig: Effect.never,
                   subscribeServerConfig: () => Stream.never,
+                  socketOpened: Effect.void,
                   ready: Effect.void,
                   probe: Deferred.succeed(probed, undefined).pipe(Effect.andThen(Effect.never)),
                   inboundFrames: Effect.succeed(0),

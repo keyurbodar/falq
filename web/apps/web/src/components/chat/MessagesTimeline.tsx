@@ -1595,6 +1595,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     onRespondToApproval,
     citationRequest: readyCitationRequest,
     onReplyToResponse,
+    onCiteAssistantText: onCiteAssistantText
+      ? (citation, sourceAnchor) =>
+          sourceAnchor ? onCiteAssistantText(citation, sourceAnchor) : false
+      : undefined,
+    onAskAssistantTextInSideChat,
     listRef,
     timestampFormat,
     routeThreadKey,
@@ -1829,6 +1834,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     isWorking,
     runlessWorkActive,
     toolCallVisibility,
+    foldBackgroundUpdates: false,
     rows,
     contentInsetEndAdjustment,
   });
@@ -2096,11 +2102,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
               <Suspense fallback={null}>
                 <LazyTimelineMinimap
                   ref={minimapRef}
+                  environmentId={activeThreadEnvironmentId}
                   scrollNode={timelineScrollNode}
                   items={minimapItems}
                   hasPersistentGutter={minimapHasPersistentGutter}
                   hitStrip={minimapHitStrip}
                   stripMap={minimapStripMap}
+                  onMarksRegroup={() => undefined}
                   onSelect={(item) => {
                     navigateTimeline();
                     void listRef.current?.scrollToIndex({
@@ -2451,6 +2459,7 @@ function WorktreeSetupTimelineRow({
   return (
     <Suspense fallback={null}>
       <LazyWorktreeSetupCard
+        environmentId={ctx.activeThreadEnvironmentId}
         snapshot={row.snapshot}
         projectRoot={ctx.workspaceRoot}
         embedded={row.embedded}

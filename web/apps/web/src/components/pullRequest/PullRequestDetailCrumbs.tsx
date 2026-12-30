@@ -1,6 +1,6 @@
 import type { ScopedThreadRef } from "@falq/contracts/environment";
 import { contextMenuSourceOf } from "../../contextMenuSource";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import { type M, useMessages, T, useGT, select } from "gt-react";
 import { ArrowLeftIcon, ExternalLinkIcon } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent } from "react";

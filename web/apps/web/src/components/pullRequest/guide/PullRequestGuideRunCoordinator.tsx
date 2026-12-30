@@ -101,6 +101,17 @@ function watchGuideRun(
       `${watch.reference.repository} #${watch.reference.number}`;
     const open = () => {
       useGuideRunStore.getState().showPageDetailTab(runKey, "guide");
+      void router.navigate({
+        to: "/pull-requests",
+        search: {
+          ...readPullRequestListPreferences(),
+          repository: watch.reference.repository,
+          number: watch.reference.number,
+          selectedProjectId: watch.reference.projectId,
+          selectedEnvironmentId: watch.environmentId,
+          ...(watch.reference.host === undefined ? {} : { selectedHost: watch.reference.host }),
+        },
+      });
     };
     const mode = getClientSettings().notificationMode;
     if (hasNotificationSound(mode)) {
@@ -143,6 +154,7 @@ function watchGuideRun(
       notification.addEventListener("click", () => {
         notification.close();
         window.focus();
+        void window.desktopBridge?.revealWindow().catch(() => undefined);
         open();
       });
     } catch {

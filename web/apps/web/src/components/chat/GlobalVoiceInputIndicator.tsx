@@ -21,17 +21,18 @@ import { VoiceLevelLine } from "./VoiceLevelLine";
  * Keeps the chosen destination's dictation alive across navigation and, while the draft it
  * records into is off screen, names that draft so it can be stopped or returned to.
  */
-export function GlobalVoiceInputIndicator() {
+export function GlobalVoiceInputIndicator({ hidden = false }: { hidden?: boolean }) {
   const gt = useGT();
   const m = useMessages();
   const { session } = useRetainedVoiceInputSession(useVoiceTranscriptionDestination());
   const { state, target } = useVoiceInputSessionSnapshot(session);
   const presented = useVoiceOwnerPresented(target?.ownerKey ?? null);
   // The draft's own composer shows this note while it is on screen; off screen it shows here.
-  const heardNothing = useQuietNoSpeech(presented || !session ? IDLE_VOICE_STATE : state, () =>
-    session?.cancel(),
+  const heardNothing = useQuietNoSpeech(
+    hidden || presented || !session ? IDLE_VOICE_STATE : state,
+    () => session?.cancel(),
   );
-  if (!session || !target || state.phase === "idle" || presented) return null;
+  if (hidden || !session || !target || state.phase === "idle" || presented) return null;
   const recording = state.phase === "recording";
   const threadLabel = target.label ?? gt`Untitled thread`;
   const status =

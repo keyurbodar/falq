@@ -4,31 +4,20 @@ import {
   mapAtomCommandResult,
   type AtomCommandResult,
 } from "@falq/client-runtime/state/runtime";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
 
-import {
-  resolveDiscoveredServerUrl,
-  resolveExternalServerUrl,
-} from "~/browser/browserTargetResolver";
+import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
 import type { BrowserSettingsReadError, OpenPreviewMutation } from "~/browser/openFileInPreview";
 import { recordVisitForThread } from "~/browserHistoryStore";
-import { useRightPanelStore } from "~/rightPanelStore";
+import { startPanelOpen, useRightPanelStore } from "~/rightPanelStore";
 import { openPreviewSession } from "./openPreviewSession";
-import { isPreviewAvailableFor, previewRuntimeFor } from "~/browser/previewRuntime";
+import { previewRuntimeFor } from "~/browser/previewRuntime";
 
 export async function openDiscoveredPort<E>(input: {
   readonly threadRef: ScopedThreadRef;
   readonly port: DiscoveredLocalServer;
   readonly openPreview: OpenPreviewMutation<E>;
 }): Promise<AtomCommandResult<void, E | BrowserSettingsReadError>> {
-  if (!isPreviewAvailableFor(input.threadRef.environmentId)) {
-    const externalUrl = resolveExternalServerUrl(input.threadRef.environmentId, input.port.url);
-    if (typeof window !== "undefined") {
-      window.open(externalUrl, "_blank", "noopener,noreferrer");
-    }
-    recordVisitForThread(input.threadRef, input.port.url);
-    return AsyncResult.success(undefined);
-  }
+  const openPanel = startPanelOpen();
   const resolvedUrl =
     previewRuntimeFor(input.threadRef.environmentId) === "server"
       ? input.port.url
@@ -40,6 +29,6 @@ export async function openDiscoveredPort<E>(input: {
   });
   return mapAtomCommandResult(result, (snapshot) => {
     recordVisitForThread(input.threadRef, input.port.url);
-    useRightPanelStore.getState().openBrowser(input.threadRef, snapshot.tabId);
+    openPanel(() => useRightPanelStore.getState().openBrowser(input.threadRef, snapshot.tabId));
   });
 }

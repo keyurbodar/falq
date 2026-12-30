@@ -4,7 +4,8 @@ import type { ScopedThreadRef } from "@falq/contracts/environment";
 import {
   pullRequestLinkProject,
   resolveLinkPullRequestInput,
-} from "~/components/pullRequest/compat/pull-request-link-input";
+} from "@falq/client-runtime/pull-request-link-input";
+import { scopedThreadKey } from "@falq/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { settlePromise, squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
@@ -18,7 +19,12 @@ import { environmentThreadShells } from "~/state/threads";
 import { useDebouncedValue } from "~/state/queries";
 import { useEnvironmentQuery } from "~/state/query";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
+import { useOwnerWindow } from "~/lib/ownerWindow";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { textDirection } from "~/textDirection";
+import { threadPopoutWindow } from "~/threadPopoutStore";
+import { registerChatOverlay } from "../chat/threadOverlayRetention";
+import * as Atom from "effect/reactivity/Atom";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -33,12 +39,50 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group"
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { resolvePullRequestState } from "./pullRequestPresentation";
 import { PullRequestGlyph } from "./pullRequestIcons";
-export { LinkPullRequestDialogHost, openLinkPullRequestDialog } from "./LinkPullRequestDialogHost";
+
+// Host in chat to survive command palette dismissal.
+const linkPullRequestDialogThreadAtom = Atom.make<ScopedThreadRef | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("pull-requests:link-dialog-thread"),
+);
+
+registerChatOverlay((shown) => {
+  const current = appAtomRegistry.get(linkPullRequestDialogThreadAtom);
+  if (current !== null && !shown(scopedThreadKey(current))) {
+    appAtomRegistry.set(linkPullRequestDialogThreadAtom, null);
+  }
+});
+
+export function openLinkPullRequestDialog(threadRef: ScopedThreadRef): void {
+  const current = appAtomRegistry.get(linkPullRequestDialogThreadAtom);
+  if (current !== null && scopedThreadKey(current) === scopedThreadKey(threadRef)) return;
+  appAtomRegistry.set(linkPullRequestDialogThreadAtom, { ...threadRef });
+}
 
 interface LinkPullRequestDialogProps {
   open: boolean;
   threadRef: ScopedThreadRef;
   onOpenChange: (open: boolean) => void;
+}
+
+export function LinkPullRequestDialogHost() {
+  const threadRef = useAtomValue(linkPullRequestDialogThreadAtom);
+  const linking = usePullRequestLinking(threadRef?.environmentId);
+  const view = useOwnerWindow();
+  if (threadRef === null || linking.mode === "unsupported") return null;
+  // Every chat view hosts this dialog; only the window that shows the thread opens it.
+  if ((threadPopoutWindow(threadRef) ?? window) !== view) return null;
+  return (
+    <LinkPullRequestDialog
+      open
+      threadRef={threadRef}
+      onOpenChange={(open) => {
+        if (!open && appAtomRegistry.get(linkPullRequestDialogThreadAtom) === threadRef) {
+          appAtomRegistry.set(linkPullRequestDialogThreadAtom, null);
+        }
+      }}
+    />
+  );
 }
 
 interface ResolvedLink {
@@ -99,11 +143,7 @@ function LinkPullRequestPreview({
   );
 }
 
-export function LinkPullRequestDialog({
-  open,
-  threadRef,
-  onOpenChange,
-}: LinkPullRequestDialogProps) {
+function LinkPullRequestDialog({ open, threadRef, onOpenChange }: LinkPullRequestDialogProps) {
   const gt = useGT();
   const resolveMessage = useMessages();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -183,35 +223,44 @@ export function LinkPullRequestDialog({
           <DialogDescription>{gt`Paste a pull request URL or enter 123 / #123.`}</DialogDescription>
         </DialogHeader>
         <DialogPanel>
-          <InputGroup>
-            <InputGroupAddon>
-              <PullRequestGlyph.link aria-hidden />
-            </InputGroupAddon>
-            <InputGroupInput
-              ref={inputRef}
-              font="mono"
-              placeholder={gt`Pull request URL or #42`}
-              value={reference}
-              readOnly={pending}
-              onChange={(event) => {
-                setDirty(true);
-                setReference(event.target.value);
-                setSubmitError(null);
-              }}
-              onKeyDown={(event) => {
-                if (
-                  event.key !== "Enter" ||
-                  event.repeat ||
-                  event.nativeEvent.isComposing ||
-                  event.keyCode === 229
-                ) {
-                  return;
-                }
-                event.preventDefault();
-                void submit();
-              }}
-            />
-          </InputGroup>
+          <div>
+            <InputGroup>
+              <InputGroupAddon>
+                <PullRequestGlyph.link aria-hidden />
+              </InputGroupAddon>
+              <InputGroupInput
+                ref={inputRef}
+                font="mono"
+                placeholder={gt`Pull request URL or #42`}
+                value={reference}
+                readOnly={pending}
+                onChange={(event) => {
+                  setDirty(true);
+                  setReference(event.target.value);
+                  setSubmitError(null);
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    event.key !== "Enter" ||
+                    event.repeat ||
+                    event.nativeEvent.isComposing ||
+                    event.keyCode === 229
+                  ) {
+                    return;
+                  }
+                  event.preventDefault();
+                  void submit();
+                }}
+              />
+            </InputGroup>
+            <p
+              aria-live="polite"
+              aria-atomic="true"
+              className={validation === null ? "sr-only" : "mt-4 text-destructive text-xs"}
+            >
+              {validation}
+            </p>
+          </div>
           {resolved !== null && "link" in resolved ? (
             <LinkPullRequestPreview
               environmentId={threadRef.environmentId}
@@ -219,8 +268,10 @@ export function LinkPullRequestDialog({
               link={resolved.link}
             />
           ) : null}
-          {(validation ?? submitError) ? (
-            <p className="text-destructive text-xs">{validation ?? submitError}</p>
+          {validation === null && submitError ? (
+            <p role="alert" className="text-destructive text-xs">
+              {submitError}
+            </p>
           ) : null}
         </DialogPanel>
         <DialogFooter>

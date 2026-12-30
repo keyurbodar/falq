@@ -4,7 +4,7 @@ import type {
   PullRequestRef,
   PullRequestConversationThread,
 } from "@falq/contracts/pullRequest";
-import { canResolvePullRequestThread } from "~/components/pullRequest/compat/pull-request-editing";
+import { canResolvePullRequestThread } from "@falq/client-runtime/pull-request-editing";
 import { useMessages, msg, useGT } from "gt-react";
 import { useState } from "react";
 

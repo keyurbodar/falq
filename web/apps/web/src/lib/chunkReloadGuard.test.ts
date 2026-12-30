@@ -5,11 +5,8 @@ import {
   handleChunkLoadErrors,
   isChunkLoadError,
   loadOptionalChunk,
-  markAppBooted,
   preloadChunk,
-  registerChunkUpdateAvailableHandler,
   reloadOnceForChunkLoadError,
-  resetChunkReloadGuardForTest,
   trackRequiredChunkLoad,
 } from "./chunkReloadGuard";
 
@@ -160,33 +157,7 @@ describe("preloadChunk and trackRequiredChunkLoad", () => {
       expect(reload).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
-      resetChunkReloadGuardForTest();
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("never silently reloads after markAppBooted() and invokes update handler once", () => {
-    const { page, reload } = stubWindowWithGuard();
-    const onUpdate = vi.fn();
-    try {
-      registerChunkUpdateAvailableHandler(onUpdate);
-      markAppBooted();
-
-      const first = dispatchPreloadError(
-        page,
-        new TypeError("Failed to fetch dynamically imported module: attachment.js"),
-      );
-      const second = dispatchPreloadError(
-        page,
-        new TypeError("Failed to fetch dynamically imported module: picker.js"),
-      );
-
-      expect(first.defaultPrevented).toBe(false);
-      expect(second.defaultPrevented).toBe(false);
-      expect(reload).not.toHaveBeenCalled();
-      expect(onUpdate).toHaveBeenCalledTimes(1);
-    } finally {
-      resetChunkReloadGuardForTest();
+      chunkLoadState.reloadScheduled = false;
       vi.unstubAllGlobals();
     }
   });

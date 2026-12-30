@@ -131,7 +131,7 @@ vi.mock(import("../state/presentation"), async (original) => {
     },
   };
 });
-vi.mock(import("~/components/pullRequest/compat/change-request-links"), async (original) => ({
+vi.mock(import("@falq/client-runtime/change-request-links"), async (original) => ({
   ...(await original()),
   resolvePullRequestPreviewTarget: () => null,
   findProjectForChangeRequest: ((projects: readonly { id: ProjectId }[]) => projects[0]) as never,
@@ -259,7 +259,7 @@ it("copies a file link path over plain http, which has no async clipboard", asyn
   }
 });
 
-it.each(["link-to-thread"])("rechecks %s after a native context menu returns", async (action) => {
+it.each(["link-to-thread"])("rechecks %s after a context menu returns", async (action) => {
   using _setup = setup();
   state.pullRequests = action === "unlink-from-thread" ? [linkedPullRequest] : [];
   const command = action === "link-to-thread" ? state.link : state.unlink;

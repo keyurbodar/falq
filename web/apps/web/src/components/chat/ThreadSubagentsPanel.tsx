@@ -26,7 +26,7 @@ import {
 } from "@falq/client-runtime/state/thread-subagents";
 import { subagentRequest, threadFamilyRead } from "@falq/client-runtime/state/threads";
 import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
-import type { ThreadId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";
 import type {
   OrchestrationV2Subagent,
@@ -73,8 +73,6 @@ import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
-import * as Cause from "effect/Cause";
-import { isStaleThreadError } from "~/threadSync";
 import { threadEnvironment, threadFamilies } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -201,6 +199,7 @@ function RowActionButton(props: {
 }
 
 function SubagentRowTrailing(props: {
+  readonly environmentId: EnvironmentId;
   readonly status: ThreadSubagentOverviewRow["status"];
   readonly active: boolean;
   readonly attention?: string | null;
@@ -231,7 +230,7 @@ function SubagentRowTrailing(props: {
         <>
           {props.active || failed || props.attention ? <span aria-hidden>·</span> : null}
           <span className="text-muted-foreground">
-            <AgentElapsed agent={props.timing} compact />
+            <AgentElapsed environmentId={props.environmentId} agent={props.timing} compact />
           </span>
         </>
       ) : null}
@@ -413,6 +412,7 @@ function RemoteSubagentRow(props: {
         }
         trailing={
           <SubagentRowTrailing
+            environmentId={ctx.threadRef.environmentId}
             status={row.status}
             active={row.active}
             timing={toSubagentElapsedInput(row)}
@@ -579,7 +579,11 @@ function SubagentRowItem(props: {
                       </span>
                     ) : null}
                     {member.cached || member.startedAt ? (
-                      <WorkflowMemberElapsed member={member} compact />
+                      <WorkflowMemberElapsed
+                        environmentId={ctx.threadRef.environmentId}
+                        member={member}
+                        compact
+                      />
                     ) : (
                       threadRelationshipStatusLabel(member.status, m)
                     )}
@@ -611,7 +615,12 @@ function SubagentRowItem(props: {
                         provider={provider}
                         providers={ctx.providers}
                         driver={driver}
-                        elapsed={<WorkflowMemberElapsed member={member} />}
+                        elapsed={
+                          <WorkflowMemberElapsed
+                            environmentId={ctx.threadRef.environmentId}
+                            member={member}
+                          />
+                        }
                         status={member.status}
                         result={member.result ?? member.error}
                         progress={member.progress}
@@ -674,6 +683,7 @@ function SubagentRowItem(props: {
         }
         trailing={
           <SubagentRowTrailing
+            environmentId={ctx.threadRef.environmentId}
             status={shownStatus}
             active={active}
             attention={attention}
@@ -717,7 +727,11 @@ function SubagentRowItem(props: {
                 provider={provider}
                 providers={ctx.providers}
                 driver={driver}
-                elapsed={hasElapsed ? <AgentElapsed agent={timing} /> : null}
+                elapsed={
+                  hasElapsed ? (
+                    <AgentElapsed environmentId={ctx.threadRef.environmentId} agent={timing} />
+                  ) : null
+                }
                 status={shownStatus}
                 result={subagent.result}
                 progress={subagent.progress}
@@ -822,7 +836,11 @@ function SubagentRowItem(props: {
                     {phase.settledCount}/{phase.members.length}
                   </span>
                   <span className="shrink-0 tabular-nums empty:hidden">
-                    <AgentElapsed agent={phaseElapsed(phase)} compact />
+                    <AgentElapsed
+                      environmentId={ctx.threadRef.environmentId}
+                      agent={phaseElapsed(phase)}
+                      compact
+                    />
                   </span>
                 </button>
                 {isOpen ? renderWorkflowMembers(phase.members) : null}
@@ -856,16 +874,11 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const { environmentId, threadId } = threadRef;
 
   useOpenThreadFamily(threadRef, true);
-  const familyAtomValue = useAtomValue(threadFamilies.familyAtom(environmentId, threadId));
-  const familyReadState = threadFamilyRead(familyAtomValue);
-  const familyFailureCause =
-    familyAtomValue._tag === "Failure" ? Cause.squash(familyAtomValue.cause) : null;
+  const familyReadState = threadFamilyRead(
+    useAtomValue(threadFamilies.familyAtom(environmentId, threadId)),
+  );
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const currentShell = useQuietThreadShell(threadRef);
-  const isStaleFamilyFailure =
-    familyReadState === "failed" &&
-    (isStaleThreadError(familyFailureCause) ||
-      (currentShell === null && projection === null));
   const descendantShells = useDescendantSubagentShells(threadRef);
   const providersByEnvironment = useEnvironmentProvidersIgnoringCheckedAt();
   const hiddenKeys = useHiddenThreadKeys();
@@ -965,13 +978,13 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
           <>
             <BotIcon aria-hidden className="size-6 text-muted-foreground/60" />
             <p className="text-sm font-medium">
-              {familyReadState === "failed" && !isStaleFamilyFailure ? (
+              {familyReadState === "failed" ? (
                 <T>Could not load subagents</T>
               ) : (
                 <T>No subagents yet</T>
               )}
             </p>
-            {familyReadState === "failed" && !isStaleFamilyFailure ? (
+            {familyReadState === "failed" ? (
               <Button
                 size="xs"
                 variant="outline"
@@ -1052,7 +1065,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                 estimatedItemSize={48}
                 drawDistance={480}
               />
-              {familyReadState === "failed" && !isStaleFamilyFailure ? (
+              {familyReadState === "failed" ? (
                 <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/60 px-2 pt-2 text-xs text-muted-foreground">
                   <span className="min-w-0 truncate">
                     <T>Could not load subagents</T>

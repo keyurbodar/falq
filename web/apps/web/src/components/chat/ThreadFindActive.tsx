@@ -1,7 +1,10 @@
 import { useEffect, type ComponentProps } from "react";
 import { useThreadFind } from "./useThreadFind";
 import { ThreadFindBar } from "./ThreadFindBar";
-import type { ThreadFindState } from "./ThreadFindProvider";
+type ThreadFindState = {
+  readonly barProps: ReturnType<typeof useThreadFind>["barProps"];
+  readonly timelineProps: ReturnType<typeof useThreadFind>["timelineProps"];
+};
 
 export function ThreadFindActiveController({
   onChange,

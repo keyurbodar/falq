@@ -1,12 +1,9 @@
 import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { promptLinkSourceControl } from "@falq/client-runtime/prompt-links";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
 import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
 import {
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
 } from "@falq/shared/composerContextReferences";
-import { repositoryGroupingKeyOf } from "@falq/contracts/environment";
 import type { ModelSelection } from "@falq/contracts/modelSelection";
 import type { ServerProvider } from "@falq/contracts/server";
 import { trimMessageText } from "@falq/shared/model";
@@ -25,19 +22,13 @@ import { draftModelSelectionApplies } from "~/lib/chatThreadActions";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { getMessages, msg } from "gt-react";
 
-function activePromptLinkOrigin(): string {
-  if (
-    typeof window !== "undefined" &&
-    typeof window.location?.origin === "string" &&
-    window.location.origin.length > 0 &&
-    window.location.origin !== "null"
-  ) {
-    return window.location.origin;
-  }
-  return configuredHostedAppUrl();
+/** A shareable link to a prompt on the hosted app, or null when the prompt cannot fit in one. */
+export function promptLinkRepositoryOf(
+  _identity: unknown,
+): PromptLinkRepository | null {
+  return null;
 }
 
-/** A shareable link to a prompt on the active app origin, or null when the prompt cannot fit in one. */
 export function promptLinkFor(
   prompt: string,
   context?: {
@@ -49,16 +40,7 @@ export function promptLinkFor(
   const trimmed = isAttachmentOnlyBootstrapPrompt(prompt) ? "" : trimMessageText(prompt);
   if (trimmed.length > PROMPT_LINK_MAX_PROMPT_LENGTH) return null;
   if (sanitizeLinkedPrompt(trimmed).text.length === 0) return null;
-  return buildNewThreadLink({ prompt: trimmed, ...context, origin: activePromptLinkOrigin() });
-}
-
-export function promptLinkRepositoryOf(
-  project: Pick<EnvironmentProject, "repositoryIdentity"> | undefined,
-): PromptLinkRepository | null {
-  const identity = project?.repositoryIdentity;
-  if (identity == null) return null;
-  const key = sourceControlClients.canonicalRepositoryKey(repositoryGroupingKeyOf(identity));
-  return promptLinkSourceControl.repository(`https://${key}`);
+  return buildNewThreadLink({ prompt: trimmed, ...context, origin: configuredHostedAppUrl() });
 }
 
 export function composerPromptLink(input: {
@@ -83,7 +65,7 @@ export function composerPromptLink(input: {
       null)
     : null;
   return promptLinkFor(prompt, {
-    repository: promptLinkRepositoryOf(input.project),
+    repository: promptLinkRepositoryOf(input.project?.repositoryIdentity),
     provider,
     model: provider === null ? null : (selection?.model ?? null),
   });

@@ -1,4 +1,4 @@
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { PullRequestDetailView, PullRequestRef } from "@falq/contracts/pullRequest";
 import { MessageSquareIcon, Trash2Icon, XIcon } from "lucide-react";

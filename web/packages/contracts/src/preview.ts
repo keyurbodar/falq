@@ -217,6 +217,14 @@ export const PreviewReportStatusInput = Schema.Struct({
 });
 export type PreviewReportStatusInput = typeof PreviewReportStatusInput.Type;
 
+/** A reply to one reveal, independent of the page's navigation and visibility reports. */
+export const PreviewReportOffscreenInput = Schema.Struct({
+  threadId: ThreadId,
+  tabId: PreviewTabId,
+  offscreenRevealId: TrimmedNonEmptyString,
+});
+export type PreviewReportOffscreenInput = typeof PreviewReportOffscreenInput.Type;
+
 export const PreviewResizeInput = Schema.Struct({
   threadId: ThreadId,
   tabId: PreviewTabId,
@@ -369,7 +377,7 @@ export class PreviewStopLocalServerError extends Schema.TaggedError<PreviewStopL
       case "not-found":
         return "This server is no longer running.";
       case "shared-group":
-        return "This server shares a process group with Falq, an agent, or a terminal shell, so it can't be stopped on its own.";
+        return "This server shares a process group with T3 Code, an agent, or a terminal shell, so it can't be stopped on its own.";
       case "unsupported":
         return "Stopping servers is not supported on this environment's platform.";
       case "signal-failed":

@@ -15,7 +15,7 @@ import { type M, mSource, msg } from "gt-react";
 import { APP_VERSION } from "~/branding";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { desktopUpdateStateAtom } from "~/state/desktopUpdate";
-import { serverEnvironment, startUpdateRestartReconnectNudge } from "~/state/server";
+import { serverEnvironment } from "~/state/server";
 import { resolveVersionMismatch } from "~/versionSkew";
 import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAction";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -373,7 +373,7 @@ function followHandedOffServers(
       () => settle(m(msg`Not back after ${{ minutes: HANDOFF_TIMEOUT_MS / 60_000 }} minutes`)),
       server.startedAt + HANDOFF_TIMEOUT_MS - Date.now(),
     );
-    const stopReconnectNudge = startUpdateRestartReconnectNudge(server.environmentId);
+    const stopReconnectNudge = () => undefined;
     const unsubscribe = appAtomRegistry.subscribe(
       serverEnvironment.configValueAtom(server.environmentId),
       (config) => {

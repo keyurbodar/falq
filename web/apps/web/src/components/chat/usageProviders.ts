@@ -49,4 +49,9 @@ export const PROVIDER_PRESENTATION = {
     color: "#0866ff",
     driverKind: ProviderDriverKind.make("muse"),
   },
+  githubCopilot: {
+    label: "GitHub Copilot",
+    color: "#8957e5",
+    driverKind: ProviderDriverKind.make("github-copilot"),
+  },
 } satisfies Record<UsageProviderKind, UsageProviderPresentation>;

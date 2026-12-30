@@ -25,8 +25,11 @@ import {
 import { resolveShortcutCommand } from "../keybindings";
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import {
+  createProviderLastCheckedAtAtom,
   createShortcutKeybindingsAtom,
+  latestProviderCheckedAt,
   primaryRelayTracingAllowedAtom,
+  providerManualRefreshStampAtom,
   serverEnvironment,
 } from "./server";
 import { environmentSession } from "./session";
@@ -397,5 +400,63 @@ describe("web server config subscription options", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("provider last checked timestamp", () => {
+  it("reflects manual refresh when server checkedAt stays unchanged and yields to newer server updates", () => {
+    const registry = AtomRegistry.make();
+    const providersAtom = Atom.make<ReadonlyArray<{ readonly checkedAt: string }> | null>([
+      { checkedAt: "2026-10-25T00:00:00.000Z" },
+      { checkedAt: "2026-10-25T01:00:00.000Z" },
+    ]);
+    const manualStampAtom = providerManualRefreshStampAtom(A);
+    const lastCheckedAtAtom = createProviderLastCheckedAtAtom(providersAtom, manualStampAtom);
+
+    expect(registry.get(lastCheckedAtAtom)).toBe("2026-10-25T01:00:00.000Z");
+
+    const beforeRefresh = latestProviderCheckedAt(registry.get(providersAtom) ?? []);
+    registry.set(manualStampAtom, {
+      refreshedAt: "2026-10-25T04:00:00.000Z",
+      serverCheckedAt: beforeRefresh,
+    });
+    expect(registry.get(lastCheckedAtAtom)).toBe("2026-10-25T04:00:00.000Z");
+
+    // Survives Settings unmount/remount while serverCheckedAt is unchanged.
+    const unmount = registry.subscribe(lastCheckedAtAtom, () => {});
+    unmount();
+    expect(registry.get(lastCheckedAtAtom)).toBe("2026-10-25T04:00:00.000Z");
+
+    // A later manual refresh while serverCheckedAt is still unchanged advances the label again.
+    registry.set(manualStampAtom, {
+      refreshedAt: "2026-10-25T04:20:00.000Z",
+      serverCheckedAt: beforeRefresh,
+    });
+    expect(registry.get(lastCheckedAtAtom)).toBe("2026-10-25T04:20:00.000Z");
+
+    // Once a real provider change pushes a new server checkedAt, prefer the authoritative server stamp.
+    registry.set(providersAtom, [
+      { checkedAt: "2026-10-25T00:00:00.000Z" },
+      { checkedAt: "2026-10-25T04:25:00.000Z" },
+    ]);
+    expect(registry.get(lastCheckedAtAtom)).toBe("2026-10-25T04:25:00.000Z");
+
+    // A manual stamp recorded on completion after a concurrent push uses the latest serverCheckedAt
+    // without stepping backwards if the server clock is ahead of the client clock.
+    const latestOnSuccess = latestProviderCheckedAt(registry.get(providersAtom) ?? []);
+    registry.set(manualStampAtom, {
+      refreshedAt: "2026-10-25T04:24:00.000Z",
+      serverCheckedAt: latestOnSuccess,
+    });
+    expect(registry.get(lastCheckedAtAtom)).toBe("2026-10-25T04:25:00.000Z");
+
+    registry.set(manualStampAtom, {
+      refreshedAt: "2026-10-25T04:30:00.000Z",
+      serverCheckedAt: latestOnSuccess,
+    });
+    expect(registry.get(lastCheckedAtAtom)).toBe("2026-10-25T04:30:00.000Z");
+
+    registry.set(providersAtom, []);
+    expect(registry.get(lastCheckedAtAtom)).toBeNull();
   });
 });

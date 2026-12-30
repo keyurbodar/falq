@@ -1,5 +1,5 @@
 import { useAtomCommand } from "~/state/use-atom-command";
-import { type EnvironmentPullRequestEntry } from "~/components/pullRequest/compat/pull-request-list-merge";
+import { type EnvironmentPullRequestEntry } from "@falq/client-runtime/pull-request-list-merge";
 import { scopeProjectRef } from "@falq/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
@@ -20,7 +20,7 @@ import { flushSync } from "react-dom";
 import {
   sourceControlClients,
   type ChangeRequestTerminology,
-} from "~/components/pullRequest/compat/source-control-clients";
+} from "@falq/client-runtime/source-control-clients";
 import { resolveProjectSettings } from "@falq/shared/projectSettings";
 import { useClientSettings, useEnvironmentSettings } from "~/hooks/useSettings";
 import {
@@ -505,7 +505,7 @@ export function usePullRequestHandoffs({
     });
     const projectRef = scopeProjectRef(environmentId, detail.projectId);
     // Checkout setup requires the thread to exist first.
-    const opened = await newThread(projectRef).then(
+    const opened = await newThread(projectRef, { environmentSelection: "manual" }).then(
       (session) => session,
       () => null,
     );

@@ -35,7 +35,7 @@ import {
   toViewerSide,
 } from "../PullRequestReviewAnnotation";
 import type { PendingReviewComment } from "../pullRequestReviewStore";
-import { excerptRows, fileDiffRows, rowsToPatch } from "~/components/pullRequest/compat/review-guide-tour";
+import { excerptRows, fileDiffRows, rowsToPatch } from "@falq/client-runtime/review-guide-tour";
 import type { PullRequestCompletionScope } from "../PullRequestMarkdownTextarea";
 import { excerptLoader } from "./GuideExcerpt.logic";
 import { GuideNoteMarker } from "./GuideNotes";
@@ -389,6 +389,7 @@ export function GuideCommentDraft({
         commenting.canComment ? gt`Add a comment…` : gt`Ask the agent about these lines…`
       }
       submitLabel={commenting.canComment ? gt`Add to review` : gt`Ask agent`}
+      submitTarget={commenting.canComment ? "review" : "draft"}
       {...(commenting.canComment && onAskAgent !== null
         ? {
             secondaryAction: {

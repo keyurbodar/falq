@@ -118,8 +118,8 @@ export const WorkGroupSection = memo(function WorkGroupSection({
           key={workEntry.id}
           runId={anchorKey}
           lineId={workEntry.id}
-          kind={workEntry.itemType}
-          text={workEntry.label}
+          kind={workEntry.itemType ?? "tool"}
+          text={workEntry.label ?? ""}
         >
           <SimpleWorkEntryRow
             workEntry={workEntry}
@@ -490,6 +490,7 @@ function BackgroundWorktreeSetupChip({ snapshot }: { snapshot: WorktreeSetupSnap
       <PopoverPopup side="bottom" align="end" width="lg" padding="compact">
         <Suspense fallback={null}>
           <LazyWorktreeSetupCard
+            environmentId={ctx.activeThreadEnvironmentId}
             snapshot={snapshot}
             embedded
             onCancel={null}

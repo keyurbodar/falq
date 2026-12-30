@@ -1,12 +1,12 @@
-import { findProjectOnChangeRequestHost } from "~/components/pullRequest/compat/change-request-links";
+import { findProjectOnChangeRequestHost } from "@falq/client-runtime/change-request-links";
 import {
   mergePullRequestLists,
   type MergedPullRequestList,
-} from "~/components/pullRequest/compat/pull-request-list-merge";
+} from "@falq/client-runtime/pull-request-list-merge";
 import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
 import { scopeProjectRef } from "@falq/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import {
   applyPullRequestSummaryEdits,
   acceptsObservedMergeability,
@@ -14,7 +14,9 @@ import {
   createLinkedPullRequestSummaryAtomFamily,
   newestPullRequestSummary,
   createPullRequestEnvironmentAtoms,
+  createPullRequestStackAtomFamily,
   pullRequestPendingEditsFor,
+  pullRequestHostAnswer,
   type PullRequestPendingEdit,
 } from "@falq/client-runtime/state/pull-requests";
 import { isAwaitingAnswer } from "@falq/client-runtime/state/runtime";
@@ -23,7 +25,6 @@ export { newestPullRequestSummary };
 import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@falq/contracts/environment";
 import {
-  PullRequestDetail,
   PullRequestListResult,
   PullRequestOperationError,
   PullRequestUnavailableError,
@@ -33,9 +34,9 @@ import {
   type PullRequestListInput,
   type PullRequestFilterOptionsInput,
   type PullRequestListStatsInput,
+  type PullRequestDetail,
   type PullRequestListEntry,
   type PullRequestRef,
-  type PullRequestStack,
   type PullRequestSummary,
 } from "@falq/contracts/pullRequest";
 import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
@@ -43,7 +44,7 @@ import {
   resolveThreadPullRequestBadge,
   threadPullRequestKeyOf,
   visibleThreadPullRequests,
-} from "~/components/pullRequest/compat/thread-pull-requests";
+} from "@falq/client-runtime/thread-pull-requests";
 import { useMessages } from "gt-react";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -57,106 +58,22 @@ import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import type { EnvironmentPullRequestStat } from "../components/pullRequest/pullRequestList.logic";
+import {
+  UNDATED_PULL_REQUEST_UPDATED_AT,
+  readPullRequestDetailSnapshot,
+  writePullRequestDetailSnapshot,
+} from "../components/pullRequest/pullRequestSnapshotStorage";
+import { pullRequestChecksState } from "../components/pullRequest/pullRequestPresentation";
 import { useGuideRunStore } from "../components/pullRequest/guide/guideRunStore";
 import { formatEnvironmentQueryError } from "./query";
 import { environmentProjects } from "./projects";
 import { environmentThreadShells } from "./threads";
 
-const UNDATED_PULL_REQUEST_UPDATED_AT = "1970-01-01T00:00:00.000Z";
-
-function pullRequestChecksState(
-  checks: ReadonlyArray<PullRequestCheck>,
-): PullRequestChecksState | null {
-  if (checks.length === 0) return null;
-  const statuses = new Set(checks.map((check) => check.status));
-  if (statuses.has("failure") || statuses.has("cancelled")) return "failing";
-  if (statuses.has("pending") || statuses.has("action-required")) return "pending";
-  return statuses.has("success") ? "passing" : null;
-}
-
-type DetailSnapshotStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
-
-interface PullRequestDetailSnapshotRef {
-  readonly host?: string | undefined;
-  readonly projectId: string;
-  readonly repository: string;
-  readonly number: number;
-}
-
-const pullRequestDetailSnapshotKey = (
-  environmentId: string,
-  reference: PullRequestDetailSnapshotRef,
-) =>
-  reference.host
-    ? `t3.pullRequests.detail:${JSON.stringify([environmentId, reference.projectId, reference.host.toLowerCase(), reference.repository.toLowerCase(), reference.number])}`
-    : `t3.pullRequests.detail:${environmentId}:${reference.projectId}:${reference.repository}#${reference.number}`;
-
-const decodeDetailSnapshot = Schema.decodeUnknownOption(PullRequestDetail);
-const PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY = "t3.pullRequests.recentDetails";
-const PULL_REQUEST_DETAIL_SNAPSHOT_LIMIT = 20;
-
-function readPullRequestDetailSnapshot(
-  storage: DetailSnapshotStorage | undefined,
-  environmentId: string,
-  reference: PullRequestDetailSnapshotRef,
-): PullRequestDetail | null {
-  try {
-    const raw =
-      storage?.getItem(pullRequestDetailSnapshotKey(environmentId, reference)) ??
-      (reference.host === undefined
-        ? null
-        : storage?.getItem(
-            pullRequestDetailSnapshotKey(environmentId, { ...reference, host: undefined }),
-          ));
-    if (!raw) return null;
-    const decoded = decodeDetailSnapshot(JSON.parse(raw));
-    if (decoded._tag !== "Some") return null;
-    const cached = decoded.value;
-    if (
-      cached.projectId !== reference.projectId ||
-      cached.repository.toLowerCase() !== reference.repository.toLowerCase() ||
-      cached.number !== reference.number
-    ) {
-      return null;
-    }
-    return cached;
-  } catch {
-    return null;
-  }
-}
-
-function writePullRequestDetailSnapshot(
-  storage: DetailSnapshotStorage | undefined,
-  environmentId: string,
-  reference: PullRequestDetailSnapshotRef,
-  detail: PullRequestDetail,
-): void {
-  if (!storage) return;
-  try {
-    const key = pullRequestDetailSnapshotKey(environmentId, reference);
-    let keys: string[] = [];
-    try {
-      const parsed: unknown = JSON.parse(
-        storage.getItem(PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY) ?? "[]",
-      );
-      if (Array.isArray(parsed)) {
-        keys = parsed.filter((entry): entry is string => typeof entry === "string");
-      }
-    } catch {}
-    const recent = keys.filter((entry) => entry !== key);
-    recent.push(key);
-    for (const evicted of recent.splice(0, recent.length - PULL_REQUEST_DETAIL_SNAPSHOT_LIMIT)) {
-      storage.removeItem(evicted);
-    }
-    storage.setItem(PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY, JSON.stringify(recent));
-    storage.setItem(key, JSON.stringify(detail));
-  } catch {}
-}
-
 export interface ObservedPullRequestSummary {
   readonly summary: PullRequestSummary;
   /** Client arrival time, the only ordering older servers leave us for same-dated snapshots. */
   readonly observedAt: number;
+  readonly rows?: ObservedPullRequestChecks["rows"];
 }
 
 /** A stored snapshot carries no edit, so a shared summary dated the same wins over it. */
@@ -295,6 +212,8 @@ export interface ObservedPullRequestChecks {
   readonly readAt: number | undefined;
   /** Client arrival time. */
   readonly observedAt: number;
+  /** Shows which required checks are unreported; absent when the read cannot tell. */
+  readonly rows?: ReadonlyArray<PullRequestCheck> | undefined;
 }
 
 /**
@@ -305,6 +224,8 @@ export interface ObservedPullRequestChecks {
 export interface PullRequestObservations {
   readonly metadata: ObservedPullRequestSummary | null;
   readonly checks: ObservedPullRequestChecks | null;
+  /** The newest read with rows. A list can be newer than it and still know less. */
+  readonly checkRows?: ObservedPullRequestChecks | null;
 }
 
 const noObservations: PullRequestObservations = { metadata: null, checks: null };
@@ -354,17 +275,37 @@ export function withObservedMergeability<Entry extends PullRequestListEntry>(
   return row;
 }
 
+function isNewerChecksRead(
+  previous: ObservedPullRequestChecks | null | undefined,
+  incoming: ObservedPullRequestChecks,
+): boolean {
+  return (
+    previous == null ||
+    (previous.readAt !== undefined && incoming.readAt !== undefined
+      ? incoming.readAt >= previous.readAt
+      : incoming.observedAt >= previous.observedAt)
+  );
+}
+
 export function observePullRequestChecks(
   current: PullRequestObservations,
   incoming: ObservedPullRequestChecks,
 ): PullRequestObservations {
-  const previous = current.checks;
-  const newer =
-    previous === null ||
-    (previous.readAt !== undefined && incoming.readAt !== undefined
-      ? incoming.readAt >= previous.readAt
-      : incoming.observedAt >= previous.observedAt);
-  return newer ? { ...current, checks: incoming } : current;
+  const newer = isNewerChecksRead(current.checks, incoming);
+  const newerRows = incoming.rows !== undefined && isNewerChecksRead(current.checkRows, incoming);
+  if (!newer && !newerRows) return current;
+  return {
+    ...current,
+    ...(newer ? { checks: incoming } : {}),
+    ...(newerRows ? { checkRows: incoming } : {}),
+  };
+}
+
+// The host's rollup passes while a required check has yet to report.
+function observedChecksState({ checks, checkRows }: PullRequestObservations) {
+  return checks?.checksState === "passing" && checkRows?.checksState !== "passing"
+    ? "pending"
+    : checks?.checksState;
 }
 
 export function observePullRequestMetadata(
@@ -380,6 +321,7 @@ export function observePullRequestMetadata(
         checksState,
         readAt: incoming.summary.observedAt,
         observedAt: incoming.observedAt,
+        rows: incoming.rows,
       });
 }
 
@@ -392,12 +334,13 @@ const summariesWithChecks = new WeakMap<PullRequestSummary, PullRequestSummary>(
 export function observedPullRequestSummary(
   observations: PullRequestObservations,
 ): PullRequestSummary | null {
-  const { metadata, checks } = observations;
+  const { metadata } = observations;
   if (metadata === null) return null;
-  if (checks === null) return metadata.summary;
+  const checksState = observedChecksState(observations);
+  if (checksState === undefined) return metadata.summary;
   const cached = summariesWithChecks.get(metadata.summary);
-  if (cached?.checksState === checks.checksState) return cached;
-  const summary = { ...metadata.summary, checksState: checks.checksState };
+  if (cached?.checksState === checksState) return cached;
+  const summary = { ...metadata.summary, checksState };
   summariesWithChecks.set(metadata.summary, summary);
   return summary;
 }
@@ -418,9 +361,10 @@ function observePullRequestSummary(
   key: string,
   summary: PullRequestSummary,
   observedAt: number,
+  rows: ObservedPullRequestChecks["rows"],
 ): void {
   recordObservation(registry, key, (current) =>
-    observePullRequestMetadata(current, { summary, observedAt }),
+    observePullRequestMetadata(current, { summary, observedAt, rows }),
   );
 }
 
@@ -637,6 +581,8 @@ export const pullRequestEnvironment = createPullRequestEnvironmentAtoms(connecti
           checkoutObservationKey(registry, environmentId, entry),
           pullRequestListEntryToSummary(entry),
           observedAt,
+          // Nothing is awaited once a pull request is closed.
+          entry.state === "open" ? undefined : [],
         );
       }
     }),
@@ -651,6 +597,7 @@ export const pullRequestEnvironment = createPullRequestEnvironmentAtoms(connecti
         checkoutObservationKey(registry, environmentId, input),
         { ...detail, checksState: pullRequestChecksState(detail.checks) },
         at,
+        detail.checks,
       );
     }),
   checks: ({ environmentId, input }, checks, registry) =>
@@ -664,6 +611,7 @@ export const pullRequestEnvironment = createPullRequestEnvironmentAtoms(connecti
             checksState: pullRequestChecksState(checks.checks),
             readAt: checks.observedAt,
             observedAt,
+            rows: checks.checks,
           }),
       );
     }),
@@ -693,6 +641,8 @@ export const linkedPullRequestDetailAtom = createLinkedPullRequestSummaryAtomFam
         checkoutObservationKey(registry, environmentId, input),
         summary,
         observedAt,
+        // Linked summaries count required checks, so passing means every one reported.
+        summary.checksState === "passing" ? [] : undefined,
       ),
     ),
 );
@@ -1013,16 +963,9 @@ export function useSharedThreadPullRequestBadge(
   );
 }
 
-const emptyPullRequestStackAtom = Atom.make<AsyncResult.AsyncResult<PullRequestStack | null, unknown>>(
-  AsyncResult.success(null),
-);
-const emptyPullRequestStackAnsweredAtom = Atom.make(false);
-
-export const pullRequestStackAtom = Object.assign(
-  (_target: EnvironmentQueryTarget<PullRequestRef>) => emptyPullRequestStackAtom,
-  {
-    answered: (_target: EnvironmentQueryTarget<PullRequestRef>) => emptyPullRequestStackAnsweredAtom,
-  },
+export const pullRequestStackAtom = createPullRequestStackAtomFamily(
+  connectionAtomRuntime,
+  pullRequestEnvironment.refreshes,
 );
 
 export interface EnvironmentQueryTarget<Input> {
@@ -1168,7 +1111,8 @@ function createMergedEnvironmentQuery<Input, A>(
 
 const usePullRequestHostListsQuery = createMergedEnvironmentQuery(
   "web-pull-requests:host-list",
-  (target: EnvironmentQueryTarget<PullRequestListInput>) => pullRequestEnvironment.list(target),
+  (target: EnvironmentQueryTarget<PullRequestListInput>) =>
+    pullRequestHostAnswer(pullRequestEnvironment.list(target)),
   observeFailedPullRequestList,
 );
 

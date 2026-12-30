@@ -151,6 +151,24 @@ function probeWidth(fontList: string, text = FONT_PROBE_TEXT): number | null {
   return fontProbeContext.measureText(text).width;
 }
 
+/** Probes canvas metrics because document.fonts.check() accepts uninstalled families. */
+export function isFontFamilyAvailable(family: string): boolean {
+  const families = cssFontFamilies(family);
+  if (families === null) return false;
+  if (/^(system-ui|sans-serif|serif|monospace|ui-monospace)$/i.test(families)) return true;
+  try {
+    for (const generic of ["monospace", "serif", "sans-serif"]) {
+      const baseline = probeWidth(generic);
+      const candidate = probeWidth(`${families}, ${generic}`);
+      if (baseline === null || candidate === null) return false;
+      if (candidate !== baseline) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const MONOSPACE_PROBE_VARIANTS = ["normal 400", "normal 700", "italic 400", "italic 700"] as const;
 const MONOSPACE_PROBE_GLYPHS = ["i", "M", "W", "0", "@", "#", ".", " "] as const;
 const MONOSPACE_ADVANCE_TOLERANCE = 0.01;
@@ -187,7 +205,137 @@ export function isMonospaceFamily(family: string): boolean {
   }
 }
 
+const SANS_GENERIC_CANDIDATES = [
+  "Segoe UI",
+  "Roboto",
+  "Noto Sans",
+  "Ubuntu",
+  "Cantarell",
+  "DejaVu Sans",
+  "Liberation Sans",
+  "Helvetica Neue",
+  "Arial",
+] as const;
+const MONO_GENERIC_CANDIDATES = [
+  "Menlo",
+  "Consolas",
+  "Cascadia Mono",
+  "DejaVu Sans Mono",
+  "Ubuntu Mono",
+  "Liberation Mono",
+  "Noto Sans Mono",
+  "Roboto Mono",
+  "Monaco",
+  "Courier New",
+] as const;
+
+const GENERIC_PROBE_TEXT = "RagIl10O@ fjord quiz";
+
+// Canvas generic-family mappings can differ from CSS, so measure the DOM.
+function measureDomProbeWidth(fontFamily: string): number | null {
+  try {
+    const body = document.body;
+    if (!body) return null;
+    const span = document.createElement("span");
+    span.style.cssText =
+      "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;font-size:100px;";
+    span.style.fontFamily = fontFamily;
+    span.textContent = GENERIC_PROBE_TEXT;
+    body.appendChild(span);
+    const width = span.getBoundingClientRect().width;
+    span.remove();
+    return width > 0 ? width : null;
+  } catch {
+    return null;
+  }
+}
+
+function widthsMatch(left: number, right: number): boolean {
+  return Math.abs(left - right) < 0.01;
+}
+
+function resolveGenericFamilyLabel(generic: string): string | null {
+  const lower = generic.toLowerCase();
+  if (lower === "serif") return null;
+  const monoLike = lower === "ui-monospace" || lower === "monospace";
+  const genericWidth = measureDomProbeWidth(generic);
+  if (genericWidth === null) return null;
+  for (const candidate of monoLike ? MONO_GENERIC_CANDIDATES : SANS_GENERIC_CANDIDATES) {
+    if (!isFontFamilyAvailable(candidate)) continue;
+    const candidateWidth = measureDomProbeWidth(`"${candidate}"`);
+    if (candidateWidth !== null && widthsMatch(genericWidth, candidateWidth)) {
+      return candidate;
+    }
+  }
+  // Unnameable Apple faces need -apple-system metrics to distinguish the UI face from SF Mono.
+  if (/mac|iphone|ipad|ipod/i.test(navigator.platform)) {
+    const systemWidth = measureDomProbeWidth("-apple-system");
+    if (systemWidth !== null && widthsMatch(genericWidth, systemWidth)) return "SF Pro";
+    return monoLike ? "SF Mono" : "SF Pro";
+  }
+  return null;
+}
+
+// Synthetic Apple labels are not necessarily available as named CSS families.
+export function displayFontFamily(family: string): string {
+  const label = family
+    .trim()
+    .replace(/^(['"])(.*)\1$/, "$2")
+    .trim()
+    .toLowerCase();
+  if (label === "sf pro") return appearanceFontStack(family, DEFAULT_SANS_FONT_STACK);
+  if (label === "sf mono") return DEFAULT_CODE_FONT_STACK;
+  return cssFontFamilies(family) ?? "";
+}
+
+export function resolveDefaultFamilyLabel(stack: string): string | null {
+  for (const raw of stack.split(",")) {
+    const family = raw.trim().replace(/^(['"])(.*)\1$/, "$2");
+    if (family.length === 0) continue;
+    if (
+      /^(system-ui|sans-serif|serif|monospace|ui-monospace|-apple-system|BlinkMacSystemFont)$/i.test(
+        family,
+      )
+    ) {
+      const resolved = resolveGenericFamilyLabel(family);
+      if (resolved !== null) return resolved;
+      continue;
+    }
+    if (isFontFamilyAvailable(family)) return family;
+  }
+  return null;
+}
+
 export interface InstalledFontFamiliesResult {
   readonly families: readonly string[];
   readonly status: "granted" | "denied" | "unsupported";
+}
+
+let installedFamiliesCache: InstalledFontFamiliesResult | null = null;
+
+/** Call from a user gesture; the first call prompts for local-fonts permission. */
+export async function queryInstalledFontFamilies(): Promise<InstalledFontFamiliesResult> {
+  if (installedFamiliesCache !== null) return installedFamiliesCache;
+  const query = (
+    window as Window & {
+      queryLocalFonts?: () => Promise<ReadonlyArray<{ readonly family: string }>>;
+    }
+  ).queryLocalFonts;
+  if (typeof query !== "function") {
+    installedFamiliesCache = { families: [], status: "unsupported" };
+    return installedFamiliesCache;
+  }
+  try {
+    const fonts = await query.call(window);
+    const families = [...new Set(fonts.map((font) => font.family))]
+      // Dot-prefixed macOS UI faces often refuse to render in web content.
+      .filter((family) => !family.startsWith("."))
+      .sort((left, right) => left.localeCompare(right));
+    // Denied access can return an empty list instead of throwing.
+    if (families.length === 0) return { families: [], status: "denied" };
+    installedFamiliesCache = { families, status: "granted" };
+    return installedFamiliesCache;
+  } catch {
+    return { families: [], status: "denied" };
+  }
 }

@@ -8,7 +8,7 @@ import type { ServerProvider } from "@falq/contracts/server";
 import { scopeProjectRef } from "@falq/client-runtime/environment";
 import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
 import { act, render, stubGlobal } from "../../test/render";
-import { CommandPalette } from "./CommandPalette";
+import { CommandPalette } from "./CommandPaletteHost";
 import { toastManager } from "./ui/toast";
 import { openCommandPalette } from "../commandPaletteBus";
 import { DraftId } from "../composerDraftStore";
@@ -96,6 +96,7 @@ vi.mock("../hooks/useHandleNewThread", () => ({
   }),
   useNewThreadHandler: () => async () => undefined,
 }));
+vi.mock("../hooks/useOpenPanelPullRequestUrl", () => ({ useOpenPanelPullRequestUrl: () => null }));
 vi.mock("../connection/useDesktopLocalBootstraps", () => ({ useDesktopLocalBootstraps: () => [] }));
 vi.mock("../state/use-atom-command", () => ({
   // The add-project destination step starts a clone and follows its project id.
@@ -201,6 +202,10 @@ vi.mock("../state/query", async (original) => ({
     return { data, isLoading: false, isPending: scopes.isBrowsePending };
   },
 }));
+vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
+  useAvailableSettingsSearchItems: () => [],
+}));
+
 async function submitProjectAdd(source: string, input: string, draftId?: DraftId) {
   await act(() => openCommandPalette({ open: "add-project", ...(draftId && { draftId }) }));
   await page.getByText(source, { exact: true }).click();

@@ -1,4 +1,8 @@
 import type { MessageId, ThreadId } from "@falq/contracts/baseSchemas";
+import { parseUrl } from "@falq/shared/url";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type { SetStateAction } from "react";
 import { type ChatMessage, isImageAttachment } from "../../types";
@@ -122,41 +126,30 @@ export function createOptimisticBlobPreviews(): OptimisticBlobPreviews {
   };
 }
 
-function preloadImage(url: string, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new DOMException("Aborted", "AbortError"));
-      return;
-    }
-    const image = new Image();
-    const cleanup = () => {
-      signal.removeEventListener("abort", onAbort);
-    };
-    const onAbort = () => {
-      image.src = "";
-      cleanup();
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    image.addEventListener(
-      "load",
-      () => {
-        cleanup();
-        resolve();
-      },
-      { once: true },
-    );
-    image.addEventListener(
-      "error",
-      () => {
-        cleanup();
-        reject(new Error("Image preload failed"));
-      },
-      { once: true },
-    );
-    image.src = url;
-  });
+// Server asset URLs carry a signed token, so the error keeps only where the image was loaded from.
+class ImagePreloadError extends Schema.TaggedError<ImagePreloadError>()("ImagePreloadError", {
+  protocol: Schema.String,
+  host: Schema.String,
+}) {
+  static fromUrl(url: string) {
+    const parsed = parseUrl(url, globalThis.location?.href);
+    return new ImagePreloadError({ protocol: parsed?.protocol ?? "", host: parsed?.host ?? "" });
+  }
 }
+
+const preloadImage = Effect.fn("optimisticUserMessages.preloadImage")(function* (url: string) {
+  yield* Effect.callback<void, ImagePreloadError>((resume) => {
+    const image = new Image();
+    image.addEventListener("load", () => resume(Effect.void), { once: true });
+    image.addEventListener("error", () => resume(Effect.fail(ImagePreloadError.fromUrl(url))), {
+      once: true,
+    });
+    image.src = url;
+    return Effect.sync(() => {
+      image.src = "";
+    });
+  });
+});
 
 /**
  * Loads one handoff's server previews, keyed by `[serverUrls, blobUrls]`. Once they have all
@@ -165,20 +158,17 @@ function preloadImage(url: string, signal: AbortSignal): Promise<void> {
  */
 const handoffPreloadAtom = Atom.family((key: string) => {
   const [serverUrls, blobUrls] = JSON.parse(key) as [string[], string[]];
-  return Atom.make<boolean>((get) => {
-    if (typeof Image === "undefined") return false;
-    const controller = new AbortController();
-    get.addFinalizer(() => controller.abort());
-    void Promise.all(serverUrls.map((url) => preloadImage(url, controller.signal))).then(
-      () => {
-        if (controller.signal.aborted) return;
-        for (const blobUrl of blobUrls) URL.revokeObjectURL(blobUrl);
-        get.setSelf(true);
-      },
-      () => undefined,
-    );
-    return false;
-  });
+  return Atom.make(
+    typeof Image === "undefined"
+      ? Effect.never
+      : Effect.forEach(serverUrls, preloadImage, { concurrency: "unbounded", discard: true }).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              for (const blobUrl of blobUrls) URL.revokeObjectURL(blobUrl);
+            }),
+          ),
+        ),
+  );
 });
 
 /**
@@ -189,7 +179,9 @@ export const loadedHandoffMessageIdsAtom = Atom.family((key: string) => {
   const preloads = JSON.parse(key) as Array<[MessageId, string[], string[]]>;
   return Atom.make((get) =>
     preloads.flatMap(([messageId, serverUrls, blobUrls]) =>
-      get(handoffPreloadAtom(JSON.stringify([serverUrls, blobUrls]))) ? [messageId] : [],
+      AsyncResult.isSuccess(get(handoffPreloadAtom(JSON.stringify([serverUrls, blobUrls]))))
+        ? [messageId]
+        : [],
     ),
   );
 });

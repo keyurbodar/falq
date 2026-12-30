@@ -7,7 +7,7 @@ import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
 import {
   sourceControlClients,
   UNKNOWN_SOURCE_CONTROL_CLIENT,
-} from "~/components/pullRequest/compat/source-control-clients";
+} from "@falq/client-runtime/source-control-clients";
 import {
   LINKED_PULL_REQUEST_SORTS,
   type LinkedPullRequestSort,
@@ -17,19 +17,9 @@ import {
   resolveThreadPullRequestChains,
   sortPullRequestListLines,
   visibleThreadPullRequests,
-} from "~/components/pullRequest/compat/thread-pull-requests";
-import type { EnvironmentThreadShell } from "@falq/client-runtime/state/shell";
-
-function canStartThreadPullRequestWatch(
-  thread: Pick<EnvironmentThreadShell, "archivedAt" | "settledAt" | "settledOverride" | "lineage">,
-): boolean {
-  return (
-    thread.archivedAt === null &&
-    thread.settledAt === null &&
-    thread.settledOverride !== "settled" &&
-    thread.lineage.relationshipToParent !== "subagent"
-  );
-}
+} from "@falq/client-runtime/thread-pull-requests";
+import { canStartThreadPullRequestWatch } from "@falq/client-runtime/thread-pull-request-compatibility";
+import * as Schema from "effect/Schema";
 import {
   ArrowDownUpIcon,
   ArrowUpRightIcon,
@@ -49,7 +39,7 @@ import {
   encodePullRequestDragPayload,
 } from "~/components/chat/composerMentionDrag";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
-import { literalCodec, useLocalStorage } from "~/hooks/useLocalStorage";
+import { useLocalStorage } from "~/hooks/useLocalStorage";
 import type { Unresolved } from "~/i18n/messages";
 import { pullRequestLinkPanelTarget, useOpenPrLink } from "~/lib/openPullRequestLink";
 import { preloadPullRequestDetailPanel } from "../chat/rightPanelSurfacePreload";
@@ -68,6 +58,7 @@ import { PullRequestsUnavailableState } from "./PullRequestsUnavailableState";
 import { threadEnvironment } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { RelativeTime } from "~/components/RelativeTime";
+import { ThreadDetailsIssueRows } from "../chat/ThreadDetailsIssueRows";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { MiddleTruncate } from "../ui/middle-truncate";
@@ -108,7 +99,7 @@ const SOURCE_LABELS: Record<ThreadPullRequestLink["source"], string | Msg> = {
 };
 
 const SORT_STORAGE_KEY = "t3code.linkedPullRequestsSort";
-const SortSchema = literalCodec(LINKED_PULL_REQUEST_SORTS);
+const SortSchema = Schema.Literals(LINKED_PULL_REQUEST_SORTS);
 const [readySort, blockedSort, updatedSort] = SORT_OPTIONS;
 const LINKED_SORT_OPTIONS = [
   readySort,
@@ -740,7 +731,37 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
           keyExtractor={lineKey}
           extraData={rowInputs}
           ListHeaderComponent={
-            sharedRepositoryLabel !== null || sortMenu !== null ? (
+            issues.length > 0 ? (
+              <>
+                <section aria-label={gt`Linked issues`} className="flex flex-col">
+                  <h2 className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                    <T>Issues</T>
+                  </h2>
+                  <ThreadDetailsIssueRows
+                    links={issues}
+                    threadRef={threadRef}
+                    compact={false}
+                    mountScope="linked-items"
+                  />
+                </section>
+                {linkCount > 0 ? (
+                  <div
+                    className={cn(
+                      "mt-2 flex min-w-0 items-center gap-2 border-t border-border/60 pr-1 pb-1 pl-3",
+                      sortMenu === null ? "pt-2" : "pt-1",
+                    )}
+                  >
+                    <h2 className="flex min-w-0 flex-1 items-baseline justify-between gap-3 text-xs font-medium text-muted-foreground">
+                      <span className="shrink-0">
+                        <T>Pull requests</T>
+                      </span>
+                      {sharedRepositoryLabel}
+                    </h2>
+                    {sortMenu}
+                  </div>
+                ) : null}
+              </>
+            ) : sharedRepositoryLabel !== null || sortMenu !== null ? (
               <div
                 className={cn(
                   "flex min-w-0 items-center justify-end gap-2 pr-1 pl-2",

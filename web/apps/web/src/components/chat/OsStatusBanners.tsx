@@ -263,9 +263,9 @@ export function MissingDirectoryBanner({
     const result = await requestRecoverDirectory({
       action,
       path: status.path,
-      threadId: status.threadId,
-      projectId: status.projectId,
-      connection,
+      ...(status.threadId !== undefined ? { threadId: status.threadId } : {}),
+      ...(status.projectId !== undefined ? { projectId: status.projectId } : {}),
+      ...(connection !== undefined ? { connection } : {}),
     });
     setBusyAction(null);
     if (result.ok) {

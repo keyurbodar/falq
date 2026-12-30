@@ -1,15 +1,14 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 
+import { lazyPanel } from "~/lib/lazyPanel";
 import { FileSurfaceLoading } from "./fileSurfaceChrome";
 
-const BinaryViewer = lazy(() => import("./BinaryViewer"));
+const BinaryViewer = lazyPanel(() => import("./BinaryViewer"), <FileSurfaceLoading />);
 
 export function BinaryFilePreview(props: {
-  readonly environmentId?: EnvironmentId | null;
   readonly src: string;
   readonly name: string;
-  readonly kind: "archive";
+  readonly kind: "archive" | "sqlite";
   readonly onRetry?: () => void;
   readonly onLoad?: () => void;
   readonly isLocalFile?: boolean;
@@ -17,13 +16,12 @@ export function BinaryFilePreview(props: {
   const [loadAnyway, setLoadAnyway] = useState(false);
   const allowLargeFile = props.isLocalFile === true || loadAnyway;
   return (
-    <Suspense fallback={<FileSurfaceLoading />}>
-      <BinaryViewer
-        key={JSON.stringify([props.src, allowLargeFile])}
-        {...props}
-        allowLargeFile={allowLargeFile}
-        onLoadAnyway={() => setLoadAnyway(true)}
-      />
-    </Suspense>
+    <BinaryViewer
+      key={JSON.stringify([props.src, allowLargeFile])}
+      {...props}
+      kind={props.kind === "sqlite" ? "binary" : props.kind}
+      allowLargeFile={allowLargeFile}
+      onLoadAnyway={() => setLoadAnyway(true)}
+    />
   );
 }

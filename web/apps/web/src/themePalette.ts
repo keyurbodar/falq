@@ -5,7 +5,9 @@ import * as Schema from "effect/Schema";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-react";
 
+import type { MessageResolver } from "./i18n/messages";
 import {
+  canonicalizeThemeDefinition as canonicalizeSharedThemeDefinition,
   createVividThemeColors,
   formatThemeColorNumber,
   getDefaultThemeColors,
@@ -33,6 +35,7 @@ import {
   isThemeId,
   isThemeLabel,
   parseThemeCollection,
+  parseThemeFile as parseSharedThemeFile,
   parseThemeSyntax,
   THEME_FILE_VERSION,
   type ThemeFile,
@@ -60,7 +63,11 @@ import {
   type ContextChipAccentKind,
 } from "./lib/contextChipAccents";
 
-import { markedTextEnglish, type MarkedText } from "@falq/client-runtime/errors";
+import {
+  markedTextEnglish,
+  translatableError,
+  type MarkedText,
+} from "@falq/client-runtime/errors";
 import { appAtomRegistry, subscribeAtomChanges } from "./rpc/atomRegistry";
 import { applyThemeBackground } from "./themeBackground";
 import { applyThemeCss } from "./themeCss";
@@ -396,6 +403,14 @@ function getEnvironmentThemes(): ReadonlyArray<ThemeDefinition> {
   return appAtomRegistry.get(environmentThemeDefinitionsAtom);
 }
 
+export function getStoredCustomThemeCollection(
+  collectionId: string,
+): ReadonlyArray<ThemeDefinition> {
+  return readWritableCustomThemeLibrary().themes.filter(
+    (theme) => theme.collection?.id === collectionId,
+  );
+}
+
 export function subscribeToCustomThemes(listener: () => void): () => void {
   customThemeListeners.add(listener);
   const unsubscribeEnvironment = subscribeAtomChanges(environmentThemeDefinitionsAtom, () =>
@@ -583,7 +598,245 @@ export class ThemeLibraryStorageError extends Schema.TaggedError<ThemeLibrarySto
   }
 }
 
+function saveCustomThemes(
+  storedThemes: ReadonlyArray<unknown>,
+  themes: ReadonlyArray<ThemeDefinition>,
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CUSTOM_THEMES_STORAGE_KEY, JSON.stringify(storedThemes));
+    customThemeLibrarySnapshot = { status: "ready", storedThemes, themes };
+  } catch (cause) {
+    throw new ThemeLibraryStorageError({
+      storageKey: CUSTOM_THEMES_STORAGE_KEY,
+      operation: "write",
+      reason: "storage-unavailable",
+      cause,
+    });
+  }
+  notifyCustomThemeListeners();
+}
+
+function requireWritableCustomThemeLibrary(
+  snapshot: CustomThemeLibrarySnapshot,
+): Extract<CustomThemeLibrarySnapshot, { status: "ready" }> {
+  if (snapshot.status === "unavailable") {
+    throw new ThemeLibraryStorageError({
+      storageKey: CUSTOM_THEMES_STORAGE_KEY,
+      operation: "read",
+      reason: snapshot.reason,
+      ...("cause" in snapshot ? { cause: snapshot.cause } : {}),
+    });
+  }
+  return snapshot;
+}
+
+function getWritableCustomThemeLibrary(): Extract<CustomThemeLibrarySnapshot, { status: "ready" }> {
+  return requireWritableCustomThemeLibrary(getCustomThemeLibrarySnapshot());
+}
+
+function readWritableCustomThemeLibrary(): Extract<
+  CustomThemeLibrarySnapshot,
+  { status: "ready" }
+> {
+  return requireWritableCustomThemeLibrary(readCustomThemeLibrarySnapshot());
+}
+
+function storedThemeHasId(storedTheme: unknown, themeId: string): boolean {
+  return isRecord(storedTheme) && storedTheme.id === themeId;
+}
+
+function storedThemeHasCollectionId(storedTheme: unknown, collectionId: string): boolean {
+  return (
+    isRecord(storedTheme) &&
+    isRecord(storedTheme.collection) &&
+    storedTheme.collection.id === collectionId
+  );
+}
+
+export function installCustomTheme(theme: ThemeDefinition): ThemeDefinition {
+  if (RESERVED_THEME_IDS.has(theme.id)) {
+    throw translatableError(msg`The theme id "${{ id: theme.id }}" is reserved.`);
+  }
+  const library = getWritableCustomThemeLibrary();
+  if (
+    BUILT_IN_THEME_DEFINITIONS.some((existing) => existing.id === theme.id) ||
+    library.storedThemes.some((storedTheme) => storedThemeHasId(storedTheme, theme.id))
+  ) {
+    throw translatableError(msg`A theme named "${{ label: theme.label }}" is already installed.`);
+  }
+  const canonicalTheme = canonicalizeThemeDefinition(theme);
+  const themes = [...library.themes, canonicalTheme];
+  saveCustomThemes([...library.storedThemes, canonicalTheme], themes);
+  return canonicalTheme;
+}
+
+export function updateCustomTheme(theme: ThemeDefinition): ThemeDefinition {
+  if (RESERVED_THEME_IDS.has(theme.id)) {
+    throw translatableError(msg`The theme id "${{ id: theme.id }}" is reserved.`);
+  }
+
+  const library = getWritableCustomThemeLibrary();
+  const themes = library.themes;
+  const themeIndex = themes.findIndex((existing) => existing.id === theme.id);
+  if (themeIndex === -1) {
+    throw translatableError(msg`The theme "${{ label: theme.label }}" is not installed.`);
+  }
+
+  const canonicalTheme = canonicalizeThemeDefinition(theme);
+  const nextThemes = [...themes];
+  nextThemes[themeIndex] = canonicalTheme;
+
+  const nextStoredThemes: unknown[] = [];
+  let replaced = false;
+  for (const storedTheme of library.storedThemes) {
+    if (!storedThemeHasId(storedTheme, theme.id)) {
+      nextStoredThemes.push(storedTheme);
+    } else if (!replaced) {
+      nextStoredThemes.push(canonicalTheme);
+      replaced = true;
+    }
+  }
+  saveCustomThemes(nextStoredThemes, nextThemes);
+  return canonicalTheme;
+}
+
+export function replaceCustomThemeCollection(
+  collectionId: string,
+  themes: ReadonlyArray<ThemeDefinition>,
+  options?: { expectedCollection?: ReadonlyArray<ThemeDefinition> },
+): ReadonlyArray<ThemeDefinition> {
+  if (themes.length === 0) throw translatableError(msg("A theme collection cannot be empty."));
+
+  const validated = themes.map((theme) => parseStoredTheme(theme));
+  if (
+    validated.some((theme) => theme === null || theme.collection?.id !== collectionId) ||
+    new Set(validated.map((theme) => theme?.id)).size !== validated.length
+  ) {
+    throw translatableError(msg("That theme collection is invalid."));
+  }
+  const replacement = validated as ThemeDefinition[];
+  const library = readWritableCustomThemeLibrary();
+  const current = library.themes;
+  const currentCollection = current.filter((theme) => theme.collection?.id === collectionId);
+  if (
+    options?.expectedCollection &&
+    JSON.stringify(currentCollection) !== JSON.stringify(options.expectedCollection)
+  ) {
+    throw translatableError(
+      msg("Your installed themes changed while this package was downloading. Try again."),
+    );
+  }
+  const occupiedIds = new Set(BUILT_IN_THEME_DEFINITIONS.map((theme) => theme.id));
+  for (const storedTheme of library.storedThemes) {
+    if (
+      !storedThemeHasCollectionId(storedTheme, collectionId) &&
+      isRecord(storedTheme) &&
+      typeof storedTheme.id === "string"
+    ) {
+      occupiedIds.add(storedTheme.id);
+    }
+  }
+  const conflictingTheme = replacement.find(
+    (theme) => RESERVED_THEME_IDS.has(theme.id) || occupiedIds.has(theme.id),
+  );
+  if (conflictingTheme) {
+    throw translatableError(
+      msg`A theme named "${{ label: conflictingTheme.label }}" is already installed.`,
+    );
+  }
+
+  const nextStoredThemes: unknown[] = [];
+  let insertedReplacement = false;
+  for (const storedTheme of library.storedThemes) {
+    if (!storedThemeHasCollectionId(storedTheme, collectionId)) {
+      nextStoredThemes.push(storedTheme);
+    } else if (!insertedReplacement) {
+      nextStoredThemes.push(...replacement);
+      insertedReplacement = true;
+    }
+  }
+  if (!insertedReplacement) nextStoredThemes.push(...replacement);
+
+  saveCustomThemes(nextStoredThemes, parseStoredThemes(nextStoredThemes));
+  return replacement;
+}
+
+export function removeCustomTheme(themeId: string): void {
+  removeCustomThemes([themeId]);
+}
+
+export function removeCustomThemes(themeIds: ReadonlyArray<string>): void {
+  const removedIds = new Set(themeIds);
+  if (removedIds.size === 0) return;
+  const library = getWritableCustomThemeLibrary();
+  const nextThemes = library.themes.filter((theme) => !removedIds.has(theme.id));
+  if (nextThemes.length === library.themes.length) return;
+  saveCustomThemes(
+    library.storedThemes.filter(
+      (storedTheme) =>
+        !isRecord(storedTheme) ||
+        typeof storedTheme.id !== "string" ||
+        !removedIds.has(storedTheme.id),
+    ),
+    nextThemes,
+  );
+}
+
+export function parseThemeFile(value: unknown, resolve?: MessageResolver): ThemeDefinition {
+  return parseSharedThemeFile(value, resolve);
+}
+
+function canonicalizeThemeDefinition(theme: ThemeDefinition): ThemeDefinition {
+  return canonicalizeSharedThemeDefinition(theme);
+}
+
+export function serializeThemeFile(theme: ThemeDefinition): string {
+  const canonicalTheme = canonicalizeThemeDefinition(theme);
+  const file: ThemeFile = {
+    version: THEME_FILE_VERSION,
+    id: canonicalTheme.id,
+    name: canonicalTheme.label,
+    appearance: canonicalTheme.appearance,
+    colors: canonicalTheme.colors,
+    ...(canonicalTheme.variants ? { variants: canonicalTheme.variants } : {}),
+    ...(canonicalTheme.collection ? { collection: canonicalTheme.collection } : {}),
+    ...(canonicalTheme.managed ? { managed: true } : {}),
+    ...(canonicalTheme.css ? { css: canonicalTheme.css } : {}),
+    ...(canonicalTheme.syntax ? { syntax: canonicalTheme.syntax } : {}),
+  };
+  return `${JSON.stringify(file, null, 2)}\n`;
+}
+
+export function getThemeColorVariable(role: ThemeColorRole): string {
+  return APP_THEME_VARIABLES[role];
+}
+
 export const THEME_PREVIEW_ID = "__preview";
+
+/** Callers must restore the stored theme with refreshTheme when the draft closes. */
+export function applyThemeColorPreview(
+  colors: ThemeColors,
+  appearance: ThemeAppearance,
+  syntax: ThemeDefinition["syntax"],
+  css?: string,
+): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (!root?.style) return;
+
+  root.dataset.themeId = THEME_PREVIEW_ID;
+  root.classList.toggle("dark", appearance === "dark");
+  for (const [role, value] of Object.entries(colors) as Array<[ThemeColorRole, string]>) {
+    if (isThemeColor(value)) root.style.setProperty(APP_THEME_VARIABLES[role], value);
+  }
+  applyContextChipVariables(root, colors);
+  applyThemeCss(css);
+  // A draft has no published wallpaper, so the stored theme's must not show under it.
+  applyThemeBackground(undefined);
+  setAppliedThemeSyntax(syntax);
+  setThemePreviewAppearance(appearance);
+}
 
 export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppearance): void {
   if (typeof document === "undefined") return;

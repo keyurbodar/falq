@@ -6,10 +6,9 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import { makeThreadProjectionFixture } from "../test-fixtures";
-import { readLegacyCatalog } from "./legacyCatalog";
 import * as ConnectionStorage from "./storage";
 
-describe("query cache", () => {
+describe("IndexedDB query cache", () => {
   it.effect("round trips per environment and clears with the environment", () =>
     Effect.gen(function* () {
       const store = (yield* EnvironmentQueryStore)!;
@@ -23,7 +22,7 @@ describe("query cache", () => {
   );
 });
 
-describe("thread cache", () => {
+describe("IndexedDB thread cache", () => {
   it.effect("a background save fills a missing copy and replaces only an older one", () =>
     Effect.gen(function* () {
       const cache = yield* Persistence.EnvironmentCacheStore;
@@ -44,41 +43,22 @@ describe("thread cache", () => {
       yield* cache.clear(environmentId);
     }).pipe(Effect.provide(ConnectionStorage.layer)),
   );
-});
 
-describe("previous IndexedDB catalog", () => {
-  it("is read back, and a missing database is not created", async () => {
-    const name = "t3code:connection-runtime";
-    const remove = () =>
-      new Promise<void>((resolve, reject) => {
-        const request = indexedDB.deleteDatabase(name);
-        request.addEventListener("success", () => resolve());
-        request.addEventListener("error", () => reject(request.error));
+  it.effect("a background save replaces a copy from before the server's backup was restored", () =>
+    Effect.gen(function* () {
+      const cache = yield* Persistence.EnvironmentCacheStore;
+      const environmentId = EnvironmentId.make("thread-restored-backup");
+      const projection = makeThreadProjectionFixture();
+      yield* cache.saveThread(environmentId, {
+        snapshotSequence: 500,
+        eventLogId: "log-before-restore",
+        projection,
       });
-    await remove();
-    expect(await readLegacyCatalog()).toBeNull();
-    // Browsers without `databases()` have to open it to find out.
-    const databases = indexedDB.databases;
-    Object.defineProperty(indexedDB, "databases", { value: undefined, configurable: true });
-    try {
-      expect(await readLegacyCatalog()).toBeNull();
-    } finally {
-      Object.defineProperty(indexedDB, "databases", { value: databases, configurable: true });
-    }
-    expect((await indexedDB.databases()).map((database) => database.name)).not.toContain(name);
-
-    await new Promise<void>((resolve, reject) => {
-      const request = indexedDB.open(name, 5);
-      request.addEventListener("upgradeneeded", () =>
-        request.result.createObjectStore("catalog").put("saved", "document"),
-      );
-      request.addEventListener("error", () => reject(request.error));
-      request.addEventListener("success", () => {
-        request.result.close();
-        resolve();
-      });
-    });
-    expect(await readLegacyCatalog()).toBe("saved");
-    await remove();
-  });
+      const restored = { snapshotSequence: 100, eventLogId: "log-restored", projection };
+      yield* cache.saveThreadIfNewer(environmentId, restored, () => true);
+      const saved = yield* cache.loadThread(environmentId, projection.thread.id);
+      expect(Option.map(saved, (snapshot) => snapshot.snapshotSequence)).toEqual(Option.some(100));
+      yield* cache.clear(environmentId);
+    }).pipe(Effect.provide(ConnectionStorage.layer)),
+  );
 });

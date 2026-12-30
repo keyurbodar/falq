@@ -31,6 +31,7 @@ import {
   CheckIcon,
   CircleDotIcon,
   ExternalLinkIcon,
+  Maximize2Icon,
   PanelsTopLeftIcon,
   WorkflowIcon,
 } from "lucide-react";
@@ -54,13 +55,17 @@ import { threadShortcutContext } from "../Sidebar.logic";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Kbd } from "../ui/kbd";
-import { PullRequestGlyph } from "../git/pullRequestIcons";
+import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { ScrollArea } from "../ui/scroll-area";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
 import type { WorkflowPaneTab } from "./workflowPane.logic";
-import { WorkflowReferenceChip, WorkflowReferencePanel } from "./WorkflowReferences";
+import {
+  useOpenReferencePage,
+  WorkflowReferenceChip,
+  WorkflowReferencePanel,
+} from "./WorkflowReferences";
 import WorkflowThreadPane from "./WorkflowThreadPane";
 import {
   RelativeLabel,
@@ -729,7 +734,7 @@ export function WorkflowInbox({
         const choice = ask.view.choices.find((candidate) => candidate.value === armed.choice);
         if (choice !== undefined) {
           event.preventDefault();
-          void submit(selected, choice);
+          if (!event.repeat) void submit(selected, choice);
         }
       }
       return;
@@ -775,7 +780,7 @@ export function WorkflowInbox({
       const choice = ask.view.choices.find((candidate) => candidate.value === armed.choice);
       if (choice === undefined) return;
       event.preventDefault();
-      void submit(selected, choice);
+      if (!event.repeat) void submit(selected, choice);
     };
     const navigate = () => {
       if (key === "j" || key === "k") {
@@ -802,7 +807,7 @@ export function WorkflowInbox({
       case "viewer-control":
         if (escape) {
           event.preventDefault();
-          closeLayerOf(event.target);
+          if (!event.repeat) closeLayerOf(event.target);
         } else navigate();
         return;
       // A field or letter-taking picker of the list's own keeps its keys; Esc goes back to the list.
@@ -810,13 +815,13 @@ export function WorkflowInbox({
       case "widget":
         if (escape) {
           event.preventDefault();
-          backToList();
+          if (!event.repeat) backToList();
         }
         return;
       case "control":
         if (escape) {
           event.preventDefault();
-          backToList();
+          if (!event.repeat) backToList();
         } else if (!arm(true)) navigate();
         return;
       // Reading the run or linked item: arrows and Page keys scroll it; J and K still move on.
@@ -826,7 +831,7 @@ export function WorkflowInbox({
           event.preventDefault();
         } else if (escape) {
           event.preventDefault();
-          closeLayerOf(event.target);
+          if (!event.repeat) closeLayerOf(event.target);
         } else if (event.key === "Enter") confirm();
         else if (!arm(false)) navigate();
         return;
@@ -859,13 +864,13 @@ export function WorkflowInbox({
       case "Escape":
         if (armed !== null) {
           event.preventDefault();
-          setArmed(null);
+          if (!event.repeat) setArmed(null);
         } else if (shownTab !== null) {
           event.preventDefault();
-          closeLinked();
+          if (!event.repeat) closeLinked();
         } else if (runLayer) {
           event.preventDefault();
-          closeRun();
+          if (!event.repeat) closeRun();
         }
         return;
       case "l":
@@ -2015,9 +2020,11 @@ function LinkedViewer({
   readonly onBack: () => void;
 }) {
   const gt = useGT();
+  const openReferencePage = useOpenReferencePage(environmentId);
   // A subject read from the run list says nothing of its state; the panel only shows one it has.
   const full: WorkflowRunReference | null =
     reference === null ? null : { state: null, steps: [], origin: "step", ...reference };
+  const openPage = full === null ? null : openReferencePage(full);
   return (
     <div ref={boxRef} className="absolute inset-0 isolate z-20 flex flex-col bg-background">
       <div className="flex h-9 shrink-0 items-center gap-1 border-b px-2">
@@ -2027,6 +2034,16 @@ function LinkedViewer({
           <Kbd>Esc</Kbd>
         </Button>
         <span className="flex-1" />
+        {openPage === null ? null : (
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            aria-label={gt`Open on its own page`}
+            onClick={openPage}
+          >
+            <Maximize2Icon />
+          </Button>
+        )}
         {reference?.url == null ? null : (
           <Button
             size="icon-xs"
@@ -2059,7 +2076,11 @@ function LinkedViewer({
             {problem ?? <T>Loading…</T>}
           </p>
         ) : (
-          <WorkflowReferencePanel key={`${full.kind}:${full.key}`} reference={full} />
+          <WorkflowReferencePanel
+            key={`${full.kind}:${full.key}`}
+            environmentId={environmentId}
+            reference={full}
+          />
         )}
       </div>
     </div>

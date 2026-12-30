@@ -1,42 +1,26 @@
-import { Debouncer } from "~/lib/debounce";
+import { Debouncer } from "@tanstack/react-pacer";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { clampHtmlRenderFitHeight } from "@falq/shared/htmlRender";
+import { clampHtmlRenderFitHeight, HTML_RENDER_MAX_FIT_HEIGHT } from "@falq/shared/htmlRender";
+import * as Schema from "effect/Schema";
 
-import {
-  jsonCodec,
-  readLocalStorageValue,
-  writeLocalStorageValue,
-} from "~/hooks/useLocalStorage";
+import { readLocalStorageValue, writeLocalStorageValue } from "~/hooks/useLocalStorage";
 
 const STORAGE_KEY = "t3code:html-render-heights:v1";
 const MAX_MEASUREMENTS = 200;
-const Measurements = jsonCodec<Array<readonly [string, number]>>((raw) => {
-  if (!Array.isArray(raw)) throw new TypeError("Expected array");
-  return raw.map((entry) => {
-    if (
-      !Array.isArray(entry) ||
-      entry.length !== 2 ||
-      typeof entry[0] !== "string" ||
-      typeof entry[1] !== "number" ||
-      !Number.isInteger(entry[1])
-    ) {
-      throw new TypeError("Expected [string, int] tuple");
-    }
-    return [entry[0], entry[1]] as const;
-  });
-});
+const Measurements = Schema.Array(Schema.Tuple([Schema.String, Schema.Int]));
 
 const pending = new Map<string, number>();
 
+/** A page at the cap may be growing without end, so its height is not worth reopening at. */
+function mergeMeasurements(saved: ReadonlyArray<readonly [string, number]>) {
+  return [...saved.filter(([key]) => !pending.has(key)), ...pending]
+    .filter(([, height]) => height < HTML_RENDER_MAX_FIT_HEIGHT)
+    .slice(-MAX_MEASUREMENTS);
+}
+
 function flush() {
   if (pending.size === 0) return;
-  writeLocalStorageValue(
-    STORAGE_KEY,
-    (saved) => [...saved.filter(([key]) => !pending.has(key)), ...pending].slice(-MAX_MEASUREMENTS),
-    [],
-    Measurements,
-    { keepRejected: true },
-  );
+  writeLocalStorageValue(STORAGE_KEY, mergeMeasurements, [], Measurements, { keepRejected: true });
   pending.clear();
 }
 
@@ -55,6 +39,5 @@ export function rememberRenderHeight(key: string, height: number) {
 }
 
 export function readRenderHeights() {
-  const saved = readLocalStorageValue(STORAGE_KEY, [], Measurements);
-  return new Map([...saved.slice(-MAX_MEASUREMENTS), ...pending]);
+  return new Map(mergeMeasurements(readLocalStorageValue(STORAGE_KEY, [], Measurements)));
 }

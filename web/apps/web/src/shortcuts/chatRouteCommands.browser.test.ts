@@ -10,6 +10,7 @@ import { primaryServerKeybindingsAtom } from "../state/server";
 import * as session from "../state/session";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { installChatRouteCommands } from "./chatRouteCommands";
+import { hasCommandForKeyDown } from "./dispatcher";
 
 vi.mock(import("../state/session"), { spy: true });
 vi.mock(import("../lib/chatThreadActions"), { spy: true });
@@ -23,7 +24,12 @@ type Match = {
 };
 
 function routerAt(matches: Match[]) {
-  const state = { matches };
+  const state = {
+    matches,
+    get location() {
+      return { pathname: this.matches.at(-1)?.pathname ?? "/" };
+    },
+  };
   return {
     router: { state } as unknown as AnyRouter,
     navigate: (next: Match[]) => {
@@ -62,7 +68,7 @@ function selectThread(threadKey: string) {
 }
 
 describe("chat route commands", () => {
-  it("stays out of the way off the chat route", () => {
+  it("stays out of the way off the chat route and under modal pages", () => {
     const { router, navigate } = routerAt([{ routeId: "__root__", pathname: "/pair" }]);
     using stack = new DisposableStack();
     stack.defer(installChatRouteCommands(router));
@@ -70,6 +76,10 @@ describe("chat route commands", () => {
     selectThread("env:thread-1");
 
     expect(pressEscape().defaultPrevented).toBe(false);
+
+    navigate([...CHAT, { routeId: "/_chat/settings", pathname: "/settings" }]);
+    expect(pressEscape().defaultPrevented).toBe(false);
+    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(1);
 
     navigate(CHAT);
     expect(pressEscape().defaultPrevented).toBe(true);
@@ -87,8 +97,12 @@ describe("chat route commands", () => {
     stack.defer(() => panel.remove());
     pullRequestTab.focus();
 
-    for (const key of ["r", "l", "=", "+", "-", "0"])
-      expect(pressMod(key).defaultPrevented).toBe(false);
+    for (const key of ["r", "l", "=", "+", "-", "0"]) {
+      const event = pressMod(key);
+      expect(event.defaultPrevented).toBe(false);
+      // A widget that asks first, such as the terminal, must not give up a key nothing will run.
+      expect(hasCommandForKeyDown(event)).toBe(false);
+    }
 
     const browser = document.createElement("div");
     browser.setAttribute("data-preview-view", "");

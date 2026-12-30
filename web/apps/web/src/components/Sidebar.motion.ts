@@ -1,9 +1,10 @@
 const motionTiming = { duration: 150, easing: "ease-out" };
+export const LIST_SETTLE_MS = 200;
 const rowTravel = (height: number) => Math.min(height, 40);
 // Fades clone removed rows and animate clones and entries; intervening layout reads force reflows.
 const MAX_FADED_ROWS_PER_UPDATE = 40;
-/** How long the app's list changes without motion after it opens and after its first rows arrive. */
-export const LIST_SETTLE_MS = 400;
+// Animating an offscreen row defeats its content-visibility: auto.
+const VIEWPORT_ANIMATION_OVERSCAN_PX = 100;
 
 type RowPosition = {
   top: number;
@@ -24,20 +25,8 @@ function progress(animation: Animation) {
     : (animation.effect?.getComputedTiming().progress ?? 0);
 }
 
-/** The row in a child of the list: the child itself, unless an extension wraps its rows. */
-function rowOf(child: HTMLElement): HTMLElement {
-  return child.matches("[data-thread-item]")
-    ? child
-    : (child.querySelector<HTMLElement>("[data-thread-item]") ?? child);
-}
-
 /** Position the list so all direct children's offsetTop share an origin. */
-export function createSidebarListMotion(
-  parent: HTMLUListElement,
-  { settleMs = 0 }: { readonly settleMs?: number } = {},
-) {
-  let settlesAt = performance.now() + settleMs;
-  let hasHadRows = false;
+export function createSidebarListMotion(parent: HTMLUListElement) {
   let positions: Map<HTMLElement, RowPosition> | null = null;
   let disposed = false;
   const reducedMotion = parent.ownerDocument.defaultView?.matchMedia(
@@ -168,30 +157,6 @@ export function createSidebarListMotion(
     );
   };
 
-  const rows = () =>
-    Array.from(parent.children)
-      .filter((child): child is HTMLElement => child instanceof HTMLElement && !exiting.has(child))
-      .map(rowOf);
-  /** Rows that an extension wrapped or unwrapped are new elements in the same place. */
-  const followRemountedRows = (next: ReadonlyMap<HTMLElement, RowPosition>) => {
-    if (positions === null) return;
-    const added = new Map<string, HTMLElement>();
-    for (const node of next.keys()) {
-      const key = node.dataset.threadItem;
-      if (key && !positions.has(node)) added.set(key, node);
-    }
-    if (added.size === 0) return;
-    positions = new Map(
-      Array.from(positions, ([node, position]) => {
-        const key = node.dataset.threadItem;
-        const successor = key && !next.has(node) ? added.get(key) : undefined;
-        return successor && next.get(successor)?.section === position.section
-          ? [successor, position]
-          : [node, position];
-      }),
-    );
-  };
-
   return {
     update(animate: boolean) {
       if (disposed) return;
@@ -210,23 +175,19 @@ export function createSidebarListMotion(
       }
       trimReleasePadding();
       const next = new Map(
-        rows().map((node) => [
-          node,
-          {
-            top: node.offsetTop,
-            left: node.offsetLeft,
-            width: node.offsetWidth,
-            height: node.offsetHeight,
-            section: node.dataset.sidebarSection,
-          },
-        ]),
+        Array.from(parent.children)
+          .filter((node): node is HTMLElement => node instanceof HTMLElement && !exiting.has(node))
+          .map((node) => [
+            node,
+            {
+              top: node.offsetTop,
+              left: node.offsetLeft,
+              width: node.offsetWidth,
+              height: node.offsetHeight,
+              section: node.dataset.sidebarSection,
+            },
+          ]),
       );
-      if (!hasHadRows && Array.from(next.keys()).some((node) => node.dataset.threadItem)) {
-        hasHadRows = true;
-        settlesAt = performance.now() + settleMs;
-      }
-      const settled = settleMs === 0 || (hasHadRows && performance.now() >= settlesAt);
-      followRemountedRows(next);
       // Rows that fade out and back in instead of moving.
       const crossed = new Set<HTMLElement>();
       let fadeCount = 0;
@@ -245,7 +206,6 @@ export function createSidebarListMotion(
       const kept = (node: HTMLElement) => next.has(node) && !crossed.has(node);
       const shouldAnimate =
         animate &&
-        settled &&
         positions !== null &&
         !reducedMotion?.matches &&
         fadeCount <= MAX_FADED_ROWS_PER_UPDATE;
@@ -257,6 +217,15 @@ export function createSidebarListMotion(
         if (scrollTop > max && scroller.scrollTop >= max - 1)
           shift = scroller.scrollTop - scrollTop;
       }
+      const visibleTop =
+        scroller === null
+          ? -Infinity
+          : scroller.getBoundingClientRect().top - parent.getBoundingClientRect().top;
+      const visibleBottom = scroller === null ? Infinity : visibleTop + scroller.clientHeight;
+      // Covers the whole path: a row can cross the viewport with both ends outside it.
+      const passesViewport = (top: number, offset: number, height: number) =>
+        top + Math.max(offset, 0) + height >= visibleTop - VIEWPORT_ANIMATION_OVERSCAN_PX &&
+        top + Math.min(offset, 0) <= visibleBottom + VIEWPORT_ANIMATION_OVERSCAN_PX;
       const movedDelta = new Map<HTMLElement, number>();
       const nextOrder = [...next.keys()];
       const oldOrder = positions === null ? [] : [...positions.keys()];
@@ -283,7 +252,11 @@ export function createSidebarListMotion(
         for (const [node, position] of positions!) {
           if (kept(node)) continue;
           const delta = ridingDelta(oldOrder, oldOrder.indexOf(node), kept);
-          fadeOut(node, position, delta === undefined ? rowTravel(position.height) : -delta, shift);
+          const travel = delta === undefined ? rowTravel(position.height) : -delta;
+          const startTop = position.top + remainingOffset(node) + shift;
+          if (passesViewport(startTop, travel, position.height)) {
+            fadeOut(node, position, travel, shift);
+          }
         }
         // The clones above read these animations, so they stop only now.
         for (const node of crossed) {
@@ -313,6 +286,7 @@ export function createSidebarListMotion(
                 (n) => positions!.has(n) && !crossed.has(n),
               );
               const travel = delta === undefined ? -rowTravel(position.height) : delta;
+              if (!passesViewport(position.top, travel, position.height)) continue;
               const animation = node.animate(
                 [
                   { opacity: 0, transform: `translateY(${travel}px)` },
@@ -334,14 +308,18 @@ export function createSidebarListMotion(
           const delta = movedDelta.get(node);
           // Computed progress includes easing; carry forward only our translation, never dnd-kit's
           // transforms.
-          if (delta !== undefined) move(node, delta);
+          if (delta === undefined) continue;
+          if (passesViewport(position.top, delta, position.height)) move(node, delta);
+          else cancel(node);
         }
       }
       if (released !== null) {
         if (!reducedMotion?.matches) {
           for (const [node, position] of next) {
             const top = released.tops.get(node);
-            if (top !== undefined) move(node, top - position.top);
+            if (top === undefined) continue;
+            const offset = top - position.top;
+            if (passesViewport(position.top, offset, position.height)) move(node, offset);
           }
         }
         released = null;
@@ -354,7 +332,13 @@ export function createSidebarListMotion(
       const offset = Math.min(labelHeight, scroller?.scrollTop ?? 0);
       const origin = parent.getBoundingClientRect().top + offset;
       released = {
-        tops: new Map(rows().map((node) => [node, node.getBoundingClientRect().top - origin])),
+        tops: new Map(
+          Array.from(parent.children)
+            .filter(
+              (node): node is HTMLElement => node instanceof HTMLElement && !exiting.has(node),
+            )
+            .map((node) => [node, node.getBoundingClientRect().top - origin]),
+        ),
         scrollTop: (scroller?.scrollTop ?? 0) - offset,
       };
     },

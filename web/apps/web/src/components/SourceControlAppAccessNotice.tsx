@@ -2,7 +2,7 @@ import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import {
   readHostCredentialSettings,
   sourceControlClients,
-} from "~/components/pullRequest/compat/source-control-clients";
+} from "@falq/client-runtime/source-control-clients";
 import { ExternalLinkIcon } from "lucide-react";
 import { T, Var } from "gt-react";
 

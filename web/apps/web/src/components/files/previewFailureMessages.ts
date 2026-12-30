@@ -34,6 +34,7 @@ const PREVIEW_FAILURE_MESSAGES = {
     "This disk image uses a compression format that cannot be previewed. Zlib and ADC images are supported.",
   ),
   "disk-image-entry-compressed": msg("This file is stored compressed and cannot be previewed."),
+  "table-unavailable": msg("This table is unavailable."),
   "database-too-many-tables": msg("Database previews are limited to 100 tables."),
   "text-binary": msg("This file contains binary data."),
   "text-not-utf8": msg("This file is not UTF-8 text. Open it in another app to view its contents."),

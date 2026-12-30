@@ -1,7 +1,7 @@
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";
 import type { PullRequestArtifactsInput, PullRequestRef } from "@falq/contracts/pullRequest";
-import { pullRequestArtifactDocument } from "~/components/pullRequest/compat/pullRequestArtifact";
+import { pullRequestArtifactDocument } from "@falq/shared/pullRequestArtifact";
 import { T, useGT } from "gt-react";
 import {
   ChevronRightIcon,

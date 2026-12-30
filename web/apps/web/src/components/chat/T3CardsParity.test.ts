@@ -15,6 +15,7 @@ const EXPECTED_BUILTIN_SLASH_COMMANDS = [
   "btw",
   "clear",
   "fork",
+  "wrapped",
 ] as const satisfies ReadonlyArray<ComposerSlashCommand>;
 
 // Compile-time guard: fails tsc if ComposerSlashCommand adds or removes any member.
@@ -128,6 +129,7 @@ describe("T3 Composer Slash Command Parity (13)", () => {
       "btw",
       "clear",
       "fork",
+      "wrapped",
     ]);
   });
 
@@ -290,7 +292,7 @@ describe("Falq Descriptor Capabilities & OS Banner API Parity", () => {
     });
 
     const report = await Effect.runPromise(
-      handlers[WS_METHODS.serverRunStorageCleanup]({} as never) as never,
+      handlers[WS_METHODS.serverRunStorageCleanup]!({} as never) as never,
     );
     expect(report).toMatchObject({
       bytesFreed: 32768,

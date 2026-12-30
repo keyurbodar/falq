@@ -19,6 +19,19 @@ function formatFaviconHost(host: string): string {
   return host.includes(":") ? `[${host}]` : host;
 }
 
+export function canCanonicalizeFaviconWithoutEnvironment(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = normalizeHostname(parsed.hostname);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (isLocalLoopbackHost(host) || isWildcardHost(host))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isValidFaviconCapturedAt(value: unknown): value is number {
   return (
     typeof value === "number" &&
@@ -86,6 +99,39 @@ export function faviconKey(
     return `${projectRefKey} ${parsed.protocol}//${formatFaviconHost(canonicalHost)}:${port}`;
   } catch {
     return null;
+  }
+}
+
+export function faviconStorageLocation(
+  projectRefKey: string,
+  url: string,
+  environmentHostname: string | null,
+): { readonly aliases: ReadonlyArray<string>; readonly key: string } | null {
+  const canonicalKey = faviconKey(projectRefKey, url, environmentHostname);
+  if (!canonicalKey) return null;
+  if (environmentHostname === null) return { aliases: [], key: canonicalKey };
+  try {
+    const parsed = new URL(url);
+    const host = normalizeHostname(parsed.hostname);
+    const normalizedEnvironmentHostname = normalizeHostname(environmentHostname);
+    if (
+      normalizedEnvironmentHostname.length === 0 ||
+      (!isLocalLoopbackHost(host) &&
+        !isWildcardHost(host) &&
+        host !== normalizedEnvironmentHostname)
+    ) {
+      return { aliases: [], key: canonicalKey };
+    }
+    return {
+      aliases:
+        isLocalLoopbackHost(normalizedEnvironmentHostname) ||
+        normalizedEnvironmentHostname === "0.0.0.0"
+          ? []
+          : [normalizedEnvironmentHostname],
+      key: canonicalKey,
+    };
+  } catch {
+    return { aliases: [], key: canonicalKey };
   }
 }
 

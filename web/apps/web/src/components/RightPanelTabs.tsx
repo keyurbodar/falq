@@ -179,6 +179,8 @@ export interface RightPanelTabsProps {
   /** Keep separate from the DOM click handler so a MouseEvent cannot become a profile id. */
   onAddBrowserInProfile: (profileId: string) => void;
   onAddTerminal: () => void;
+  onAddDevice?: () => void;
+  deviceAvailable?: boolean;
   onAddDiff: () => void;
   onAddFiles: () => void;
   onAddPullRequest: () => void;
@@ -363,6 +365,8 @@ function RightPanelEmptyState(props: {
   onAddBrowserInProfile: (profileId: string) => void;
   browserProfiles: ReadonlyArray<{ readonly id: string; readonly name: string }>;
   onAddTerminal: () => void;
+  onAddDevice?: () => void;
+  deviceAvailable?: boolean;
   onAddDiff: () => void;
   onAddFiles: () => void;
   onAddPullRequest: () => void;
@@ -685,6 +689,10 @@ function surfaceTitle(
       );
     case "pull-request":
       return `#${surface.number}`;
+    case "issue":
+      return surface.key;
+    case "device":
+      return surface.title ?? resolve(msg("Device"));
     case "pull-requests":
       return resolve(msg("Pull requests"));
     case "subagents":

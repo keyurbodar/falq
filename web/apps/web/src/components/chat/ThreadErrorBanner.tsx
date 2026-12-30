@@ -12,8 +12,8 @@ import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { CircleAlertIcon, XIcon } from "lucide-react";
 import { OpenAI } from "../Icons";
-import { ChatGptUsageButton } from "./ChatGptUsageButton";
-import { ExpandableText } from "./ExpandableText";
+import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
+import { ExpandableText } from "../settings/ExpandableText";
 
 export function copyAdminRequest() {
   void writeTextToClipboard(CHATGPT_WORKSPACE_ADMIN_REQUEST, {

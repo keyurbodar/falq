@@ -39,34 +39,17 @@ export function isChunkLoadError(error: unknown): boolean {
 export const chunkLoadState = { reloadScheduled: false };
 
 let appBooted = false;
-let updateAvailableNotified = false;
-let updateAvailableHandler: (() => void) | null = null;
+let chunkUpdateAvailableHandler: (() => void) | null = null;
 
-/**
- * Marks the app as mounted. Before boot completes, missing chunks still trigger a one-shot
- * recovery reload; after boot completes, lazy chunk errors never silently reload the tab.
- */
 export function markAppBooted(): void {
   appBooted = true;
 }
 
-/** Registers a non-destructive handler invoked once when a post-boot chunk load fails. */
-export function registerChunkUpdateAvailableHandler(handler: (() => void) | null): void {
-  updateAvailableHandler = handler;
-}
-
-/** Resets module-level boot/notification state (for tests). */
-export function resetChunkReloadGuardForTest(): void {
-  appBooted = false;
-  updateAvailableNotified = false;
-  updateAvailableHandler = null;
-  chunkLoadState.reloadScheduled = false;
-}
-
-function notifyUpdateAvailableOnce(): void {
-  if (updateAvailableNotified) return;
-  updateAvailableNotified = true;
-  updateAvailableHandler?.();
+export function registerChunkUpdateAvailableHandler(handler: () => void): () => void {
+  chunkUpdateAvailableHandler = handler;
+  return () => {
+    if (chunkUpdateAvailableHandler === handler) chunkUpdateAvailableHandler = null;
+  };
 }
 
 let pendingOptionalLoads = 0;
@@ -109,6 +92,10 @@ export function trackRequiredChunkLoad<T>(load: () => Promise<T>): Promise<T> {
 }
 
 function scheduleChunkReload(): boolean {
+  if (appBooted && chunkUpdateAvailableHandler) {
+    chunkUpdateAvailableHandler();
+    return false;
+  }
   if (!reloadOnceForChunkLoadError()) return false;
   chunkLoadState.reloadScheduled = true;
   return true;
@@ -123,19 +110,8 @@ export function handleChunkLoadErrors() {
       // can tag `payload` before deciding whether the failed chunk was optional.
       setTimeout(() => {
         if (optionalChunkErrors.has(payload) && !requiredChunkLoadErrors.has(payload)) return;
-        if (appBooted) {
-          notifyUpdateAvailableOnce();
-          return;
-        }
         scheduleChunkReload();
       }, 0);
-      return;
-    }
-    if (appBooted) {
-      // Never call event.preventDefault() without reloading: Vite's preload helper returns
-      // `undefined` instead of rejecting when prevented, which crashes React.lazy with
-      // `Cannot read properties of undefined (reading 'default')`.
-      notifyUpdateAvailableOnce();
       return;
     }
     if (scheduleChunkReload()) event.preventDefault();

@@ -392,6 +392,40 @@ export function formatShortcutLabel(
   return isMacPlatform(platform) ? parts.join("") : parts.join("+");
 }
 
+const PLATFORM_WHEN_IDENTIFIERS = new Set(["isMac", "isDesktop", "isWeb"]);
+
+/**
+ * The focus or panel state the latest rule for a command that can apply here requires, so a
+ * label can name a binding that only applies there. Platform identifiers keep their real values.
+ */
+export function shortcutContextForCommand(
+  keybindings: ResolvedKeybindingsConfig,
+  command: KeybindingCommand,
+  options?: ShortcutMatchOptions,
+): Partial<ShortcutMatchContext> {
+  for (let index = keybindings.length - 1; index >= 0; index -= 1) {
+    const rule = keybindings[index];
+    if (rule?.command !== command) continue;
+    const context: Partial<ShortcutMatchContext> = { ...options?.context };
+    const collect = (node: KeybindingWhenNode | undefined): void => {
+      if (node?.type === "and") {
+        collect(node.left);
+        collect(node.right);
+      } else if (node?.type === "or") {
+        collect(node.left);
+      } else if (node?.type === "identifier" && !PLATFORM_WHEN_IDENTIFIERS.has(node.name)) {
+        context[node.name] ??= true;
+      }
+    };
+    collect(rule.whenAst);
+    // Skips rules disabled with `false`, written for another platform, or shadowed there.
+    if (effectiveShortcutsForCommand(keybindings, command, { ...options, context }).length > 0) {
+      return context;
+    }
+  }
+  return options?.context ?? {};
+}
+
 export function shortcutLabelForCommand(
   keybindings: ResolvedKeybindingsConfig,
   command: KeybindingCommand | null,
@@ -649,6 +683,16 @@ export function findStepFromShortcut(
     : event.ctrlKey && !event.metaKey;
   if (!mod) return null;
   return event.shiftKey ? -1 : 1;
+}
+
+/** The step a key asks of a find bar: Enter in its input, or Mod+G anywhere in the bar. */
+export function findBarStepFromKey(
+  event: KeyboardEvent,
+  input: HTMLInputElement | null,
+): 1 | -1 | null {
+  if (event.isComposing || event.keyCode === 229) return null;
+  if (event.key === "Enter" && event.target === input) return event.shiftKey ? -1 : 1;
+  return findStepFromShortcut(event);
 }
 
 export function terminalDeleteShortcutData(

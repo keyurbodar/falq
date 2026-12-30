@@ -12,8 +12,8 @@ import {
 import {
   threadPullRequestKeysEqual,
   visibleThreadPullRequests,
-} from "~/components/pullRequest/compat/thread-pull-requests";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+} from "@falq/client-runtime/thread-pull-requests";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import { useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import { useMessages, msg } from "gt-react";

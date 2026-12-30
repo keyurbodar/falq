@@ -69,9 +69,9 @@ import { useStableCallback } from "../hooks/useStableCallback";
 import {
   buildFileDiffEntries,
   getDiffLineStat,
-  getRequestedPatch,
+  getRenderablePatch,
+  getRenderablePatchSections,
   useDiffThemeName,
-  useParsedPatchRequest,
   resolveFileDiffPath,
 } from "../lib/diffRendering";
 import { PREFERRED_HIGHLIGHTER } from "../lib/syntaxHighlighting";
@@ -837,19 +837,28 @@ export default function DiffPanel({
     selectedGitSource.files?.length
       ? selectedGitSource
       : null;
-  const patchRequest = useParsedPatchRequest({
-    viewKey: JSON.stringify([codeViewMountKey, repositoryFilter, resolvedTheme]),
-    cacheScope: `diff-panel:${resolvedTheme}`,
-    patch: lazySource ? undefined : selectedPatch,
-    sections: shownSections,
-    options: {
-      compactPartialHunkOffsets: isGitSelection,
-      ignoreWhitespace: toolCallSelection !== null && diffIgnoreWhitespace,
-    },
-  });
-  // A large patch parses in a worker; with nothing shown before it, the panel is still loading.
-  const isParsingPatch = patchRequest === null;
-  const renderablePatch = patchRequest ? getRequestedPatch(patchRequest, messages) : null;
+  const renderablePatch = lazySource
+    ? null
+    : shownSections
+      ? getRenderablePatchSections(
+          shownSections,
+          `diff-panel:${resolvedTheme}`,
+          {
+            compactPartialHunkOffsets: isGitSelection,
+            ignoreWhitespace: toolCallSelection !== null && diffIgnoreWhitespace,
+          },
+          messages,
+        )
+      : getRenderablePatch(
+          selectedPatch,
+          `diff-panel:${resolvedTheme}`,
+          {
+            compactPartialHunkOffsets: isGitSelection,
+            ignoreWhitespace: toolCallSelection !== null && diffIgnoreWhitespace,
+          },
+          messages,
+        );
+  const isParsingPatch = false;
   const recordedToolCallFileCount =
     toolCallSelection && toolCallItem?.type === "file_change"
       ? (toolCallItem.changes?.length ?? 0)
@@ -1973,13 +1982,13 @@ export default function DiffPanel({
               <>
                 <DiffAnnotationBar
                   threadId={activeThreadId}
-                  filePath={selectedFilePath ?? undefined}
+                  {...(selectedFilePath ? { filePath: selectedFilePath } : {})}
                   environmentId={activeThread?.environmentId ?? null}
                 />
                 <DiffAttributionGutter
                   threadId={activeThreadId}
-                  filePath={selectedFilePath ?? undefined}
-                  cwd={activeCwd}
+                  {...(selectedFilePath ? { filePath: selectedFilePath } : {})}
+                  {...(activeCwd ? { cwd: activeCwd } : {})}
                   environmentId={activeThread?.environmentId ?? null}
                 />
               </>

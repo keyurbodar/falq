@@ -3,24 +3,17 @@ import type { UsageLimitsReport } from "@falq/contracts/providerUsageLimits";
 import type { TimestampFormat } from "@falq/contracts/settings";
 import { limitsNotice } from "@falq/shared/usageLimitsCopy";
 import { mSource, msg, T, useGT, useMessages, plural, part } from "gt-react";
-import { lazy, Suspense } from "react";
 import { GaugeIcon } from "lucide-react";
 
 import type { MessageResolver } from "../../i18n/messages";
 import { ensureLocalApi } from "../../localApi";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
-import { providerClients } from "./providerDriverMeta";
-import { RedactedSensitiveText } from "../RedactedSensitiveText";
+import { providerClients } from "../settings/providerDriverMeta";
+import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
+import { LimitWindows, ResetCredits } from "../usage/UsageLimits";
 import { ComposerBanner } from "./ComposerBanner";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
-
-const LazyLimitWindows = lazy(() =>
-  import("./UsageLimits").then((mod) => ({ default: mod.LimitWindows })),
-);
-const LazyResetCredits = lazy(() =>
-  import("./UsageLimits").then((mod) => ({ default: mod.ResetCredits })),
-);
 
 function accountLabel(account: UsageLimitsReport["accounts"][number]): string {
   if (!account.instanceId) return account.label;
@@ -85,6 +78,7 @@ export function usageLimitsBannerItem(
     description: summary,
     dismissLabel: resolve(msg("Dismiss usage limits")),
     onDismiss,
+    closesOnEscape: true,
     children: <UsageLimitsBannerBody report={report} environmentId={environmentId} />,
   };
 }
@@ -165,15 +159,13 @@ function UsageLimitsBannerBody({
               {notice ? (
                 <span className="text-xs text-muted-foreground">{notice}</span>
               ) : (
-                <Suspense fallback={null}>
-                  <LazyLimitWindows
-                    compact
-                    driver={account.driver}
-                    accentColor={account.accentColor}
-                    windows={account.limits.windows}
-                    now={now}
-                  />
-                </Suspense>
+                <LimitWindows
+                  compact
+                  driver={account.driver}
+                  accentColor={account.accentColor}
+                  windows={account.limits.windows}
+                  now={now}
+                />
               )}
               {externalUsage ? (
                 <Button
@@ -186,14 +178,12 @@ function UsageLimitsBannerBody({
                 </Button>
               ) : null}
               {resetCreditInput && account.limits.resetCredits ? (
-                <Suspense fallback={null}>
-                  <LazyResetCredits
-                    environmentId={environmentId}
-                    input={resetCreditInput}
-                    credits={account.limits.resetCredits}
-                    now={now}
-                  />
-                </Suspense>
+                <ResetCredits
+                  environmentId={environmentId}
+                  input={resetCreditInput}
+                  credits={account.limits.resetCredits}
+                  now={now}
+                />
               ) : null}
             </div>
           );

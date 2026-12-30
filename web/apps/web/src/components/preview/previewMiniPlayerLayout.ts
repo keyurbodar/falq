@@ -1,3 +1,4 @@
+import type { DevicePlatform } from "@falq/contracts/device";
 import type { PreviewViewportSetting } from "@falq/contracts/preview";
 
 import type { BrowserSurfaceContentPresentation } from "~/browser/browserSurfaceStore";
@@ -7,6 +8,8 @@ import {
 } from "~/browser/browserViewportLayout";
 import type { PreviewMiniPlayerPosition, PreviewMiniPlayerSize } from "~/previewMiniPlayerStore";
 
+import type { DeviceScreenSize } from "@falq/client-runtime/device/stream";
+
 export const PREVIEW_MINI_PLAYER_EDGE_GAP = 12;
 export const PREVIEW_MINI_PLAYER_CORNER_RADIUS = 12;
 // The mini-player shell straddles this webview at 47 and 49: above --z-sheet, under dialogs (50).
@@ -15,6 +18,11 @@ const PREVIEW_MINI_PLAYER_DEFAULT_BOX = { width: 320, height: 320 } as const;
 export const PREVIEW_MINI_PLAYER_MIN_SIZE = { width: 240, height: 150 } as const;
 
 export interface PreviewMiniPlayerFrame extends PreviewMiniPlayerPosition, PreviewMiniPlayerSize {}
+
+export interface PreviewMiniPlayerSourceSize extends PreviewMiniPlayerSize {
+  /** Height of the control bar the frame holds below the picture, in CSS pixels. */
+  readonly barHeight?: number;
+}
 
 export function resolvePreviewMiniPlayerSourceSize(
   viewport: PreviewViewportSetting,
@@ -27,6 +35,34 @@ export function resolvePreviewMiniPlayerSourceSize(
     width: fitted.width * normalizedZoomFactor,
     height: fitted.height * normalizedZoomFactor,
   };
+}
+
+export function resolveDeviceMiniPlayerSourceSize(
+  platform: DevicePlatform,
+  screen: DeviceScreenSize | null,
+): PreviewMiniPlayerSize {
+  if (!screen) {
+    const width = 1_000;
+    return { width, height: width / (platform === "ios" ? 9 / 19.5 : 9 / 20) };
+  }
+  const landscape =
+    screen.orientation === "landscape_left" || screen.orientation === "landscape_right";
+  const long = Math.max(screen.width, screen.height);
+  const short = Math.min(screen.width, screen.height);
+  return landscape ? { width: long, height: short } : { width: short, height: long };
+}
+
+/** Android frames include black corner wedges; clip at a matching radius. iOS streams rectangles and
+ * retains the frame radius. */
+export function resolveDeviceMiniPlayerCornerRadius(
+  platform: DevicePlatform,
+  player: PreviewMiniPlayerSize,
+): number {
+  if (platform !== "android") return PREVIEW_MINI_PLAYER_CORNER_RADIUS;
+  return Math.max(
+    PREVIEW_MINI_PLAYER_CORNER_RADIUS,
+    Math.round(Math.min(player.width, player.height) * 0.14),
+  );
 }
 
 interface HorizontalSpan {
@@ -77,28 +113,42 @@ const availableArea = (
     PREVIEW_MINI_PLAYER_EDGE_GAP * 2,
 });
 
+const widthForPictureHeight = (height: number, source: PreviewMiniPlayerSize) =>
+  (height * source.width) / source.height;
+
+// The minimum and default sizes are the picture's, so the control bar does not make a player narrower.
 const minimumPreviewMiniPlayerWidth = (source: PreviewMiniPlayerSize) =>
-  (PREVIEW_MINI_PLAYER_MIN_SIZE.height * source.width) / source.height;
+  widthForPictureHeight(PREVIEW_MINI_PLAYER_MIN_SIZE.height, source);
 
 function fitPreviewMiniPlayerWidth(
   desiredWidth: number,
-  source: PreviewMiniPlayerSize,
+  source: PreviewMiniPlayerSourceSize,
   max: PreviewMiniPlayerSize,
   minimumWidth = minimumPreviewMiniPlayerWidth(source),
 ): PreviewMiniPlayerSize {
-  const aspectRatio = source.width / source.height;
+  const barHeight = source.barHeight ?? 0;
+  // Short of height, the bar narrows the player only while its controls still fit. Below that the
+  // picture gives up height instead, with space beside it.
+  const maxWidthForHeight = Math.max(
+    widthForPictureHeight(max.height - barHeight, source),
+    Math.min(widthForPictureHeight(max.height, source), PREVIEW_MINI_PLAYER_MIN_SIZE.width),
+  );
   const width = Math.min(
     Math.max(desiredWidth, minimumWidth),
     Math.max(1, max.width),
-    Math.max(1, max.height * aspectRatio),
+    Math.max(1, maxWidthForHeight),
   );
-  return { width: Math.round(width), height: Math.round(width / aspectRatio) };
+  const pictureHeight = (width * source.height) / source.width;
+  return {
+    width: Math.round(width),
+    height: Math.round(Math.min(pictureHeight + barHeight, Math.max(pictureHeight, max.height))),
+  };
 }
 
 function defaultPreviewMiniPlayerWidth(source: PreviewMiniPlayerSize): number {
   return Math.min(
     PREVIEW_MINI_PLAYER_DEFAULT_BOX.width,
-    (PREVIEW_MINI_PLAYER_DEFAULT_BOX.height * source.width) / source.height,
+    widthForPictureHeight(PREVIEW_MINI_PLAYER_DEFAULT_BOX.height, source),
   );
 }
 
@@ -195,7 +245,7 @@ export function clampPreviewMiniPlayerPosition(
 export function resolvePreviewMiniPlayerFrame(input: {
   readonly width: number | null;
   readonly position: PreviewMiniPlayerPosition | null;
-  readonly source: PreviewMiniPlayerSize;
+  readonly source: PreviewMiniPlayerSourceSize;
   readonly container: PreviewMiniPlayerSize;
   readonly obstacles?: PreviewMiniPlayerObstacles;
 }): PreviewMiniPlayerFrame {
@@ -244,7 +294,7 @@ export function resizePreviewMiniPlayer(input: {
   readonly start: PreviewMiniPlayerFrame;
   readonly direction: BrowserViewportResizeDirection;
   readonly delta: PreviewMiniPlayerPosition;
-  readonly source: PreviewMiniPlayerSize;
+  readonly source: PreviewMiniPlayerSourceSize;
   readonly container: PreviewMiniPlayerSize;
   readonly obstacles?: PreviewMiniPlayerObstacles;
 }): PreviewMiniPlayerFrame {
@@ -278,7 +328,13 @@ export function resizePreviewMiniPlayer(input: {
         : floor - ceiling - PREVIEW_MINI_PLAYER_EDGE_GAP * 2,
   };
   const desiredWidth = start.width + (east ? delta.x : west ? -delta.x : 0);
-  const desiredHeight = start.height + (south ? delta.y : north ? -delta.y : 0);
+  // The second width is that of a frame too short to hold the whole picture above its bar.
+  const startHeightWidth = Math.max(
+    widthForPictureHeight(start.height - (source.barHeight ?? 0), source),
+    Math.min(start.width, widthForPictureHeight(start.height, source)),
+  );
+  const desiredHeightWidth =
+    startHeightWidth + widthForPictureHeight(south ? delta.y : north ? -delta.y : 0, source);
   const horizontal = east || west;
   const vertical = north || south;
   const aspectRatio = source.width / source.height;
@@ -286,10 +342,10 @@ export function resizePreviewMiniPlayer(input: {
   // directions.
   const desired =
     horizontal && vertical
-      ? (desiredWidth + desiredHeight / aspectRatio) / (1 + 1 / aspectRatio ** 2)
+      ? (desiredWidth + desiredHeightWidth / aspectRatio ** 2) / (1 + 1 / aspectRatio ** 2)
       : horizontal
         ? desiredWidth
-        : desiredHeight * aspectRatio;
+        : desiredHeightWidth;
   const size = fitPreviewMiniPlayerWidth(
     desired,
     source,

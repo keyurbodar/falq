@@ -15,7 +15,7 @@ import {
   matchingPullRequestLabels,
   selectionChanges,
   toggleSelection,
-} from "~/components/pullRequest/compat/pull-request-selection";
+} from "@falq/client-runtime/pull-request-selection";
 
 import { textDirection } from "~/textDirection";
 import { toastManager } from "../ui/toast";

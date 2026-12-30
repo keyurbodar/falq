@@ -1,4 +1,4 @@
-import { lazy, Suspense, type ComponentProps, type ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 
 import {
   type ThreadWorkspace,
@@ -8,15 +8,8 @@ import {
 } from "../../hooks/useWorkspaceRevision";
 import { FilePreviewDialogHost } from "../files/FilePreviewDialog";
 import { WorkspaceMutationIdContext } from "./ChatMarkdownMedia";
-import type { RightPanelSurfaceContent } from "./RightPanelSurfaceContent";
-import type { ThreadDetailsPanel } from "./ThreadDetailsPanel";
-
-const LazyRightPanelSurfaceContent = lazy(() =>
-  import("./RightPanelSurfaceContent").then((mod) => ({ default: mod.RightPanelSurfaceContent })),
-);
-const LazyThreadDetailsPanel = lazy(() =>
-  import("./ThreadDetailsPanel").then((mod) => ({ default: mod.ThreadDetailsPanel })),
-);
+import { RightPanelSurfaceContent } from "./RightPanelSurfaceContent";
+import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 
 // Each finished tool changes the workspace mutation id. These read it themselves, so the change
 // renders the reader and not the chat view around it.
@@ -39,16 +32,12 @@ export function ThreadRightPanelSurfaceContent(
   > & { readonly workspace: ThreadWorkspace; readonly filesHead: string | null },
 ) {
   const { workspace, filesHead, ...rest } = props;
-  const workspaceMutationId = useThreadFilesMutationId(workspace.detailRef, filesHead);
-  const workspaceRevision = useThreadWorkspaceRevision(workspace);
   return (
-    <Suspense fallback={null}>
-      <LazyRightPanelSurfaceContent
-        {...rest}
-        workspaceMutationId={workspaceMutationId}
-        workspaceRevision={workspaceRevision}
-      />
-    </Suspense>
+    <RightPanelSurfaceContent
+      {...rest}
+      workspaceMutationId={useThreadFilesMutationId(workspace.detailRef, filesHead)}
+      workspaceRevision={useThreadWorkspaceRevision(workspace)}
+    />
   );
 }
 
@@ -58,11 +47,8 @@ export function ThreadDetailsPanelHost(
   },
 ) {
   const { workspace, ...rest } = props;
-  const workspaceMutationId = useThreadWorkspaceRevision(workspace);
   return (
-    <Suspense fallback={null}>
-      <LazyThreadDetailsPanel {...rest} workspaceMutationId={workspaceMutationId} />
-    </Suspense>
+    <ThreadDetailsPanel {...rest} workspaceMutationId={useThreadWorkspaceRevision(workspace)} />
   );
 }
 

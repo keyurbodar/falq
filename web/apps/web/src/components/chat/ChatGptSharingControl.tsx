@@ -3,7 +3,7 @@ import type { ServerProvider } from "@falq/contracts/server";
 import { T, useGT } from "gt-react";
 import { useId } from "react";
 import { OpenAI } from "../Icons";
-import { ChatGptUsageButton } from "./ChatGptUsageButton";
+import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export function ChatGptSharingControl({ provider }: { provider: ServerProvider | null }) {
@@ -29,7 +29,9 @@ export function ChatGptSharingControl({ provider }: { provider: ServerProvider |
         <span id={speedNoticeId} className="sr-only">
           {speedNotice}
         </span>
-        <TooltipPopup side="top">{speedNotice}</TooltipPopup>
+        <TooltipPopup side="top" describesTrigger={false}>
+          {speedNotice}
+        </TooltipPopup>
       </Tooltip>
       <ChatGptUsageButton size="xs" />
     </div>

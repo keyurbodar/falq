@@ -1,4 +1,4 @@
-import { pullRequestReferenceHostTarget } from "~/components/pullRequest/compat/change-request-links";
+import { pullRequestReferenceHostTarget } from "@falq/client-runtime/change-request-links";
 import { scopeProjectRef } from "@falq/client-runtime/environment";
 import { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";

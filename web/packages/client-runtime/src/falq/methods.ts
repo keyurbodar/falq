@@ -14,7 +14,7 @@ import { FilesystemBrowseError } from "@falq/contracts/filesystem";
 import { PeerLinkRequestError, ThreadHandoffError } from "@falq/contracts/peerLink";
 import { type DiscoveredLocalServer, type DiscoveredLocalServerList, PreviewStopLocalServerError } from "@falq/contracts/preview";
 import { type ProjectMutation, ProjectMutationError, ProjectWriteFileError } from "@falq/contracts/project";
-import { WS_METHODS, wsRpcMethodKind } from "@falq/contracts/rpc";
+import { WS_METHODS } from "@falq/contracts/rpc";
 import { ScheduledTaskError, type ScheduledTaskWebhookDelivery, ScheduledTaskWebhookDeliveryId, type ScheduledTaskWebhookDeliverySummary } from "@falq/contracts/scheduledTask";
 import { TerminalNotRunningError } from "@falq/contracts/terminal";
 import { type TaskFolder, TaskFolderError, type WorkspaceFolder, type WorkspaceScannedFolder, type WorktreeLayoutCommand } from "@falq/contracts/workspaceFolders";
@@ -811,12 +811,12 @@ const merged: Record<string, unknown> = {
 };
 for (const method of Object.values(WS_METHODS)) {
   if (!(method in merged)) {
-    const kind = wsRpcMethodKind(method);
-    if (kind === "stream") {
+    const isStream = method.includes("ubscribe") || method.includes("Stream") || method.includes("stream");
+    if (isStream) {
       merged[method] = method.includes("ubscribe")
         ? () => Stream.never
         : () => Stream.fail(falqUnsupported(method));
-    } else if (kind !== undefined) {
+    } else {
       merged[method] = () => Effect.fail(falqUnsupported(method));
     }
   }

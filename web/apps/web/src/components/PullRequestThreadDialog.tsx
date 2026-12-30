@@ -6,10 +6,10 @@ import {
 } from "@falq/client-runtime/state/runtime";
 import { thrownErrorMessage } from "@falq/client-runtime/errors";
 
-import { useDebouncedValue } from "~/lib/debounce";
+import { useDebouncedValue } from "@tanstack/react-pacer";
 import { useRef, useState } from "react";
 import { T, useGT, Var, select, part, useMessages } from "gt-react";
-import { changeRequestTermKind } from "./git/changeRequestTerm";
+import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
 
 import {
   readCachedPullRequestResolution,
@@ -18,16 +18,16 @@ import {
 } from "~/state/sourceControlActions";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
-import { parsePullRequestReference } from "~/components/pullRequest/compat/pull-request-link-input";
+import { parsePullRequestReference } from "@falq/client-runtime/pull-request-link-input";
 import {
   getSourceControlPresentation,
   getSourceControlPresentationForKind,
 } from "~/sourceControlPresentation";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import { useEnvironmentQuery } from "~/state/query";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { vcsEnvironment } from "~/state/vcs";
-import { offHeadPullRequestCheckoutToast } from "./git/pullRequestCheckoutToast";
+import { offHeadPullRequestCheckoutToast } from "./pullRequest/pullRequestCheckoutToast";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -222,7 +222,6 @@ export function PullRequestThreadDialog({
           )} URL, checkout command, 123, or #123.`
         : null;
   const errorMessage =
-    validationMessage ??
     (checkoutError?.target === checkoutTarget ? checkoutError.message : null) ??
     (!isResolving && resolvedPullRequest === null ? pullRequestResolution.error : null);
 
@@ -267,39 +266,48 @@ export function PullRequestThreadDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
-          <label className="grid gap-1.5">
-            <span className="text-xs font-medium text-foreground capitalize">
-              {gt({ context: "field label, capitalized by CSS" })`${select(
-                { term },
-                {
-                  mr: "merge request",
-                  cr: "change request",
-                  other: "pull request",
-                },
-              )}`}
-            </span>
-            <Input
-              ref={referenceInputRef}
-              placeholder={gt`${select({ term }, { mr: "MR", cr: "change request", other: "PR" })} URL, checkout command, or #42`}
-              value={reference}
-              onChange={(event) => {
-                setReferenceDirty(true);
-                setReference(event.target.value);
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter") {
-                  return;
-                }
-                if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                  return;
-                }
-                event.preventDefault();
-                if (!isResolving && !preparePullRequestThreadAction.isPending) {
-                  void handleConfirm("worktree");
-                }
-              }}
-            />
-          </label>
+          <div>
+            <label className="grid gap-1.5">
+              <span className="text-xs font-medium text-foreground capitalize">
+                {gt({ context: "field label, capitalized by CSS" })`${select(
+                  { term },
+                  {
+                    mr: "merge request",
+                    cr: "change request",
+                    other: "pull request",
+                  },
+                )}`}
+              </span>
+              <Input
+                ref={referenceInputRef}
+                placeholder={gt`${select({ term }, { mr: "MR", cr: "change request", other: "PR" })} URL, checkout command, or #42`}
+                value={reference}
+                onChange={(event) => {
+                  setReferenceDirty(true);
+                  setReference(event.target.value);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter") {
+                    return;
+                  }
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                    return;
+                  }
+                  event.preventDefault();
+                  if (!isResolving && !preparePullRequestThreadAction.isPending) {
+                    void handleConfirm("worktree");
+                  }
+                }}
+              />
+            </label>
+            <p
+              aria-live="polite"
+              aria-atomic="true"
+              className={validationMessage === null ? "sr-only" : "mt-4 text-destructive text-xs"}
+            >
+              {validationMessage}
+            </p>
+          </div>
 
           {resolvedPullRequest ? (
             <div className="rounded-xl border border-border/70 bg-muted/24 p-3">
@@ -348,7 +356,11 @@ export function PullRequestThreadDialog({
             </div>
           ) : null}
 
-          {errorMessage ? <p className="text-destructive text-xs">{errorMessage}</p> : null}
+          {validationMessage === null && errorMessage ? (
+            <p role="alert" className="text-destructive text-xs">
+              {errorMessage}
+            </p>
+          ) : null}
         </DialogPanel>
         <DialogFooter>
           <Button

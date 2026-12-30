@@ -40,12 +40,10 @@ import type {
   PreparedConnection,
   SupervisorConnectionState,
 } from "../../src/connection/model.ts";
-import { loadRemoteRuntime } from "../../src/connection/loadRemoteRuntime.ts";
 import * as ConnectionOnboarding from "../../src/connection/onboarding.ts";
 import * as ConnectionProfileStore from "../../src/connection/profileStore.ts";
 import { PullRequestRoutingPermissions } from "../../src/connection/pullRequestRoutingPermissions.ts";
 import * as EnvironmentRegistry from "../../src/connection/registry.ts";
-import "../../src/connection/remoteRuntime.ts";
 import * as ConnectionResolver from "../../src/connection/resolver.ts";
 import * as EnvironmentSupervisor from "../../src/connection/supervisor.ts";
 import * as ConnectionWakeups from "../../src/connection/wakeups.ts";
@@ -535,10 +533,7 @@ const runStory = Effect.fn("ClientStory.run")(function* (
 });
 
 export const make = (options: ClientStoryOptions): StoryRunner => {
-  return (...steps: Steps) =>
-    Effect.orDie(loadRemoteRuntime).pipe(
-      Effect.andThen(Effect.scoped(runStory(options, steps))),
-    );
+  return (...steps: Steps) => Effect.scoped(runStory(options, steps));
 };
 
 export const advance = (duration: Duration.Input): StoryStep => ({

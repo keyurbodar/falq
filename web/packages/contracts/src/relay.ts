@@ -892,6 +892,16 @@ export const RelayEnvironmentUnlinkParams = Schema.Struct({
 });
 export type RelayEnvironmentUnlinkParams = typeof RelayEnvironmentUnlinkParams.Type;
 
+export const RelayEnvironmentUnlinkQuery = Schema.Struct({
+  linkedAt: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "The `linkedAt` the user saw. A link made since then stays, and the response is `ok: false`.",
+    }),
+  ),
+});
+export type RelayEnvironmentUnlinkQuery = typeof RelayEnvironmentUnlinkQuery.Type;
+
 export const RelayEnvironmentConnectResponse = Schema.Struct({
   environmentId: EnvironmentId,
   endpoint: RelayManagedEndpoint,
@@ -1227,6 +1237,7 @@ const RelayClientGroup = HttpApiGroup.make("client")
     HttpApiEndpoint.delete("unlinkEnvironment", "/v1/client/environment-links/:environmentId", {
       headers: RelayBearerRequestHeaders,
       params: RelayEnvironmentUnlinkParams,
+      query: RelayEnvironmentUnlinkQuery,
       success: RelayOkResponse,
       error: RelayAuthAndInternalErrors,
     }).annotate(OpenApi.Summary, "Unlink an environment"),

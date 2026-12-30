@@ -1276,7 +1276,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // scrolled away; a remount starts at the top, so each mount scrolls to the open
   // thread once. Render decides the widening, so the first frame of the new route
   // already lists the row; the active row's ref callback scrolls to it.
-  const { widensScope: revealWidensScope } = resolveSidebarRouteReveal({
+  const { hiddenThread: revealHiddenThread } = resolveSidebarRouteReveal({
     reveal: routeReveal,
     routeKey: routeRevealKey,
     routeKeyInPlace,
@@ -1289,6 +1289,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ? threads.find((candidate) => threadShellKey(candidate) === key)
         : undefined,
   });
+  const revealWidensScope = revealHiddenThread !== null;
   const projectScopeKeys = revealWidensScope ? [] : chosenProjectScopeKeys;
   const projectScopeKey = JSON.stringify([projectScopeKeys, excludedIds]);
   const changeEnvironmentFilter = useStableCallback((next: ReadonlySet<EnvironmentId>) => {
@@ -2026,7 +2027,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   ];
   const attachListMotionRef = (node: HTMLUListElement) => {
     threadListRef.current = node;
-    const motion = createSidebarListMotion(node, { settleMs: LIST_SETTLE_MS });
+    const motion = createSidebarListMotion(node);
     listMotionRef.current = motion;
     motion.update(false);
     const shiftGuard = createSidebarShiftGuard(node);
@@ -3311,6 +3312,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               {
                 hasPath: Boolean(workspacePath),
                 hasBranch: Boolean(session.branch),
+                hasProject: Boolean(session.projectId),
               },
               messages,
             ),
@@ -4182,7 +4184,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           <SidebarThreadGroup
                             key={outline.id}
                             outline={outline}
-                            tint={groupTintEnabled ? groupIconColor(outline.group.icon) : undefined}
                             canEdit={canOperateThreads(outline.members)}
                             canSettle={canOperateThreads(outline.members, true)}
                             canPin={

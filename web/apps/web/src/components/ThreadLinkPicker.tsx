@@ -6,11 +6,11 @@ import {
   threadLinkCandidates,
   threadLinkMatcher,
   threadLinkPickerNotice,
-} from "~/components/pullRequest/compat/thread-link-picker";
+} from "@falq/client-runtime/thread-link-picker";
 import {
   threadPullRequestKeysEqual,
   visibleThreadPullRequests,
-} from "~/components/pullRequest/compat/thread-pull-requests";
+} from "@falq/client-runtime/thread-pull-requests";
 import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
 import { type ThreadIssueLink, threadIssueKeysEqual } from "@falq/contracts/issue";
 import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";

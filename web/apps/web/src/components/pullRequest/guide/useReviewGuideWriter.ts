@@ -14,18 +14,18 @@ import { readableFailure } from "../pullRequestDetail.logic";
 import { guideRunKey, useGuideRunStore } from "./guideRunStore";
 
 export function useReviewGuideWriter({
+  enabled,
   environmentId,
   reference,
   title,
-  enabled = true,
 }: {
+  enabled: boolean;
   environmentId: EnvironmentId;
   reference: PullRequestRef;
   title: string | null;
-  enabled?: boolean;
 }) {
   const m = useMessages();
-  const query = useEnvironmentQuery(
+  const { data, error, isPending } = useEnvironmentQuery(
     enabled ? pullRequestEnvironment.reviewGuide({ environmentId, input: reference }) : null,
   );
   const canWrite = useAtomValue(
@@ -35,13 +35,12 @@ export function useReviewGuideWriter({
     reportFailure: false,
   });
   const [starting, setStarting] = useState(false);
-  const data = query.data;
   // A failed read keeps the last good answer, whose Running run can no longer be confirmed.
-  const running = starting || (query.error === null && data?.run?._tag === "Running");
+  const running = starting || (error === null && data?.run?._tag === "Running");
 
   // A run reported by the server is watched where its answer lands (state/pullRequests.ts).
   const write = async () => {
-    if (running) return;
+    if (!enabled || running) return;
     setStarting(true);
     useGuideRunStore.getState().watch({
       environmentId,
@@ -66,5 +65,5 @@ export function useReviewGuideWriter({
     }
   };
 
-  return { query, data, running, canWrite, write };
+  return { data, error, isPending, running, canWrite: enabled && canWrite, write };
 }

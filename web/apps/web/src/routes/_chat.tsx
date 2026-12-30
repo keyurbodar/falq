@@ -36,12 +36,15 @@ export const Route = createFileRoute("/_chat")({
   // Every match carries the whole location's params, so this layout sees the thread route's too.
   onEnter: ({ params }) => retainThreadFindForRouteMatch(params),
   onStay: ({ params }) => retainThreadFindForRouteMatch(params),
-  onLeave: () => retainThreadFindForRoute(null),
+  onLeave: () => retainThreadFindForRoute({ modalPage: false, threadRef: null }),
 });
 
 function retainThreadFindForRouteMatch(
   params: Partial<Record<"environmentId" | "threadId", string>>,
 ) {
   const target = resolveThreadRouteTarget(params);
-  retainThreadFindForRoute(target?.kind === "server" ? target.threadRef : null);
+  retainThreadFindForRoute({
+    modalPage: false,
+    threadRef: target?.kind === "server" ? target.threadRef : null,
+  });
 }

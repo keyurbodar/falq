@@ -1,8 +1,8 @@
 import {
   pullRequestAuthorPriority,
   pullRequestMergeReadinessTier,
-} from "~/components/pullRequest/compat/thread-pull-requests";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+} from "@falq/client-runtime/thread-pull-requests";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import { msg } from "gt-react";
 
 import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
@@ -30,7 +30,7 @@ import {
   sortPullRequestsByRecency,
   type EnvironmentPullRequestEntry,
   type MergedPullRequestList,
-} from "~/components/pullRequest/compat/pull-request-list-merge";
+} from "@falq/client-runtime/pull-request-list-merge";
 import { toSortableTimestamp } from "@falq/client-runtime/state/thread-sort";
 import { resolveEventKeys, type ShortcutEventLike } from "@falq/shared/keybindingMatching";
 import { foldPullRequestCompletionSearch } from "@falq/shared/pullRequestComposerTrigger";
@@ -1057,7 +1057,7 @@ export function findProjectForRepository<
   return scoped ?? candidates[0];
 }
 
-export const UNDATED_PULL_REQUEST_UPDATED_AT = "1970-01-01T00:00:00.000Z";
+import { UNDATED_PULL_REQUEST_UPDATED_AT } from "./pullRequestSnapshotStorage";
 
 // The live summary wins; null in it is an explicit clear, absent falls back to the saved snapshot.
 export function linkedPullRequestRowDetails(

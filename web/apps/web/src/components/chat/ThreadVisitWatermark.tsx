@@ -41,7 +41,10 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
 function threadVisitTrackerFor(view: Window) {
   const existing = threadVisitTrackers.get(view);
   if (existing) return existing;
-  const isViewed = () => getDocumentActivity(view).visible;
+  const isViewed = () => {
+    const activity = getDocumentActivity(view);
+    return activity.visible && activity.focused;
+  };
   const tracker = createThreadVisitTracker({
     threadOpens,
     threadShellAtom: (ref) => wakeAwareVisitShell(threadKey(ref)),

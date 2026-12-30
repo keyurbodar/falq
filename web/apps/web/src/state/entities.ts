@@ -1,4 +1,5 @@
 import type * as DateTime from "effect/DateTime";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import { msg } from "gt-react";
 import { delegatedChildIsWorking } from "@falq/client-runtime/state/models";
@@ -25,6 +26,7 @@ import {
 } from "@falq/client-runtime/state/entities";
 import type { EnvironmentId, NodeId, ThreadId, TurnItemId } from "@falq/contracts/baseSchemas";
 import type { ScopedProjectRef, ScopedThreadRef } from "@falq/contracts/environment";
+import type { ThreadIssueLink } from "@falq/contracts/issue";
 import type { ModelSelection } from "@falq/contracts/modelSelection";
 import type {
   OrchestrationV2ProjectedTurnItem,
@@ -179,6 +181,18 @@ export function useVisibleThreadShells(enabled = true): ReadonlyArray<Environmen
   );
 }
 
+// Only the scheduled task destination picker reads this, so it reseeds from live rows on each open.
+const destinationThreadShellsAtom = quietThreadShellList(
+  environmentThreadShells.visibleThreadShellsAtom,
+);
+
+/** Visible thread shells held through streaming ticks and recorded opens while `enabled`. */
+export function useDestinationThreadShells(
+  enabled: boolean,
+): ReadonlyArray<EnvironmentThreadShell> {
+  return useAtomValue(enabled ? destinationThreadShellsAtom : EMPTY_THREAD_SHELLS_ATOM);
+}
+
 // Only the command palette reads this, and it mounts only while open, so it reseeds from live
 // rows on each open. It ranks Recent Threads by recorded opens, so it follows them.
 const paletteThreadShellsAtom = quietThreadShellList(
@@ -257,6 +271,22 @@ export function useThreadWorkspace(ref: ScopedThreadRef | null) {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_WORKSPACE_ATOM : environmentThreadShells.threadWorkspaceAtom(ref),
   );
+}
+
+const EMPTY_THREAD_ISSUES: ReadonlyArray<ThreadIssueLink> = Object.freeze([]);
+
+// Shell rebuilds can hand back an equal `issues` in a new array, so compare structurally.
+const threadIssueLinksAtom = Atom.family((key: string) =>
+  Atom.make(
+    (get) =>
+      get(environmentThreadShells.quietThreadShellAtom(parseThreadKey(key)))?.issues ??
+      EMPTY_THREAD_ISSUES,
+  ).pipe(Atom.withEquality(Equal.equals), Atom.withLabel(`web-thread-issue-links:${key}`)),
+);
+
+/** The thread's linked issues, holding through shell changes that leave them alone. */
+export function useThreadIssueLinks(ref: ScopedThreadRef): ReadonlyArray<ThreadIssueLink> {
+  return useAtomValue(threadIssueLinksAtom(threadKey(ref)));
 }
 
 /** Every thread shell, held through streaming ticks and recorded opens unless `live` is set. */
@@ -418,18 +448,6 @@ export function useAssistantMessageText(
     ref === null || itemId === undefined
       ? EMPTY_ASSISTANT_MESSAGE_TEXT_ATOM
       : environmentThreadDetails.assistantMessageTextAtom(ref, itemId),
-  );
-}
-
-/** One reasoning item's live text, or null when the thread does not hold the item. */
-export function useReasoningText(
-  ref: ScopedThreadRef | null,
-  itemId: string | undefined,
-): string | null {
-  return useAtomValue(
-    ref === null || itemId === undefined
-      ? EMPTY_ASSISTANT_MESSAGE_TEXT_ATOM
-      : environmentThreadDetails.reasoningTextAtom(ref, itemId),
   );
 }
 
@@ -675,7 +693,7 @@ const relationshipShellsAtomFamily = Atom.family((key: string) => {
   return Atom.make((get) => {
     const next = selectThreadRelationshipShells(
       ref.threadId,
-      get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null,
+      get(environmentThreadDetails.threadOutlineAtom(ref))?.projection ?? null,
       get(environmentThreadShells.environmentThreadsAtom(ref.environmentId)),
     ).map(
       (thread) =>
@@ -717,7 +735,7 @@ const NO_FAMILY_MOUNT_ATOM = Atom.make(null);
 const threadNeedsFamilyAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
   return Atom.make((get) =>
-    hasSettledDelegatedChild(get(environmentThreadDetails.quietThreadAtom(ref))?.projection),
+    hasSettledDelegatedChild(get(environmentThreadDetails.threadOutlineAtom(ref))?.projection),
   ).pipe(Atom.withLabel(`web-thread-subagents-needs-family:${key}`));
 });
 
@@ -755,7 +773,7 @@ const threadHasSubagentsAtomFamily = Atom.family((key: string) => {
   return Atom.make((get) =>
     hasAnyThreadSubagents({
       currentThreadId: ref.threadId,
-      projection: get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null,
+      projection: get(environmentThreadDetails.threadOutlineAtom(ref))?.projection ?? null,
       shells: get(environmentThreadShells.descendantSubagentsAtom(ref)),
       childShellsComplete: get(threadSubagentFamilySettledAtomFamily(key)),
     }),
@@ -779,7 +797,7 @@ const reopenedRemoteTasksAtomFamily = Atom.family((key: string) => {
   return Atom.make((get) => {
     const reopened = new Set<NodeId>();
     const seen = new Set<string>();
-    const tasks = get(environmentThreadDetails.quietThreadAtom(ref))?.projection.subagents ?? [];
+    const tasks = get(environmentThreadDetails.threadOutlineAtom(ref))?.projection.subagents ?? [];
     // Follow-ups share a child thread, so only its newest task shows the live work.
     for (const task of tasks.toReversed()) {
       const child = task.remoteChild;

@@ -1,4 +1,4 @@
-import type { ChangeRequestTerminology } from "~/components/pullRequest/compat/source-control-clients";
+import type { ChangeRequestTerminology } from "@falq/client-runtime/source-control-clients";
 import { type M, msg, select } from "gt-react";
 
 import { changeRequestTermKind } from "./changeRequestTerm";

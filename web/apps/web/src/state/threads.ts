@@ -16,7 +16,7 @@ import {
   createThreadEnvironmentAtoms,
   createThreadFamilyAtoms,
 } from "@falq/client-runtime/state/threads";
-import { isBranchPullRequestLinkedElsewhere } from "~/components/pullRequest/compat/thread-pull-requests";
+import { isBranchPullRequestLinkedElsewhere } from "@falq/client-runtime/thread-pull-requests";
 import { runAtomCommand } from "@falq/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@falq/client-runtime/state/shell";
 import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
@@ -226,6 +226,12 @@ export function createRunningThreadKeepAliveAtom<E>(input: {
     return kept;
   }).pipe(Atom.withLabel("web-running-thread-keep-alive"));
 }
+
+export const runningThreadKeepAliveAtom = createRunningThreadKeepAliveAtom({
+  environmentIdsAtom: createLocalKeepAliveEnvironmentIdsAtom(environmentCatalog.catalogValueAtom),
+  threadsAtom: environmentThreadShells.environmentThreadsAtom,
+  stateAtom: environmentThreads.stateAtom,
+});
 
 /** Saves each listed thread's latest page as it stops working, whatever screen shows. */
 export const installIdleThreadPages = () =>

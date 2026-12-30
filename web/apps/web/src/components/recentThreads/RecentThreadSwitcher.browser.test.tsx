@@ -1,5 +1,9 @@
 import { RegistryContext } from "@effect/atom-react";
-import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@falq/client-runtime/environment";
 import { scopeProject, scopeThreadShell } from "@falq/client-runtime/state/models";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@falq/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@falq/contracts/environment";
@@ -11,6 +15,7 @@ import {
   createRoute,
   createRouter,
   Outlet,
+  redirect,
   RouterProvider,
 } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
@@ -20,6 +25,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
+import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { registerCommands } from "~/shortcuts/dispatcher";
 import { environmentSummaries } from "~/state/presentation";
 import { environmentProjects } from "~/state/projects";
@@ -138,14 +144,33 @@ function createTestRouter(onStash: () => void) {
     },
   });
 
-  const otherRoute = createRoute({
+  const settingsRoute = createRoute({
     getParentRoute: () => rootRoute,
-    path: "/new",
-    component: () => <div>New</div>,
+    path: "/settings",
+    beforeLoad: () => {
+      throw redirect({ to: "/settings/general" });
+    },
+  });
+
+  const settingsGeneralRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/general",
+    component: () => <div>Settings</div>,
+  });
+
+  const draftRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/draft/$draftId",
+    component: () => <div>Draft page</div>,
   });
 
   return createRouter({
-    routeTree: rootRoute.addChildren([threadRoute, otherRoute]),
+    routeTree: rootRoute.addChildren([
+      threadRoute,
+      draftRoute,
+      settingsRoute,
+      settingsGeneralRoute,
+    ]),
     history: createMemoryHistory({ initialEntries: [pathOf(threadA)] }),
     disableGlobalCatchBoundary: true,
   });
@@ -199,7 +224,7 @@ async function renderAfterVisitingThreeThreads() {
         <RouterProvider router={router} />
       </RegistryContext>,
       {
-        // Test provides its own router with thread and /workflows routes.
+        // Test provides its own router with thread and /settings redirect routes.
         router: false,
       },
     ),
@@ -225,8 +250,8 @@ const recentThreads = () => page.getByRole("listbox", { name: "Recent threads" }
 it("taps back to the previous thread without drawing the list", async () => {
   const { router, app } = await renderAfterVisitingThreeThreads();
   await using _app = app;
-  // Leaving threads for another route; later thread visits must still be recorded.
-  await act(() => router.navigate({ to: "/new" }));
+  // Opening Settings redirects to /settings/general; later thread visits must still be recorded.
+  await act(() => router.navigate({ to: "/settings" }));
   for (const thread of [threadA, threadB]) {
     await act(() =>
       router.navigate({
@@ -337,4 +362,43 @@ it("returns to the starting thread on two taps before the first switch resolves"
 
   await vi.waitFor(() => expect(paths).toEqual([pathOf(threadB), pathOf(threadC)]));
   await vi.waitFor(() => expect(router.state.location.pathname).toBe(pathOf(threadC)));
+});
+
+it("taps back to an unsent draft with text", async () => {
+  const { router, app } = await renderAfterVisitingThreeThreads();
+  await using _app = app;
+  const draftId = DraftId.make("draft-unsent");
+  using _draft = {
+    [Symbol.dispose]: () => useComposerDraftStore.getState().clearDraftThread(draftId),
+  };
+  const drafts = useComposerDraftStore.getState();
+  drafts.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId);
+  drafts.setPrompt(draftId, "Check the retry loop");
+
+  await act(() => router.navigate({ to: "/draft/$draftId", params: { draftId } }));
+  await expect.element(page.getByText("Draft page")).toBeVisible();
+  await act(() =>
+    router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: ENVIRONMENT_ID, threadId: threadA.id },
+    }),
+  );
+  await expect.element(page.getByText(`Answer 0 for ${threadA.id}.`)).toBeVisible();
+
+  await userEvent.keyboard("{Control>}{Tab}{/Control}");
+  await vi.waitFor(() => expect(router.history.location.pathname).toBe(`/draft/${draftId}`));
+
+  // The draft is the open row now, so a tap leaves it and the held list still names it.
+  await userEvent.keyboard("{Control>}{Tab}{/Control}");
+  await vi.waitFor(() => expect(router.history.location.pathname).toBe(pathOf(threadA)));
+  await userEvent.keyboard("{Control>}{Tab}{Tab}{Shift>}{Tab}{/Shift}");
+  await expect
+    .element(recentThreads().getByRole("option", { selected: true }))
+    .toHaveAccessibleName(/^Check the retry loop, .*Unsent draft, 2 of 4$/);
+  await userEvent.keyboard("{Escape}{/Control}");
+
+  // Emptied, it leaves the sidebar and the switcher.
+  act(() => drafts.setPrompt(draftId, ""));
+  await userEvent.keyboard("{Control>}{Tab}{/Control}");
+  await vi.waitFor(() => expect(router.history.location.pathname).toBe(pathOf(threadC)));
 });

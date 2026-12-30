@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { scopeThreadRef } from "@falq/client-runtime/environment";
 import { formatFilePathForClipboard } from "@falq/client-runtime/media-actions";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import {
   resolveThreadReferenceCopyTarget,
   threadChipCopyTarget,
@@ -18,12 +18,11 @@ import {
 import { resolvePathLinkTarget } from "@falq/shared/fileLinks";
 import { mSource, getMessages, msg, select } from "gt-react";
 
-import { changeRequestTermKind } from "../components/git/changeRequestTerm";
+import { changeRequestTermKind } from "../components/pullRequest/changeRequestTerm";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import type { DiffPanelSelection } from "../diffPanelStore";
 import { type ClipboardTarget, writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import type { MessageResolver } from "../i18n/messages";
-import { configuredHostedAppUrl } from "../hostedPairing";
 import { linkedThreadTitle } from "../linkedThreadSurface";
 import type { RightPanelSurface } from "../rightPanelStore";
 
@@ -38,6 +37,7 @@ export interface CopyReferenceOptions {
 export type ActiveReferenceCopyKind =
   | "browser-url"
   | "pull-request"
+  | "issue"
   | "file"
   | "folder"
   | "commit"
@@ -58,6 +58,8 @@ export interface ActiveReferenceCopyTarget {
 export interface ResolveActiveReferenceCopyTargetInput {
   readonly activeSurface: RightPanelSurface | null;
   readonly browserUrl?: string | null | undefined;
+  readonly pullRequestUrl?: string | null | undefined;
+  readonly issueUrl?: string | null | undefined;
   readonly workspaceRoot?: string | null | undefined;
   readonly diffSelection?: DiffPanelSelection | null | undefined;
   readonly sideThreadTitle?: string | null | undefined;
@@ -188,21 +190,6 @@ function filePathCopyTarget(
   };
 }
 
-function resolveThreadReferenceOrigin(hostedAppUrl: string | undefined): string | undefined {
-  const explicit = hostedAppUrl?.trim();
-  if (explicit) return explicit;
-  if (
-    typeof window !== "undefined" &&
-    typeof window.location?.origin === "string" &&
-    window.location.origin.length > 0 &&
-    window.location.origin !== "null"
-  ) {
-    return window.location.origin;
-  }
-  const configured = configuredHostedAppUrl();
-  return configured.length > 0 ? configured : undefined;
-}
-
 /**
  * Resolves what `thread.copyReference` (Cmd/Ctrl+Shift+C) should copy.
  * An open right-panel surface with its own URL, path, commit, or thread takes priority;
@@ -212,7 +199,6 @@ export function resolveActiveReferenceCopyTarget(
   input: ResolveActiveReferenceCopyTargetInput,
   resolve: MessageResolver = mSource,
 ): ActiveReferenceCopyTarget | null {
-  const originUrl = resolveThreadReferenceOrigin(input.hostedAppUrl);
   const { activeSurface } = input;
   if (activeSurface !== null) {
     switch (activeSurface.kind) {
@@ -235,6 +221,30 @@ export function resolveActiveReferenceCopyTarget(
           };
         }
         break;
+      }
+      case "pull-request": {
+        const url = input.pullRequestUrl?.trim() ?? "";
+        // Wait while an open PR pane is still loading rather than copying another PR or the thread.
+        return url.length > 0 ? pullRequestCopyTarget(url, resolve) : null;
+      }
+      case "issue": {
+        const url = input.issueUrl?.trim() ?? "";
+        // Wait while an open issue pane is still loading rather than copying the thread.
+        if (url.length === 0) return null;
+        return {
+          kind: "issue",
+          value: url,
+          description: url,
+          clipboardTarget: {
+            target: "issue link",
+            unavailableMessage: msg("Clipboard API is unavailable while copying issue link."),
+            failureMessage: msg("Failed to copy issue link to the clipboard."),
+          },
+          paletteTitle: resolve(msg("Copy issue link")),
+          paletteSearchTerms: ["copy", "issue", "link", "url", "reference"],
+          successTitle: resolve(msg("Issue link copied")),
+          failureTitle: resolve(msg("Failed to copy issue link")),
+        };
       }
       case "file": {
         if (
@@ -297,7 +307,7 @@ export function resolveActiveReferenceCopyTarget(
         if (input.panelEnvironmentId) {
           const ref = scopeThreadRef(input.panelEnvironmentId, activeSurface.threadId);
           return threadCopyTarget(
-            threadChipCopyTarget(ref, input.sideThreadTitle ?? "", originUrl, resolve),
+            threadChipCopyTarget(ref, input.sideThreadTitle ?? "", input.hostedAppUrl, resolve),
             resolve,
           );
         }
@@ -307,11 +317,13 @@ export function resolveActiveReferenceCopyTarget(
         const ref = scopeThreadRef(activeSurface.environmentId, activeSurface.threadId);
         const title = linkedThreadTitle(activeSurface, activeSurface.label);
         return threadCopyTarget(
-          threadChipCopyTarget(ref, title, originUrl, resolve),
+          threadChipCopyTarget(ref, title, input.hostedAppUrl, resolve),
           resolve,
         );
       }
+      case "pull-requests":
       case "subagents":
+      case "device":
       case "terminal":
       case "workflow-run":
         break;
@@ -329,7 +341,7 @@ export function resolveActiveReferenceCopyTarget(
       ...(input.thread.linkedPullRequestUrl === undefined
         ? {}
         : { linkedPullRequestUrl: input.thread.linkedPullRequestUrl }),
-      ...(originUrl === undefined ? {} : { hostedAppUrl: originUrl }),
+      ...(input.hostedAppUrl === undefined ? {} : { hostedAppUrl: input.hostedAppUrl }),
     },
     resolve,
   );

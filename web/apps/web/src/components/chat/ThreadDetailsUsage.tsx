@@ -1,10 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
+import { AuthProvidersManageScope } from "@falq/contracts/auth";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import type {
   ServerProviderUsageWindow,
   UsageLimitSourceSnapshots,
 } from "@falq/contracts/providerUsageLimits";
+import type { ServerProvider } from "@falq/contracts/server";
 import {
   type LimitPace,
   type LimitPoolMember,
@@ -15,25 +17,31 @@ import {
   usageLimitDisplayPercent,
 } from "@falq/shared/usageLimits";
 import { formatDuration, limitsNotice } from "@falq/shared/usageLimitsCopy";
+import { Link } from "@tanstack/react-router";
 import * as Arr from "effect/Array";
+import * as Schema from "effect/Schema";
 import { msg, part, plural, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, TrendingUpIcon } from "lucide-react";
-import { useRef, type ReactNode, type RefObject } from "react";
+import { useRef, useState, type ReactNode, type RefObject } from "react";
 
-import { jsonCodec, useLocalStorage } from "../../hooks/useLocalStorage";
+import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
 import type { ContextWindowSnapshot } from "@falq/client-runtime/state/context-window";
 import { resolveProvidersForCwd } from "@falq/client-runtime/providerSkills";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
-import { providerClients } from "./providerDriverMeta";
+import { providerClients } from "../settings/providerDriverMeta";
+import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { AccountChip, accountInitials } from "./UsageLimitsPooled";
+import { UsageAccessDialog } from "../usage/UsageAccessDialog";
+import { AccountChip, accountInitials } from "../usage/UsageLimitsPooled";
+import { readUsagePagePreferences, saveUsagePagePreferences } from "../usage/usagePagePreferences";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -46,21 +54,12 @@ import {
   resolveThreadHttpQuotas,
 } from "./ThreadDetailsUsage.logic";
 
-const isLegacyCollapsed = (value: unknown): value is readonly string[] =>
-  Array.isArray(value) && value.every((item): item is string => typeof item === "string");
-
-const CollapsedLimitGroups = jsonCodec<readonly string[] | Record<string, boolean>>((raw) => {
-  if (isLegacyCollapsed(raw)) return raw;
-  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
-    const out: Record<string, boolean> = {};
-    for (const [key, val] of Object.entries(raw)) {
-      if (typeof val !== "boolean") throw new TypeError("Expected boolean record value");
-      out[key] = val;
-    }
-    return out;
-  }
-  throw new TypeError("Expected string array or boolean record");
-});
+const LegacyCollapsedLimitGroups = Schema.Array(Schema.String);
+const isLegacyCollapsed = Schema.is(LegacyCollapsedLimitGroups);
+const CollapsedLimitGroups = Schema.Union([
+  LegacyCollapsedLimitGroups,
+  Schema.Record(Schema.String, Schema.Boolean),
+]);
 
 const PACE_LABEL: Record<LimitPace, string> = {
   ahead: msg("Ahead of pace"),
@@ -81,6 +80,10 @@ function limitTone(left: number, ahead: boolean): UsageTone {
   if (left <= 10) return "error";
   if (left <= 20 || ahead) return "warning";
   return null;
+}
+
+function openUsageLimits() {
+  saveUsagePagePreferences({ ...readUsagePagePreferences(), metric: "limits" });
 }
 
 export function ThreadDetailsUsage({
@@ -168,7 +171,11 @@ export function ThreadDetailsUsage({
         className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-1 text-xs"
       >
         {limits?.needsUsageAccess && providerInstanceId !== null ? (
-          <UsageAccessRow />
+          <UsageAccessRow
+            environmentId={environmentId}
+            instanceId={providerInstanceId}
+            providers={providers}
+          />
         ) : notice && quotas.length === 0 ? (
           <UsageRow
             label={gt({ context: "usage limits row label" })`Limits`}
@@ -177,6 +184,7 @@ export function ThreadDetailsUsage({
             value={gt`Unavailable`}
             description={[notice]}
             tooltip={<span className="text-foreground">{notice}</span>}
+            opensUsage
           />
         ) : null}
         {groups.map(({ key, group, limits, weeklyLimits }) => {
@@ -290,15 +298,50 @@ export function ThreadDetailsUsage({
 }
 
 /** Limits that need T3 to read the agent's sign-in, which the user has not allowed yet. */
-function UsageAccessRow() {
+function UsageAccessRow({
+  environmentId,
+  instanceId,
+  providers,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+  readonly providers: readonly ServerProvider[];
+}) {
   const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const canAnswer = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const provider = providers.find((entry) => entry.instanceId === instanceId);
+  if (provider === undefined) return null;
   return (
-    <div className="col-span-3 grid h-6 grid-cols-subgrid items-center px-2.5">
-      <span className="text-muted-foreground">
-        {gt({ context: "usage limits row label" })`Limits`}
-      </span>
-      <span className="col-span-2 text-end text-muted-foreground">{gt`Unavailable`}</span>
-    </div>
+    <>
+      <div className="col-span-3 grid h-6 grid-cols-subgrid items-center px-2.5">
+        <span className="text-muted-foreground">
+          {gt({ context: "usage limits row label" })`Limits`}
+        </span>
+        <span className="col-span-2 text-end">
+          {canAnswer ? (
+            <Button size="micro" variant="outline" onClick={() => setOpen(true)}>
+              {gt({ context: "allow reading an agent's usage limits" })`Set up`}
+            </Button>
+          ) : (
+            <span className="text-muted-foreground">{gt`Unavailable`}</span>
+          )}
+        </span>
+      </div>
+      {open ? (
+        <UsageAccessDialog
+          prompts={[
+            {
+              environmentId,
+              environmentLabel: "",
+              instanceId,
+              driver: provider.driver,
+            },
+          ]}
+          onOpenChange={setOpen}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -319,6 +362,28 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
   const m = useMessages();
   const locale = useFormattingLocale();
   const usedTokens = formatContextWindowTokens(usage.usedTokens, locale);
+  // NVDA splits browse mode lines at 100 characters, so the spoken details stay shorter than the tooltip.
+  const description = [
+    maxTokens !== null
+      ? gt`${{ used: usedTokens }} of ${{ max: formatContextWindowTokens(maxTokens, locale) }} tokens`
+      : null,
+    inputTokens !== null
+      ? gt`Input: ${{ tokens: formatContextWindowTokens(inputTokens, locale) }}`
+      : null,
+    inputTokens !== null && cachedInputTokens !== null && cachedInputTokens > 0
+      ? gt({
+          context: "input tokens read from the cache",
+        })`Cached: ${{ tokens: formatContextWindowTokens(cachedInputTokens, locale) }}`
+      : null,
+    outputTokens !== null
+      ? gt`Output: ${{ tokens: formatContextWindowTokens(outputTokens, locale) }}`
+      : null,
+    threshold !== null && threshold > 0
+      ? gt({
+          context: "token count at which the context is compacted automatically",
+        })`Compacts at ${{ tokens: formatContextWindowTokens(threshold, locale) }}`
+      : null,
+  ].filter((detail) => detail !== null);
   return (
     <ThreadDetailsSection
       headingId="thread-details-context-heading"
@@ -339,6 +404,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
               : usedTokens
           }
           ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
+          description={description}
           tooltip={
             <>
               <span className="text-foreground">
@@ -475,8 +541,9 @@ function LimitRow({
     <Tooltip>
       <TooltipTrigger
         render={
-          <div
-            tabIndex={0}
+          <Link
+            to="/usage"
+            onClick={openUsageLimits}
             // A description is only read on focus, so NVDA browse mode would skip these details.
             aria-label={[
               accounts > 1 ? title : gt`${{ label: window.label }}: ${{ value: ariaValue }}`,
@@ -484,7 +551,7 @@ function LimitRow({
               ...(account ? [account] : []),
             ].join(". ")}
             className={cn(
-              "relative isolate flex min-h-8 min-w-[min(7rem,100%)] grow items-center justify-between gap-1 rounded-md px-2 py-1 text-foreground/80 outline-none hover:text-foreground hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
+              "relative isolate flex min-h-8 min-w-[min(7rem,100%)] grow items-center justify-between gap-1 rounded-md px-2 py-1 text-foreground/80 outline-none hover:text-foreground hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-black/[0.06] data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:active:bg-white/[0.12] dark:data-popup-open:bg-white/[0.08]",
               wide ? "basis-full" : "basis-[45%]",
             )}
           />
@@ -531,19 +598,20 @@ function LimitRow({
           {displayed}%
         </span>
       </TooltipTrigger>
-      <TooltipPopup anchor={anchor} side="left" sideOffset={16}>
+      <TooltipPopup anchor={anchor} side="left" sideOffset={16} describesTrigger={false}>
         <div className="flex flex-col gap-0.5 text-muted-foreground">
           <span className="text-foreground">{title}</span>
           {details.map((detail) => (
             <span key={detail}>{detail}</span>
           ))}
+          <span>{gt`Open usage`}</span>
         </div>
       </TooltipPopup>
     </Tooltip>
   );
 }
 
-/** One label, hairline, and value row; the whole row opens the details tooltip. */
+/** One label, hairline, and value row; the whole row opens the details tooltip. With `opensUsage` it links to the usage page. */
 export function UsageRow({
   label,
   fill,
@@ -554,6 +622,7 @@ export function UsageRow({
   description = [],
   tooltip,
   muted = false,
+  opensUsage = false,
 }: {
   readonly label: string;
   /** Bar fill from 0 to 100. Null hides the bar. */
@@ -567,6 +636,7 @@ export function UsageRow({
   readonly description?: readonly string[];
   readonly tooltip: ReactNode;
   readonly muted?: boolean;
+  readonly opensUsage?: boolean;
 }) {
   const gt = useGT();
   // A description is only read on focus, so NVDA browse mode would skip these details.
@@ -574,13 +644,26 @@ export function UsageRow({
     "aria-label": [gt`${{ label }}: ${{ value: ariaValue }}`, ...description].join(". "),
     className: cn(
       "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
-      "cursor-default",
+      opensUsage
+        ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
+        : "cursor-default",
     ),
   };
   return (
     <Tooltip>
-      <TooltipTrigger render={<div tabIndex={0} {...rowProps} />}>
-        <span className="max-w-28 truncate text-muted-foreground">{label}</span>
+      <TooltipTrigger
+        render={
+          opensUsage ? (
+            <Link to="/usage" onClick={openUsageLimits} {...rowProps} />
+          ) : (
+            // Without a role, NVDA browse mode ignores the label and reads the visible text.
+            <div role="img" tabIndex={0} {...rowProps} />
+          )
+        }
+      >
+        <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
+          {label}
+        </span>
         {fill !== null ? (
           <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20 forced-colors:outline">
             {fill > 0 ? (
@@ -626,8 +709,11 @@ export function UsageRow({
         </span>
       </TooltipTrigger>
       {/* Rows sit 8px inside the card; clear its edge instead of overlapping it. */}
-      <TooltipPopup side="left" sideOffset={16}>
-        <div className="flex flex-col gap-0.5">{tooltip}</div>
+      <TooltipPopup side="left" sideOffset={16} describesTrigger={description.length === 0}>
+        <div className="flex flex-col gap-0.5">
+          {tooltip}
+          {opensUsage ? <span className="text-muted-foreground">{gt`Open usage`}</span> : null}
+        </div>
       </TooltipPopup>
     </Tooltip>
   );

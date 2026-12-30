@@ -1,4 +1,4 @@
-import { useAtom, useAtomValue } from "@effect/atom-react";
+import { useAtom, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@falq/client-runtime/side-thread";
 import {
@@ -104,25 +104,32 @@ export function useLinkedThreadOpener(
 /**
  * `useLinkedThreadOpen` for a link that never asked whether `viaEnvironmentId` links to the thread's
  * environment, such as the name of a message's sender: it asks when the link is clicked.
+ * "unavailable" does not say a link was removed: a thread that came from there needed none back.
  */
 export async function readLinkedThreadOpen(
   viaEnvironmentId: EnvironmentId,
   environmentId: EnvironmentId,
-): Promise<Exclude<LinkedThreadOpen, "unavailable">> {
+): Promise<LinkedThreadOpen> {
   if (environmentId === viaEnvironmentId) return "direct";
   const own = readEnvironment(environmentId);
-  if (own === null) return "linked";
-  if (own.connection.phase === "connected") return "direct";
+  if (own?.connection.phase === "connected") return "direct";
+  // Unanswered, the read-only view says why.
+  if (own === null && readEnvironment(viaEnvironmentId)?.connection.phase !== "connected") {
+    return "linked";
+  }
   peerLinkEnvironment.refreshNamesLacking(appAtomRegistry, viaEnvironmentId, [environmentId]);
   const names = await executeAtomQuery(
     appAtomRegistry,
     peerLinkEnvironment.names({ environmentId: viaEnvironmentId, input: {} }),
     { label: "linked thread open", reportFailure: false },
   );
-  return names._tag === "Success" &&
-    names.value.links.some((link) => link.environmentId === environmentId)
-    ? "linked"
-    : "direct";
+  if (names._tag !== "Success") return own === null ? "linked" : "direct";
+  return resolveLinkedThreadOpen({
+    environmentId,
+    viaEnvironmentId,
+    own: own === null ? undefined : { connected: false },
+    linked: names.value.links.some((link) => link.environmentId === environmentId),
+  });
 }
 
 type TabKey = readonly [
@@ -195,11 +202,22 @@ export function useLinkedThreadView(
   };
 }
 
+/** A linked environment the add-environment dialog opens for, with what is known about it filled in. */
+export interface AddEnvironmentPrefill {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly host: string | null;
+}
+
+export const addEnvironmentPrefillAtom = Atom.make<AddEnvironmentPrefill | null>(null).pipe(
+  Atom.withLabel("add-environment-prefill"),
+);
+
 export type LinkedEnvironmentConnectState =
   | { readonly phase: "idle" | "connecting" }
   | { readonly phase: "unreachable"; readonly label: string }
   /** The user pairs with a code of their own; `prefill` reopens the dialog for it. */
-  | { readonly phase: "manual"; readonly label: string };
+  | { readonly phase: "manual"; readonly prefill: AddEnvironmentPrefill };
 
 // Kept like the tab's reads, so the tab still says what happened after a visit to Settings.
 const linkedEnvironmentConnectAtom = Atom.family((key: string) =>
@@ -221,6 +239,7 @@ export function useConnectLinkedEnvironment(
 ) {
   const navigate = useNavigate();
   const router = useRouter();
+  const setPrefill = useAtomSet(addEnvironmentPrefillAtom);
   const mayPair = useAtomValue(
     peerLinkEnvironment.pairClient.permissionAtom(surface.viaEnvironmentId),
   );
@@ -233,7 +252,12 @@ export function useConnectLinkedEnvironment(
       `${panelRef === null ? "main" : scopedThreadKey(panelRef)}:${surface.id}`,
     ),
   );
-  const connect = async () => {
+  const addWithCode = (prefill: AddEnvironmentPrefill) => {
+    setPrefill(prefill);
+    void navigate({ to: "/settings/connections" });
+  };
+  /** `unasked` leaves a pairing code to the notice's button instead of opening Settings. */
+  const connect = async (options?: { readonly unasked?: boolean }) => {
     setState({ phase: "connecting" });
     const startedOn = router.state.location.href;
     let tabClosed = false;
@@ -295,10 +319,16 @@ export function useConnectLinkedEnvironment(
       });
       return outcome;
     }
-    setState({ phase: "manual", label: outcome.label });
+    const prefill = {
+      environmentId: surface.environmentId,
+      label: outcome.label,
+      host: outcome.host,
+    };
+    setState({ phase: "manual", prefill });
+    if (stayed() && options?.unasked !== true) addWithCode(prefill);
     return outcome;
   };
-  return { state, connect };
+  return { state, connect, addWithCode };
 }
 
 /** Where a linked thread's expanded rows read an item in full: through the linking environment. */

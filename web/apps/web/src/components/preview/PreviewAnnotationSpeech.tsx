@@ -7,14 +7,12 @@ import type {
   DesktopPreviewAnnotationVoiceConfig,
   DesktopPreviewAnnotationVoiceEvent,
 } from "@falq/contracts/ipc";
+import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 
 import { resolveSpeechPresentation } from "~/components/chat/ComposerSpeechButton";
-
-const LazyVoiceInputSetup = lazy(() =>
-  import("~/components/chat/VoiceInputSetup").then((mod) => ({ default: mod.VoiceInputSetup })),
-);
+import { VoiceInputSetup } from "~/components/chat/VoiceInputSetup";
 import { toastManager } from "~/components/ui/toast";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { useStableCallback } from "~/hooks/useStableCallback";
@@ -41,6 +39,7 @@ export function PreviewAnnotationSpeech({
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const navigate = useNavigate();
   const workspace = useAtomValue(environmentThreadShells.threadWorkspaceAtom(threadRef));
   const draftThread = useComposerDraftStore((store) => store.getDraftThreadByRef(threadRef));
   const projectId = workspace?.projectId ?? draftThread?.projectId ?? null;
@@ -67,6 +66,7 @@ export function PreviewAnnotationSpeech({
     projectId,
     projectName: project?.title,
     ownerKey: JSON.stringify(["preview-annotation", threadRef, tabId, config.sessionId]),
+    offerSetup: false,
     readsLevel: true,
     readDraft: () => ({
       text: draft.current.text,
@@ -88,7 +88,6 @@ export function PreviewAnnotationSpeech({
     speech,
     disabled: false,
     terminalOpen: false,
-    modelPickerOpen: false,
     previewFocus: true,
     ownsFocus: () => guestFocused.current,
     subscribeKeys,
@@ -161,6 +160,7 @@ export function PreviewAnnotationSpeech({
               break;
             case "settings":
               value.cancel();
+              void navigate({ to: "/settings/voice" });
               break;
             case "skip":
               value.skipPostProcessing();
@@ -178,26 +178,23 @@ export function PreviewAnnotationSpeech({
           }
         },
       ),
-    [tabId, config.sessionId, publish],
+    [tabId, config.sessionId, publish, navigate],
   );
-  if (!speech.setup.open) return null;
   return (
-    <Suspense fallback={null}>
-      <LazyVoiceInputSetup
-        environmentId={speech.transcriptionEnvironmentId}
-        open={speech.setup.open}
-        step={speech.setup.step}
-        status={speech.status}
-        model={speech.setup.model}
-        language={speech.setup.language}
-        downloading={speech.setup.downloading}
-        error={speech.setup.error}
-        onOpenChange={speech.setup.setOpen}
-        onRetryCatalog={speech.setup.retryCatalog}
-        onDownload={() => void speech.setup.download()}
-        onCancelDownload={() => void speech.setup.cancelDownload()}
-        onStartRecording={() => void speech.setup.startRecording()}
-      />
-    </Suspense>
+    <VoiceInputSetup
+      environmentId={speech.transcriptionEnvironmentId}
+      open={speech.setup.open}
+      step={speech.setup.step}
+      status={speech.status}
+      model={speech.setup.model}
+      language={speech.setup.language}
+      downloading={speech.setup.downloading}
+      error={speech.setup.error}
+      onOpenChange={speech.setup.setOpen}
+      onRetryCatalog={speech.setup.retryCatalog}
+      onDownload={() => void speech.setup.download()}
+      onCancelDownload={() => void speech.setup.cancelDownload()}
+      onStartRecording={() => void speech.setup.startRecording()}
+    />
   );
 }

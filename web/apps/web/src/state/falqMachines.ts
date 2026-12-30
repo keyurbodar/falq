@@ -125,7 +125,6 @@ export function projectFalqMachineEnvironments(input: {
       isPrimary: false,
       pinned: input.pinnedIds.has(environmentId),
       machine: "server",
-      status: isFalqMachineOnline(machine.status) ? "online" : "offline",
     });
   }
   return options;

@@ -17,9 +17,12 @@ import {
   type ConnectionCatalogEntry,
 } from "../connection/catalog.ts";
 import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
+import * as Connectivity from "../connection/connectivity.ts";
 import * as ConnectionDriver from "../connection/driver.ts";
 import { BearerConnectionTarget } from "../connection/model.ts";
 import * as ConnectionResolver from "../connection/resolver.ts";
+import * as ConnectionWakeups from "../connection/wakeups.ts";
+import * as Stream from "effect/Stream";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { FalqTestServer, projectRow, threadRow } from "./falqTestServer.ts";
@@ -104,6 +107,8 @@ describe("ConnectionDriver + makeFalqTransport bearer pairing", () => {
                 } as unknown as RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]),
               ),
               FetchHttpClient.layer,
+              Connectivity.layer({ status: Effect.succeed("online"), changes: Stream.empty }),
+              ConnectionWakeups.layer({ changes: Stream.empty }),
             ),
           ),
         );

@@ -1,7 +1,7 @@
 import {
   capitalizeTerm,
   sourceControlClients,
-} from "~/components/pullRequest/compat/source-control-clients";
+} from "@falq/client-runtime/source-control-clients";
 import type { EnvironmentId, MessageId, ThreadId } from "@falq/contracts/baseSchemas";
 import type { ChatFileAttachment, ChatImageAttachment } from "@falq/contracts/chatAttachment";
 import {
@@ -64,7 +64,7 @@ import {
 import type { ReviewCommentContext } from "~/reviewCommentContext";
 import type { MessageResolver } from "~/i18n/messages";
 import { voiceMessageDuration } from "@falq/shared/speech";
-import { changeRequestTermKind } from "~/components/git/changeRequestTerm";
+import { changeRequestTermKind } from "~/components/pullRequest/changeRequestTerm";
 
 const PREVIEW_LABEL_MAX_CHARS = 48;
 const RESPONSE_LABEL_MAX_CHARS = 64;

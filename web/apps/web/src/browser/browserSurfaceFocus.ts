@@ -79,3 +79,22 @@ export function connectBrowserSurfaceFocus(slot: Element, tabId: string): () => 
     window.removeEventListener("focus", endTab, true);
   };
 }
+
+/** Sends focus that reached a guard back to the app, as if the page sat inside its slot. */
+export function leaveBrowserSurface(
+  event: FocusEvent<HTMLElement>,
+  tabId: string,
+  edge: TabDirection,
+): void {
+  if (entering) return;
+  if (tabbingFromApp) {
+    // The page's turn is at its slot, so pass over the host.
+    const host = event.currentTarget.closest(HOST_SELECTOR);
+    if (host) adjacentTabStop(host, edge === 1 ? -1 : 1)?.focus();
+    return;
+  }
+  const slot = document.querySelector(
+    `[data-browser-surface-slot="${CSS.escape(tabId)}"][data-browser-surface-visible]`,
+  );
+  if (slot) adjacentTabStop(slot, edge)?.focus();
+}

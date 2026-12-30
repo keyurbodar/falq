@@ -11,29 +11,21 @@ export function isTerminalCloseConfirmPending(view: Window): boolean {
   return pendingConfirmations.has(view);
 }
 
-export interface ConfirmTerminalCloseOptions {
-  /** True when at least one terminal being closed currently runs a child process. */
-  readonly hasRunningSubprocess?: boolean;
-}
-
 export async function confirmTerminalClose(
   labels: readonly [string, ...string[]],
   view: Window,
-  options?: ConfirmTerminalCloseOptions,
 ): Promise<boolean> {
   const m = await getMessages();
   pendingConfirmations.set(view, (pendingConfirmations.get(view) ?? 0) + 1);
   try {
-    let confirmIdleShells = false;
+    let shouldConfirm = true;
     try {
       await ensureClientSettingsHydrated();
-      confirmIdleShells = getClientSettings().confirmTerminalClose;
+      shouldConfirm = getClientSettings().confirmTerminalClose;
     } catch {
-      // If saved settings cannot be read, keep destructive confirmation unless explicitly idle.
-      confirmIdleShells = options?.hasRunningSubprocess !== false;
+      // If saved settings cannot be read, keep the destructive confirmation.
     }
     if (view.closed) return false;
-    const shouldConfirm = options?.hasRunningSubprocess === true || confirmIdleShells;
     if (!shouldConfirm) return true;
     return (
       (await requestConfirmDialog(

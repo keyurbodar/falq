@@ -90,7 +90,7 @@ export function callFalqCoreSafeWithNative<T>(
 ): FalqCoreCallResult<T> {
   try {
     const value = fn();
-    if (value === -1 || value === -2) {
+    if (typeof value === "number" && (value === -1 || value === -2)) {
       return { ok: false, error: inspectFalqCoreTrapWithNative(value, native) };
     }
     return { ok: true, value, source: "native" };

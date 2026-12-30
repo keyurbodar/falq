@@ -1,17 +1,4 @@
-const THREAD_SEARCH_QUERY_MAX_LENGTH = 200;
-
-function isAsciiWhitespace(code: number): boolean {
-  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
-}
-
-/** Trims ASCII whitespace (`\t`, `\n`, `\v`, `\f`, `\r`, ` `) from both edges, preserving Unicode whitespace. */
-export function trimAsciiWhitespace(value: string): string {
-  let start = 0;
-  let end = value.length;
-  while (start < end && isAsciiWhitespace(value.charCodeAt(start))) start++;
-  while (end > start && isAsciiWhitespace(value.charCodeAt(end - 1))) end--;
-  return end - start === value.length ? value : value.slice(start, end);
-}
+import { THREAD_SEARCH_QUERY_MAX_LENGTH } from "@falq/contracts/threadSearch";
 
 // Thai/Lao AM vowels (U+0E33, U+0EB3) are Lo letters with SpacingMark grapheme-break class.
 const EXTENDER = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3]/u;

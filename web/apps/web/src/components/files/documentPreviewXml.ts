@@ -1,6 +1,6 @@
 import { readImageDimensions } from "@falq/shared/imageDimensions";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import { decodeHtmlStrict as decodeEntities } from "@falq/shared/htmlEntities";
+import { decodeHTMLStrict as decodeEntities } from "entities";
 import { PreviewError } from "./previewFailure";
 import {
   expandXmlName,

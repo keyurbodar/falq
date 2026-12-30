@@ -1,26 +1,26 @@
 import { scopedThreadKey } from "@falq/client-runtime/environment";
 import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { parsePullRequestAnchor } from "~/components/pullRequest/compat/pullRequestAnchor";
+import { parsePullRequestAnchor } from "@falq/shared/pullRequestAnchor";
 import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@falq/contracts/environment";
 import { useAtomValue } from "@effect/atom-react";
-import { useRouter } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { type MouseEvent } from "react";
 import { useMessages, msg } from "gt-react";
 
 import {
   resolveChangeRequestLinkTarget,
   resolvePullRequestPreviewTarget,
-} from "~/components/pullRequest/compat/change-request-links";
+} from "@falq/client-runtime/change-request-links";
 
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 
 import { canOpenLinksInApp } from "../browser/browserLinkTarget";
 import { useOpenLink } from "../browser/useOpenLink";
 import { useClientSettings } from "../hooks/useSettings";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 
-import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
+import { PULL_REQUESTS_PANEL_REF, rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
 import {
   selectThreadBranchBaseRef,
   selectThreadDiffPanelSelection,
@@ -99,6 +99,7 @@ export function useOpenChangeRequestLink(
   onCommitUnavailable?: () => void,
 ) => boolean {
   const m = useMessages();
+  const navigate = useNavigate();
   const router = useRouter();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const openInApp = useClientSettings((settings) => settings.pullRequestLinksOpenInApp);
@@ -130,9 +131,16 @@ export function useOpenChangeRequestLink(
       if (target === null) return false;
       const { project, repository, number, host } = target;
       const revealUrl = parsePullRequestAnchor(targetUrl) === null ? undefined : targetUrl;
+      const pullRequestsSearch = {
+        repository,
+        number,
+        ...(host === undefined ? {} : { selectedHost: host }),
+        selectedProjectId: project.id,
+        selectedEnvironmentId: project.environmentId,
+      };
       if (resolvedPanelRef) {
         useRightPanelStore.getState().openPullRequest(resolvedPanelRef, {
-          // Each tab keeps its real environment when opened from another environment's panel.
+          // The standalone PR panel has a synthetic ref; each tab keeps its real environment.
           ...(resolvedPanelRef.environmentId === project.environmentId
             ? {}
             : { environmentId: project.environmentId }),
@@ -143,9 +151,31 @@ export function useOpenChangeRequestLink(
           ...(revealUrl === undefined ? {} : { revealUrl }),
           number,
         });
+        // The pull request list keeps its selection in the URL; the Issues page's panel does not.
+        if (resolvedPanelRef === PULL_REQUESTS_PANEL_REF) {
+          void navigate({
+            to: "/pull-requests",
+            search: (previous) => ({
+              ...previous,
+              involvement: previous.involvement ?? "all",
+              state: previous.state ?? "all",
+              ...pullRequestsSearch,
+            }),
+            replace: true,
+          });
+        }
         return true;
       }
-      return false;
+      void navigate({
+        to: "/pull-requests",
+        search: {
+          involvement: "all",
+          state: "all",
+          ...pullRequestsSearch,
+          ...(revealUrl === undefined ? {} : { selectedUrl: revealUrl }),
+        },
+      });
+      return true;
     };
     const commitThread = resolvedThreadRef ? readThreadShell(resolvedThreadRef) : null;
     const commitProject =

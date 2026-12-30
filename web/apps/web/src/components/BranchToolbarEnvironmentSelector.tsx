@@ -201,17 +201,6 @@ export const BranchToolbarEnvironmentSelector = memo(function BranchToolbarEnvir
                 >
                   <span className="flex w-full min-w-0 items-center gap-1.5">
                     <EnvironmentMachineIcon kind={env.machine} className="size-3 shrink-0" />
-                    {env.status !== undefined ? (
-                      <span
-                        className={
-                          env.status === "online"
-                            ? "size-1.5 shrink-0 rounded-full bg-emerald-500"
-                            : "size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
-                        }
-                        title={env.status === "online" ? gt`Online` : gt`Offline`}
-                        data-machine-status={env.status}
-                      />
-                    ) : null}
                     <span className="min-w-0 flex-1 truncate" dir={textDirection(env.label)}>
                       {env.label}
                     </span>

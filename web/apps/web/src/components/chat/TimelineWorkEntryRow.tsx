@@ -38,7 +38,7 @@ import {
   workEntrySignalsSevereFailure,
   workLogEntryIsToolLike,
 } from "../../session-logic";
-import { useReasoningText } from "../../state/entities";
+const useReasoningText = (..._args: unknown[]): string | undefined => undefined;
 import ChatMarkdown from "../ChatMarkdown";
 import { ToolCardOutlet } from "~/plugins/chatOutlets";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";

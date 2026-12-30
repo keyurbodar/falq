@@ -1,12 +1,11 @@
-import { renderTokenLines, type DiffsHighlighter } from "@pierre/diffs";
+import { INLINE_CODE_POSITION_PATTERN } from "@falq/shared/markdownLinks";
 import { useGT } from "gt-react";
 import { PlayIcon, WrapTextIcon, CheckIcon, CopyIcon } from "lucide-react";
 import { toHtml } from "hast-util-to-html";
-import React, { use, useEffect, useRef, useState, type ReactNode } from "react";
+import React, { use, useEffect, useState, type ReactNode } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useClientSettings } from "../../hooks/useSettings";
-import { useStableCallback } from "../../hooks/useStableCallback";
 import type { DiffThemeName } from "../../lib/diffRendering";
 import {
   createIncrementalHighlightedDocument,
@@ -67,7 +66,7 @@ export function MarkdownCodeBlockFrame({
   return (
     <Wrapper
       dir="ltr"
-      className="chat-markdown-codeblock my-[0.65rem] text-start overflow-hidden rounded-lg border border-border/70 bg-secondary leading-snug dark:border-transparent dark:bg-input/32"
+      className="chat-markdown-codeblock my-[0.65rem] text-start overflow-clip rounded-lg border border-border/70 bg-secondary leading-snug dark:border-transparent dark:bg-input/32"
       data-language={language}
       data-wrap={wrapped ? "true" : "false"}
     >
@@ -105,9 +104,10 @@ function MarkdownCodeBlockTitleContent({
 }) {
   const gt = useGT();
   if (fenceTitle) {
+    const filePath = fenceTitle.replace(INLINE_CODE_POSITION_PATTERN, "");
     return (
       <>
-        <PierreEntryIcon pathValue={fenceTitle} kind="file" theme={theme} className="size-3.5" />
+        <PierreEntryIcon pathValue={filePath} kind="file" theme={theme} className="size-3.5" />
         <span dir="ltr" className="truncate">
           {fenceTitle}
         </span>
@@ -179,7 +179,7 @@ export function MarkdownCodeBlock({
   const canRun =
     onRunShellCommand !== undefined &&
     !isStreaming &&
-    /^(?:sh|bash|zsh|fish|shell|powershell|pwsh)$/.test(language) &&
+    /^(?:sh|bash|zsh|fish|shell|powershell|pwsh)$/i.test(language) &&
     code.endsWith("\n") &&
     command.length > 0 &&
     !command.endsWith("\\") &&
@@ -224,7 +224,12 @@ export function MarkdownCodeBlock({
       fenceTitle={fenceTitle}
       theme={theme}
       wrapped={canWrap && wrapped}
-      headerProps={THREAD_FIND_IGNORE_PROPS}
+      headerProps={{
+        ...THREAD_FIND_IGNORE_PROPS,
+        className: canWrap
+          ? "sticky top-0 z-10 bg-code in-[.messages-timeline-scroll.topbar-scroll-fade]:top-(--workspace-titlebar-scroll-fade-height)"
+          : undefined,
+      }}
       actions={
         <span
           className="flex items-center gap-0.5"
@@ -305,22 +310,14 @@ export function SuspenseShikiCodeBlock({
     );
   }
 
-  // Escape codes only turn into colors once highlighted, so ANSI text never shows plain.
-  return (isStreaming || hasStreamed) && language !== "ansi" ? (
-    <StreamedShikiCodeBlock
-      code={code}
-      language={language}
-      themeName={themeName}
-      cacheKey={cacheKey}
-      isStreaming={isStreaming}
-    />
-  ) : (
+  return (
     <UncachedShikiCodeBlock
       code={code}
       language={language}
       themeName={themeName}
       cacheKey={cacheKey}
       isStreaming={isStreaming}
+      preserveLines={isStreaming || hasStreamed}
     />
   );
 }
@@ -331,19 +328,7 @@ interface UncachedShikiCodeBlockProps {
   themeName: DiffThemeName;
   cacheKey: string;
   isStreaming: boolean;
-}
-
-type HighlightedRoot = ReturnType<typeof highlightCodeToHast>;
-
-function warnHighlightFailure(language: string, error: unknown): void {
-  console.warn(
-    `Code highlighting failed for language "${language}", falling back to plain text.`,
-    error instanceof Error ? error.message : error,
-  );
-}
-
-function cacheHighlightedHtml(cacheKey: string, html: string): void {
-  highlightedCodeCache.set(cacheKey, html, estimateHighlightedSize(html, cacheKey));
+  preserveLines: boolean;
 }
 
 function UncachedShikiCodeBlock({
@@ -352,140 +337,52 @@ function UncachedShikiCodeBlock({
   themeName,
   cacheKey,
   isStreaming,
+  preserveLines,
 }: UncachedShikiCodeBlockProps) {
   const highlighter = use(getSyntaxHighlighterPromise(language));
-  const html = (() => {
-    const highlightAs = (lang: string) => highlighter.codeToHtml(code, { lang, theme: themeName });
+  const incrementalHighlight = preserveLines
+    ? createIncrementalHighlightedDocument(highlighter, language, themeName)
+    : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the incremental Shiki highlighter when it is replaced or the block unmounts
+  useEffect(() => () => incrementalHighlight?.dispose(), [incrementalHighlight]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases the tokenizer the last render used once the fence is closed; no dependencies, since a later code change creates another
+  useEffect(() => {
+    if (!isStreaming) incrementalHighlight?.dispose();
+  });
+  const highlighted = (() => {
     const result = (() => {
       try {
-        return highlightAs(language);
+        if (incrementalHighlight) return incrementalHighlight(code);
+        return preserveLines
+          ? highlightCodeToHast(highlighter, code, language, themeName)
+          : highlighter.codeToHtml(code, { lang: language, theme: themeName });
       } catch (error) {
-        warnHighlightFailure(language, error);
-        return highlightAs("text");
+        console.warn(
+          `Code highlighting failed for language "${language}", falling back to plain text.`,
+          error instanceof Error ? error.message : error,
+        );
+        return preserveLines
+          ? highlightCodeToHast(highlighter, code, "text", themeName)
+          : highlighter.codeToHtml(code, { lang: "text", theme: themeName });
       }
     })();
     // A finished block is cached for the next mount; a streaming one is still changing.
-    if (!isStreaming) cacheHighlightedHtml(cacheKey, result);
+    if (!isStreaming) {
+      const highlightedHtml = typeof result === "string" ? result : toHtml(result);
+      highlightedCodeCache.set(
+        cacheKey,
+        highlightedHtml,
+        estimateHighlightedSize(highlightedHtml, cacheKey),
+      );
+    }
     return result;
   })();
-  return <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: html }} />;
-}
 
-const HIGHLIGHT_MAX_WAIT_MS = 200;
-const HIGHLIGHT_FALLBACK_DELAY_MS = 50;
-
-/** Runs `task` once the page is idle; Safari has no idle callback, so there it waits a moment. */
-function whenIdle(task: () => void): () => void {
-  if (typeof requestIdleCallback === "function") {
-    const handle = requestIdleCallback(task, { timeout: HIGHLIGHT_MAX_WAIT_MS });
-    return () => cancelIdleCallback(handle);
-  }
-  const timer = setTimeout(task, HIGHLIGHT_FALLBACK_DELAY_MS);
-  return () => clearTimeout(timer);
-}
-
-const emptyDocuments = new WeakMap<DiffsHighlighter, Map<DiffThemeName, HighlightedRoot>>();
-
-/** The theme's `<pre>` with one empty line, for text that has no highlighting yet. */
-function emptyDocument(highlighter: DiffsHighlighter, themeName: DiffThemeName): HighlightedRoot {
-  let byTheme = emptyDocuments.get(highlighter);
-  if (!byTheme) {
-    byTheme = new Map();
-    emptyDocuments.set(highlighter, byTheme);
-  }
-  let root = byTheme.get(themeName);
-  if (!root) {
-    root = highlightCodeToHast(highlighter, "", "text", themeName);
-    byTheme.set(themeName, root);
-  }
-  return root;
-}
-
-/** Adds text after highlighted lines, which stay the same nodes so their DOM does too. */
-function appendPlainText(root: HighlightedRoot, text: string): HighlightedRoot {
-  const pre = root.children[0];
-  const code = pre?.type === "element" ? pre.children[0] : undefined;
-  if (text === "" || pre?.type !== "element" || code?.type !== "element") return root;
-  const [rest = "", ...added] = text.split("\n");
-  const lines = [...code.children];
-  const open = lines.at(-1);
-  if (rest !== "" && open?.type === "element") {
-    const tail = { type: "text" as const, value: rest };
-    lines[lines.length - 1] = { ...open, children: [...open.children, tail] };
-  }
-  for (const line of added) {
-    lines.push(
-      { type: "text", value: "\n" },
-      ...renderTokenLines([[{ content: line, offset: 0 }]], {}),
-    );
-  }
-  return { ...root, children: [{ ...pre, children: [{ ...code, children: lines }] }] };
-}
-
-/** One spelling of line breaks, so a chunk that ends between CR and LF still extends the last. */
-function withPlainLineBreaks(text: string): string {
-  return text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
-}
-
-/**
- * A block that streams, or did since it mounted. New text shows plain at once, after the lines
- * already highlighted, and gets its colors when the page is idle.
- */
-function StreamedShikiCodeBlock({
-  code,
-  language,
-  themeName,
-  cacheKey,
-  isStreaming,
-}: UncachedShikiCodeBlockProps) {
-  const highlighter = use(getSyntaxHighlighterPromise(language));
-  const highlightIncrementally = createIncrementalHighlightedDocument(
-    highlighter,
-    language,
-    themeName,
-  );
-  const [highlighted, setHighlighted] = useState<{
-    readonly root: HighlightedRoot;
-    readonly text: string;
-  } | null>(null);
-  // One request at a time, which reads the newest text when it runs: restarting it for every
-  // chunk would put highlighting off until the stream pauses.
-  const pendingHighlight = useRef<(() => void) | null>(null);
-  const highlight = useStableCallback(() => {
-    pendingHighlight.current = null;
-    let root: HighlightedRoot;
-    try {
-      root = highlightIncrementally(code);
-    } catch (error) {
-      warnHighlightFailure(language, error);
-      root = highlightCodeToHast(highlighter, code, "text", themeName);
-    }
-    setHighlighted({ root, text: withPlainLineBreaks(code) });
-    if (!isStreaming) cacheHighlightedHtml(cacheKey, toHtml(root));
-  });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- schedules highlighting for idle time after the text, theme or streaming state changes
-  useEffect(() => {
-    if (pendingHighlight.current === null) pendingHighlight.current = whenIdle(highlight);
-  }, [code, isStreaming, highlightIncrementally, highlight]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels scheduled highlighting when the block unmounts
-  useEffect(
-    () => () => {
-      pendingHighlight.current?.();
-      pendingHighlight.current = null;
-    },
-    [],
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the incremental highlighter when it is replaced or the block unmounts
-  useEffect(() => () => highlightIncrementally.dispose(), [highlightIncrementally]);
-
-  const text = withPlainLineBreaks(code);
-  const root =
-    highlighted && text.startsWith(highlighted.text)
-      ? appendPlainText(highlighted.root, text.slice(highlighted.text.length))
-      : appendPlainText(emptyDocument(highlighter, themeName), text);
-  return (
+  return typeof highlighted === "string" ? (
+    <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: highlighted }} />
+  ) : (
     <div className="chat-markdown-shiki">
-      <HighlightedCodeLines root={root} />
+      <HighlightedCodeLines root={highlighted} />
     </div>
   );
 }

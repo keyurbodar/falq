@@ -1,11 +1,8 @@
 import { T, useGT } from "gt-react";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 
 import { MermaidDiagram } from "../chat/MermaidDiagram";
-
-const LazyExpandedImageDialog = lazy(() =>
-  import("../chat/ExpandedImageDialog").then((mod) => ({ default: mod.ExpandedImageDialog })),
-);
+import { ExpandedImageDialog } from "../chat/ExpandedImageDialog";
 
 export default function MermaidViewer(props: { readonly text: string }) {
   const gt = useGT();
@@ -34,12 +31,10 @@ export default function MermaidViewer(props: { readonly text: string }) {
     >
       <MermaidDiagram source={props.text} onExpand={setExpanded} />
       {expanded ? (
-        <Suspense fallback={null}>
-          <LazyExpandedImageDialog
-            preview={{ images: [{ src: expanded, name: gt`Mermaid diagram` }], index: 0 }}
-            onClose={() => setExpanded(null)}
-          />
-        </Suspense>
+        <ExpandedImageDialog
+          preview={{ images: [{ src: expanded, name: gt`Mermaid diagram` }], index: 0 }}
+          onClose={() => setExpanded(null)}
+        />
       ) : null}
     </div>
   );

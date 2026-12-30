@@ -16,6 +16,7 @@ import {
   type ComposerTrigger,
   collapseExpandedComposerCursor,
   composerSubmissionIntentForKey,
+  isComposerMenuShown,
 } from "../../composer-logic";
 import { promptSuggestionToAccept } from "./usePromptSuggestion";
 import type {
@@ -31,9 +32,13 @@ import {
 } from "@falq/client-runtime/composer-editor/list-continuation";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 
-export function composerSuggestionOptionId(listId: string, itemId: string): string {
-  // JSON escapes lone UTF-16 surrogates before URI encoding without losing identity.
-  return `${listId}-${encodeURIComponent(JSON.stringify(itemId))}`;
+export function composerSuggestionOptionId(
+  idOrIndex: string | number,
+  index?: string | number,
+): string {
+  return index !== undefined
+    ? `composer-suggestion-option-${idOrIndex}-${index}`
+    : `composer-suggestion-option-${idOrIndex}`;
 }
 
 const continueListForEnter = (value: string, start: number, end: number) =>
@@ -274,7 +279,7 @@ export function composerCommandKeyHandler(input: {
         key === "ArrowRight")
         ? resolveActiveComposerTrigger().trigger
         : null;
-    const menuIsActive = trigger !== null;
+    const menuIsActive = isComposerMenuShown(trigger, composerMenuItemsRef.current.length);
     if (key === "Escape") {
       if (event.isComposing || event.keyCode === 229) return false;
       if (!menuIsActive && promptSuggestion !== null && promptRef.current.length === 0) {

@@ -25,6 +25,7 @@ import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { OrchestrationV2ProjectedTurnItem } from "@falq/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import { textDirection } from "~/textDirection";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, LinkIcon, MinusIcon, XIcon } from "lucide-react";
 import { useId, useRef, useState } from "react";
@@ -37,10 +38,14 @@ import {
 import { mintPairingCodeOn } from "../../state/peerPairingCode";
 import { peerLinkEnvironment, useLinkableMachines } from "../../state/peerLinks";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { accessConfig } from "./linkAccessConfig";
+import { accessConfig } from "../auth/ConnectAgentSurface";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
-import { LinkAccessPicker } from "./LinkAccessPicker";
-import { LinkAddressWarning, LinkMachineBadge, LinkPairingWait } from "./LinkMachineSelect";
+import { LinkAccessPicker } from "../settings/LinkAccessPicker";
+import {
+  LinkAddressWarning,
+  LinkMachineBadge,
+  LinkPairingWait,
+} from "../settings/LinkMachineSelect";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
 import { Input } from "../ui/input";
@@ -138,7 +143,11 @@ function PendingLinkRequest(props: {
             ? gt`Link a machine to this environment`
             : gt`Link ${{ target }} to this environment`}
         </p>
-        {item.reason.trim() ? <p className="text-sm text-muted-foreground">{item.reason}</p> : null}
+        {item.reason.trim() ? (
+          <p dir={textDirection(item.reason)} className="text-sm text-muted-foreground">
+            {item.reason}
+          </p>
+        ) : null}
       </div>
       {error !== null ? (
         <p role="alert" className="text-xs text-destructive">
@@ -466,13 +475,13 @@ function LinkRequestDialog(props: {
                         <span className="block text-xs text-muted-foreground">
                           {unnamed ? (
                             <T>
-                              Create a link on a machine: Settings → Sharing & access → Authorized
-                              clients → Create link, then paste its code here.
+                              Create a link on a machine: Settings → Sharing & access → Clients →
+                              Create link, then paste its code here.
                             </T>
                           ) : (
                             <T>
                               Create a link on <Var>{targetName}</Var>: Settings → Sharing & access
-                              → Authorized clients → Create link, then paste its code here.
+                              → Clients → Create link, then paste its code here.
                             </T>
                           )}
                         </span>

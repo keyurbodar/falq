@@ -1,7 +1,7 @@
 import { useStableCallback } from "../../hooks/useStableCallback";
 import type { MessageId, RunId } from "@falq/contracts/baseSchemas";
 import { CHAT_LIST_ANCHOR_OFFSET } from "@falq/shared/chatList";
-import { Debouncer } from "~/lib/debounce";
+import { Debouncer } from "@tanstack/react-pacer";
 import {
   type SetStateAction,
   useLayoutEffect,

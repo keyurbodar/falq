@@ -1,11 +1,11 @@
-import { changeRequestReferenceAutolinker } from "~/components/pullRequest/compat/pull-request-references";
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
+import { changeRequestReferenceAutolinker } from "@falq/client-runtime/pull-request-references";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
 import type { Nodes } from "hast";
 
 import {
   splitPullRequestBody as splitBody,
   type PullRequestBodySegment as BodySegment,
-} from "~/components/pullRequest/compat/pull-request-markdown";
+} from "@falq/client-runtime/pull-request-markdown";
 import {
   markdownFootnoteCitations,
   markdownFootnoteLabels,

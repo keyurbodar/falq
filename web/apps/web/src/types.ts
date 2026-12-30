@@ -18,6 +18,7 @@ import type {
   OrchestrationV2UserMessageInputIntent,
   OrchestrationV2LinkedSender,
 } from "@falq/contracts/orchestrationV2";
+import type { ProjectScript as ContractProjectScript } from "@falq/contracts/project";
 import type { ProviderInteractionMode, RuntimeMode } from "@falq/contracts/providerPolicy";
 import type {
   EnvironmentProject,
@@ -36,6 +37,7 @@ export const DEFAULT_INTERACTION_MODE: ProviderInteractionMode = "default";
 export const DEFAULT_THREAD_TERMINAL_HEIGHT = 280;
 export const DEFAULT_THREAD_TERMINAL_ID = "term-1";
 export const MAX_TERMINALS_PER_GROUP = 4;
+export type ProjectScript = ContractProjectScript;
 
 export interface ThreadTerminalGroup {
   id: string;

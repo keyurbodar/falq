@@ -33,7 +33,6 @@ describe("confirm dialog coordinator", () => {
     main.respond(firstQuestion, false);
     await expect(first).resolves.toBe(false);
     expect(main.read()).toEqual({
-      id: expect.any(Number),
       status: "closing",
       message: "Delete the project?",
       variant: "default",
@@ -43,7 +42,6 @@ describe("confirm dialog coordinator", () => {
     main.completeClose(main.read());
     main.respond(firstQuestion, true);
     expect(main.read()).toEqual({
-      id: expect.any(Number),
       status: "confirming",
       message: "Delete the worktree too?",
       variant: "default",

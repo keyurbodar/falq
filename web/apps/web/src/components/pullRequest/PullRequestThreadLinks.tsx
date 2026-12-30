@@ -14,8 +14,8 @@ import { useState } from "react";
 import { threadPullRequestLinkMode } from "@falq/client-runtime/thread-pull-request-compatibility";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
 
-import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
-import { normalizeThreadPullRequestKey } from "~/components/pullRequest/compat/thread-pull-requests";
+import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+import { normalizeThreadPullRequestKey } from "@falq/client-runtime/thread-pull-requests";
 import {
   useAnyEnvironmentHiding,
   useEnvironmentThreadRefs,
@@ -167,9 +167,11 @@ function EnabledPullRequestThreadLinks({
           },
         )}`
       : gt`Linked threads`;
+  const relationsKnown = (relations.data ?? lastRelations) !== null;
   return (
     <>
-      {display === "count" && (linkedThreads.length > 0 || relations.error !== null) ? (
+      {display === "count" &&
+      (linkedThreads.length > 0 || (!relationsKnown && relations.error !== null)) ? (
         <SharedTooltipTrigger
           render={
             <Button
@@ -179,9 +181,9 @@ function EnabledPullRequestThreadLinks({
               onClick={() =>
                 openCommandPalette({
                   query: url,
-                  ...((relations.data ?? lastRelations) === null
-                    ? {}
-                    : { linkedThreads: { environmentId, threads: linkedThreads } }),
+                  ...(relationsKnown
+                    ? { linkedThreads: { environmentId, threads: linkedThreads } }
+                    : {}),
                 })
               }
             >

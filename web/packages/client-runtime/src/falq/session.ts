@@ -263,7 +263,7 @@ writeFalqProjectFields(environment.storage, prepared.environmentId, fields); if 
 const changed = fields[changedProjectId];
 run(client.patchProject(changedProjectId, { ui_meta_json: changed !== undefined ? encodeFalqProjectUiMetaJson(changed) : "{}" }).pipe(Effect.ignore)); }
 }, assetUrl: (path) => (token === null ? Effect.succeed(path) : guardedAssetUrl(client, assetUrls, path)), }); return {
-client: methods, ready, initialConfig: ready.pipe(Effect.map(() => store.config())),
+client: methods, socketOpened: ready.pipe(Effect.catch(() => Effect.void)), ready, initialConfig: ready.pipe(Effect.map(() => store.config())),
 subscribeServerConfig: (input) => Stream.unwrap(ready.pipe(Effect.match({
 onSuccess: () => methods[WS_METHODS.subscribeServerConfig](input ?? {}), onFailure: () => Stream.never, }))), probe: Effect.asVoid(ping),
 inboundFrames: Effect.sync(() => socket.inboundFrames), awaitingReply: Effect.sync(() => socket.awaitingReply),

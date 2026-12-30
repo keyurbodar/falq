@@ -2255,7 +2255,7 @@ export default function ChatView(props: ChatViewProps) {
       isDraftHeroState,
       persistInActiveThreads: settings.persistComposerContextStrip,
       hasActiveProject: activeProject !== null && !showProviderSubagentBar,
-      isGitRepo,
+      workspaceModesOffered: !activeProjectIsScratch && isGitRepo,
       showEnvironmentIndicator: showComposerEnvironmentIndicator,
     });
   const terminalShortcutLabelOptions = {
@@ -2993,6 +2993,7 @@ export default function ChatView(props: ChatViewProps) {
     rightPanelMaximized,
     supportsPullRequests,
     pullRequestsSurfaceAvailable,
+    serverSettings: serverConfig?.settings ?? null,
     subagentsSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
@@ -4336,6 +4337,11 @@ export default function ChatView(props: ChatViewProps) {
               threadErrorBannerKey={threadErrorBannerKey}
               setThreadError={setThreadError}
               setThreadErrorBannerDismissTick={setThreadErrorBannerDismissTick}
+              onOpenProviderSetup={() =>
+                void navigate({
+                  to: "/settings/providers",
+                })
+              }
             />
             <div
               {...conversationArea}
@@ -4410,10 +4416,7 @@ export default function ChatView(props: ChatViewProps) {
                     shownThreadSyncPhase === null ? null : (
                       <ThreadSyncStatus
                         phase={shownThreadSyncPhase}
-                        staleThread={isStaleMissingThread}
-                        onRecoverStaleThread={
-                          isStaleMissingThread ? () => void navigate({ to: "/" }) : undefined
-                        }
+                        loadError={null}
                       />
                     )
                   }
@@ -4566,6 +4569,7 @@ export default function ChatView(props: ChatViewProps) {
                                   }
                                   modelLabel={providerSubagentModelLabel}
                                   effortLabel={providerSubagentEffortLabel}
+                                  environmentId={activeThread.environmentId}
                                   status={providerSubagentStatus}
                                   onOpenParent={
                                     originLink?.open === undefined ? null : openOriginStable
@@ -5063,7 +5067,6 @@ export default function ChatView(props: ChatViewProps) {
       (parentPanel && scopedThreadKey(parentPanel.hostRef) !== activeThreadKey) ? null : (
         <ThreadFilePreviewDialogHost
           threadRef={activeThreadRef}
-          panelOnThreadPage={embedded}
           workspaceRoot={activeWorkspaceRoot}
           projectName={activeProject?.title ?? null}
           projectId={activeProject?.id}
@@ -5119,7 +5122,6 @@ function usePendingHandoffRow(
         environmentId={environmentId}
         endpoints={endpoints}
         providers={resolveProvidersForCwd(available, cwd)}
-        pending
       />
     </div>
   );

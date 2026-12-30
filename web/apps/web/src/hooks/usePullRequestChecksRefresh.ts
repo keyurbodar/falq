@@ -1,4 +1,4 @@
-import { pullRequestChecksRefreshIntervalMs } from "~/components/pullRequest/compat/pull-request-checks";
+import { pullRequestChecksRefreshIntervalMs } from "@falq/client-runtime/pull-request-checks";
 import type { PullRequestCheck } from "@falq/contracts/pullRequest";
 
 import { useLiveRefresh } from "./useLiveRefresh";

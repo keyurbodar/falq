@@ -7,7 +7,6 @@ const listeners = new Set<() => void>();
 let formattingLocale: string | undefined;
 let requested: ReturnType<typeof resolveWebLocaleSelection> | undefined;
 let pending = Promise.resolve();
-let pendingSettled = true;
 let started = false;
 
 async function activate(selection: ReturnType<typeof resolveWebLocaleSelection>): Promise<void> {
@@ -46,20 +45,7 @@ function applyLanguageSetting(): void {
   )
     return;
   requested = selection;
-  // Default English strings are compiled inline and initializeGT already starts on DEFAULT_LOCALE,
-  // so startup does not need an async setLocale round-trip before first render.
-  if (!started && selection.catalogLocale === DEFAULT_LOCALE) {
-    started = true;
-    applyFormatting(selection.formattingLocale);
-    pending = Promise.resolve();
-    pendingSettled = true;
-    return;
-  }
-  pendingSettled = false;
-  const run = activate(selection).finally(() => {
-    if (pending === run) pendingSettled = true;
-  });
-  pending = run;
+  pending = activate(selection);
 }
 
 export function startI18n(): void {
@@ -72,20 +58,13 @@ export function startI18n(): void {
   applyLanguageSetting();
 }
 
-export function isLocaleReady(): boolean {
-  return started && pendingSettled;
-}
-
-export function whenLocaleReady(): Promise<void> {
-  if (pendingSettled) return Promise.resolve();
-  return (async () => {
-    // Settings hydration can supersede the initial selection while its catalog loads.
-    let current;
-    do {
-      current = pending;
-      await current;
-    } while (current !== pending);
-  })();
+export async function whenLocaleReady(): Promise<void> {
+  // Settings hydration can supersede the initial selection while its catalog loads.
+  let current;
+  do {
+    current = pending;
+    await current;
+  } while (current !== pending);
 }
 
 export function subscribeI18n(listener: () => void): () => void {
@@ -97,4 +76,8 @@ export function subscribeI18n(listener: () => void): () => void {
 
 export function getFormattingLocale(): string | undefined {
   return formattingLocale;
+}
+
+export function isLocaleReady(): boolean {
+  return started;
 }

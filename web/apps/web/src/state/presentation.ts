@@ -7,6 +7,7 @@ import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
 } from "@falq/client-runtime/state/presentation";
+import { createMcpFailuresAtom } from "@falq/client-runtime/tools-settings";
 import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { HostPressure } from "@falq/contracts/resourceTelemetry";
 import type { ServerConfig } from "@falq/contracts/server";
@@ -15,7 +16,11 @@ import * as Atom from "effect/reactivity/Atom";
 import { shallow } from "zustand/shallow";
 
 import { environmentCatalog } from "../connection/catalog";
-import { environmentServerConfigsAtom, serverEnvironment } from "./server";
+import {
+  environmentServerConfigsAtom,
+  providersByEnvironmentIgnoringCheckedAtAtom,
+  serverEnvironment,
+} from "./server";
 import { expectsPrimaryEnvironment } from "./shell";
 
 const presentationConfigAtom = Atom.family((environmentId: EnvironmentId) =>
@@ -33,6 +38,13 @@ export const environmentPresentations = createEnvironmentPresentationAtoms({
   stateAtom: environmentCatalog.stateAtom,
   serverConfigValueAtom: presentationConfigAtom,
 });
+
+export const mcpFailuresByEnvironmentAtom = createMcpFailuresAtom({
+  presentationsAtom: environmentPresentations.presentationsAtom,
+  providersByEnvironmentAtom: providersByEnvironmentIgnoringCheckedAtAtom,
+});
+
+export const hasMcpFailuresAtom = Atom.make((get) => get(mcpFailuresByEnvironmentAtom).length > 0);
 
 // Host telemetry replaces the config on every sample. Only pressure widgets read the samples.
 export const environmentHostPressureAtom = Atom.make((get) => {

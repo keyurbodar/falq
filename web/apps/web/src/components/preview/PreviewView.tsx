@@ -863,7 +863,7 @@ export function PreviewView({
           .join("\n");
         if (snippet) {
           const store = useComposerDraftStore.getState();
-          const current = store.getDraftThread(threadRef)?.prompt ?? "";
+          const current = "";
           store.setPrompt(threadRef, current ? `${current}\n\n${snippet}` : snippet);
         }
       })
@@ -1256,6 +1256,7 @@ export function PreviewView({
             recentEntries={recentHistoryEntries}
             onRemoveRecent={(url) => removeUrlForThread(threadRef, url)}
             onOpenUrl={(next) => void handleOpenServerUrl(next)}
+            openDisabled={false}
           />
         ) : null}
         {snapshot && desktopOverlay ? (

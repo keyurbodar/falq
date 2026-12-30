@@ -1,6 +1,6 @@
 import React from "react";
 import { existsSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 import { Button, Label, View } from "@falq/mobile-preview-shim";
 import {
   defineFixture,

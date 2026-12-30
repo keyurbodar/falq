@@ -2,6 +2,7 @@ import type { EnvironmentId } from "@falq/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
 import type { RuntimeMode } from "@falq/contracts/providerPolicy";
 import { useAtomValue } from "@effect/atom-react";
+import { use } from "react";
 import { T, useGT, useMessages } from "gt-react";
 
 import { shortcutLabelForCommand } from "../keybindings";
@@ -12,6 +13,7 @@ import {
   useProviderRuntimeModeLimits,
 } from "../state/runtimeModeLimits";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { HiddenThreadContext } from "./chat/backgroundThread";
 import { ComposerControl } from "./chat/ComposerControl";
 import { ComposerPermissionsSection } from "./chat/ComposerFooterControls";
 import { useComposerMenuProps } from "./chat/composerEventScope";
@@ -52,7 +54,7 @@ export function ComposerContextPermissions(props: {
     useProviderRuntimeModeLimits(limitsFor),
   );
   const composerMenuProps = useComposerMenuProps();
-  const [open, setOpen] = useComposerMenuState();
+  const [open, setOpen] = useComposerMenuState(use(HiddenThreadContext));
   const { icon: Icon } = runtimeModeConfig[mode];
   const label = messages(runtimeModeConfig[mode].label);
   return (

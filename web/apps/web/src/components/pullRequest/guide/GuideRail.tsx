@@ -5,7 +5,7 @@ import { CheckIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 
 import { Badge } from "../../ui/badge";
-import { stopSubline } from "~/components/pullRequest/compat/review-guide-tour";
+import { stopSubline } from "@falq/client-runtime/review-guide-tour";
 
 export function GuideRail({
   stops,
@@ -46,7 +46,7 @@ export function GuideRail({
     <nav aria-label={gt`Review tour`} className="flex min-h-0 flex-col gap-4">
       <p className="text-xs text-muted-foreground tabular-nums @max-[56rem]/guide:hidden">
         {gt`${plural(
-          { total: stops.length },
+          { reviewed },
           {
             one: part`${{ reviewed }} of ${{ total: stops.length }} read`,
             other: part`${{ reviewed }} of ${{ total: stops.length }} read`,

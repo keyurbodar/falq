@@ -113,7 +113,7 @@ function resolveStandaloneIssueLink<Project extends LinkProject>(
   const bindings = { ...trackers.bindings, ...trackers.accountBindings };
   const onTracker = projects.flatMap((project) => {
     const binding = bindings[project.id];
-    return binding?.tracker === tracker && accounts.has(binding.accountId ?? null)
+    return binding !== undefined && binding.tracker === tracker && accounts.has(binding.accountId ?? null)
       ? [{ project, binding }]
       : [];
   });

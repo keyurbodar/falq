@@ -39,7 +39,7 @@ function resolveTimestampLocale(systemLocale: string | null | undefined): string
 
 function readHostSystemLocale(): string | null {
   if (typeof window === "undefined") return null;
-  return window.desktopBridge?.getSystemLocale() ?? null;
+  return window.desktopBridge?.getSystemLocale?.() ?? null;
 }
 
 const timestampLocale = resolveTimestampLocale(readHostSystemLocale());
@@ -109,6 +109,10 @@ function formatTime(date: Date, timestampFormat: TimestampFormat, timeZone?: str
   return timeZone
     ? getTimestampFormatter(timestampFormat, false, timeZone).format(date)
     : getTimestampFormatter(timestampFormat, false).format(wallClockAsUtc(date));
+}
+
+export function resolveHour12(timestampFormat: TimestampFormat): boolean {
+  return getTimestampFormatter(timestampFormat, false).resolvedOptions().hour12 ?? false;
 }
 
 export function parseTimestampDate(isoDate: string): Date | null {

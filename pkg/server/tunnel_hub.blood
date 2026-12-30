@@ -615,6 +615,50 @@ pub layer TunnelNodeLive(
     }
 }
 
+/// Dispatches a `target: "host"` plugin action call over `registry` to an attached `falq-node`
+/// host using `method = "plugin.call"`. Returns `"host_offline: ..."` when the host is not
+/// attached or the tunnel call fails.
+pub fn dispatch_host_plugin_call(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    machine_id: str,
+    plugin_id: str,
+    action: str,
+    payload_json: str,
+    timeout_ms: u64 = TUNNEL_PROC_OPEN_TIMEOUT_MS,
+) -> Result<str, str> {
+    let mid = machine_id.trim()
+    if mid.is_empty() || mid == "local" {
+        return .Err("host_offline: remote machine_id required for host plugin dispatch")
+    }
+    let attached = lock_state<TunnelRegistry, bool>(registry, { mut r => r.is_attached(mid) })
+    if !attached {
+        return .Err("host_offline: no falq-node tunnel attached for machine '${mid}'")
+    }
+    let params = std.json.encode(zlp_json_obj(
+        ["plugin_id", "action", "payload_json"],
+        [.Str { value: plugin_id.clone() }, .Str { value: action.clone() }, .Str { value: payload_json.clone() }],
+    ))
+    let request: realtime.TunnelMsg = .RpcRequest {
+        request: realtime.TunnelRpcRequest { method: "plugin.call", params_json: params },
+    }
+    let inbox = std.sync.Channel.new<realtime.TunnelRpcReply>(1u64)
+    defer std.sync.Channel.release<realtime.TunnelRpcReply>(move inbox)
+    let sid = match try open_tunnel_stream(registry, mid, inbox) {
+        .Ok(id) => id
+        .Err(e) => return .Err("host_offline: ${e.message}")
+    }
+    match try await_tunnel_reply(registry, mid, sid, request, inbox, timeout_ms) {
+        .Ok(reply) => {
+            if reply.ok {
+                .Ok(reply.result_json)
+            } else {
+                .Err("host_plugin_error: ${reply.error}")
+            }
+        }
+        .Err(e) => .Err("host_offline: ${e.message}")
+    }
+}
+
 /// Remote processes on the machines attached to `registry`.
 pub layer DirectTunnelProcTransport(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>): agent.RemoteProcTransport {
     fn open(machine_id: str, launch: agent.StdioLaunch) -> agent.RemoteProcLink fails { agent.NodeTunnelError } {

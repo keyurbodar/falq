@@ -700,3 +700,118 @@ sqlite = true
         }
     }
 }
+
+test "target:host plugin routing resolves local vs remote attached vs offline host error" {
+    assert resolve_host_plugin_route("server", "vps-1", true) == .Local
+    assert resolve_host_plugin_route("host", "", false) == .Local
+    assert resolve_host_plugin_route("host", "local", false) == .Local
+    assert resolve_host_plugin_route("host", "vps-1", true) == .Remote { machine_id: "vps-1" }
+    let off = resolve_host_plugin_route("host", "vps-1", false)
+    assert off is .HostOffline { machine_id, reason } && machine_id == "vps-1" && reason.contains("host_offline")
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+
+        // Detached remote host returns host_offline.
+        let offline_res = dispatch_ext_plugin_target(registry, "host", "node-a", "demo-plug", "run", "{}", 2000u64)
+        assert offline_res is .Err(msg) && msg.contains("host_offline")
+
+        // Local fallback returns Ok(None).
+        let local_res = dispatch_ext_plugin_target(registry, "host", "local", "demo-plug", "run", "{}", 2000u64)
+        assert local_res == .Ok(.None)
+
+        // Attach a mock falq-node and reply to plugin.call.
+        let outbox = std.sync.Channel.new<Vec<u8>>(16u64)
+        defer std.sync.Channel.release<Vec<u8>>(move outbox)
+        let sink = outbox.sink()
+        let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r =>
+            r.attach("node-a", move sink)
+        })
+        let .Some((gen, _)) = attached else { assert false; return }
+
+        let reply_res = scope {
+            let responder = fork {
+                let ok_reply = false
+                if (try outbox.recv()) is .Ok(frame) {
+                    if (try realtime.decode_tunnel_cbor(frame.view_of())) is .Ok((sid, msg)) {
+                        if msg is .RpcRequest { request } && request.method == "plugin.call" && request.params_json.contains("demo-plug") {
+                            std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r =>
+                                r.complete("node-a", gen, sid, realtime.TunnelRpcReply {
+                                    ok: true,
+                                    result_json: "{\"ok\":true,\"result_json\":\"42\"}",
+                                })
+                            })
+                            ok_reply = true
+                        }
+                    }
+                }
+                ok_reply
+            }
+            let got = dispatch_ext_plugin_target(registry, "host", "node-a", "demo-plug", "run", "{\"x\":1}", 5000u64)
+            assert std.tasks.Task.join_ok(move responder)
+            got
+        }
+        assert reply_res == .Ok(.Some("{\"ok\":true,\"result_json\":\"42\"}"))
+
+        // Detached again after remote reply returns host_offline.
+        let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r =>
+            r.detach("node-a", gen)
+        })
+        let after_detach = dispatch_host_plugin_call(registry, "node-a", "demo-plug", "run", "{}", 2000u64)
+        assert after_detach is .Err(msg2) && msg2.contains("host_offline")
+    }
+}
+
+test "POST /api/v1/ext/plugins/{id}/action/{action} with target:host and unattached machine_id returns 503 host_offline" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+                let td = std.r#test.TempDir.with_prefix("falq-ext-host-offline")?
+                defer { td.close() ?? () }
+                let home = "${td.path()}/home"
+                std.sys.Fs.make_dir_all(home)?
+                let shared = store.Store.open_memory()?
+                store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
+                let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-host-off")?)
+                defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+                let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+                defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+                let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+                defer { FalqRuntime.close(move fx) }
+                let cell = fx.to_cell()
+                defer { FalqRuntime.close_cell(move cell) }
+                let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new("${td.path()}/data"))
+                defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+                let limiter = ClientLimiter.new(200u64, 400u64)?
+                defer { ClientLimiter.close(move limiter) }
+                let m = FalqMetrics.new()
+                defer { FalqMetrics.close(move m) }
+
+                provide {
+                    EmptyBaseApp,
+                    FalqExtApi(cell, ext_host, EXT_TEST_KEY, EXT_TEST_JWT),
+                    http.Exchange.FromApp,
+                    FalqExchange(EXT_TEST_KEY, EXT_TEST_JWT, limiter, hub, m, fx.sessions),
+                } {
+                    let srv = http.TestServer.new()?
+                    let res = srv.call(
+                        http.TestReq.post("/api/v1/ext/plugins/demo_plug/action/ping")
+                            .header("Content-Type", "application/json")
+                            .body_text("{\"target\":\"host\",\"machine_id\":\"remote-mac\"}")
+                            .bearer(EXT_TEST_KEY),
+                    )
+                    assert res.status == 503u16
+                    assert (res.body_text() ?? "").contains("host_offline")
+                }
+            }
+        }
+    }
+}

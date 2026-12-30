@@ -1145,6 +1145,87 @@ priv fn handle_ext_plugin_hot_reload(fx: FalqRuntime, raw_plugin: str, req: http
     }
 }
 
+/// Resolved execution target for a plugin action call.
+@derive(Eq, Show)
+pub enum HostPluginRoute {
+    Local
+    Remote { machine_id: str }
+    HostOffline { machine_id: str, reason: str }
+}
+
+/// Resolves whether a plugin call runs locally on the server, remotely over an attached
+/// `falq-node` tunnel, or fails with `HostOffline`.
+pub fn resolve_host_plugin_route(target: str, machine_id: str, is_attached: bool) -> HostPluginRoute {
+    if target.trim().lower() != "host" {
+        return .Local
+    }
+    let mid = machine_id.trim()
+    if mid.is_empty() || mid == "local" {
+        return .Local
+    }
+    if is_attached {
+        .Remote { machine_id: mid.clone() }
+    } else {
+        .HostOffline {
+            machine_id: mid.clone(),
+            reason: "host_offline: no falq-node tunnel attached for machine '${mid}'",
+        }
+    }
+}
+
+/// Dispatches a plugin call according to `target` and `machine_id`.
+/// Returns `.Ok(.None)` when execution should continue on the local Bun host,
+/// `.Ok(.Some(raw_reply))` when fulfilled by a remote `falq-node` tunnel, or
+/// `.Err(reason)` when the target host is offline or the tunnel RPC failed.
+pub fn dispatch_ext_plugin_target(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    target: str,
+    machine_id: str,
+    plugin_id: str,
+    action: str,
+    payload_json: str,
+    timeout_ms: u64 = BUN_RPC_TIMEOUT_MS,
+) -> Result<Option<str>, str> {
+    let mid = machine_id.trim()
+    let attached = if !mid.is_empty() && mid != "local" {
+        lock_state<TunnelRegistry, bool>(registry, { mut r => r.is_attached(mid) })
+    } else {
+        false
+    }
+    match resolve_host_plugin_route(target, mid, attached) {
+        .Local => .Ok(.None)
+        .HostOffline { reason, .. } => .Err(reason)
+        .Remote { machine_id: remote_id } => {
+            match dispatch_host_plugin_call(registry, remote_id, plugin_id, action, payload_json, timeout_ms) {
+                .Ok(raw) => .Ok(.Some(raw))
+                .Err(msg) => .Err(msg)
+            }
+        }
+    }
+}
+
+priv fn resolve_plugin_action_target(
+    req_target: str,
+    schema_opt: Option<ext.PluginSchemaDecl>,
+    action: str,
+) -> str {
+    let rt = req_target.trim()
+    if !rt.is_empty() {
+        return rt.clone()
+    }
+    if schema_opt is .Some(decl) {
+        for act in decl.actions {
+            if act.name == action && !act.target.trim().is_empty() {
+                return act.target.trim()
+            }
+        }
+        if !decl.target.trim().is_empty() {
+            return decl.target.trim()
+        }
+    }
+    "server"
+}
+
 @derive(std.Json)
 priv struct PluginActionExecReply {
     pub ok: bool = true
@@ -1245,9 +1326,17 @@ priv fn handle_ext_plugin_action(
         [.Str { value: pid.clone() }, .Str { value: act.clone() }, .Str { value: entry }, .Str { value: args_json }, .Str { value: prefs_json }, .Str { value: rows_json }],
     ))
 
-    let raw_reply = match call_bun_plugin_host(fx, "invoke_action", invoke_payload) {
-        .Ok(r) => r
-        .Err(msg) => return http.Response.error_json(502u16, "bun_host_error", msg)
+    let eff_target = resolve_plugin_action_target(le_str(body, "target"), schema_opt, act)
+    let machine_id = le_str(body, "machine_id").trim()
+    let raw_reply = match resolve_host_plugin_route(eff_target, machine_id, false) {
+        .Local => match call_bun_plugin_host(fx, "invoke_action", invoke_payload) {
+            .Ok(r) => r
+            .Err(msg) => return http.Response.error_json(502u16, "bun_host_error", msg)
+        }
+        .HostOffline { reason, .. } => return http.Response.error_json(503u16, "host_offline", reason)
+        .Remote { machine_id: remote_id } => {
+            return http.Response.error_json(503u16, "host_offline", "host_offline: no falq-node tunnel attached for machine '${remote_id}'")
+        }
     }
     let decoded = match try std.json.decode<ext.BunActionReply>(raw_reply) {
         .Ok(d) => d

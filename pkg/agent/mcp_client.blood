@@ -188,12 +188,17 @@ pub fn expand_mcp_value(raw: str) -> str needs { std.sys.Env, SecretSource } fai
     }
 }
 
-/// An open connection. `Stdio` owns a `std.hot` handle of a `StdioRpc`.
+/// An open connection. `Stdio` owns a `std.hot` handle of an `McpStdioLink` (`mcp.process.Child` + `mcp.client.Client`).
 @derive(Eq, Show)
 priv enum McpLink {
     Closed
     Stdio { handle: u64 }
     Http { session_id: str, version: str }
+}
+
+priv linear struct McpStdioLink {
+    pub child: mcp.process.Child
+    pub client: mcp.client.Client
 }
 
 priv struct McpServer {
@@ -341,49 +346,9 @@ priv fn McpClientState.swap_specs(mut st: McpClientState, specs: Vec<(str, McpSe
     (to_sync, all_names, evicted)
 }
 
-/// Non-blockingly drains server-initiated notifications from all idle stdio servers plus any
-/// notifications buffered during RPC exchanges.
+/// Returns notifications buffered during RPC exchanges on stdio servers.
 pub fn McpClientState.poll_notifications(mut st: McpClientState) -> Vec<McpNotification> {
-    let out = std.mem.take(mut st.pending_notifications)
-    for i in 0u64..st.servers.len() {
-        if st.servers[i].lease != 0u64 {
-            continue
-        }
-        if st.servers[i].link is .Stdio { handle } {
-            let sname = st.servers[i].name.clone()
-            let (got, closed) = std.hot.try_with_box_mut<StdioRpc, (Vec<McpNotification>, bool)>(handle, { mut rpc =>
-                let acc: Vec<McpNotification> = []
-                let dead = false
-                loop {
-                    match rpc.poll(0u64) {
-                        .Idle => break
-                        .Closed { .. } => {
-                            dead = true
-                            break
-                        }
-                        .Message { message } => match message {
-                            .Request { request } => answer_mcp_request(mut rpc, request)
-                            .Notification { notification } => acc.push(McpNotification {
-                                server: sname.clone(),
-                                method: notification.method.clone(),
-                                params_json: (notification.params ?? "{}").clone(),
-                            })
-                            .Response { .. } => {}
-                        }
-                    }
-                }
-                (acc, dead)
-            }) ?? ([], true)
-            for n in got {
-                out.push(n.clone())
-            }
-            if closed {
-                st.retired.push(st.servers[i].link.clone())
-                st.servers[i].link = .Closed
-            }
-        }
-    }
-    out
+    std.mem.take(mut st.pending_notifications)
 }
 
 priv fn McpClientState.push_notifications(mut st: McpClientState, items: [McpNotification]) {
@@ -471,8 +436,9 @@ priv fn close_mcp_links(links: Vec<McpLink>) needs { std.sys.Process } {
 
 priv fn close_mcp_link(link: McpLink) needs { std.sys.Process } {
     if link is .Stdio { handle } {
-        if std.hot.try_box_take<StdioRpc>(handle) is .Some(rpc) {
-            StdioRpc.close(move rpc)
+        if std.hot.try_box_take<McpStdioLink>(handle) is .Some(s) {
+            let McpStdioLink { child, client } = move s
+            let _ = child.close(mut client)
         }
     }
 }
@@ -523,171 +489,121 @@ priv fn outcome_json(resp: jsonrpc.Response) -> Result<str, McpFault> {
     }
 }
 
-/// Answers a server-to-client request outside a call. Only `ping` has an answer; elicitation needs a
-/// call in flight (see [[answer_elicitation]]).
-priv fn answer_mcp_request(mut rpc: StdioRpc, req: jsonrpc.Request) {
-    if req.method == "ping" {
-        rpc.reply(req.id, "{}")
-    } else {
-        rpc.reply_error(req.id, -32601i32, "method not supported by falq: ${req.method}")
+priv fn format_mcp_client_error(err: mcp.client.Error, stderr_tail: Option<str>) -> str {
+    let tail = match err.kind {
+        .Closed { stderr_tail: inner } => inner.clone(),
+        _ => stderr_tail.clone(),
+    }
+    match tail {
+        .Some(t) if !t.trim().is_empty() && !err.message.contains(t.trim()) => "${err.message}: ${t.trim()}"
+        _ => err.message.clone()
     }
 }
 
-/// Reads a `notifications/progress` payload. The token may be a string or a number.
-priv fn parse_progress(server: str, params_json: str) -> Option<McpProgressEvent> {
-    let v = try {
-        std.json.Value.parse(params_json)?
-    } catch {
-        std.json.Bad { .. } => return .None
+priv fn mcp_list_changed_method(kind: mcp.ListKind) -> str {
+    match kind {
+        .Tools => "notifications/tools/list_changed"
+        .Resources => "notifications/resources/list_changed"
+        .Prompts => "notifications/prompts/list_changed"
     }
-    let .Some(tok) = v.get_view("progressToken") else { return .None }
-    let .Some(p) = v.get_view("progress") else { return .None }
-    let .Some(progress) = p.as_f64() else { return .None }
-    let ev = McpProgressEvent { server: server.clone(), token: tok.as_str() ?? tok.encode(), progress: progress }
-    if v.get_view("total") is .Some(t) {
-        ev.total = t.as_f64()
-    }
-    if v.get_view("message") is .Some(m) {
-        ev.message = m.as_str() ?? ""
-    }
-    .Some(ev)
 }
 
-/// The question in an `elicitation/create` request: its message, the content field it asks for, that
-/// field's JSON type, and the choices its `enum` offers.
-priv struct ElicitAsk {
-    pub message: str = ""
-    pub field: str = "value"
-    pub kind: str = "string"
-    pub options: Vec<str> = []
+priv fn mcp_progress_token_str(tok: mcp.Progress.Token) -> str {
+    match tok {
+        .Str { value } => value.clone()
+        .Int { value } => "${value}"
+    }
 }
 
-priv fn parse_elicitation(params_json: str) -> ElicitAsk {
-    let ask = ElicitAsk {}
-    let v = try {
-        std.json.Value.parse(params_json)?
-    } catch {
-        std.json.Bad { .. } => return ask
-    }
-    if v.get_view("message") is .Some(m) {
-        ask.message = m.as_str() ?? ""
-    }
-    let .Some(schema) = v.get_view("requestedSchema") else { return ask }
-    let .Some(props) = schema.get_view("properties") else { return ask }
-    if props is .Object { keys, values } {
-        if keys.len() > 0u64 {
-            ask.field = keys[0].clone()
-            let first = values[0].clone()
-            if first.get_view("type") is .Some(t) {
-                ask.kind = t.as_str() ?? "string"
-            }
-            if first.get_view("enum") is .Some(opts) {
-                for i in 0u64..opts.len() {
-                    if opts.at_view(i) is .Some(o) {
-                        if o.as_str() is .Some(text) {
-                            ask.options.push(text)
-                        }
-                    }
-                }
-            }
-        }
-    }
-    ask
-}
-
-/// The `elicitation/create` result for answer `ans`, typed as the requested field asks.
-priv fn elicitation_result(ask: ElicitAsk, ans: Option<str>) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    match ans {
-        .None => w.field_str("action", "decline")
-        .Some(a) => {
-            w.field_str("action", "accept")
-            w.key("content")
-            w.begin_object()
-            let num: Result<f64, std.Malformed> = try std.num.parse_f64(a.trim())
-            if ask.kind == "boolean" {
-                w.field_bool(ask.field, a.trim().lower() == "true")
-            } else if (ask.kind == "number" || ask.kind == "integer") && num is .Ok(n) {
-                w.field_f64(ask.field, n)
-            } else {
-                w.field_str(ask.field, a)
-            }
-            w.end_object()
-        }
-    }
-    w.end_object()
-    w.finish()
-}
-
-/// Asks [[McpInteraction]] the server's question and replies with its answer, a decline, or a cancel
-/// when the turn was cancelled meanwhile.
-priv fn answer_elicitation(mut rpc: StdioRpc, server: str, req: jsonrpc.Request) needs { McpInteraction } {
-    let ask = parse_elicitation(req.params ?? "{}")
-    let ans = McpInteraction.elicit(server, ask.message, ask.options)
-    rpc.reply(req.id, if McpInteraction.is_cancelled() { "{\"action\":\"cancel\"}" } else { elicitation_result(ask, ans) })
-}
-
-/// Drops request `id`, tells the server why, and returns the fault that ends the call.
-priv fn abandon_request(mut rpc: StdioRpc, id: jsonrpc.Id, reason: str, message: str) -> McpFault {
-    rpc.forget(id)
-    if id is .Int { value } {
-        if (try rpc.notify("notifications/cancelled", "{\"requestId\":${value},\"reason\":\"${reason}\"}")) is .Err(e) {
-            return .Refused { message: e.message }
-        }
-    }
-    .Refused { message: message.clone() }
-}
-
-/// Sends one request and waits for its result. Time a human spends on an elicitation does not count
-/// towards `timeout_ms`.
+/// Sends one request over `mcp.process.Child` + `mcp.client.Client` and waits for its result.
 priv fn stdio_exchange(
-    mut rpc: StdioRpc,
+    mut link: McpStdioLink,
     server: str,
     method: str,
     params_json: str,
     timeout_ms: u64,
     mut notifs: Vec<McpNotification>,
-) -> Result<str, McpFault> needs { std.sys.Clock, McpInteraction } {
-    let sent: Result<jsonrpc.Id, jsonrpc.Error> = try rpc.request(method, params_json)
-    let id = match sent {
+) -> Result<str, McpFault> needs { std.sys.Process, std.sys.Clock, McpInteraction } {
+    let params_obj: Option<mcp.JsonObject> = if params_json.trim().is_empty() || params_json.trim() == "{}" {
+        .None
+    } else {
+        match try mcp.JsonObject.parse(params_json) {
+            .Ok(obj) => .Some(obj)
+            .Err(e) => return .Err(.Refused { message: e.message })
+        }
+    }
+    let call_id = match try link.client.request(method, params_obj) {
         .Ok(id) => id
-        .Err(e) => return .Err(.Refused { message: e.message })
+        .Err(e) => return .Err(.Refused { message: format_mcp_client_error(e, link.child.stderr_tail()) })
     }
     let deadline = std.sys.Clock.now() + timeout_ms * 1000000u64
     loop {
         if McpInteraction.is_cancelled() {
-            return .Err(abandon_request(mut rpc, id, "cancelled", "${method} was cancelled"))
+            let _ = link.client.cancel(call_id, .Some("cancelled"))
+            let _ = try link.child.flush(mut link.client)
+            return .Err(.Refused { message: "${method} was cancelled" })
         }
         if std.sys.Clock.now() >= deadline {
-            return .Err(abandon_request(mut rpc, id, "timeout", "${method} timed out after ${timeout_ms} ms"))
+            let _ = link.client.cancel(call_id, .Some("timeout"))
+            let _ = try link.child.flush(mut link.client)
+            return .Err(.Refused { message: "${method} timed out after ${timeout_ms} ms" })
         }
-        match rpc.poll(MCP_POLL_MS) {
-            .Idle => {}
-            .Closed { reason } => return .Err(.Broken { message: reason })
-            .Message { message } => match message {
-                .Request { request } => if request.method == "elicitation/create" {
-                    let asked_at = std.sys.Clock.now()
-                    answer_elicitation(mut rpc, server, request)
-                    deadline += std.sys.Clock.now() - asked_at
-                } else {
-                    answer_mcp_request(mut rpc, request)
+        let step = match try link.child.next(mut link.client, .Some(std.time.millis(MCP_POLL_MS.to_i64()))) {
+            .Ok(s) => s
+            .Err(e) => return .Err(.Broken { message: format_mcp_client_error(e, link.child.stderr_tail()) })
+        }
+        match move step {
+            .Timeout => {}
+            .Closed { .. } => {
+                let tail = link.child.stderr_tail()
+                let msg = match tail {
+                    .Some(t) if !t.trim().is_empty() => "MCP server exited: ${t.trim()}"
+                    _ => "MCP server exited"
                 }
-                .Notification { notification } => {
-                    let params = (notification.params ?? "{}").clone()
-                    let progress: Option<McpProgressEvent> = if notification.method == "notifications/progress" { parse_progress(server, params) } else { .None }
-                    match progress {
-                        .Some(ev) => McpInteraction.on_progress(ev)
-                        .None => notifs.push(McpNotification {
-                            server: server.clone(),
-                            method: notification.method.clone(),
-                            params_json: params,
-                        })
+                return .Err(.Broken { message: msg })
+            }
+            .Event { event } => match move event {
+                .Response { call, response } if call == call_id => {
+                    return match response {
+                        .Raw { value } => .Ok(value.as_str().to_owned())
+                        _ => .Err(.Refused { message: "unexpected response variant for ${method}" })
                     }
                 }
-                .Response { response } => if response.id == id {
-                    return outcome_json(response)
+                .Failed { call, error } if call == call_id => {
+                    let msg = format_mcp_client_error(error, link.child.stderr_tail())
+                    if error.kind is .Closed { .. } || error.kind is .LimitExceeded {
+                        return .Err(.Broken { message: msg })
+                    }
+                    return .Err(.Refused { message: msg })
                 }
+                .Progress { token, progress, .. } => {
+                    McpInteraction.on_progress(McpProgressEvent {
+                        server: server.clone(),
+                        token: mcp_progress_token_str(token),
+                        progress: progress.progress,
+                        total: progress.total,
+                        message: (progress.message ?? "").clone(),
+                    })
+                }
+                .ListChanged { kind } => {
+                    notifs.push(McpNotification {
+                        server: server.clone(),
+                        method: mcp_list_changed_method(kind),
+                        params_json: "{}",
+                    })
+                }
+                .Notification { method: nmethod, params } => {
+                    let params_str = match params {
+                        .Some(v) => v.as_str().to_owned()
+                        .None => "{}"
+                    }
+                    notifs.push(McpNotification {
+                        server: server.clone(),
+                        method: nmethod,
+                        params_json: params_str,
+                    })
+                }
+                _ => {}
             }
         }
     }
@@ -959,26 +875,22 @@ priv fn open_mcp_link(spec: McpServerSpec, server: str) -> McpLink needs { std.s
             for a in args {
                 full_args.push(expand_mcp_value(a)?)
             }
-            let launch = StdioLaunch {
+            let cmd = std.sys.Command {
                 program: expand_mcp_value(command)?,
                 args: full_args,
                 cwd: expand_mcp_value(cwd)?,
                 env: .Some(stdio_env(expand_pairs(env.view_of())?.view_of())),
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
             }
-            let rpc = try {
-                StdioRpc.spawn(launch)?
-            } catch {
-                std.sys.IoError { .. } => fail McpError { message: "could not start '${launch.program}'" }
-            }
-            let ready = start_stdio_session(mut rpc, server)
-            if ready is .Err(why) {
-                StdioRpc.close(move rpc)
-                fail McpError { message: why }
-            }
-            match std.hot.try_box_new_shared<StdioRpc>(move rpc) {
+            let (child, client) = open_mcp_process(cmd, .Auto, MCP_CONNECT_MS)?
+            let link = McpStdioLink { child: move child, client: move client }
+            match std.hot.try_box_new_shared<McpStdioLink>(move link) {
                 .Ok(h) => .Stdio { handle: h }
                 .Err(back) => {
-                    StdioRpc.close(move back)
+                    let McpStdioLink { child: c, client: cl } = move back
+                    let _ = c.close(mut cl)
                     fail McpError { message: "too many live mcp servers" }
                 }
             }
@@ -992,19 +904,6 @@ priv fn open_mcp_link(spec: McpServerSpec, server: str) -> McpLink needs { std.s
             let _ = mcp_http_post(t, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", MCP_CONNECT_MS)?
             .Http { session_id: out.session, version: t.version }
         }
-    }
-}
-
-priv fn start_stdio_session(mut rpc: StdioRpc, server: str) -> Result<(), str> needs { std.sys.Clock, McpInteraction } {
-    let ignored: Vec<McpNotification> = []
-    let res = stdio_exchange(mut rpc, server, "initialize", initialize_params(), MCP_CONNECT_MS, mut ignored)
-    match res {
-        .Ok(_) => match (try rpc.notify("notifications/initialized", "{}")) {
-            .Ok(_) => .Ok(())
-            .Err(e) => .Err(e.message)
-        }
-        .Err(.Refused { message }) => .Err(message)
-        .Err(.Broken { message }) => .Err(message)
     }
 }
 
@@ -1028,8 +927,8 @@ priv fn exchange_on(
 ) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, http.Client, SecretSource, McpInteraction } fails { McpError } {
     let res: Result<str, McpFault> = match link {
         .Closed => .Err(.Broken { message: "mcp server is not connected" })
-        .Stdio { handle } => std.hot.try_with_box_mut<StdioRpc, Result<str, McpFault>>(handle, { mut rpc =>
-            stdio_exchange(mut rpc, server, method, params_json, timeout_ms, mut notifs)
+        .Stdio { handle } => std.hot.try_with_box_mut<McpStdioLink, Result<str, McpFault>>(handle, { mut s =>
+            stdio_exchange(mut s, server, method, params_json, timeout_ms, mut notifs)
         }) ?? .Err(.Broken { message: "mcp server is gone" })
         .Http { session_id, version } => {
             let t = http_target(server, spec, session_id, version)?
@@ -1600,6 +1499,7 @@ pub fn open_mcp_process(
 ) -> (mcp.process.Child, mcp.client.Client) needs { std.sys.Process, std.sys.Clock } fails { McpError } {
     let pcfg = mcp.process.Config {
         startup_timeout: std.time.millis(startup_timeout_ms.to_i64()),
+        probe_timeout: std.time.millis(500i64),
     }
     let ccfg = mcp.client.Client.Config {
         mode: mode,

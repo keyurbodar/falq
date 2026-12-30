@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acp_registry;
 pub mod capabilities;
 pub mod driver;
 pub mod drivers;
@@ -18,6 +19,7 @@ pub mod mcp_orchestrator;
 pub mod prompt;
 pub mod registry;
 pub mod types;
+pub mod watcher;
 
 use std::sync::Arc;
 
@@ -25,9 +27,11 @@ use falq_store::Store;
 use falq_types::RpcMethod;
 use serde_json::{Value, json};
 
+pub use acp_registry::{AcpRegistryEntry, list_acp_registry_entries, search_acp_registry};
 pub use capabilities::{
     ModelContextBudget, SkillSpec, SlashCommandSpec, discover_skills, discover_slash_commands,
 };
+pub use watcher::{CATALOG_WATCH_CHANNEL, CatalogWatchEvent, HarnessWatcher};
 pub use driver::{
     BoxedStream, ChildProcessStream, CombinedStream, HarnessStream, ProviderDriver,
     pump_ndjson_events, write_json_line,

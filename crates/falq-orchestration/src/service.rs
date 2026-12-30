@@ -526,6 +526,42 @@ impl OrchestrationService {
         Ok(rows)
     }
 
+    /// Builds a token-budgeted `<t3_context kind="thread">` XML block for attaching a referenced
+    /// thread directly into the composer (matching T3 Code's thread-reading composer attachment).
+    pub async fn build_thread_context_attachment(
+        &self,
+        thread_id: &str,
+        max_chars: usize,
+    ) -> Result<String, OrchestrationError> {
+        let proj = self.get_thread_projection(thread_id).await?;
+        let budget = max_chars.clamp(256, 32_000);
+        let mut body = String::new();
+        for turn in &proj.turns {
+            if !turn.prompt_text.trim().is_empty() && !is_attachment_placeholder(&turn.prompt_text) {
+                let line = format!("[user] {}\n", turn.prompt_text.trim());
+                if body.len() + line.len() > budget {
+                    break;
+                }
+                body.push_str(&line);
+            }
+            if !turn.output_text.trim().is_empty() && !is_attachment_placeholder(&turn.output_text) {
+                let line = format!("[assistant] {}\n", turn.output_text.trim());
+                if body.len() + line.len() > budget {
+                    break;
+                }
+                body.push_str(&line);
+            }
+        }
+        Ok(format!(
+            "<t3_context version=\"1\">\n<context kind=\"thread\" id=\"{}\">\ntitle: {}\nbranch: {}\nstatus: {}\n{}\n</context>\n</t3_context>",
+            proj.thread.thread_id,
+            proj.thread.title,
+            proj.thread.branch_name,
+            proj.thread.status,
+            body.trim_end(),
+        ))
+    }
+
     /// Returns all thread IDs bound to a worktree path (`orchestration.getWorktreeThreadIds`).
     pub async fn get_worktree_thread_ids(
         &self,

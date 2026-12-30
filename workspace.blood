@@ -1,7 +1,0 @@
-Workspace {
-    toolchain: "0.0.27"
-    members: ["pkg/protocol", "pkg/live", "pkg/durable", "pkg/realtime", "pkg/store", "pkg/ext", "pkg/agent", "pkg/title", "pkg/workflows", "pkg/scm", "pkg/devices", "pkg/client-mirror", "pkg/client-core", "pkg/falq-core-cabi", "pkg/server", "apps/falq", "apps/falq-node"]
-    grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
-    ]
-}

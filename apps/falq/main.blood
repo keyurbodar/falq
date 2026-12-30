@@ -1,8 +1,0 @@
-/// Thin binary entry point for the `falq` CLI and server.
-namespace falq
-
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, tls.Unaudited, crypto.Unaudited } {
-        server.falq_cli_main()
-    }
-}

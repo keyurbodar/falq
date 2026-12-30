@@ -1,5 +1,0 @@
-Package {
-    name: "durable"
-    caps: []
-    test_deps: [Dep { name: "verify", source: .Blood }]
-}

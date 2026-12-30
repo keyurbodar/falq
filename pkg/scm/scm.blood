@@ -1,3 +1,0 @@
-namespace scm
-
-pub const PACKAGE_READY: bool = true

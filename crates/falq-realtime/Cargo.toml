@@ -1,0 +1,30 @@
+[package]
+name = "falq-realtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+eyeball-im.workspace = true
+futures-util.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rkyv.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+yawc.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

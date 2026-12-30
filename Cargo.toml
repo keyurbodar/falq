@@ -1,0 +1,79 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/falq-types",
+    "crates/falq-store",
+    "crates/falq-durable",
+    "crates/falq-realtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+wildcard_enum_match_arm = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+# Async & Concurrency
+tokio = { version = "1", features = ["full", "test-util"] }
+futures-util = "0.3"
+arc-swap = "1"
+dashmap = "6"
+bytes = { version = "1", features = ["serde"] }
+
+# Storage, Caching & Capability FS
+rusqlite = { version = "0.38", features = ["bundled", "modern_sqlite", "functions", "hooks"] }
+moka = { version = "0.12", features = ["future"] }
+cap-std = "3"
+zstd = "0.13"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+
+# Crypto & Auth
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.9"
+hex = "0.4"
+
+# Realtime & QUIC
+axum = "0.8"
+yawc = { version = "0.5", features = ["axum"] }
+eyeball-im = "0.7"
+quinn = "0.11"
+rustls = "0.23"
+rcgen = "0.13"
+
+# Serialization, Errors, Time & Ergonomics
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+strum = { version = "0.27", features = ["derive"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+# Testing
+proptest = "1"
+tempfile = "3"
+
+# Internal crates
+falq-store = { path = "crates/falq-store" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+trim-paths = "object"

@@ -118,7 +118,7 @@ test "routine probe reports output and exit status, times out, and cron uses the
     assert routine_state(failing).breaker_open && !routine_state(failing).can_fire()
 }
 
-priv fn close_db(move db: store.Store) needs { std.sys.Fs } {
+priv fn close_db(move _db: store.Store) {
 }
 
 priv fn close_cell(move cell: std.sync.Shared<std.sync.Mutex<TurnRuntime>>) {

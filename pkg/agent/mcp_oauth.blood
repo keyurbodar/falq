@@ -399,15 +399,15 @@ pub fn discover_mcp_oauth(resource_url: str, fetch_cfg: http.ClientFetchConfig =
     }
     let last_status: u16 = 404u16
     let meta_body = ""
-    let found = false
-    for as_url in as_urls {
+    let found = for as_url in as_urls {
         let (meta_status, body) = oauth_get_json(as_url, fetch_cfg)?
         last_status = meta_status
         if meta_status == 200u16 {
             meta_body = body
-            found = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !found {
         fail McpError { message: "authorization server metadata answered HTTP ${last_status}" }

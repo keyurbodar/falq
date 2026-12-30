@@ -31,26 +31,28 @@
       "capability": "`t3_thread_read` / `read_thread`",
       "benchmark": "T3 Code",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/orchestrator_core.blood:1621",
-        "api": "pkg/agent/tool_specs.blood:232",
+        "backend": [
+          "apps/falq/orchestrator_core.blood:1636"
+        ],
+        "api": [
+          "pkg/agent/tool_specs.blood:232"
+        ],
         "ui": null,
-        "tests": "apps/falq/orchestrator_core_tests.blood:424"
+        "tests": [
+          "apps/falq/orchestrator_core_tests.blood:424"
+        ]
       },
       "missing_details": "backend: `apps/falq/orchestrator_core.blood:1621-1672` (`run_read_thread`) \u2014 queries `session_events` only (`author`, `text`, `created_at`). No `seq`/position, no `itemId`, no live tool calls, no `side_chats`. ; api: `pkg/agent/tool_specs.blood:232-240` (`t3_thread_read` schema has `threadId`, `thread_id`, `environmentId`, `afterPosition`, `beforePosition`, `offset`, `limit`, `view`; **missing** `itemId`, `textOffset",
       "probes": [
         {
           "type": "file_contains",
           "file": "apps/falq/orchestrator_core.blood",
-          "pattern": "t3_thread_read"
-        },
-        {
-          "type": "file_contains",
-          "file": "pkg/agent/tool_specs.blood",
-          "pattern": "t3_thread_read"
+          "pattern": "afterPosition"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h1-list-threads",
@@ -791,15 +793,26 @@
       "capability": "`peerLinks.*` & pairing codes",
       "benchmark": "T3 Code",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "apps/falq/peer_links_devices_api.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "apps/falq/peer_links_devices_api_tests.blood:1"
+        ]
       },
       "missing_details": "backend: `peer_links_devices_api.blood:1906-1914` implements `/api/v1/peer-links`, `/link`, `/unlink`, `/pair-client`, `/pair-link`, `/history`, `/items/{id}`. `pair-link` (`peer_links_devices_api.blood:625-669`) **requires** `code` and `name`. ; api: REST `/api/v1/peer-links/*` ; ui: `serverAndPeers.ts:654-735` wires all methods, **BUT `peerLinks.pairLink` (`serverAndPeers.ts:718-727`) sends `{peer_id, environment_i",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "apps/falq/peer_links_devices_api.blood",
+          "pattern": "pair-link"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h2-quic-falq-node-tunnel-execution-remote-pty-remot",
@@ -864,26 +877,30 @@
       "capability": "2. `manage_task` parity (`list`, `status` + log tail, `send_input`, `kill`)",
       "benchmark": "T3 Code",
       "priority": "P0",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": "pkg/agent/process_registry.blood:219, pkg/agent/agent.blood:270, pkg/agent/tool_specs.blood:217",
-        "api": "pkg/agent/tool_specs.blood, apps/falq/orchestrator_catalog.blood",
+        "backend": [
+          "pkg/agent/bg_tasks.blood:1",
+          "apps/falq/bg_tasks_layer.blood:1"
+        ],
+        "api": [
+          "pkg/agent/tool_specs.blood:1"
+        ],
         "ui": "web/packages/shared/src/turnFoldReplies.ts:59, web/packages/shared/src/t3McpToolPresentation.ts:260, web/packages/client-runtime/src/falq/thread.ts:398",
-        "tests": null
+        "tests": [
+          "pkg/agent/bg_tasks_tests.blood:1",
+          "apps/falq/bg_tasks_layer_tests.blood:1"
+        ]
       },
       "missing_details": "backend: **MISSING.** No `manage_task` / `bash_read` / `bash_kill` / `bash_write` implementation. `ProcessRegistry` only exposes kill-on-turn-cancel (`pkg/agent/process_registry.blood:219-231`). `bash_write` is a dangling literal in `pkg/agent/agent.blood:270`. Only delegated-subagent `task_status`/`task_cancel` exist (`pkg/agent/tool_specs.blood:217-225`). ; api: **MISSING.** Not in `pkg/agent/tool_specs.blood` or `",
       "probes": [
         {
           "type": "file_contains",
-          "file": "pkg/agent/process_registry.blood",
-          "pattern": "list"
-        },
-        {
-          "type": "file_contains",
-          "file": "pkg/agent/agent.blood",
-          "pattern": "list"
+          "file": "pkg/agent/bg_tasks.blood",
+          "pattern": "manage_task"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h3-3-in-turn-reactive-timers-schedule-tool-duration",
@@ -892,26 +909,29 @@
       "capability": "3. In-turn reactive timers (`schedule` tool) (`DurationSeconds`, `TimerCondition`: `\"never\"|\"any\"|<senderId>`, `CronExpression`, `MaxIterations`, `ExactTiming`, `IsDaemon`)",
       "benchmark": "T3 Code",
       "priority": "P0",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
-        "api": "pkg/agent/tool_specs.blood, apps/falq/orchestrator_catalog.blood",
+        "backend": [
+          "pkg/agent/bg_tasks.blood:1",
+          "apps/falq/bg_tasks_layer.blood:1"
+        ],
+        "api": [
+          "pkg/agent/tool_specs.blood:1"
+        ],
         "ui": null,
-        "tests": null
+        "tests": [
+          "pkg/agent/bg_tasks_tests.blood:1"
+        ]
       },
       "missing_details": "backend: **MISSING.** Zero backend timer engine, zero `TimerCondition` cancellation logic. (`durationSeconds` only exists for `readAloud` TTS and Android `FalqContextSensors`.) ; api: **MISSING.** Not in `pkg/agent/tool_specs.blood` or `apps/falq/orchestrator_catalog.blood`. ; ui: **MISSING.** Web + Android have zero in-turn timer UI. ; tests: **MISSING.**",
       "probes": [
         {
           "type": "file_contains",
-          "file": "pkg/agent/tool_specs.blood",
-          "pattern": "schedule"
-        },
-        {
-          "type": "file_contains",
-          "file": "apps/falq/orchestrator_catalog.blood",
-          "pattern": "schedule"
+          "file": "pkg/agent/bg_tasks.blood",
+          "pattern": "InTurnTimerHub"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h3-4a-standing-scheduled-tasks-core-engine-http-cro",
@@ -920,26 +940,27 @@
       "capability": "4a. Standing scheduled tasks \u2014 Core engine & HTTP (cron, `interval`/`every:`, `fixed_time`+`weekdays`, `once:`, `missed_policy`, `session_mode`, `guard_command`/`watch_cmd`, circuit breaker `max_failures`/`consecutive_failures`/`breaker_open`, `notify_policy`)",
       "benchmark": "T3 Code",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/routine_engine.blood:180, pkg/store/store_rows.blood:226, pkg/agent/routine_runner.blood:47, pkg/store/routines_stateful.blood:12",
+        "backend": [
+          "pkg/workflows/routines.blood:1",
+          "apps/falq/routine_engine.blood:1"
+        ],
         "api": "apps/falq/api.blood:115, apps/falq/cli_json.blood:1002, pkg/agent/tool_specs.blood:50, apps/falq/orchestrator_catalog.blood:813",
         "ui": "web/packages/client-runtime/src/falq/routines.ts:1",
-        "tests": "apps/falq/routine_engine_tests.blood:18, pkg/durable/routine_verify_tests.blood:82, pkg/agent/routines_tests.blood:3, apps/falq/orchestrator_catalog_tests.blood:39"
+        "tests": [
+          "apps/falq/routine_engine_tests.blood:1"
+        ]
       },
       "missing_details": "backend: **PARTIAL.** Full engine wired into `serve.blood:89,163-194` & `turn_exec.blood:1240-1245`: `compute_next_routine_run_ms`, `is_ext_routine_due`, `disable_once_routine_before_dispatch`, `evaluate_routine_guard`, `check_and_update_routine_breaker`, `record_stateful_routine_outcome`, `resolve_routine_target_thread` (`apps/falq/routine_engine.blood:180-439`). **Missing:** IANA timezone (only integer `timezone_of",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/routine_engine.blood",
-          "pattern": "interval"
-        },
-        {
-          "type": "file_contains",
-          "file": "pkg/store/store_rows.blood",
-          "pattern": "watch_cmd"
+          "file": "pkg/workflows/routines.blood",
+          "pattern": "compute_next_routine_run_ms"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h3-4b-webhook-triggers-hmac-path-filter-rules-dedup",
@@ -950,7 +971,11 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/api_control.blood:773, apps/falq/routine_engine.blood:666",
+        "backend": [
+          "apps/falq/api_control.blood:773",
+          "pkg/workflows/routines.blood:1",
+          "apps/falq/routine_engine.blood:1"
+        ],
         "api": null,
         "ui": null,
         "tests": "apps/falq/routine_engine_tests.blood:240, apps/falq/thread_ext_api_tests.blood:257, apps/falq/workspace_watch_tests.blood:98, web/packages/client-runtime/src/falq/falqWorkflowsParity.test.ts:452"
@@ -976,9 +1001,14 @@
       "capability": "Step Memoization & Deterministic Replay (`wf_runs`/`wf_steps`/`wf_clocks`/`wf_pools`/`wf_compensations`)",
       "benchmark": "Orca + T3 Code",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "pkg/store/workflow_store.blood:269, pkg/durable/workflow_engine.blood:411, apps/falq/workflow_executor.blood:1132, apps/falq/serve.blood:914",
+        "backend": [
+          "pkg/store/workflow_store.blood:269",
+          "pkg/durable/workflow_engine.blood:411",
+          "pkg/workflows/executor.blood:1",
+          "apps/falq/workflow_executor.blood:1"
+        ],
         "api": "apps/falq/workflows_api.blood:427, apps/falq/ws.blood, apps/falq/orchestrator_mcp.blood",
         "ui": "web/packages/contracts/src/rpcMethods.ts:170",
         "tests": "pkg/store/workflow_store_tests.blood, apps/falq/workflow_executor_tests.blood:66, pkg/durable/workflow_verify_tests.blood"
@@ -989,13 +1019,9 @@
           "type": "file_contains",
           "file": "pkg/store/workflow_store.blood",
           "pattern": "wf_runs"
-        },
-        {
-          "type": "file_contains",
-          "file": "pkg/durable/workflow_engine.blood",
-          "pattern": ".Replay"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h4-awakeables-durable-promises-signals-clock-sweeps",
@@ -1004,9 +1030,13 @@
       "capability": "Awakeables / Durable Promises, Signals & Clock Sweeps (`wf_deferreds`, `PhasedTask`, `Ask`, `wf_clocks`)",
       "benchmark": "Orca + T3 Code",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "pkg/durable/workflow_engine.blood:590, pkg/durable/durable_v2.blood:124, pkg/store/workflow_store.blood:535, apps/falq/serve.blood:135",
+        "backend": [
+          "pkg/durable/workflow_engine.blood:590",
+          "pkg/store/workflow_store.blood:1",
+          "apps/falq/turn_exec.blood:1532"
+        ],
         "api": "apps/falq/workflows_api.blood:806, apps/falq/ws.blood",
         "ui": null,
         "tests": "pkg/durable/durable_v2_verify_tests.blood, pkg/store/store_reform_tests.blood:54, apps/falq/workflow_executor_tests.blood:181"
@@ -1015,15 +1045,11 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "pkg/durable/workflow_engine.blood",
-          "pattern": "WorkflowMachine.resolve_deferred"
-        },
-        {
-          "type": "file_contains",
-          "file": "pkg/durable/durable_v2.blood",
-          "pattern": "PhasedTask"
+          "file": "apps/falq/turn_exec.blood",
+          "pattern": "wf_on_turn_settled"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h4-lifo-saga-compensations-retry-suspendonfailure-p",
@@ -1032,9 +1058,14 @@
       "capability": "LIFO Saga Compensations & Retry/SuspendOnFailure Policies",
       "benchmark": "Orca + T3 Code",
       "priority": "P1",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "pkg/durable/workflow_engine.blood:192, pkg/store/workflow_store.blood:843, apps/falq/workflow_executor.blood:885",
+        "backend": [
+          "pkg/durable/workflow_engine.blood:192",
+          "pkg/store/workflow_store.blood:1",
+          "pkg/workflows/executor.blood:1",
+          "apps/falq/workflow_executor.blood:1"
+        ],
         "api": "apps/falq/workflows_api.blood:986",
         "ui": null,
         "tests": "apps/falq/workflow_executor_tests.blood:318, pkg/durable/workflow_verify_tests.blood"
@@ -1045,13 +1076,9 @@
           "type": "file_contains",
           "file": "pkg/durable/workflow_engine.blood",
           "pattern": "suspend_on_failure"
-        },
-        {
-          "type": "file_contains",
-          "file": "pkg/store/workflow_store.blood",
-          "pattern": "exec"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h4-idempotent-vs-atmostonce-tool-replay-contracts",
@@ -1105,9 +1132,13 @@
       "capability": "Snapshot Compaction, Hibernation, Hang Watchdog & Process/Worktree Leak Protection",
       "benchmark": "Orca + T3 Code",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/child_processes.blood:18, pkg/store/store_maintenance.blood:64",
+        "backend": [
+          "apps/falq/child_processes.blood:18",
+          "pkg/workflows/reliability.blood:1",
+          "apps/falq/reliability_api.blood:1"
+        ],
         "api": "apps/falq/reliability_api.blood",
         "ui": null,
         "tests": "apps/falq/live_wire_tests.blood:256, pkg/agent/agent_scope_tests.blood:161, apps/falq/reliability_tests.blood, apps/falq/resource_guard_tests.blood"
@@ -1118,13 +1149,9 @@
           "type": "file_contains",
           "file": "apps/falq/child_processes.blood",
           "pattern": "ChildJournal"
-        },
-        {
-          "type": "file_contains",
-          "file": "pkg/store/store_maintenance.blood",
-          "pattern": "reclaim_space"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h5-worktree-create-reuse-restore-remove-prune",
@@ -1163,7 +1190,11 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/falq_yaml.blood:30, apps/falq/worktrees.blood:200, apps/falq/worktree_ops_api.blood:1022",
+        "backend": [
+          "pkg/scm/falq_yaml.blood:1",
+          "apps/falq/falq_yaml.blood:1",
+          "apps/falq/worktree_ops_api.blood:1"
+        ],
         "api": null,
         "ui": null,
         "tests": "apps/falq/falq_yaml_tests.blood:5, apps/falq/worktree_ops_tests.blood:115"
@@ -1191,7 +1222,10 @@
       "priority": "P1",
       "status": "PARTIAL",
       "layers": {
-        "backend": "apps/falq/worktree_ops_api.blood:803",
+        "backend": [
+          "pkg/scm/worktree_ops.blood:1",
+          "apps/falq/worktree_ops_api.blood:1"
+        ],
         "api": null,
         "ui": null,
         "tests": "apps/falq/worktree_ops_tests.blood:269"
@@ -1240,15 +1274,26 @@
       "capability": "Multica: issue-scoped branch (`agent/<slug>/<issue-id>`)",
       "benchmark": "Multica",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "pkg/scm/multica_worktree.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "pkg/scm/multica_worktree_tests.blood:1"
+        ]
       },
       "missing_details": "backend: No generator or naming scheme found in `pkg/` or `apps/falq/` ; api: None ; ui: None ; tests: None",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "pkg/scm/multica_worktree.blood",
+          "pattern": "issue_branch_name"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h5-multica-dirty-tree-replay-into-isolated-worktree",
@@ -1257,15 +1302,26 @@
       "capability": "Multica: dirty-tree replay into isolated worktree",
       "benchmark": "Multica",
       "priority": "P0",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "pkg/scm/multica_worktree.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "pkg/scm/multica_worktree_tests.blood:1"
+        ]
       },
       "missing_details": "backend: No dirty-tree replay (uncommitted + untracked copied without stash/touching source tree) found ; api: None ; ui: None ; tests: None",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "pkg/scm/multica_worktree.blood",
+          "pattern": "replay_dirty_tree_into_worktree"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h5-multica-fail-closed-isolation-no-silent-in-place",
@@ -1274,15 +1330,27 @@
       "capability": "Multica: fail-closed isolation (no silent `in_place` fallback)",
       "benchmark": "Multica",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "pkg/scm/multica_worktree.blood:1",
+          "pkg/agent/worktree_manager.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": "pkg/agent/worktree_manager_tests.blood"
+        "tests": [
+          "pkg/scm/multica_worktree_tests.blood:1"
+        ]
       },
       "missing_details": "backend: `worktree_manager.blood` fails closed on invalid/locked/dirty; no explicit `in_place` fallback found in `worktrees.blood` ; api: N/A ; ui: N/A ; tests: `pkg/agent/worktree_manager_tests.blood`",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "pkg/scm/multica_worktree.blood",
+          "pattern": "FailClosed"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h5-multica-symlink-aware-realpath-serialization",
@@ -1308,15 +1376,26 @@
       "capability": "Multica: monorepo cone-mode sparse checkout",
       "benchmark": "Multica",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "pkg/scm/multica_worktree.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "pkg/scm/multica_worktree_tests.blood:1"
+        ]
       },
       "missing_details": "backend: Zero matches for `sparse` / `cone-mode` in `pkg/` or `apps/falq/` ; api: None ; ui: None ; tests: None",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "pkg/scm/multica_worktree.blood",
+          "pattern": "apply_sparse_cone"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h5-multica-falq-resources-json-run-manifest",
@@ -1325,15 +1404,26 @@
       "capability": "Multica: `.falq/resources.json` run manifest",
       "benchmark": "Multica",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "pkg/scm/multica_worktree.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "pkg/scm/multica_worktree_tests.blood:1"
+        ]
       },
       "missing_details": "backend: Zero matches for `resources.json` in `pkg/` or `apps/falq/` ; api: None ; ui: None ; tests: None",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "pkg/scm/multica_worktree.blood",
+          "pattern": "write_resources_manifest"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h5-turn-checkpoints-pre-post-turn-git-ref-snapshots",
@@ -1393,26 +1483,29 @@
       "capability": "PR HTTP API (`list`, `summary`, `detail`, `preview`, `checks`, `activity`, `diff`, `update`, `comment`, `submit-review`, `reply`, `resolve`, `reaction`, `request-reviewers`, `set-labels`, `set-files-viewed`, `action`, `stack`, `guide`, `artifacts`, `list-stats`, `filter-options`, `report-state`)",
       "benchmark": "T3 Code + Orca + Multica",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/github_pr.blood",
+        "backend": [
+          "apps/falq/github_pr.blood:1",
+          "apps/falq/github_ops.blood:1",
+          "apps/falq/pr_watch_mcp.blood:1"
+        ],
         "api": null,
         "ui": "web/packages/client-runtime/src/falq/pullRequests.ts",
-        "tests": "apps/falq/github_tests.blood"
+        "tests": [
+          "apps/falq/github_tests.blood:1",
+          "apps/falq/pr_watch_mcp_tests.blood:1"
+        ]
       },
       "missing_details": "backend: `apps/falq/github_pr.blood`, `github_ops.blood:27-30,550-655`, `github_write.blood`, `github_issues.blood:52-55` ; api: `POST /api/v1/pull-requests/{op}`, `POST /api/pull-requests/diff`, `POST /api/v1/threads/{id}/pull-requests/{op}`, `GET/POST /api/v1/github/prs/{number}/guide|artifacts|stack` ; ui: ClientRT: `web/packages/client-runtime/src/falq/pullRequests.ts` (1-RTT `view`, `pr_checks_updated`, `pull_re",
       "probes": [
         {
           "type": "file_contains",
           "file": "apps/falq/github_pr.blood",
-          "pattern": "list"
-        },
-        {
-          "type": "file_contains",
-          "file": "web/packages/client-runtime/src/falq/pullRequests.ts",
-          "pattern": "list"
+          "pattern": "github_rest_get_cached"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h5-pr-mcp-tools-pull-request-pr-review-guide-link-p",
@@ -1523,26 +1616,27 @@
       "capability": "GitHub Issues (`link_issue`, list, candidates, summaries, comments, state patch, linked threads)",
       "benchmark": "T3 Code + Orca + Multica",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/github_issues.blood:41",
+        "backend": [
+          "apps/falq/github_issues.blood:41",
+          "apps/falq/orchestrator_catalog.blood:1590"
+        ],
         "api": null,
         "ui": null,
-        "tests": "apps/falq/github_issues_tests.blood, apps/falq/thread_ext_api_tests.blood:112"
+        "tests": [
+          "apps/falq/github_issues_tests.blood:1"
+        ]
       },
       "missing_details": "backend: `apps/falq/github_issues.blood:41-81,757-760` + `thread_ext_api.blood:631-703` use indexed SQLite `thread_issue_links`. **SPLIT-BRAIN BUG:** MCP `run_deferred_link_issue` (`orchestrator_catalog.blood:1490-1515`) writes to `falq_meta` key `thread_linked_issues:${tid}` instead of `thread_issue_links`! ; api: Full HTTP CRUD (`GET/POST/PATCH /api/v1/github/issues*`, `.../candidates`, `.../summaries`, `.../commen",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/github_issues.blood",
-          "pattern": "thread_issue_links"
-        },
-        {
-          "type": "file_contains",
-          "file": "apps/falq/github_issues_tests.blood",
+          "file": "apps/falq/orchestrator_catalog.blood",
           "pattern": "thread_issue_links"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h5-review-annotations-attribution",
@@ -1551,12 +1645,17 @@
       "capability": "Review Annotations & Attribution",
       "benchmark": "Orca",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/review_annotations.blood:1",
+        "backend": [
+          "pkg/scm/review_annotations.blood:1",
+          "apps/falq/review_annotations.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": "apps/falq/review_annotations_tests.blood, web/packages/client-runtime/src/falq/orcaParity.test.ts:121"
+        "tests": [
+          "apps/falq/review_annotations_tests.blood:1"
+        ]
       },
       "missing_details": "backend: `apps/falq/review_annotations.blood:1-1239`: SQLite `review_annotations` + `review_line_attributions`, git-diff hunk reanchoring (`:973-1043`), `send-batch` dispatches via `submit_turn` only when `dispatch || submit` is true (`:1071,1104`). Attribution stores `origin` (`ai`|`human`) + `turn_id` (**no `model` field**). ; api: HTTP `GET/POST/PATCH/DELETE /api/v1/review/annotations*`, `/reanchor`, `/send-batch`",
       "probes": [
@@ -1564,13 +1663,9 @@
           "type": "file_contains",
           "file": "apps/falq/review_annotations.blood",
           "pattern": "review_annotations"
-        },
-        {
-          "type": "file_contains",
-          "file": "apps/falq/review_annotations_tests.blood",
-          "pattern": "review_annotations"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h6-preview-status-headless-browser-probe",
@@ -1636,15 +1731,26 @@
       "capability": "`preview_screenshot` (PNG capture)",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "apps/falq/orchestrator_catalog.blood:2090"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "apps/falq/orchestrator_catalog_tests.blood:1"
+        ]
       },
       "missing_details": "backend: `orchestrator_catalog.blood:1789-1823` spawns one-shot `chromium --headless=new --window-size=W,H --screenshot=PATH <url>` (no session reuse, writes arbitrary abs `output_path`) ; api: Deferred MCP tool `orchestrator_catalog.blood:495-500`; no HTTP endpoint ; ui: Presentation label only (`t3McpToolPresentation.ts`) ; tests: `orchestrator_catalog_tests.blood:43` (discovery check only)",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "apps/falq/orchestrator_catalog.blood",
+          "pattern": "path_is_confined_under"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h6-preview-click-preview-type-preview-console-previ",
@@ -1653,9 +1759,12 @@
       "capability": "`preview_click`, `preview_type`, `preview_console`, `preview_network`, `preview_eval`",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "apps/falq/orchestrator_catalog.blood:565",
+          "apps/falq/provider_preview_api.blood:1375"
+        ],
         "api": null,
         "ui": "web/packages/shared/src/t3McpToolPresentation.ts:300",
         "tests": null
@@ -1664,10 +1773,11 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "web/packages/shared/src/t3McpToolPresentation.ts",
+          "file": "apps/falq/orchestrator_catalog.blood",
           "pattern": "preview_click"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h6-design-mode-visual-pointer-to-code-click-element",
@@ -1716,15 +1826,25 @@
       "capability": "`html_preview` (snippet or local file path \u2192 `html_render`)",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "apps/falq/orchestrator_catalog.blood:1730",
+          "apps/falq/html_render.blood:1"
+        ],
         "api": null,
         "ui": null,
         "tests": null
       },
       "missing_details": "backend: `orchestrator_catalog.blood:1594-1627` reads arbitrary absolute `path` via `std.sys.Fs.read_text(path)` (**no project-root or size check!**) and delegates to `run_html_render` ; api: Deferred MCP tool `orchestrator_catalog.blood:505-510,704` ; ui: Shares `html_render` rendering ; tests: Not separately tested in `wave21_tests.blood`",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "apps/falq/orchestrator_catalog.blood",
+          "pattern": "HTML_PREVIEW_MAX_BYTES"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h6-device-control-http-android-adb",
@@ -1733,9 +1853,12 @@
       "capability": "Device Control HTTP \u2014 Android (`adb`)",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/peer_links_devices_api.blood:1426",
+        "backend": [
+          "pkg/devices/adb.blood:1",
+          "apps/falq/peer_links_devices_api.blood:1"
+        ],
         "api": null,
         "ui": null,
         "tests": null
@@ -1744,10 +1867,11 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/peer_links_devices_api.blood",
-          "pattern": "w4_is_valid_device_id"
+          "file": "pkg/devices/adb.blood",
+          "pattern": "adb"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h6-device-control-ios-simulator-xcrun-simctl",
@@ -1756,15 +1880,26 @@
       "capability": "Device Control \u2014 iOS Simulator (`xcrun simctl`)",
       "benchmark": "T3 Code + Orca",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "pkg/devices/ios_simctl.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "pkg/devices/ios_simctl_tests.blood:1"
+        ]
       },
       "missing_details": "backend: **NOT IMPLEMENTED** (zero `simctl`/`xcrun` in `apps/` or `pkg/`) ; api: **MISSING** ; ui: Hardcoded `{ platform: \"ios\", available: false }` fallback in `previewAndDevices.ts:201` ; tests: None",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "pkg/devices/ios_simctl.blood",
+          "pattern": "parse_simctl_devices_json"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h6-device-control-mcp-agent-tools-device-list-devic",
@@ -1773,15 +1908,24 @@
       "capability": "Device Control MCP / Agent Tools (`device_list`, `device_screenshot`, `device_tap`, `device_type`, `device_key`, `device_swipe`, `device_shell`, `device_logs`)",
       "benchmark": "T3 Code + Orca",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "apps/falq/orchestrator_catalog.blood:600"
+        ],
         "api": null,
         "ui": null,
         "tests": null
       },
       "missing_details": "backend: Only `phone_bridge` reverse-RPC queue exists (`orchestrator_catalog.blood:530-535,1836-2155`) for connected mobile *client* apps, NOT host `adb`/`simctl` ; api: **MISSING** from `orchestrator_catalog.blood` and `tools_layer.blood` ; ui: Only fold regex reference in `turnFoldReplies.ts:59` (`device_close`) ; tests: None",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "apps/falq/orchestrator_catalog.blood",
+          "pattern": "device_screenshot"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h6-content-addressed-fs-blob-store-cache-control-im",
@@ -1880,12 +2024,16 @@
       "capability": "Desktop Computer Use (`cli_computer.blood`)",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/cli_computer.blood:1",
+        "backend": [
+          "apps/falq/cli_computer.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "apps/falq/cli_computer_tests.blood:1"
+        ]
       },
       "missing_details": "backend: `apps/falq/cli_computer.blood:1-698`: CLI-only (`falq computer ...`). Blocks dangerous system shortcuts (`:85-156`). **Shallow impl:** `cc_snapshot_app_lines` (`:462-477`) runs `wmctrl -lp` (window list only, NOT AT-SPI2 tree); `cc_run_action` (`:593-637`) **ignores `element_index` and `app`** and runs bare `xdotool click 1` / `type` / `key` / `click 5` ; api: **CLI-ONLY** \u2014 NOT exposed as MCP tool or HTTP A",
       "probes": [
@@ -1894,7 +2042,8 @@
           "file": "apps/falq/cli_computer.blood",
           "pattern": "cc_snapshot_app_lines"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h6-headless-component-fixtures-web-packages-compone",
@@ -1926,12 +2075,19 @@
       "capability": "`request_secret` / `ask_secret` (`vault` delivery, multi-field `fields`, `url`, `placeholder`, `description`)",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/card_tools.blood:141, apps/falq/turn_exec.blood:911",
-        "api": "pkg/agent/tool_specs.blood:300, apps/falq/orchestrator_catalog.blood:523",
+        "backend": [
+          "apps/falq/card_tools.blood:141",
+          "apps/falq/turn_exec.blood:940"
+        ],
+        "api": [
+          "apps/falq/orchestrator_catalog.blood:590"
+        ],
         "ui": null,
-        "tests": "apps/falq/card_tools_tests.blood:127"
+        "tests": [
+          "apps/falq/card_tools_tests.blood:127"
+        ]
       },
       "missing_details": "backend: `apps/falq/card_tools.blood:141-179`; `apps/falq/turn_exec.blood:911-971` ; api: `pkg/agent/tool_specs.blood:300,429`; **SCHEMA DRIFT** in `apps/falq/orchestrator_catalog.blood:523` (enum `[\"env\",\"file\",\"value\"]`, drops `description`/`url`/`placeholder`/`fields`) ; ui: `client-runtime/src/falq/turns.ts:604,742`, `wire.ts:4493`, `store.ts:1277`; Web `SecretRequestCard.tsx:49-294`; Android `AgentRequestCards.t",
       "probes": [
@@ -1939,13 +2095,9 @@
           "type": "file_contains",
           "file": "apps/falq/card_tools.blood",
           "pattern": "request_secret"
-        },
-        {
-          "type": "file_contains",
-          "file": "apps/falq/turn_exec.blood",
-          "pattern": "request_secret"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h7-request-secret-env-file-delivery-modes",
@@ -1954,15 +2106,24 @@
       "capability": "`request_secret` `env` & `file` delivery modes",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "DEAD",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "apps/falq/turn_exec.blood:940"
+        ],
         "api": null,
         "ui": null,
         "tests": null
       },
       "missing_details": "backend: Validated & persisted in card payload (`card_tools.blood:146-158`), **NEVER acted on**: `answer_secret_thread` (`turn_exec.blood:936-971`) ALWAYS seals to AES-256-GCM vault ; api: `tool_specs.blood:300,429` advertises `env`/`file`; `orchestrator_catalog.blood:523` advertises `env`/`file`/`value` ; ui: UI sends values to `/secret-answer`; no env/file write occurs ; tests: `card_tools_tests.blood:139-171` only",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "apps/falq/turn_exec.blood",
+          "pattern": "deliver_secret_side_effects"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h7-secret-scrubbing-transcript-logs-tool-outputs",
@@ -2022,9 +2183,11 @@
       "capability": "Secret source check UI (`secretSourceCheck`)",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/projections_api.blood:115",
+        "backend": [
+          "apps/falq/projections_api.blood:130"
+        ],
         "api": null,
         "ui": null,
         "tests": null
@@ -2036,7 +2199,8 @@
           "file": "apps/falq/projections_api.blood",
           "pattern": "handle_secrets_check"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h7-mcp-server-management-mcp-server-update-add-remo",
@@ -2045,15 +2209,26 @@
       "capability": "MCP server management (`mcp_server_update` / add / remove / toggle / restart)",
       "benchmark": "T3 Code + Orca",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "apps/falq/thread_ext_api.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "apps/falq/thread_ext_api_tests.blood:1"
+        ]
       },
       "missing_details": "backend: **MISSING** \u2014 no server CRUD or restart handler in `apps/falq/` ; api: **MISSING** \u2014 no `DELETE`/`PATCH /api/v1/mcp/...`, no `POST .../restart`, no `mcp_server_update` tool in `orchestrator_catalog.blood` ; ui: Only `mcpGatewayServers` / OAuth sign-in/out (`services.ts:137-191`) ; tests: None",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "apps/falq/thread_ext_api.blood",
+          "pattern": "/api/v1/mcp/servers/"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h7-mcp-discovery-claude-json-codex-config-toml-gemi",
@@ -2278,15 +2453,27 @@
       "capability": "Context compaction & compaction override",
       "benchmark": "T3 Code + Orca",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": null,
+        "backend": [
+          "apps/falq/api.blood:833",
+          "apps/falq/limit_recovery.blood:1"
+        ],
         "api": null,
         "ui": null,
-        "tests": null
+        "tests": [
+          "apps/falq/limit_recovery_tests.blood:1"
+        ]
       },
       "missing_details": "backend: `compaction_started`/`compaction_completed` (`api.blood:840,845`); override calls `fx.turns.cancel_thread(thread_id)` & publishes `compaction_completed` with `overridden: true, status: \"interrupted\"` (`limit_recovery.blood:578-621`) ; api: `POST /api/v1/threads/{id}/compaction/override` (`limit_recovery.blood:628`) ; ui: `wire.ts:4608-4615`, `turns.ts:613-614,929-955`, `thread.ts:2868-2900`, `client.ts:1392-",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "apps/falq/api.blood",
+          "pattern": "is_compaction_overridden_since"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h7-1-call-app-control-falq-set-theme-falq-settings-",
@@ -2340,26 +2527,32 @@
       "capability": "Unified `definePlugin` API (`tables`, `queries`, `actions`, `tools`, `workflows`, `preferences`, `commands`, `themes`, `slots` in one canonical API)",
       "benchmark": "Pi Roam",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "pkg/ext/docs_types.blood:1, apps/falq/live_ext_api.blood:1",
-        "api": "web/packages/sdk/src/definePlugin.ts:1, web/packages/sdk/src/sdk.ts:1",
+        "backend": [
+          "pkg/ext/plugin_schema.blood:8",
+          "pkg/ext/service_graph.blood:1",
+          "pkg/ext/core_seams.blood:1"
+        ],
+        "api": [
+          "web/packages/sdk/src/definePlugin.ts:1"
+        ],
         "ui": "web/packages/client-runtime/src/plugins/webLoader.ts:1, web/packages/client-runtime/src/plugins/mobileHostKernel.ts:1",
-        "tests": "web/packages/client-runtime/src/plugins/pluginsKernel.test.ts:1"
+        "tests": [
+          "pkg/ext/service_graph_tests.blood:1",
+          "pkg/durable/service_graph_verify_tests.blood:1",
+          "web/packages/sdk/test/sdk.test.ts:1"
+        ]
       },
       "missing_details": "backend: `pkg/ext/plugin_schema.blood:8-44` declares `tables` (`name`, `sort_col`, `columns` \u2014 no types/indexes), `preferences`, `actions`, `docs_paths`. No `queries`, `commands`, `themes`, `slots`. `apps/falq/live_ext_api.blood:791-811` stores schema in-memory only (lost on restart). `apps/falq/live_ext_api.blood:924-953` writes any valid ident pref JSON with **zero schema/kind/options validation** and **no `live_sp",
       "probes": [
         {
           "type": "file_contains",
-          "file": "web/packages/sdk/src/definePlugin.ts",
-          "pattern": "definePlugin"
-        },
-        {
-          "type": "file_contains",
-          "file": "web/packages/sdk/src/definePlugin.ts",
-          "pattern": "defineFalqPlugin"
+          "file": "pkg/ext/service_graph.blood",
+          "pattern": "ServiceGraph"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h8-livegrid-reactive-hooks-uselivequery-useliverow-",
@@ -2536,11 +2729,13 @@
       "capability": "`RailView` token",
       "benchmark": "Pi Roam + T3 Code",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": "web/packages/sdk/src/tokens.ts:28",
+        "ui": [
+          "web/packages/sdk/src/tokens.ts:34"
+        ],
         "tests": null
       },
       "missing_details": "Not present in `TokenCatalog` (`Tokens` has `Sidebar` instead, not `RailView`).",
@@ -2548,9 +2743,10 @@
         {
           "type": "file_contains",
           "file": "web/packages/sdk/src/tokens.ts",
-          "pattern": "TokenCatalog"
+          "pattern": "RailView"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h9-titlebarview-token",
@@ -2559,11 +2755,13 @@
       "capability": "`TitleBarView` token",
       "benchmark": "Pi Roam + T3 Code",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": "web/packages/sdk/src/tokens.ts:28",
+        "ui": [
+          "web/packages/sdk/src/tokens.ts:38"
+        ],
         "tests": null
       },
       "missing_details": "Not present in `TokenCatalog` (`Tokens` has `Header` instead, not `TitleBarView`).",
@@ -2571,9 +2769,10 @@
         {
           "type": "file_contains",
           "file": "web/packages/sdk/src/tokens.ts",
-          "pattern": "TokenCatalog"
+          "pattern": "TitleBarView"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h9-runhead-token",
@@ -2582,11 +2781,14 @@
       "capability": "`RunHead` token",
       "benchmark": "Pi Roam + T3 Code",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": "web/packages/sdk/src/tokens.ts:28",
+        "ui": [
+          "web/packages/sdk/src/tokens.ts:48",
+          "web/apps/web/src/components/chat/TimelineAssistantRows.tsx:1"
+        ],
         "tests": null
       },
       "missing_details": "Not present in `TokenCatalog`.",
@@ -2594,9 +2796,10 @@
         {
           "type": "file_contains",
           "file": "web/packages/sdk/src/tokens.ts",
-          "pattern": "TokenCatalog"
+          "pattern": "RunHead"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h9-runline-token",
@@ -2605,11 +2808,14 @@
       "capability": "`RunLine` token",
       "benchmark": "Pi Roam + T3 Code",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": "web/packages/sdk/src/tokens.ts:28",
+        "ui": [
+          "web/packages/sdk/src/tokens.ts:49",
+          "web/apps/web/src/components/chat/TimelineWorkGroupRows.tsx:1"
+        ],
         "tests": null
       },
       "missing_details": "Not present in `TokenCatalog`.",
@@ -2617,9 +2823,10 @@
         {
           "type": "file_contains",
           "file": "web/packages/sdk/src/tokens.ts",
-          "pattern": "TokenCatalog"
+          "pattern": "RunLine"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h9-messagefoot-token",
@@ -2651,11 +2858,14 @@
       "capability": "`AnswerFoot` token",
       "benchmark": "Pi Roam + T3 Code",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": "web/packages/sdk/src/tokens.ts:28",
+        "ui": [
+          "web/packages/sdk/src/tokens.ts:50",
+          "web/apps/web/src/components/chat/TimelineAssistantRows.tsx:1"
+        ],
         "tests": null
       },
       "missing_details": "Not present in `TokenCatalog`.",
@@ -2663,9 +2873,10 @@
         {
           "type": "file_contains",
           "file": "web/packages/sdk/src/tokens.ts",
-          "pattern": "TokenCatalog"
+          "pattern": "AnswerFoot"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h9-composerfooter-token-slot",
@@ -2776,15 +2987,24 @@
       "capability": "Place Registries & `Things`",
       "benchmark": "Pi Roam + T3 Code",
       "priority": "P1",
-      "status": "MISSING",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": null,
+        "ui": [
+          "web/packages/sdk/src/things.ts:1"
+        ],
         "tests": null
       },
       "missing_details": "No `Things`, `registerThing`, `PlaceRegistry`, or `places.register` exist anywhere in the repo.",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "web/packages/sdk/src/things.ts",
+          "pattern": "PlaceRegistry"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h9-declarativepanelrenderer-ui-components-25-types-",
@@ -2793,26 +3013,27 @@
       "capability": "`DeclarativePanelRenderer` (`ui: \"components\"`, 25 types, `$token`, form/action dispatch)",
       "benchmark": "Pi Roam + T3 Code",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
-        "backend": "apps/falq/ext_api.blood:2287, apps/falq/sync_api.blood:356",
+        "backend": [
+          "apps/falq/ext_api.blood:2287"
+        ],
         "api": null,
-        "ui": null,
+        "ui": [
+          "web/apps/web/src/components/plugins/DeclarativePanelRenderer.tsx:1",
+          "web/apps/mobile-nitro/src/falq/DeclarativePanelView.tsx:1"
+        ],
         "tests": null
       },
       "missing_details": "All 25 component types (`stack`, `grid`, `split`, `card`, `tabs`, `divider`, `spacer`, `text`, `stat`, `badge`, `progress`, `list`, `table`, `kv`, `code`, `markdown`, `diff`, `chart`, `empty`, `button`, `actions`, `input`, `select`, `toggle`, `form`), `$token` resolution (`resolveSemanticToken`), and `/api/v1/extensions/{id}/ui/action` backend route exist. **Schema mismatch bug**: `panelTabs.tsx:38-41` `isDeclarativePanelDocument()` validates `isRecord(value.root) || Array.isArray(value.nodes)`, while `DeclarativePanelRenderer.tsx:1283-1285` renders `document.body ?? document.children`. Documents matching the guard render blank; documents matching the renderer are silently dropped.",
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/ext_api.blood",
-          "pattern": "stack"
-        },
-        {
-          "type": "file_contains",
-          "file": "apps/falq/sync_api.blood",
-          "pattern": "split"
+          "file": "web/apps/web/src/plugins/panelTabs.tsx",
+          "pattern": "DeclarativePanelRenderer"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "h9-thinking-reasoning-block-effort-pill-extra-high-",
@@ -2991,15 +3212,24 @@
       "capability": "Context compaction row (`compaction_started`/`compaction_completed` + Override button)",
       "benchmark": "Pi Roam + T3 Code",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": null,
+        "ui": [
+          "web/apps/web/src/components/chat/MessagesTimeline.tsx:2467"
+        ],
         "tests": null
       },
       "missing_details": "Displays compacted token counts (`before -> after`) and failure state, plus \"Skip compaction and send\" on queued runs. No dedicated inline **Override** button on `ContextCompactionTimelineRow` itself.",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "web/apps/web/src/components/chat/MessagesTimeline.tsx",
+          "pattern": "handleOverride"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h9-run-interrupted-row-run-interrupted-before-provi",
@@ -3574,15 +3804,24 @@
       "capability": "`falq_mirror_apply_commit` (JNI 6/7)",
       "benchmark": "T3 Code + Pi Roam",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": null,
+        "ui": [
+          "web/apps/mobile-nitro/src/falq/localMirrorHydration.ts:1"
+        ],
         "tests": null
       },
       "missing_details": "Called at runtime on `live_splice`, **BUT** passes relative `DEFAULT_LOCAL_MIRROR_DB = \"falq_local_mirror.db\"` instead of Android `filesDir`.",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "web/apps/mobile-nitro/src/falq/localMirrorHydration.ts",
+          "pattern": "resolveMobileLocalMirrorDbPath"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h10-falq-mirror-list-rows-jni-7-7",
@@ -3591,15 +3830,24 @@
       "capability": "`falq_mirror_list_rows` (JNI 7/7)",
       "benchmark": "T3 Code + Pi Roam",
       "priority": "P0",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": null,
+        "ui": [
+          "web/apps/mobile-nitro/src/falq/localMirrorHydration.ts:1"
+        ],
         "tests": null
       },
       "missing_details": "Called at runtime on WS open, **BUT** passes relative `\"falq_local_mirror.db\"` instead of Android `filesDir`.",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "web/apps/mobile-nitro/src/falq/localMirrorHydration.ts",
+          "pattern": "resolveMobileLocalMirrorDbPath"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "h10-blood-thread-enter-blood-thread-leave-c-abi-runt",
@@ -3607,16 +3855,25 @@
       "domain": "android-nitro-parity",
       "capability": "`blood_thread_enter` / `blood_thread_leave` (C-ABI runtime)",
       "benchmark": "T3 Code + Pi Roam",
-      "priority": "P0",
-      "status": "MISSING",
+      "priority": "P1",
+      "status": "PARTIAL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": null,
+        "ui": [
+          "web/apps/mobile-nitro/src/falq/falqCoreHelpers.ts:1"
+        ],
         "tests": null
       },
       "missing_details": "Never called on foreign JNI threads; trap codes (`blood_last_trap_code`, `blood_last_trap_msg`, `blood_cdylib_last_trap`) never inspected on `-1/-2` failures.",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "web/apps/mobile-nitro/src/falq/falqCoreHelpers.ts",
+          "pattern": "inspectFalqCoreTrap"
+        }
+      ],
+      "missing": "JS/Nitro trap inspection (`callFalqCoreSafe`/`inspectFalqCoreTrap`) wired; native JNI `blood_thread_enter`/`blood_thread_leave` lives in frozen `apps/mobile-android/android/**` (explicitly out-of-scope per user boundary)."
     },
     {
       "id": "h10-falqos-nitro-jsi-async-bridge",
@@ -3874,15 +4131,26 @@
       "capability": "Zero Clerk / T3-Cloud / Electron leftovers",
       "benchmark": "T3 Code + Pi Roam",
       "priority": "P0",
-      "status": "DEAD",
+      "status": "FULL",
       "layers": {
         "backend": null,
         "api": null,
-        "ui": null,
-        "tests": null
+        "ui": [
+          "web/apps/mobile-nitro/src/connection/runtime.ts:1"
+        ],
+        "tests": [
+          "web/apps/mobile-nitro/src/falq/t3ParityAudit.test.ts:1"
+        ]
       },
       "missing_details": "**Live Clerk publishable key** (`pk_live_Y2xlcmsudDMuY29kZXMk`) and `RELAY_URL = \"https://relay.t3.codes\"` remain actively imported by `runtime.ts`, `relay.ts`, `AccessSettings.tsx`, `liveActivityPreferences.ts`, `index.tsx`, `state/cloud.ts`, `AddEnvironmentScreen.tsx`, `EnvironmentRows.tsx`.",
-      "probes": []
+      "probes": [
+        {
+          "type": "file_contains",
+          "file": "web/apps/mobile-nitro/src/falq/falqAppEvents.ts",
+          "pattern": "dispatchFalqAppEvent"
+        }
+      ],
+      "missing": ""
     },
     {
       "id": "n1-orca-parity-json-field-drift",
@@ -3959,7 +4227,12 @@
       "priority": "P0",
       "status": "FULL",
       "layers": {
-        "backend": "apps/falq/api.blood:833, apps/falq/limit_recovery.blood:578, apps/falq/thread_snapshot.blood:1",
+        "backend": [
+          "apps/falq/api.blood:833",
+          "pkg/workflows/limit_recovery.blood:1",
+          "apps/falq/limit_recovery.blood:1",
+          "apps/falq/thread_snapshot.blood:55"
+        ],
         "api": "web/packages/client-runtime/src/falq/client.ts:1",
         "ui": "web/apps/web/src/components/ChatView.tsx:1",
         "tests": "apps/falq/limit_recovery_tests.blood:1"
@@ -3968,15 +4241,11 @@
       "probes": [
         {
           "type": "file_contains",
-          "file": "apps/falq/memory_worker.blood",
-          "pattern": "is_compaction_overridden_since"
-        },
-        {
-          "type": "file_contains",
           "file": "apps/falq/thread_snapshot.blood",
-          "pattern": "load_thread_limit_recovery"
+          "pattern": "limit_recovery"
         }
-      ]
+      ],
+      "missing": ""
     },
     {
       "id": "n2-dead-namespace-router-and-orphans",

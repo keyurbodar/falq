@@ -47,7 +47,7 @@ pub fn HotKvCache.open_disk(dir: str) -> HotKvCache needs { std.sys.Fs, std.sys.
         auto_compact: true,
         ..kv.Config {}
     }
-    match try kv.KvDb.open_with(dir, cfg.clone()) {
+    match try kv.KvDb.open_with(dir, cfg) {
         .Ok(db) => HotKvCache {
             disk: .Some(move db),
             mem: new_secure_kv_map(),

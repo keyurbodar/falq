@@ -47,7 +47,7 @@ import * as Option from "effect/Option";
 
 import type { FalqClient } from "./client.ts";
 import { asArray, asNonNegInt, asPositiveInt, asRecord, asString, stringRecord } from "./coerce.ts";
-import { falqRejection } from "./errors.ts";
+import { falqRejection, isUnsupportedError } from "./errors.ts";
 import { FALQ_BUILTIN_HARNESS, FALQ_DEFAULT_MODEL } from "./mapping.ts";
 import { type Handlers, listening } from "./rpc.ts";
 import { type FalqStore, projectIdOf } from "./store.ts";
@@ -324,7 +324,7 @@ export function pullRequestHandlers({ client, store }: { readonly client: FalqCl
           prViewCache.set(key, { reply, expiresAtMs: Date.now() + 2_000 });
           if (reply.checks !== undefined) store.setPrChecks(input.host ?? "github.com", input.repository, input.number, reply.checks);
         })),
-        Effect.catchTag("FalqUnsupportedError", () => Effect.sync(() => { prViewUnsupported = true; return null; })),
+        Effect.catchIf(isUnsupportedError, () => Effect.sync(() => { prViewUnsupported = true; return null; })),
         Effect.catch(() => Effect.succeed(null)),
       ),
     ).finally(() => { if (prViewInflight.get(key) === promise) prViewInflight.delete(key); });
@@ -621,7 +621,7 @@ export function pullRequestHandlers({ client, store }: { readonly client: FalqCl
             }];
           }),
         })),
-        Effect.catchTag("FalqUnsupportedError", () => Effect.succeed<SourceControlDiscoveryResult>({ versionControlSystems: GIT_VCS, sourceControlProviders: [] })),
+        Effect.catchIf(isUnsupportedError, () => Effect.succeed<SourceControlDiscoveryResult>({ versionControlSystems: GIT_VCS, sourceControlProviders: [] })),
       ),
   };
 }

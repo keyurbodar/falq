@@ -208,7 +208,7 @@ describe("Wave 25B — 0-RTT __FALQ_BOOT__, markdown render-batch, workspace pre
       const unsupported = yield* Effect.flip(
         legacyClient.markdownRenderBatch([{ id: "m1", markdown: "x" }]),
       );
-      expect(unsupported._tag).toBe("FalqUnsupportedError");
+      expect(unsupported._tag).toBe("FalqRequestError");
     });
   });
 
@@ -342,21 +342,21 @@ describe("Wave 25B — 0-RTT __FALQ_BOOT__, markdown render-batch, workspace pre
         "struct:Config:1",
       ]);
 
-      // All 5 endpoints degrade gracefully to FalqUnsupportedError on 404/405:
+      // All 5 endpoints degrade gracefully to unsupported FalqRequestError on 404/405:
       expect((yield* Effect.flip(legacy.workspacePreviewDocument("p1", "docs/report.xlsx")))._tag).toBe(
-        "FalqUnsupportedError",
+        "FalqRequestError",
       );
       expect((yield* Effect.flip(legacy.workspacePreviewPdfMeta("p1", "docs/spec.pdf")))._tag).toBe(
-        "FalqUnsupportedError",
+        "FalqRequestError",
       );
       expect((yield* Effect.flip(legacy.workspacePreviewParquet("p1", "data/events.parquet")))._tag).toBe(
-        "FalqUnsupportedError",
+        "FalqRequestError",
       );
       expect((yield* Effect.flip(legacy.workspacePreviewBinaryInfo("p1", "build/libfoo.so")))._tag).toBe(
-        "FalqUnsupportedError",
+        "FalqRequestError",
       );
       expect((yield* Effect.flip(legacy.workspaceSymbols("p1", "src/main.rs")))._tag).toBe(
-        "FalqUnsupportedError",
+        "FalqRequestError",
       );
     });
   });

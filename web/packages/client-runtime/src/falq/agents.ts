@@ -14,7 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 
 import { createFalqThread, type FalqCommandContext } from "./commands.ts";
-import { falqRejection, type FalqRequestError, type FalqUnsupportedError } from "./errors.ts";
+import { falqRejection, type FalqRequestError } from "./errors.ts";
 import { driverOf, FALQ_BUILTIN_HARNESS, falqModelSelection } from "./mapping.ts";
 import { type Handlers, listening, messageOf, orNull } from "./rpc.ts";
 import { type FalqProject, readJsonRecord } from "./wire.ts";
@@ -175,7 +175,7 @@ export function agentHandlers(context: FalqCommandContext): Handlers {
           { concurrency: 2 },
         );
         return { candidates: candidates.flat(), scannedAt: new Date(store.now()).toISOString(), ...(scanned.length < projects.length ? { truncated: true } : {}) };
-      }).pipe(Effect.mapError((cause: FalqRequestError | FalqUnsupportedError) => new AgentSessionScanError({ operation: "read-projects", cause }))),
+      }).pipe(Effect.mapError((cause: FalqRequestError) => new AgentSessionScanError({ operation: "read-projects", cause }))),
     [WS_METHODS.agentSessionsImport]: Effect.fnUntraced(function* ({ projectId, expectedWorkspaceRoot }) {
       const project = store.project(projectId);
       if (project === undefined) return yield* new AgentSessionImportProjectNotFoundError({ projectId });

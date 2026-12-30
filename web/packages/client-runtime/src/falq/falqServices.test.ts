@@ -287,7 +287,7 @@ describe("new projects", () => {
     withSession(new FalqTestServer(), (client) =>
       Effect.gen(function* () {
         const error = yield* Effect.flip(client[WS_METHODS.projectsEnsureScratch]({}));
-        expect(error).toMatchObject({ _tag: "FalqUnsupportedError" });
+        expect(error).toMatchObject({ _tag: "FalqRequestError", code: "unsupported" });
       }),
     ),
   );
@@ -473,8 +473,11 @@ describe("files and editors", () => {
           { path: "/repo/a.ts", editor: "zed", line: 12 },
           { path: "/repo", editor: "cursor" },
         ]);
-        const error = yield* Effect.flip(open({ cwd: "/repo", editor: "idea" }));
-        expect(error).toMatchObject({ _tag: "FalqUnsupportedError" });
+        yield* open({ cwd: "/repo", editor: "idea" });
+        expect(bodies(server, "POST /api/v1/shell/open-in-editor").at(-1)).toEqual({
+          path: "/repo",
+          editor: "idea",
+        });
       }),
     );
   });

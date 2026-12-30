@@ -14,7 +14,7 @@ import { type ConnectionAttemptError, ConnectionBlockedError, ConnectionTransien
 import { translatableDetail } from "../errors/translatable.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { type FalqClient, makeFalqClient } from "./client.ts";
-import { falqRejection, FalqRequestError, type FalqSocketClosedError } from "./errors.ts";
+import { falqRejection, FalqRequestError, type FalqSocketClosedError, isUnsupportedError } from "./errors.ts";
 import { falqDescriptor, falqLegacyEnvironmentId, isOpenRun } from "./mapping.ts";
 import { makeFalqMethods } from "./methods.ts";
 import { readFalqPatch } from "./patch.ts";
@@ -165,7 +165,7 @@ function followThreads({ client, store, socket, run, onActiveThreadLoaded }: {
   const readTail = (threadId: string) =>
     hasSnapshots
       ? readFalqThreadTail(client, store, threadId, store.model(threadId)?.staleFromCache ? new Set() : new Set(store.model(threadId)?.turns.map(({ id }) => id)))
-          .pipe(Effect.catchTag("FalqUnsupportedError", () => Effect.sync(() => { hasSnapshots = false; return null; })))
+          .pipe(Effect.catchIf(isUnsupportedError, () => Effect.sync(() => { hasSnapshots = false; return null; })))
       : Effect.succeed(null);
 
   const queuedEventAttachments = (events: ReadonlyArray<FalqEvent>) =>

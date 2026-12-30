@@ -18,6 +18,14 @@ export const isMissingRoute = ({ code }: FalqRequestError) =>
 export const falqRejection = (message: string) =>
   new FalqRequestError({ path: "", status: 0, code: "rejected", message });
 
+/** A request for an endpoint or capability not available on this Falq server. */
+export const falqUnsupported = (method: string) =>
+  new FalqRequestError({ path: "", status: 404, code: "unsupported", message: `Falq does not support ${method}.` });
+
+/** Whether an error indicates a missing/unsupported route on this Falq server. */
+export const isUnsupportedError = (error: { readonly _tag?: string; readonly code?: string }): boolean =>
+  error._tag === "FalqUnsupportedError" || (error._tag === "FalqRequestError" && error.code === "unsupported");
+
 /** The app asked for something Falq's server has no endpoint for. */
 export class FalqUnsupportedError extends Schema.TaggedError<FalqUnsupportedError>()(
   "FalqUnsupportedError",

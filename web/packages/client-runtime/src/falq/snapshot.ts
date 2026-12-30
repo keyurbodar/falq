@@ -4,6 +4,7 @@ import type { OrchestrationV2ThreadDetailSnapshot, OrchestrationV2ThreadHistoryP
 import * as Effect from "effect/Effect";
 import type { PreparedConnection } from "../connection/model.ts";
 import { type FalqClient, FALQ_SNAPSHOT_TAIL, makeFalqClient } from "./client.ts";
+import { isUnsupportedError } from "./errors.ts";
 import { falqDescriptor } from "./mapping.ts";
 import { falqEnvironments } from "./registry.ts";
 import { FalqStore } from "./store.ts";
@@ -14,8 +15,8 @@ const SNAPSHOT_PAGE = 500;
 const HISTORY_PAGE_TURNS = 20;
 const LEGACY_SCAN_MAX_PAGES = 6;
 
-const isMissingHistoryRoute = (error: { readonly _tag: string; readonly status?: number }) =>
-  error._tag === "FalqUnsupportedError" || (error._tag === "FalqRequestError" && (error.status === 404 || error.status === 405));
+const isMissingHistoryRoute = (error: { readonly _tag: string; readonly status?: number; readonly code?: string }) =>
+  isUnsupportedError(error) || (error._tag === "FalqRequestError" && (error.status === 404 || error.status === 405));
 
 const clientFor = (prepared: PreparedConnection) => makeFalqClient({
   httpBaseUrl: prepared.httpBaseUrl,

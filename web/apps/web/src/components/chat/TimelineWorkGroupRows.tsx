@@ -76,6 +76,7 @@ import {
 } from "./TimelineWorkEntryRow.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
 import { useMcpServerIcon } from "./McpServerIconsContext";
+import { RunLineOutlet } from "~/plugins/chatOutlets";
 
 export const WorkGroupSection = memo(function WorkGroupSection({
   anchorKey,
@@ -113,13 +114,20 @@ export const WorkGroupSection = memo(function WorkGroupSection({
   return (
     <section aria-label={gt`Activity`}>
       {nonEmptyEntries.map((workEntry) => (
-        <SimpleWorkEntryRow
+        <RunLineOutlet
           key={workEntry.id}
-          workEntry={workEntry}
-          workspaceRoot={workspaceRoot}
-          displayLabel={displayLabel}
-          groupAnchorKey={anchorKey}
-        />
+          runId={anchorKey}
+          lineId={workEntry.id}
+          kind={workEntry.itemType}
+          text={workEntry.label}
+        >
+          <SimpleWorkEntryRow
+            workEntry={workEntry}
+            workspaceRoot={workspaceRoot}
+            displayLabel={displayLabel}
+            groupAnchorKey={anchorKey}
+          />
+        </RunLineOutlet>
       ))}
     </section>
   );

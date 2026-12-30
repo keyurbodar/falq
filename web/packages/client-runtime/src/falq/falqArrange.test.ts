@@ -361,7 +361,7 @@ describe("a guest link", () => {
         );
       expect((yield* create(server)).message).toContain("no link");
       expect(server.requested("DELETE /api/v1/threads/t1/guest-share")).toHaveLength(1);
-      expect(yield* create(new FalqTestServer())).toMatchObject({ _tag: "FalqUnsupportedError" });
+      expect(yield* create(new FalqTestServer())).toMatchObject({ _tag: "FalqRequestError", code: "unsupported" });
       expect(yield* create(server, ThreadId.make("gone"))).toMatchObject({
         _tag: "GuestShareCreateError",
         reason: "thread_unavailable",

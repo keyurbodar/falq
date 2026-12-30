@@ -15,6 +15,7 @@ import {
   type ProviderRuntimeModeLimit,
   type ServerProcessResourceHistoryResult,
   ServerProviderUpdateError,
+  ServerSelfUpdateError,
   type ServerSignalProcessResult,
   type ServerTelemetryStatus,
 } from "@falq/contracts/server";
@@ -26,7 +27,6 @@ import * as Stream from "effect/Stream";
 
 import type { FalqClient } from "./client.ts";
 import { asArray, asBoolean, asNonNegInt, asNumber, asRecord, asString, toUtc } from "./coerce.ts";
-import { FalqUnsupportedError } from "./errors.ts";
 import { falqMachineEnvironmentId, falqMachineIdOf } from "./machines.ts";
 import { at, falqAppThread, falqFolderProject } from "./mapping.ts";
 import { type Handlers, messageOf, rereading } from "./rpc.ts";
@@ -228,8 +228,26 @@ export function serverAndPeerHandlers({ client, store }: { readonly client: Falq
         Effect.map(() => ({ providers: store.config().providers })),
         Effect.mapError((cause) => new ServerProviderUpdateError({ provider, reason: messageOf(cause), cause })),
       ),
-    [WS_METHODS.serverUpdateServer]: () => Effect.fail(new FalqUnsupportedError({ method: WS_METHODS.serverUpdateServer })),
-    [WS_METHODS.serverUpdateServerWithProgress]: () => Stream.fail(new FalqUnsupportedError({ method: WS_METHODS.serverUpdateServerWithProgress })),
+    [WS_METHODS.serverUpdateServer]: () =>
+      client.refreshModels.pipe(
+        Effect.flatMap(() => Effect.fail(new ServerSelfUpdateError({ reason: "Self-update is managed outside this Falq server session." }))),
+        Effect.mapError((cause) =>
+          cause instanceof ServerSelfUpdateError
+            ? cause
+            : new ServerSelfUpdateError({ reason: messageOf(cause) || "Self-update is unavailable on this Falq server." }),
+        ),
+      ),
+    [WS_METHODS.serverUpdateServerWithProgress]: () =>
+      Stream.fromEffect(
+        client.refreshModels.pipe(
+          Effect.flatMap(() => Effect.fail(new ServerSelfUpdateError({ reason: "Self-update is managed outside this Falq server session." }))),
+          Effect.mapError((cause) =>
+            cause instanceof ServerSelfUpdateError
+              ? cause
+              : new ServerSelfUpdateError({ reason: messageOf(cause) || "Self-update is unavailable on this Falq server." }),
+          ),
+        ),
+      ),
 
     [WS_METHODS.peerLinksLink]: (i) =>
       client.peerLinksLink({

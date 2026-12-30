@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import type { FalqClient } from "./client.ts";
-import { falqRejection, type FalqRequestError } from "./errors.ts";
+import { falqRejection, type FalqRequestError, isUnsupportedError } from "./errors.ts";
 import { type FalqPatchFile, falqFilePatch, readFalqPatch, revertFalqPatch } from "./patch.ts";
 import type { FalqGitBranchChanges, FalqGitDiffFile, FalqGitFileChange, FalqGitPr, FalqGitStatus, FalqGitUpstream } from "./wire.ts";
 
@@ -139,7 +139,7 @@ export function splitRemoteBranch(name: string): { readonly remote: string; read
 }
 
 export const readFalqRefs = Effect.fnUntraced(function* (client: FalqClient, cwd: string) {
-  const fast = yield* client.gitRefs(cwd).pipe(Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(null)));
+  const fast = yield* client.gitRefs(cwd).pipe(Effect.catchIf(isUnsupportedError, () => Effect.succeed(null)));
   if (fast !== null) {
     const local: Array<VcsRef> = [], remote: Array<VcsRef> = [];
     let isAtRepositoryRoot = true;
@@ -234,7 +234,7 @@ const matchesCommitHash = (commitHash: string, target: string) => {
 };
 
 export const readFalqBranchCommits = Effect.fnUntraced(function* (client: FalqClient, cwd: string, baseRef: string | undefined) {
-  const fast = yield* client.gitBranchCommits({ cwd, ...(baseRef === undefined ? {} : { base_ref: baseRef }), limit: COMMITS_LISTED }).pipe(Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(null)));
+  const fast = yield* client.gitBranchCommits({ cwd, ...(baseRef === undefined ? {} : { base_ref: baseRef }), limit: COMMITS_LISTED }).pipe(Effect.catchIf(isUnsupportedError, () => Effect.succeed(null)));
   const toItem = ({ hash, subject, date }: { readonly hash: string; readonly subject: string; readonly date: string }) => ({ sha: hash, subject, committedAt: date });
   if (fast !== null) return { commits: fast.commits.map(toItem), truncated: fast.commits.length >= COMMITS_LISTED };
   const [{ commits }, { status }] = yield* Effect.all([client.gitLog(cwd, COMMITS_LISTED), readFalqUpstream(client, cwd)], { concurrency: 2 });
@@ -271,7 +271,7 @@ export const readFalqDiffContents = Effect.fnUntraced(function* <E>(
     ...(sourceKind === "branch-range" && input.baseRef ? { base_ref: input.baseRef } : {}),
     ...(sourceKind === "branch-range" && input.headRef ? { head_ref: input.headRef } : {}),
   };
-  const fast = yield* client.gitDiffFileContents({ cwd, path: targetPath, ...refOpts }).pipe(Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(null)));
+  const fast = yield* client.gitDiffFileContents({ cwd, path: targetPath, ...refOpts }).pipe(Effect.catchIf(isUnsupportedError, () => Effect.succeed(null)));
   if (fast !== null) {
     let oldContents = fast.old_contents;
     if (!fast.binary && oldContents === null && oldPath && oldPath !== targetPath && changeType !== "new") {

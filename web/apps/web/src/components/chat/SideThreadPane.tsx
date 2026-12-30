@@ -1,4 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
+import { getFalqClientForEnvironment } from "@falq/client-runtime/falq";
+import * as Effect from "effect/Effect";
 import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
 import { thrownErrorMessage } from "@falq/client-runtime/errors";
 import { sideThreadKindOf } from "@falq/client-runtime/side-thread";
@@ -205,9 +207,48 @@ export default function SideThreadPane(props: {
   });
   const confirmThreadDelete = useClientSettings((settings) => settings.confirmThreadDelete);
   const [deleting, setDeleting] = useState(false);
+  const [promoting, setPromoting] = useState(false);
   const [stopping, setStopping] = useState(false);
   // Closing an unused side chat deletes it, which would leave the link unreadable.
   const canAddToChat = shell !== null && shell.latestUserMessageAt !== null;
+  const promoteSideChat = async () => {
+    if (!canOperate || shell === null || promoting) return;
+    const client = getFalqClientForEnvironment(parentRef.environmentId);
+    if (!client) {
+      props.onOpenInMainView?.();
+      return;
+    }
+    setPromoting(true);
+    try {
+      const result = await Effect.runPromise(
+        client.promoteSideChat(parentRef.threadId, threadId),
+      );
+      const promotedId =
+        typeof result?.thread_id === "string" && result.thread_id !== ""
+          ? result.thread_id
+          : typeof result?.id === "string" && result.id !== ""
+            ? result.id
+            : threadId;
+      useRightPanelStore.getState().closeSurface(parentRef, surface.id);
+      if (promotedId === threadId && props.onOpenInMainView) {
+        props.onOpenInMainView();
+      } else {
+        props.onOpenInMainView?.();
+      }
+      toastManager.add({
+        type: "success",
+        title: gt`Promoted to thread`,
+      });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not promote side chat`,
+        description: thrownErrorMessage(error, m),
+      });
+    } finally {
+      setPromoting(false);
+    }
+  };
   const addToChat = () => {
     if (!canAddToChat) return;
     useComposerDraftStore
@@ -366,6 +407,21 @@ export default function SideThreadPane(props: {
                 ? gt`Adds this side chat to the main thread's next message.`
                 : gt`Available after the first message.`
             }
+            side="bottom"
+          />
+          <SharedTooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label={gt`Promote to thread`}
+                disabled={!canOperate || shell === null || promoting}
+                onClick={() => void promoteSideChat()}
+              >
+                <ArrowUpRightIcon />
+              </Button>
+            }
+            label={gt`Promote to thread`}
             side="bottom"
           />
           <Button

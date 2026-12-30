@@ -1,4 +1,6 @@
 import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { getFalqClientForEnvironment } from "@falq/client-runtime/falq";
+import * as Effect from "effect/Effect";
 
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@falq/client-runtime/environment";
@@ -837,6 +839,38 @@ export function PreviewView({
     );
   };
 
+  const handleServerInspect = () => {
+    if (!runtimeTabId) return;
+    const client = getFalqClientForEnvironment(threadRef.environmentId);
+    if (!client) return;
+    setPickActive(true);
+    void Effect.runPromise(client.previewSessionAction(runtimeTabId, { action: "inspect" }))
+      .then((res) => {
+        const selector = typeof res?.selector === "string" ? res.selector : "";
+        const styles =
+          res?.styles && typeof res.styles === "object"
+            ? JSON.stringify(res.styles, null, 2)
+            : typeof res?.styles === "string"
+              ? res.styles
+              : "";
+        const component = typeof res?.component === "string" ? res.component : "";
+        const snippet = [
+          selector ? `Element: \`${selector}\`` : "",
+          component ? `Component: \`${component}\`` : "",
+          styles ? `Styles:\n\`\`\`css\n${styles}\n\`\`\`` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        if (snippet) {
+          const store = useComposerDraftStore.getState();
+          const current = store.getDraftThread(threadRef)?.prompt ?? "";
+          store.setPrompt(threadRef, current ? `${current}\n\n${snippet}` : snippet);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => setPickActive(false));
+  };
+
   const handlePickElement = () => {
     if (!previewBridge || !runtimeTabId) return;
     if (pickActiveRef.current) {
@@ -1081,7 +1115,15 @@ export function PreviewView({
         pictureInPictureDisabled={
           showEmptyState || isUnreachable || (!isServerTab && !desktopOverlay?.hasWebContents)
         }
-        onPickElement={previewBridge && tabId && !isServerTab ? handlePickElement : undefined}
+        onPickElement={
+          tabId
+            ? isServerTab
+              ? handleServerInspect
+              : previewBridge
+                ? handlePickElement
+                : undefined
+            : undefined
+        }
         pickActive={pickActive}
         pickDisabled={!tabId || isUnreachable}
         pickDisabledReason={

@@ -13,7 +13,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { FalqClient, FalqConfirmInput, FalqLimitRecoverySetInput, FalqThreadPatch } from "./client.ts";
-import { falqRejection, type FalqRequestError, FalqUnsupportedError, isMissingRoute } from "./errors.ts";
+import { falqRejection, type FalqRequestError, falqUnsupported, isMissingRoute, isUnsupportedError } from "./errors.ts";
 import {
   FALQ_BUILTIN_HARNESS, falqConfigOverrides, falqGoalFromJson, falqModelFields, falqThreadModes,
   falqThreadWorktreePath, falqWorktreePath, isFolderProjectId, isOpenRun, toFalqModes,
@@ -26,7 +26,7 @@ import { falqLimitRecoveryFromWire, falqQuestionAnswer } from "./thread.ts";
 import type { FalqPrompt } from "./turns.ts";
 import type { FalqGoal, FalqProject, FalqQueuedMessage, FalqThread } from "./wire.ts";
 
-export type FalqCommandError = FalqRequestError | FalqUnsupportedError;
+export type FalqCommandError = FalqRequestError;
 const isContextRecord = Schema.is(ComposerContextRecord);
 
 interface OutgoingMessage {
@@ -118,7 +118,7 @@ const interruptCompactionIfRunning = ({ client, store }: FalqCommandContext, thr
     if (store.model(threadId)?.hasRunningCompaction() !== true) return;
     yield* client.overrideCompaction(threadId).pipe(
       Effect.asVoid,
-      Effect.catchIf((e) => e._tag === "FalqUnsupportedError" || isMissingRoute(e), () => Effect.void),
+      Effect.catchIf((e) => isUnsupportedError(e) || isMissingRoute(e), () => Effect.void),
     );
     store.updateModel(threadId, (m) => m.interruptCompaction());
   });
@@ -723,6 +723,6 @@ export function dispatchFalqCommand(context: FalqCommandContext, command: Orches
     case "thread.fork": return forkThread(context, command);
     case "thread.merge_back": return mergeBack(context, command);
     case "checkpoint.rollback": return rollback(context, command);
-    default: return Effect.fail(new FalqUnsupportedError({ method: command.type }));
+    default: return Effect.fail(falqUnsupported(command.type));
   }
 }

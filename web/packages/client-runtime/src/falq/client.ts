@@ -1,6 +1,6 @@
 /** Falq's HTTP API (`/api/v1/...`), typed. */
 import * as Effect from "effect/Effect";
-import { FalqRequestError, FalqUnsupportedError, isMissingRoute } from "./errors.ts";
+import { FalqRequestError, falqUnsupported, isMissingRoute } from "./errors.ts";
 import { rawObj } from "./coerce.ts";
 import { buildFalqRoutePath, interpolateFalqPath } from "./generated/client.generated.ts";
 import { falqHttpUrl, type FalqQuery } from "./url.ts";
@@ -305,7 +305,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     ));
 
   const optional = <A>(feature: string, asked: Effect.Effect<A, FalqRequestError>) =>
-    asked.pipe(Effect.catchIf(isMissingRoute, () => Effect.fail(new FalqUnsupportedError({ method: feature }))));
+    asked.pipe(Effect.catchIf(isMissingRoute, () => Effect.fail(falqUnsupported(feature))));
 
   const thread = (id: string, rest = "") => `/api/v1/threads/${segment(id)}${rest}`;
   const git = (action: string) => `/api/v1/git/${action}`;
@@ -702,6 +702,8 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     previewSessionCreate: (input: JsonRec) => postJ("/api/v1/preview/sessions", input),
     previewSessionPatch: (id: string, input: JsonRec) => patchJ(`/api/v1/preview/sessions/${segment(id)}`, input),
     previewSessionDelete: (id: string) => delJ(`/api/v1/preview/sessions/${segment(id)}`),
+    previewSessionAction: (id: string, input: JsonRec) => postJ(`/api/v1/preview/sessions/${segment(id)}/action`, input),
+    promoteSideChat: (threadId: string, sideId: string) => postJ(thread(threadId, `/side-chats/${segment(sideId)}/promote`), {}),
     previewProfilesClear: (input?: JsonRec) => postJ("/api/v1/preview/profiles/clear", input ?? {}),
     previewStatusReport: (input: JsonRec) => postJ("/api/v1/preview/status", input),
     serverProbe: () => getJ("/api/v1/server/probe"),

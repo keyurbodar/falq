@@ -35,7 +35,7 @@ import { cloneHandlers } from "./clones.ts";
 import { asObj, arr, str, strArr, strOr } from "./coerce.ts";
 import { createFalqWorktree, dispatchFalqCommand, type FalqCommandContext, launchFalqThread, moveFalqThread } from "./commands.ts";
 import { diagnosticsHandlers } from "./diagnostics.ts";
-import { falqRejection, FalqUnsupportedError } from "./errors.ts";
+import { falqRejection, falqUnsupported, isUnsupportedError } from "./errors.ts";
 import {
   falqVcsStatusFromRich, hasRichGitFields, readFalqBranchCommits, readFalqDiffContents, readFalqDiffSources,
   readFalqRefs, readFalqUpstream, readFalqVcsStatus, splitRemoteBranch,
@@ -413,7 +413,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       if (cached !== undefined && store.now() - cached.atMs < 10_000) return Effect.succeed({ paths: cached.paths, truncated: cached.truncated });
       return client.ignoredFiles(projectId, folder).pipe(
         Effect.tap((r) => Effect.sync(() => ignoredCache.set(key, { paths: r.paths, truncated: r.truncated, atMs: store.now() }))),
-        Effect.catchIf((e) => e._tag === "FalqUnsupportedError", () => Effect.succeed({ paths: [], truncated: false })),
+        Effect.catchIf(isUnsupportedError, () => Effect.succeed({ paths: [], truncated: false })),
       );
     }) : Effect.succeed({ paths: [], truncated: false });
 
@@ -459,7 +459,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         return (yield* client.reachable(path)) ? path : yield* new AssetWorkspaceAssetNotFoundError({ resource });
       }
       case "project-favicon": return yield* new AssetProjectFaviconNotFoundError({ resource });
-      default: return yield* new FalqUnsupportedError({ method: `the '${resource._tag}' asset` });
+      default: return yield* falqUnsupported(`the '${resource._tag}' asset`);
     }
   });
 
@@ -813,7 +813,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           if (project != null) store.setProject(project);
           checkouts.clear();
         } else if (!keeps && WORKED_FIELDS.some((name) => isAsked(mutation[name]))) {
-          return yield* fail(new FalqUnsupportedError({ method: "this project setting" }));
+          return yield* fail(falqUnsupported("this project setting"));
         }
         if (keeps) { store.changeProjectFields(id, kept); context.saveProjectFields(store.projectFields, id); }
       }
@@ -1436,8 +1436,8 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       const kind = wsRpcMethodKind(method);
       if (kind === undefined) return undefined;
       return kind === "stream" && method.includes("ubscribe") ? () => Stream.never
-        : kind === "stream" ? () => Stream.fail(new FalqUnsupportedError({ method }))
-        : () => Effect.fail(new FalqUnsupportedError({ method }));
+        : kind === "stream" ? () => Stream.fail(falqUnsupported(method))
+        : () => Effect.fail(falqUnsupported(method));
     },
   }) as unknown as WsRpcProtocolClient;
 }

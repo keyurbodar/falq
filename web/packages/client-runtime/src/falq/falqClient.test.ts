@@ -430,7 +430,8 @@ describe("FalqClient", () => {
       ];
       for (const request of asked) {
         expect(yield* Effect.flip(Effect.asVoid<unknown, Error, never>(request))).toMatchObject({
-          _tag: "FalqUnsupportedError",
+          _tag: "FalqRequestError",
+          code: "unsupported",
         });
       }
       // Its own 404 is about the thread, not the endpoint.

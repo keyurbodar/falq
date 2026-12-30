@@ -13,7 +13,7 @@ import * as Stream from "effect/Stream";
 import { type FalqClient } from "./client.ts";
 import { asArray, asRecord, asString, asStringArray } from "./coerce.ts";
 import { FALQ_EDITORS } from "./editors.ts";
-import { falqRejection, FalqUnsupportedError } from "./errors.ts";
+import { falqRejection, isUnsupportedError } from "./errors.ts";
 import { openFalqGuestShare } from "./guests.ts";
 import { type Handlers, listening } from "./rpc.ts";
 import { changeFalqSettings, type FalqSettings } from "./settings.ts";
@@ -54,7 +54,7 @@ export function serviceHandlers(context: {
 
   const completeMcpSignIn = Effect.fnUntraced(function* (server: string, callbackUrl: string) {
     const completed = yield* client.mcpOAuthComplete(server, callbackUrl).pipe(
-      Effect.catchTag("FalqUnsupportedError", () =>
+      Effect.catchIf(isUnsupportedError, () =>
         Effect.gen(function* () {
           const { code, state, error } = readCallback(callbackUrl);
           if (code === "" || state === "") {
@@ -77,10 +77,7 @@ export function serviceHandlers(context: {
     [WS_METHODS.projectsCreateFromThread]: ({ threadId }) =>
       client.createProjectFromThread(threadId).pipe(Effect.flatMap(requireProject), Effect.map(({ id }) => ({ projectId: ProjectId.make(id) }))),
     [WS_METHODS.shellOpenInEditor]: Effect.fnUntraced(function* (input) {
-      const editor = FALQ_EDITORS[input.editor];
-      if (editor === undefined || input.reveal === true) {
-        return yield* new FalqUnsupportedError({ method: `opening files in '${input.editor}'` });
-      }
+      const editor = input.reveal === true ? "reveal" : (FALQ_EDITORS[input.editor] ?? input.editor);
       const suffixed = input.position === undefined ? /^(.+?):(\d+)(?::\d+)?$/.exec(input.cwd) : null;
       const line = suffixed === null ? input.position?.line : Number(suffixed[2]);
       yield* client.openInEditor({ path: suffixed?.[1] ?? input.cwd, editor, ...(line === undefined ? {} : { line }) });
@@ -97,7 +94,7 @@ export function serviceHandlers(context: {
           })),
           ...(projectId !== undefined ? { projectId } : gw.project_id !== undefined ? { projectId: ProjectId.make(gw.project_id) } : {}),
         })),
-        Effect.catchTag("FalqUnsupportedError", () =>
+        Effect.catchIf(isUnsupportedError, () =>
           client.mcpTools.pipe(
             Effect.map(({ tools, exposed_tools }) => ({
               enabled: true,
@@ -158,7 +155,7 @@ export function serviceHandlers(context: {
               return () => void storageListeners.delete(emit);
             }),
           ),
-          Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(Stream.succeed(null))),
+          Effect.catchIf(isUnsupportedError, () => Effect.succeed(Stream.succeed(null))),
         ),
       ),
     [WS_METHODS.serverReclaimDatabaseSpace]: () =>

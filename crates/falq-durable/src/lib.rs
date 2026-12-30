@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use backon::{ExponentialBuilder, Retryable};
 use bon::Builder;
-use dashmap::DashMap;
 use falq_store::{Store, StoreError};
+use papaya::HashMap as LockFreeMap;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -173,6 +173,31 @@ pub struct PendingAwakeable {
     pub created_at_ms: i64,
 }
 
+/// Transactional outbox item (T3 `EffectOutbox.ts` parity).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxEntry {
+    pub outbox_id: String,
+    pub topic: String,
+    pub dedupe_key: String,
+    pub payload_json: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub available_at_ms: i64,
+}
+
+/// Idempotent client command receipt (T3 `CommandReceiptStore.ts` parity).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandReceipt {
+    pub command_id: String,
+    pub command_type: String,
+    pub aggregate_id: String,
+    pub status: String,
+    pub result_json: String,
+    pub created_at_ms: i64,
+}
+
 /// Outcome of `create_or_get_awakeable`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AwakeableResult {
@@ -193,7 +218,7 @@ pub type CompensationFn = Arc<
 pub struct Kernel {
     store: Arc<Store>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
-    objects: DashMap<Arc<str>, Weak<Mutex<()>>>,
+    objects: LockFreeMap<Arc<str>, Weak<Mutex<()>>>,
     comp_handlers: RwLock<HashMap<String, CompensationFn>>,
 }
 
@@ -219,7 +244,7 @@ impl Kernel {
         Arc::new(Self {
             store,
             clock,
-            objects: DashMap::new(),
+            objects: LockFreeMap::new(),
             comp_handlers: RwLock::new(HashMap::new()),
         })
     }
@@ -235,7 +260,7 @@ impl Kernel {
         }
     }
 
-    /// Restate-style Keyed Virtual Object single-writer lock for `object_key`.
+    /// Restate-style Keyed Virtual Object single-writer lock for `object_key` on lock-free `papaya`.
     /// Identical keys serialize deterministically; different keys run 100% concurrently.
     pub async fn exclusive<T, Fut>(&self, object_key: &str, fut: Fut) -> T
     where
@@ -243,20 +268,32 @@ impl Kernel {
     {
         let key: Arc<str> = Arc::from(object_key);
         let lock = {
-            let mut entry = self.objects.entry(Arc::clone(&key)).or_default();
-            if let Some(existing) = entry.upgrade() {
+            let map = self.objects.pin();
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
                 existing
             } else {
                 let fresh = Arc::new(Mutex::new(()));
-                *entry = Arc::downgrade(&fresh);
-                fresh
+                let weak = Arc::downgrade(&fresh);
+                let w = map.update_or_insert_with(
+                    Arc::clone(&key),
+                    |cur| {
+                        if cur.strong_count() > 0 {
+                            cur.clone()
+                        } else {
+                            weak.clone()
+                        }
+                    },
+                    || weak.clone(),
+                );
+                w.upgrade().unwrap_or(fresh)
             }
         };
         let _guard = lock.lock().await;
         let out = fut.await;
         drop(_guard);
         if Arc::strong_count(&lock) == 1 {
-            self.objects.remove_if(&key, |_, weak| weak.strong_count() == 0);
+            let map = self.objects.pin();
+            let _ = map.remove_if(&key, |_, w| w.strong_count() == 0);
         }
         out
     }
@@ -1432,6 +1469,170 @@ impl Kernel {
             }
         })
     }
+
+    /// Enqueues a transactional outbox effect inside an existing SQLite write transaction.
+    pub fn enqueue_outbox_in_tx(
+        conn: &Connection,
+        topic: &str,
+        dedupe_key: &str,
+        payload_json: &str,
+        now_ms: i64,
+    ) -> Result<String, StoreError> {
+        let id = new_token("obx_");
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO durable_outbox
+             (outbox_id, topic, dedupe_key, payload_json, status, attempts, max_attempts, available_at_ms, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'pending', 0, 5, ?5, ?5, ?5)",
+        )?;
+        stmt.execute(params![id, topic, dedupe_key, payload_json, now_ms])?;
+        Ok(id)
+    }
+
+    /// Claims up to `limit` due outbox items for `topic` atomically (`status = 'processing'`).
+    pub async fn claim_outbox_batch(
+        &self,
+        topic: &str,
+        limit: usize,
+    ) -> Result<Vec<OutboxEntry>, DurableError> {
+        let now = self.now_ms();
+        let top = topic.to_owned();
+        let lim = limit.clamp(1, 128) as i64;
+        let items = self
+            .store
+            .write(move |conn| {
+                let due: Vec<OutboxEntry> = {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT outbox_id, topic, dedupe_key, payload_json, attempts, max_attempts, available_at_ms
+                         FROM durable_outbox
+                         WHERE topic = ?1 AND status = 'pending' AND available_at_ms <= ?2
+                         ORDER BY available_at_ms ASC, created_at_ms ASC
+                         LIMIT ?3",
+                    )?;
+                    stmt.query_map(params![top, now, lim], |r| {
+                        Ok(OutboxEntry {
+                            outbox_id: r.get(0)?,
+                            topic: r.get(1)?,
+                            dedupe_key: r.get(2)?,
+                            payload_json: r.get(3)?,
+                            attempts: r.get(4)?,
+                            max_attempts: r.get(5)?,
+                            available_at_ms: r.get(6)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                };
+                let mut upd = conn.prepare_cached(
+                    "UPDATE durable_outbox SET status = 'processing', attempts = attempts + 1, updated_at_ms = ?1 WHERE outbox_id = ?2",
+                )?;
+                for item in &due {
+                    upd.execute(params![now, item.outbox_id])?;
+                }
+                Ok(due)
+            })
+            .await?;
+        Ok(items)
+    }
+
+    /// Marks an outbox item completed.
+    pub async fn ack_outbox(&self, outbox_id: &str) -> Result<(), DurableError> {
+        let now = self.now_ms();
+        let id = outbox_id.to_owned();
+        self.store
+            .write(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "UPDATE durable_outbox SET status = 'completed', last_error = '', updated_at_ms = ?1 WHERE outbox_id = ?2",
+                )?;
+                stmt.execute(params![now, id])?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Re-queues a failed outbox item with `backoff`, or moves it to `dead_letter` once `attempts >= max_attempts`.
+    pub async fn nack_outbox(
+        &self,
+        outbox_id: &str,
+        error_text: &str,
+        backoff: Duration,
+    ) -> Result<bool, DurableError> {
+        let now = self.now_ms();
+        let next_at = now + backoff.as_millis() as i64;
+        let id = outbox_id.to_owned();
+        let err = error_text.to_owned();
+        let dead_lettered = self
+            .store
+            .write(move |conn| {
+                let row: Option<(i64, i64)> = conn
+                    .query_row(
+                        "SELECT attempts, max_attempts FROM durable_outbox WHERE outbox_id = ?1 LIMIT 1",
+                        [&id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((attempts, max_attempts)) = row else {
+                    return Ok(false);
+                };
+                let is_dead = attempts >= max_attempts;
+                let status = if is_dead { "dead_letter" } else { "pending" };
+                conn.execute(
+                    "UPDATE durable_outbox SET status = ?1, last_error = ?2, available_at_ms = ?3, updated_at_ms = ?4 WHERE outbox_id = ?5",
+                    params![status, err, next_at, now, id],
+                )?;
+                Ok(is_dead)
+            })
+            .await?;
+        Ok(dead_lettered)
+    }
+
+    /// Records an idempotent client command receipt inside an existing SQLite write transaction.
+    /// Returns `Ok(true)` if newly inserted, or `Ok(false)` if `command_id` was already processed.
+    pub fn record_command_receipt_in_tx(
+        conn: &Connection,
+        command_id: &str,
+        command_type: &str,
+        aggregate_id: &str,
+        result_json: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO durable_command_receipts
+             (command_id, command_type, aggregate_id, status, result_json, created_at_ms)
+             VALUES (?1, ?2, ?3, 'accepted', ?4, ?5)",
+        )?;
+        let n = stmt.execute(params![command_id, command_type, aggregate_id, result_json, now_ms])?;
+        Ok(n > 0)
+    }
+
+    /// Fetches a previously stored idempotent command receipt by `command_id`.
+    pub async fn get_command_receipt(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<CommandReceipt>, DurableError> {
+        let id = command_id.to_owned();
+        let receipt = self
+            .store
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT command_id, command_type, aggregate_id, status, result_json, created_at_ms
+                     FROM durable_command_receipts WHERE command_id = ?1 LIMIT 1",
+                )?;
+                Ok(stmt
+                    .query_row([&id], |r| {
+                        Ok(CommandReceipt {
+                            command_id: r.get(0)?,
+                            command_type: r.get(1)?,
+                            aggregate_id: r.get(2)?,
+                            status: r.get(3)?,
+                            result_json: r.get(4)?,
+                            created_at_ms: r.get(5)?,
+                        })
+                    })
+                    .optional()?)
+            })
+            .await?;
+        Ok(receipt)
+    }
 }
 
 fn map_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
@@ -1765,6 +1966,30 @@ mod tests {
 
         k.resume_paused_run(&run_amo, Some("charge_card")).await.unwrap();
         assert_eq!(k.get_run(&run_amo).await.unwrap().unwrap().status, RunStatus::Running);
+
+        // 5. Transactional Outbox + Idempotent Command Receipts + Idle Maintenance.
+        let now = k.now_ms();
+        let (obx_id, inserted1, inserted2) = k
+            .store
+            .write(move |conn| {
+                let id = Kernel::enqueue_outbox_in_tx(conn, "pr.sync", "pr-42", r#"{"pr":42}"#, now)?;
+                let r1 = Kernel::record_command_receipt_in_tx(conn, "cmd_1", "thread.send", "thr_1", r#"{"ok":true}"#, now)?;
+                let r2 = Kernel::record_command_receipt_in_tx(conn, "cmd_1", "thread.send", "thr_1", r#"{"ok":true}"#, now)?;
+                Ok((id, r1, r2))
+            })
+            .await
+            .unwrap();
+        assert!(inserted1);
+        assert!(!inserted2);
+        let receipt = k.get_command_receipt("cmd_1").await.unwrap().unwrap();
+        assert_eq!(receipt.aggregate_id, "thr_1");
+
+        let batch = k.claim_outbox_batch("pr.sync", 10).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].outbox_id, obx_id);
+        k.ack_outbox(&obx_id).await.unwrap();
+        assert!(k.claim_outbox_batch("pr.sync", 10).await.unwrap().is_empty());
+        let _ = k.store.run_idle_maintenance().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

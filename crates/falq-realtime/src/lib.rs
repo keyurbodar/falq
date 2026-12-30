@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dashmap::DashMap;
+use papaya::HashMap as LockFreeMap;
 use serde::Serialize;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -91,10 +91,10 @@ pub fn apply_snapshot_delta(base: &[u8], delta: &[u8]) -> Bytes {
     Bytes::from(fossil_delta::deltainv(base, delta))
 }
 
-/// Zero-copy realtime pub/sub hub with per-channel `(epoch, offset)` replay recovery.
+/// Zero-copy realtime pub/sub hub with lock-free `papaya` channel lookup and `(epoch, offset)` replay.
 pub struct Hub {
     epoch: String,
-    channels: DashMap<String, Arc<Mutex<ChannelState>>>,
+    channels: LockFreeMap<String, Arc<Mutex<ChannelState>>>,
 }
 
 impl std::fmt::Debug for Hub {
@@ -112,8 +112,18 @@ impl Hub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             epoch: Uuid::new_v4().simple().to_string(),
-            channels: DashMap::new(),
+            channels: LockFreeMap::new(),
         })
+    }
+
+    fn channel_state(&self, channel: &str) -> Arc<Mutex<ChannelState>> {
+        let map = self.channels.pin();
+        if let Some(existing) = map.get(channel) {
+            return Arc::clone(existing);
+        }
+        Arc::clone(
+            map.get_or_insert_with(channel.to_owned(), || Arc::new(Mutex::new(ChannelState::new()))),
+        )
     }
 
     /// Returns the hub's current server epoch.
@@ -135,11 +145,7 @@ impl Hub {
 
     /// Publishes pre-encoded payload bytes onto `channel` with zero copy across subscribers.
     pub fn publish_raw(&self, channel: &str, event: &str, data: Bytes) -> u64 {
-        let state = self
-            .channels
-            .entry(channel.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(ChannelState::new())))
-            .clone();
+        let state = self.channel_state(channel);
 
         if let Ok(mut guard) = state.lock() {
             let now = Instant::now();
@@ -172,11 +178,7 @@ impl Hub {
         cursor_epoch: Option<&str>,
         cursor_offset: Option<u64>,
     ) -> Subscription {
-        let state = self
-            .channels
-            .entry(channel.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(ChannelState::new())))
-            .clone();
+        let state = self.channel_state(channel);
 
         if let Ok(mut guard) = state.lock() {
             guard.evict_expired(Instant::now());

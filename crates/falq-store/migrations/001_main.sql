@@ -146,3 +146,31 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(
     body,
     tokenize='porter unicode61'
 );
+
+-- Transactional Effect Outbox (T3 EffectOutbox.ts parity — co-committed with domain state)
+CREATE TABLE IF NOT EXISTS durable_outbox (
+    outbox_id         TEXT PRIMARY KEY,
+    topic             TEXT NOT NULL,
+    dedupe_key        TEXT NOT NULL DEFAULT '',
+    payload_json      TEXT NOT NULL DEFAULT '{}',
+    status            TEXT NOT NULL DEFAULT 'pending', -- pending | processing | completed | dead_letter
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    max_attempts      INTEGER NOT NULL DEFAULT 5,
+    available_at_ms   INTEGER NOT NULL,
+    last_error        TEXT NOT NULL DEFAULT '',
+    created_at_ms     INTEGER NOT NULL,
+    updated_at_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_durable_outbox_due ON durable_outbox(status, available_at_ms ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_outbox_dedupe ON durable_outbox(topic, dedupe_key) WHERE dedupe_key != '';
+
+-- Idempotent Command Receipts (T3 CommandReceiptStore.ts parity — deduplicates client retries)
+CREATE TABLE IF NOT EXISTS durable_command_receipts (
+    command_id        TEXT PRIMARY KEY,
+    command_type      TEXT NOT NULL,
+    aggregate_id      TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'accepted',
+    result_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_command_receipts_agg ON durable_command_receipts(aggregate_id, created_at_ms DESC);

@@ -75,6 +75,11 @@ struct WriteRequest {
     reply: oneshot::Sender<Result<(), StoreError>>,
 }
 
+enum WriterCmd {
+    Tx(WriteRequest),
+    Maintenance(oneshot::Sender<Result<(i64, i64, i64), StoreError>>),
+}
+
 /// Configuration for opening a [`Store`].
 #[derive(Clone, Debug, Default)]
 pub struct StoreOptions {
@@ -89,7 +94,7 @@ pub struct StoreOptions {
 /// Primary Ring-1 storage handle shared across the Falq workspace.
 pub struct Store {
     data_dir: Option<PathBuf>,
-    writer_tx: mpsc::Sender<WriteRequest>,
+    writer_tx: mpsc::Sender<WriterCmd>,
     readers: Arc<Vec<Mutex<Connection>>>,
     reader_idx: std::sync::atomic::AtomicUsize,
     pub hot_cache: Cache<String, Bytes>,
@@ -145,17 +150,29 @@ impl Store {
         };
 
         // Dedicated single-writer OS thread with Group Commit + per-op SAVEPOINT isolation.
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriteRequest>(1024);
+        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(1024);
         std::thread::Builder::new()
             .name("falq-sqlite-writer".to_owned())
             .spawn(move || {
                 let mut conn = writer_conn;
                 let mut batch = Vec::with_capacity(32);
                 while let Some(first) = writer_rx.blocking_recv() {
-                    batch.push(first);
+                    match first {
+                        WriterCmd::Maintenance(reply) => {
+                            let res = run_maintenance(&conn);
+                            let _ = reply.send(res);
+                            continue;
+                        }
+                        WriterCmd::Tx(req) => batch.push(req),
+                    }
+                    let mut pending_maint = None;
                     while batch.len() < 32 {
                         match writer_rx.try_recv() {
-                            Ok(req) => batch.push(req),
+                            Ok(WriterCmd::Tx(req)) => batch.push(req),
+                            Ok(WriterCmd::Maintenance(reply)) => {
+                                pending_maint = Some(reply);
+                                break;
+                            }
                             Err(_) => break,
                         }
                     }
@@ -165,45 +182,47 @@ impl Store {
                             let res = run_single_tx(&mut conn, req.op);
                             let _ = req.reply.send(res);
                         }
-                        continue;
+                    } else {
+                        // Group Commit: one BEGIN IMMEDIATE ... COMMIT with SAVEPOINT per op so
+                        // one failing operation never rolls back sibling writes in the batch.
+                        match conn.execute_batch("BEGIN IMMEDIATE") {
+                            Err(e) => {
+                                let msg = e.to_string();
+                                for req in batch.drain(..) {
+                                    let _ = req.reply.send(Err(StoreError::Invalid(msg.clone())));
+                                }
+                            }
+                            Ok(()) => {
+                                let mut replies = Vec::with_capacity(batch.len());
+                                for (idx, req) in batch.drain(..).enumerate() {
+                                    let sp = format!("sp_{idx}");
+                                    let _ = conn.execute_batch(&format!("SAVEPOINT {sp}"));
+                                    let res = (req.op)(&mut conn);
+                                    if res.is_ok() {
+                                        let _ = conn.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
+                                    } else {
+                                        let _ = conn.execute_batch(&format!(
+                                            "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+                                        ));
+                                    }
+                                    replies.push((req.reply, res));
+                                }
+                                let commit_res = conn.execute_batch("COMMIT");
+                                for (reply, op_res) in replies {
+                                    match (&commit_res, op_res) {
+                                        (Ok(()), r) => {
+                                            let _ = reply.send(r);
+                                        }
+                                        (Err(ce), _) => {
+                                            let _ = reply.send(Err(StoreError::Invalid(ce.to_string())));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-
-                    // Group Commit: one BEGIN IMMEDIATE ... COMMIT with SAVEPOINT per op so
-                    // one failing operation never rolls back sibling writes in the batch.
-                    match conn.execute_batch("BEGIN IMMEDIATE") {
-                        Err(e) => {
-                            let msg = e.to_string();
-                            for req in batch.drain(..) {
-                                let _ = req.reply.send(Err(StoreError::Invalid(msg.clone())));
-                            }
-                        }
-                        Ok(()) => {
-                            let mut replies = Vec::with_capacity(batch.len());
-                            for (idx, req) in batch.drain(..).enumerate() {
-                                let sp = format!("sp_{idx}");
-                                let _ = conn.execute_batch(&format!("SAVEPOINT {sp}"));
-                                let res = (req.op)(&mut conn);
-                                if res.is_ok() {
-                                    let _ = conn.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
-                                } else {
-                                    let _ = conn.execute_batch(&format!(
-                                        "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
-                                    ));
-                                }
-                                replies.push((req.reply, res));
-                            }
-                            let commit_res = conn.execute_batch("COMMIT");
-                            for (reply, op_res) in replies {
-                                match (&commit_res, op_res) {
-                                    (Ok(()), r) => {
-                                        let _ = reply.send(r);
-                                    }
-                                    (Err(ce), _) => {
-                                        let _ = reply.send(Err(StoreError::Invalid(ce.to_string())));
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(reply) = pending_maint {
+                        let _ = reply.send(run_maintenance(&conn));
                     }
                 }
             })?;
@@ -250,7 +269,7 @@ impl Store {
             Err(e) => Err(e),
         });
         self.writer_tx
-            .send(WriteRequest { op, reply: done_tx })
+            .send(WriterCmd::Tx(WriteRequest { op, reply: done_tx }))
             .await
             .map_err(|_| StoreError::WriterClosed)?;
         done_rx.await.map_err(|_| StoreError::WriterClosed)??;
@@ -286,6 +305,17 @@ impl Store {
             Ok(())
         })
         .await
+    }
+
+    /// Idle SQLite WAL maintenance (`DatabaseMaintenance.ts` parity):
+    /// runs non-blocking `PRAGMA wal_checkpoint(PASSIVE)` and `PRAGMA optimize` outside any tx.
+    pub async fn run_idle_maintenance(&self) -> Result<(i64, i64, i64), StoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriterCmd::Maintenance(tx))
+            .await
+            .map_err(|_| StoreError::WriterClosed)?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
     /// Adaptive time-bounded `PRAGMA incremental_vacuum` (4ms budget matching T3 `DatabaseStorage.ts`).
@@ -578,6 +608,15 @@ impl Store {
             .await?;
         self.vault.decrypt(key, &ct, &nonce)
     }
+}
+
+fn run_maintenance(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
+    let (busy, log_frames, checkpointed): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    conn.execute_batch("PRAGMA optimize;")?;
+    Ok((busy, log_frames, checkpointed))
 }
 
 fn run_single_tx(conn: &mut Connection, op: WriteOp) -> Result<(), StoreError> {

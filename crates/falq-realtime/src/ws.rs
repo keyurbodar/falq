@@ -112,9 +112,20 @@ async fn handle_ws_connection(
 ) -> Result<(), yawc::WebSocketError> {
     let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(256);
     let mut forwarders: HashMap<String, JoinHandle<()>> = HashMap::new();
+    // Server heartbeat (T3 socketHeartbeat.ts parity): 25s Ping + 10s Pong timeout.
+    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(25));
+    ping_interval.tick().await;
+    let mut awaiting_pong = false;
 
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if awaiting_pong {
+                    break;
+                }
+                awaiting_pong = true;
+                socket.send(Frame::ping(bytes::Bytes::from_static(b"falq"))).await?;
+            }
             maybe_out = out_rx.recv() => {
                 let Some(ev) = maybe_out else {
                     break;
@@ -127,6 +138,7 @@ async fn handle_ws_connection(
                 };
                 match frame.opcode() {
                     OpCode::Text => {
+                        awaiting_pong = false;
                         handle_client_text(
                             frame.payload(),
                             &mut socket,
@@ -136,7 +148,14 @@ async fn handle_ws_connection(
                             &mut forwarders,
                         ).await?;
                     }
-                    OpCode::Binary | OpCode::Continuation | OpCode::Ping | OpCode::Pong => {}
+                    OpCode::Pong => {
+                        awaiting_pong = false;
+                    }
+                    OpCode::Ping => {
+                        awaiting_pong = false;
+                        socket.send(Frame::pong(frame.into_payload())).await?;
+                    }
+                    OpCode::Binary | OpCode::Continuation => {}
                     OpCode::Close => break,
                 }
             }
@@ -243,8 +262,21 @@ async fn handle_client_text(
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
-                                if tx.send(ev).await.is_err() {
-                                    break;
+                                // Non-blocking LiveStreamBudget backpressure: a stalled slow client
+                                // gets a clean `history_gap` instead of stalling broadcast fan-out.
+                                match tx.try_send(ev) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        let gap = EventFrame {
+                                            channel: ch_name.clone(),
+                                            epoch: ep_name.clone(),
+                                            offset: 0,
+                                            event: "history_gap".to_owned(),
+                                            data: bytes::Bytes::from_static(b"{}"),
+                                        };
+                                        let _ = tx.try_send(gap);
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -255,9 +287,7 @@ async fn handle_client_text(
                                     event: "history_gap".to_owned(),
                                     data: bytes::Bytes::from_static(b"{}"),
                                 };
-                                if tx.send(gap).await.is_err() {
-                                    break;
-                                }
+                                let _ = tx.try_send(gap);
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }

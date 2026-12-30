@@ -1,7 +1,14 @@
 import { Slots, Tokens } from "@falq/sdk";
 import { projectSummary, threadSummary } from "../plugins/hostModels";
 import { HostOutlet, HostSlot } from "../plugins/hostOutlets";
-import { TitleBarItems, TitleBarTitleOutlet } from "../plugins/shellOutlets";
+import { GoalPursuitCard } from "./chat/GoalPursuitCard";
+import { MissingDirectoryBanner } from "./MissingDirectoryBanner";
+import {
+  SessionStripViewOutlet,
+  TitleBarItems,
+  TitleBarTitleOutlet,
+  TitleBarViewOutlet,
+} from "../plugins/shellOutlets";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -3992,6 +3999,11 @@ export default function ChatView(props: ChatViewProps) {
           </div>
         ) : null}
         <ThreadNow key={routeThreadKey} attention={attentionNow} work={workNow} goal={goalNow} />
+        {activeThreadShell?.goal ? (
+          <div className="chat-content-lane px-4 pb-2">
+            <GoalPursuitCard goal={activeThreadShell.goal as unknown as Record<string, unknown>} />
+          </div>
+        ) : null}
         {threadStatusLine}
         {hasQueuedTurns ? queuedRunsControl : null}
         {missingWorkspace !== null && activeThreadRef !== null ? (
@@ -4237,6 +4249,11 @@ export default function ChatView(props: ChatViewProps) {
                 {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
                 <TitleBarItems side="left" />
                 <TitleBarTitleOutlet>
+                  <TitleBarViewOutlet
+                    title={passed?.title ?? activeThread.title}
+                    thread={extensionThread()}
+                    project={activeProject ? projectSummary(activeProject) : null}
+                  >
                   <ChatHeader
                     activeThreadEnvironmentId={activeThread.environmentId}
                     activeThreadId={activeThread.id}
@@ -4258,6 +4275,7 @@ export default function ChatView(props: ChatViewProps) {
                       : { onNewThreadInProject: handleNewThreadInActiveProjectStable })}
                     {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
                   />
+                  </TitleBarViewOutlet>
                 </TitleBarTitleOutlet>
                 <HostSlot
                   slot={Slots.HeaderActions}
@@ -4268,6 +4286,14 @@ export default function ChatView(props: ChatViewProps) {
             )}
           </HostOutlet>
         )}
+        <SessionStripViewOutlet />
+        {!embedded && activeProject?.workspaceRoot ? (
+          <MissingDirectoryBanner
+            path={activeProject.workspaceRoot}
+            projectId={activeProject.id}
+            threadId={activeThread.id}
+          />
+        ) : null}
 
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas

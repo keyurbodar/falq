@@ -1,4 +1,10 @@
-import { type SidebarProps, Slots, Tokens } from "@falq/sdk";
+import {
+  type ProjectSummary,
+  type SidebarProps,
+  Slots,
+  type ThreadSummary,
+  Tokens,
+} from "@falq/sdk";
 import { scopeProjectRef } from "@falq/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@falq/client-runtime/state/models";
 import { useAtomValue } from "@effect/atom-react";
@@ -180,6 +186,158 @@ export function HeaderActionOutlet({
       })}
     >
       {() => children}
+    </HostOutlet>
+  );
+}
+
+/** Pi Roam chrome outlet for `Tokens.RailView` (`shell.railView`). Zero-cost when no plugin extends it. */
+export function RailViewOutlet({ children }: { readonly children: ReactNode }) {
+  return useTokenExtended(Tokens.RailView) ? (
+    <FilledRailViewOutlet>{children}</FilledRailViewOutlet>
+  ) : (
+    children
+  );
+}
+
+function FilledRailViewOutlet({ children }: { readonly children: ReactNode }) {
+  const threads = useVisibleThreadShells().map(threadSummary);
+  const projects = useProjects().map(projectSummary);
+  const activeThreadId = publicTargetId(useThreadRouteTarget());
+  const open = useSidebarVisibility();
+  const openThread = useOpenPublicThread();
+  return (
+    <HostOutlet
+      token={Tokens.RailView}
+      model={() => ({ threads, projects, activeThreadId, collapsed: !open, openThread })}
+    >
+      {() => children}
+    </HostOutlet>
+  );
+}
+
+/** Pi Roam chrome outlet for `Tokens.RailFoot` (`shell.railFoot`). Zero-cost when no plugin extends it. */
+export function RailFootOutlet({
+  accountLabel = null,
+  version = null,
+  children,
+}: {
+  readonly accountLabel?: string | null;
+  readonly version?: string | null;
+  readonly children: ReactNode;
+}) {
+  return useTokenExtended(Tokens.RailFoot) ? (
+    <FilledRailFootOutlet accountLabel={accountLabel} version={version}>
+      {children}
+    </FilledRailFootOutlet>
+  ) : (
+    children
+  );
+}
+
+function FilledRailFootOutlet({
+  accountLabel,
+  version,
+  children,
+}: {
+  readonly accountLabel: string | null;
+  readonly version: string | null;
+  readonly children: ReactNode;
+}) {
+  const primaryEnvironmentId = useAtomValue(primaryEnvironmentIdAtom);
+  const phase = useEnvironmentConnection(primaryEnvironmentId).connection?.phase ?? null;
+  return (
+    <HostOutlet
+      token={Tokens.RailFoot}
+      model={() => ({
+        connectionState: connectionSummary(phase),
+        accountLabel,
+        version,
+      })}
+    >
+      {() => children}
+    </HostOutlet>
+  );
+}
+
+/** Pi Roam chrome outlet for `Tokens.TitleBarView` (`shell.titleBarView`). */
+export function TitleBarViewOutlet({
+  title,
+  thread,
+  project,
+  connectionState,
+  children,
+}: {
+  readonly title: string;
+  readonly thread: ThreadSummary | null;
+  readonly project: ProjectSummary | null;
+  readonly connectionState?: "connected" | "connecting" | "disconnected";
+  readonly children: ReactNode;
+}) {
+  return (
+    <HostOutlet
+      token={Tokens.TitleBarView}
+      model={() => ({
+        title,
+        thread,
+        project,
+        ...(connectionState === undefined ? {} : { connectionState }),
+      })}
+    >
+      {() => children}
+    </HostOutlet>
+  );
+}
+
+/** Pi Roam chrome outlet for `Tokens.PaneTab` (`shell.paneTab`). */
+export function PaneTabOutlet({
+  id,
+  label,
+  active,
+  dirty,
+  onSelect,
+  onClose,
+  children,
+}: {
+  readonly id: string;
+  readonly label: string;
+  readonly active: boolean;
+  readonly dirty?: boolean;
+  readonly onSelect: () => void;
+  readonly onClose?: () => void;
+  readonly children: ReactNode;
+}) {
+  return (
+    <HostOutlet
+      token={Tokens.PaneTab}
+      model={() => ({
+        id,
+        label,
+        active,
+        ...(dirty === undefined ? {} : { dirty }),
+        onSelect,
+        ...(onClose === undefined ? {} : { onClose }),
+      })}
+    >
+      {() => children}
+    </HostOutlet>
+  );
+}
+
+/** Pi Roam chrome outlet for `Tokens.SessionStripView` (`shell.sessionStripView`). Renders nothing when unused. */
+export function SessionStripViewOutlet() {
+  return useTokenExtended(Tokens.SessionStripView) ? <FilledSessionStripViewOutlet /> : null;
+}
+
+function FilledSessionStripViewOutlet() {
+  const threads = useVisibleThreadShells().map(threadSummary);
+  const activeThreadId = publicTargetId(useThreadRouteTarget());
+  const openThread = useOpenPublicThread();
+  return (
+    <HostOutlet
+      token={Tokens.SessionStripView}
+      model={() => ({ threads, activeThreadId, openThread })}
+    >
+      {() => null}
     </HostOutlet>
   );
 }

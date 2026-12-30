@@ -270,7 +270,7 @@ import {
 import { Slots } from "@falq/sdk";
 import { setThreadTraversal } from "../plugins/coreCommands";
 import { IconOutlet } from "../plugins/iconOutlet";
-import { SidebarSlotOutlet } from "../plugins/shellOutlets";
+import { RailFootOutlet, RailViewOutlet, SidebarSlotOutlet } from "../plugins/shellOutlets";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
@@ -3752,6 +3752,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
       <SidebarSlotOutlet slot={Slots.SidebarHeader} />
+      <RailViewOutlet>
       <SidebarContent
         ref={sidebarContentRef}
         className={cn(
@@ -4475,8 +4476,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         </SidebarGroup>
         <SidebarSlotOutlet slot={Slots.SidebarSections} />
       </SidebarContent>
+      </RailViewOutlet>
       <SidebarSlotOutlet slot={Slots.SidebarFooter} />
-      <SidebarChromeFooter isElectron={isElectron} />
+      <RailFootOutlet>
+        <SidebarChromeFooter isElectron={isElectron} />
+      </RailFootOutlet>
     </SidebarFolderDrop>
   );
 }

@@ -1,5 +1,6 @@
 import { Tokens } from "@falq/sdk";
 import { HostOutlet } from "~/plugins/hostOutlets";
+import { PaneTabOutlet } from "~/plugins/shellOutlets";
 import {
   ExtensionPanelTabContent,
   ExtensionPanelTabs,
@@ -1188,7 +1189,16 @@ function RightPanelTab(
         isDragging && "relative z-10",
       )}
     >
-      {content}
+      <PaneTabOutlet
+        id={surface.id}
+        label={title}
+        active={props.active}
+        {...(props.pending ? { dirty: true } : {})}
+        onSelect={() => onActivate(surface, false)}
+        onClose={() => onClose(surface)}
+      >
+        {content}
+      </PaneTabOutlet>
     </div>
   );
 }

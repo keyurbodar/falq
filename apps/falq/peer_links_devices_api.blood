@@ -635,9 +635,61 @@ priv fn handle_w4_peer_links_pair_link(
     let url = w4_json_str(body, "url").trim()
     let machine_id = w4_json_str(body, "machine_id").trim()
     let token = w4_json_str(body, "token")
+    let req_peer_id = w4_json_str(body, "peer_id").trim()
+    if req_peer_id.is_empty() { req_peer_id = w4_json_str(body, "peerId").trim() }
+    let req_env_id = w4_json_str(body, "environment_id").trim()
+    if req_env_id.is_empty() { req_env_id = w4_json_str(body, "environmentId").trim() }
+    let req_access = w4_json_str(body, "access").trim()
+
+    // Support direct peer-link confirmation/access update ({ peer_id / environment_id, access })
+    // from T3-compatible Web & Android clients alongside code-based pairing ({ code, name }).
+    if code.is_empty() && (!req_peer_id.is_empty() || !req_env_id.is_empty()) {
+        let now_ms = wall_ms()
+        let links = w4_load_peer_links(fx)
+        let target_idx: Option<u64> = .None
+        for i in 0u64..links.len() {
+            if (!req_peer_id.is_empty() && links[i].id == req_peer_id) || (!req_env_id.is_empty() && (links[i].id == req_env_id || links[i].machine_id == req_env_id)) {
+                target_idx = .Some(i)
+                break
+            }
+        }
+        let linked = if target_idx is .Some(idx) {
+            let updated = links[idx].clone()
+            updated.status = if !req_access.is_empty() { "paired" } else { "paired" }
+            if !name.is_empty() { updated.name = name.clone() }
+            if !url.is_empty() && w4_is_valid_http_url(url) { updated.url = url.clone() }
+            links[idx] = updated.clone()
+            updated
+        } else {
+            let new_id = if !req_peer_id.is_empty() && w4_is_safe_id(req_peer_id) { req_peer_id.clone() } else { w4_random_id("peer") }
+            let eff_name = if !name.is_empty() { name.clone() } else if !req_env_id.is_empty() { req_env_id.clone() } else { new_id.clone() }
+            let created = Wave4StoredPeerLink {
+                id: new_id,
+                name: eff_name,
+                url: if w4_is_valid_http_url(url) { url.clone() } else { "" },
+                machine_id: if !req_env_id.is_empty() { req_env_id.clone() } else { machine_id.clone() },
+                token: "",
+                has_token: false,
+                status: "paired",
+                paired_at_ms: now_ms,
+                expires_at_ms: 0i64,
+            }
+            links.push(created.clone())
+            created
+        }
+        let count = links.len()
+        if w4_save_peer_links(fx, links) is .Err(e) {
+            return http.Response.error_json(500u16, "db_error", std.text.show(e))
+        }
+        w4_broadcast_peer_links_updated(fx, "pair_link", linked.id, count)
+        return http.Response.json(200u16, Wave4PeerLinkReply {
+            ok: true,
+            link: w4_to_peer_view(linked),
+        })
+    }
 
     if code.is_empty() {
-        return http.Response.error_json(400u16, "bad_request", "code is required")
+        return http.Response.error_json(400u16, "bad_request", "code (or peer_id/environment_id) is required")
     }
     if name.is_empty() || name.len() > 128u64 {
         return http.Response.error_json(400u16, "bad_request", "name is required (1..128 chars)")

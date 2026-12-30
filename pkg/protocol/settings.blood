@@ -2,7 +2,7 @@
 /// `bin/falq`, Web, Android, and iOS. Automatically strips legacy/unused cloud/Clerk/Electron keys.
 namespace protocol
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct FalqSettings {
     // Appearance & Theme
     pub appearance: str = "system"

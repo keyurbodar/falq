@@ -1,58 +1,13 @@
-/// The types that an extension is written against, and what `ext_check` finds beyond the manifest.
+/// Thin wrapper around `pkg/ext/docs_types.blood` for `.falq-types/`, `tsconfig.json`,
+/// `theme.json` validation, and Bun UI typechecking (`ext_check`).
 namespace falq
 
-/// Inside the directory of the user's extensions. It starts with a dot, so nobody takes it for an extension.
-priv const EXT_TYPES_DIR: str = ".falq-types"
+/// Editor `tsconfig.json` template written for new UI extensions.
+priv const EXT_TSCONFIG: str = ext.EXT_TSCONFIG
 
-/// The SDK's types together with ours of React, for an extension that has no `@types/react`.
-priv const EXT_SDK_REACT_DTS: str = """
-/// <reference path="./react.d.ts" />
-export * from "./sdk";
-"""
-
-/// How the editor of whoever writes the extension finds the types. `ext_check` has settings of its own.
-priv const EXT_TSCONFIG: str = """
-{
-  "compilerOptions": {
-    "target": "ESNext",
-    "module": "ESNext",
-    "moduleResolution": "bundler",
-    "jsx": "react-jsx",
-    "lib": ["ESNext", "DOM", "DOM.Iterable"],
-    "strict": true,
-    "noEmit": true,
-    "skipLibCheck": true,
-    "allowImportingTsExtensions": true,
-    "resolveJsonModule": true,
-    "types": [],
-    "paths": { "@falq/sdk": ["../.falq-types/sdk.d.ts"] }
-  },
-  // Leave react.d.ts out once you install @types/react.
-  "include": ["ui/**/*", "../.falq-types/react.d.ts"]
-}
-"""
-
-/// Writes the type files under `home`, those that are not there as this version has them, and returns their directory.
+/// Writes `.falq-types/` under `home`'s extensions directory and returns its path.
 pub fn write_ext_types(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = std.path.join(agent.extensions_dir(home), EXT_TYPES_DIR)
-    std.sys.Fs.make_dir_all(dir)?
-    for (name, text) in [("sdk.d.ts", EXT_SDK_DTS), ("sdk-react.d.ts", EXT_SDK_REACT_DTS), ("react.d.ts", EXT_REACT_DTS), ("falq-lua.d.lua", EXT_LUA_DTS)] {
-        let path = std.path.join(dir, name)
-        if (std.sys.Fs.read_text(path) ?? "") != text { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
-    }
-    dir
-}
-
-/// Whether TypeScript finds React's own types from `dir`.
-priv fn has_react_types(dir: str) -> bool needs { std.sys.Fs } {
-    let at = dir.clone()
-    while true {
-        if std.sys.Fs.exists(std.path.join(at, "node_modules/@types/react")) ?? false { return true }
-        let up = std.path.normalize(std.path.join(at, ".."))
-        if up == at { return false }
-        at = up
-    }
-    false
+    ext.write_ext_types_into(agent.extensions_dir(home))?
 }
 
 priv struct ExtFindings {
@@ -61,8 +16,7 @@ priv struct ExtFindings {
     pub types_checked: bool = false
 }
 
-/// What is wrong with the theme and the UI of `e`. Also brings the type files up to date, for the editor as much as for
-/// this check.
+/// Validates the theme, mobile safety, and TypeScript UI of `e`, keeping `.falq-types/` up to date.
 priv fn check_ext_parts(home: str, e: agent.ExtensionManifest, base_env: Vec<str>) -> ExtFindings needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
     let types = try { write_ext_types(home)? } catch {
         std.sys.IoError { path, kind } => fail tool_error("ext_check", "cannot write ${path}: ${kind}")
@@ -73,7 +27,8 @@ priv fn check_ext_parts(home: str, e: agent.ExtensionManifest, base_env: Vec<str
     if e.ui.entry.is_empty() { return out }
     let .Some(bun) = agent.find_bun(base_env.view_of()) else { return out }
     let builder = agent.ExtBuilder { data_dir: default_ext_data_dir(home), bun: bun, base_env: base_env.clone() }
-    let found = try { builder.check_extension_ui(e.path, std.path.join(types, if has_react_types(e.path) { "sdk.d.ts" } else { "sdk-react.d.ts" }))? } catch {
+    let sdk_dts = std.path.join(types, if ext.has_react_types(e.path) { "sdk.d.ts" } else { "sdk-react.d.ts" })
+    let found = try { builder.check_extension_ui(e.path, sdk_dts)? } catch {
         agent.ExtBuildError { message, .. } => fail tool_error("ext_check", message)
     }
     out.diagnostics.append_move(found)
@@ -81,49 +36,11 @@ priv fn check_ext_parts(home: str, e: agent.ExtensionManifest, base_env: Vec<str
     out
 }
 
-// ---- themes ----
-
-/// What the web app could not use of the theme at `path`.
+/// Validates `theme.json` via `ext.check_theme_file` and converts findings to `agent.ExtDiagnostic`.
 priv fn check_theme_file(path: str) -> Vec<agent.ExtDiagnostic> needs { std.sys.Fs } {
-    let file = std.path.file_name(path) ?? path.clone()
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, .. } => return [theme_finding(file, "cannot be read: ${kind}")]
-        std.Malformed { .. } => return [theme_finding(file, "not UTF-8 text")]
-    }
-    let theme = std.json.Value.parse(text) catch { std.json.Bad { .. } => return [theme_finding(file, "not valid JSON")] }
-    if !theme.is_object() { return [theme_finding(file, "not a JSON object")] }
     let out: Vec<agent.ExtDiagnostic> = []
-    let has_variant = false
-    for variant in ["light", "dark"] {
-        let .Some(tokens) = theme.get_view(variant) else { continue }
-        has_variant = true
-        if tokens is .Object { keys, values } {
-            for i in 0u64..keys.len() {
-                let (name, value) = (keys.get(i).clone(), values.get(i).as_str())
-                if !is_theme_token(name) { out.push(theme_finding(file, "${variant}.${name}: not the name of a CSS variable")) }
-                if !(value is .Some(v) && is_theme_value(v)) { out.push(theme_finding(file, "${variant}.${name}: must be a string with a color, a length or a list of fonts")) }
-            }
-        } else {
-            out.push(theme_finding(file, "'${variant}' must be an object of CSS variables and their values"))
-        }
+    for d in ext.check_theme_file(path) {
+        out.push(agent.ExtDiagnostic { file: d.file.clone(), code: d.code.clone(), message: d.message.clone() })
     }
-    if !has_variant { out.push(theme_finding(file, "needs a \"light\" or a \"dark\" object, such as {\"dark\": {\"background\": \"#111111\"}}")) }
     out
-}
-
-priv fn theme_finding(file: str, message: str) -> agent.ExtDiagnostic { agent.ExtDiagnostic { file: file.clone(), code: "theme", message: message.clone() } }
-
-/// `cardForeground`, `card-foreground` or `--card-foreground`.
-priv fn is_theme_token(name: str) -> bool {
-    let bare = std.bytes.of_str(if name.starts_with("--") { name[2u64..name.len()].clone() } else { name.clone() })
-    if bare.is_empty() || bare[bare.len() - 1u64] == '-' { return false }
-    is_ascii_letter(bare[0u64]) && !bare.any({ b => !(is_ascii_letter(b) || (b >= '0' && b <= '9') || b == '-') })
-}
-
-priv fn is_ascii_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
-
-/// Whether `value` is literal. The web app, which knows every color, has the last word.
-priv fn is_theme_value(value: str) -> bool {
-    let text = std.text.ascii_lower_str(value.trim())
-    !text.is_empty() && !["var(", "url(", "calc(", ";", "{", "}"].any({ s => text.contains(s) })
 }

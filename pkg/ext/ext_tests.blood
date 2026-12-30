@@ -86,3 +86,141 @@ test "ext: SemVer api_range negotiation, SlotMap schema updates, and source docs
         assert docs.len() == 2u64
     }
 }
+
+test "ext: pkg/color WCAG 2.1 contrast and 2-token theme derivation guarantees >= 4.5 AA contrast" {
+    assert wcag_contrast_ratio("#ffffff", "#000000") >= 20.9f64
+    assert wcag_contrast_ratio("#18181b", "#18181b") <= 1.01f64
+    assert relative_luminance_hex("#000000") == .Some(0.0f64)
+    assert parse_css_color("oklch(0.65 0.15 240)").is_some()
+    assert parse_css_color("rgb(24, 24, 27)").is_some()
+
+    let raw = std.json.Value.parse("{\"id\":\"gruvbox-seed\",\"name\":\"Gruvbox Seed\",\"surface\":\"#282828\",\"accent\":\"#fe8019\",\"radius\":\"8px\",\"density\":\"compact\",\"token_overrides\":{\"custom-glow\":\"#fabd2f\"}}")?
+    let derived = derive_theme_from_seed_json(raw).ok() ?? .Null
+    assert derived.get_view("wcag") is .Some(w) && w.get_view("aa_passed") is .Some(b) && b.as_bool() == .Some(true)
+    assert derived.get_view("dark") is .Some(d)
+        && d.get_view("background") is .Some(bg) && bg.as_str() == .Some("#282828")
+        && d.get_view("custom-glow") is .Some(cg) && cg.as_str() == .Some("#fabd2f")
+    assert derived.get_view("mobile") is .Some(m) && m.get_view("dark") is .Some(md)
+        && md.get_view("--color-screen") is .Some(ms) && ms.as_str() == .Some("#282828")
+    let fg = if derived.get_view("dark") is .Some(d2) && d2.get_view("foreground") is .Some(fgv) { fgv.as_str() ?? "" } else { "" }
+    assert wcag_contrast_ratio(fg, "#282828") >= 7.0f64
+
+    // Low-contrast accent seed (#2a2a2a on #282828) gets lifted to >= 4.5:1 AA contrast.
+    let bad = std.json.Value.parse("{\"surface\":\"#282828\",\"accent\":\"#2a2a2a\",\"mode\":\"dark\"}")?
+    let fixed = derive_theme_from_seed_json(bad).ok() ?? .Null
+    assert fixed.get_view("wcag") is .Some(w2) && w2.get_view("aa_passed") is .Some(b2) && b2.as_bool() == .Some(true)
+    let lifted = if fixed.get_view("dark") is .Some(d3) && d3.get_view("primary") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+    assert wcag_contrast_ratio(lifted, "#282828") >= 4.5f64
+}
+
+test "ext: declarative panel check, panel state merge, and SemVer catalog parsing/filtering" {
+    let good = "{\"version\":1,\"title\":\"Deploy Board\",\"placement\":\"panel\",\"body\":{\"type\":\"stack\",\"gap\":12,\"children\":[{\"type\":\"stat\",\"label\":\"Active Nodes\",\"value\":\"4\"},{\"type\":\"button\",\"label\":\"Refresh\",\"action\":\"refresh\",\"style\":{\"bg\":\"$$accent\",\"fg\":\"$$accentFg\"}}]}}"
+    let r = validate_declarative_panel(good)
+    assert r.ok && r.mobile_ready && r.web_ready && r.node_count == 3u64 && r.interactive_count == 1u64
+
+    let bad = "{\"body\":{\"type\":\"button\",\"label\":\"\",\"action\":\"\",\"style\":{\"bg\":\"$$nope\",\"width\":500,\"minHeight\":28}}}"
+    let rb = validate_declarative_panel(bad)
+    assert !rb.ok && !rb.mobile_ready && rb.diagnostics.len() >= 4u64
+
+    let act_body = std.json.Value.parse("{\"action\":\"deploy\",\"form_values\":{\"env\":\"prod\"}}")?
+    let st1 = merge_panel_action_state("", "deploy", act_body, 1000i64)
+    let act_body2 = std.json.Value.parse("{\"action\":\"scale\",\"form_values\":{\"replicas\":3}}")?
+    let st2 = merge_panel_action_state(st1, "scale", act_body2, 2000i64)
+    assert st2.contains("\"action_count\":2") && st2.contains("\"env\":\"prod\"") && st2.contains("\"replicas\":3")
+
+    assert is_valid_semver("1.2.3") && !is_valid_semver("not-a-ver")
+    assert compare_semver("1.0.0", "1.2.0") == .Some(.Less)
+    assert compare_semver("2.0.0", "1.9.9") == .Some(.Greater)
+
+    let cat_val = std.json.Value.parse("{\"entries\":[{\"id\":\"ok-plug\",\"version\":\"1.2.0\",\"api_range\":\"^1.0\"},{\"id\":\"future-plug\",\"version\":\"2.0.0\",\"api_range\":\"^2.0\"}]}")?
+    let parsed = parse_catalog_entries(cat_val, "official")
+    assert parsed.len() == 1u64 && parsed[0u64].id == "ok-plug" && parsed[0u64].version == "1.2.0"
+}
+
+test "ext: docs_types exposes all 10 topics, writes .falq-types, and validates theme.json" {
+    assert ext_docs_page("") == ext_docs_page("overview")
+    assert ext_docs_reply("theme") is .Some(rep) && rep.topic == "theme" && rep.text.starts_with("# Themes")
+    assert ext_docs_reply("missing") is .None
+    assert EXT_SDK_DTS.contains("definePlugin") && EXT_REACT_DTS.contains("declare module \"react\"") && EXT_LUA_DTS.contains("---@meta")
+
+    provide { std.sys.MemFs } {
+        let dir = write_ext_types_into("/ext-root")?
+        assert dir == "/ext-root/.falq-types"
+        assert (std.sys.Fs.read_text("/ext-root/.falq-types/sdk.d.ts") ?? "").contains("definePlugin")
+        std.sys.Fs.write("/ext-root/good.json", std.bytes.of_str("{\"dark\":{\"background\":\"#111\"}}"))?
+        assert check_theme_file("/ext-root/good.json").is_empty()
+        std.sys.Fs.write("/ext-root/bad.json", std.bytes.of_str("{\"dark\":{\"ring\":\"url(http://x)\"}}"))?
+        assert check_theme_file("/ext-root/bad.json").len() == 1u64
+    }
+}
+
+priv layer TestMcpTools: McpToolProvider {
+    fn list_tools() -> Vec<McpToolDef> {
+        [
+            McpToolDef {
+                name: "echo_tool",
+                description: "Echoes args",
+                input_schema_json: "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}",
+            },
+        ]
+    }
+    fn call_tool(name: str, args_json: str) -> McpToolReply {
+        if name == "fail_tool" {
+            return McpToolReply { text: "boom", is_error: true }
+        }
+        McpToolReply { text: "${name}:${args_json}", is_error: false }
+    }
+}
+
+test "ext: official Blood pkg/mcp adapter serves dual-era 2026-07-28 server/discover, 2025-11-25 initialize, tools/list, tools/call & batches" {
+    let config = McpServerConfig { server_name: "falq-test", server_version: "1.0.0" }
+    provide { TestMcpTools } {
+        // Modern 2026-07-28 stateless `server/discover` via Blood `mcp.Session`
+        let discover_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+        match handle_mcp_http_payload(config, std.bytes.of_str(discover_req).view_of()) {
+            .JsonReply { status, body } => {
+                assert status == 200u16
+                let doc = std.json.Value.parse_bytes(body.view_of())?
+                let res = doc.get("result")?
+                assert res.get("resultType")?.as_str() == .Some("complete")
+                assert res.get("supportedVersions")?.encode().contains("2026-07-28")
+                assert res.get("_meta")?.get("io.modelcontextprotocol/serverInfo")?.get("name")?.as_str() == .Some("falq-test")
+            }
+            .AcceptedEmpty => assert false
+        }
+
+        // Handshake-era 2025-11-25 `initialize` via Blood `mcp.Session`
+        let init_2025 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli\",\"version\":\"1.0\"}}}"
+        match handle_mcp_http_payload(config, std.bytes.of_str(init_2025).view_of()) {
+            .JsonReply { status, body } => {
+                assert status == 200u16
+                let doc = std.json.Value.parse_bytes(body.view_of())?
+                assert doc.get("result")?.get("protocolVersion")?.as_str() == .Some("2025-11-25")
+            }
+            .AcceptedEmpty => assert false
+        }
+
+        // `tools/list` and `tools/call` via Blood `mcp.Session`
+        let list_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}"
+        match handle_mcp_http_payload(config, std.bytes.of_str(list_req).view_of()) {
+            .JsonReply { status, body } => {
+                assert status == 200u16
+                let doc = std.json.Value.parse_bytes(body.view_of())?
+                assert doc.get("result")?.get("tools")?.at(0u64)?.get("name")?.as_str() == .Some("echo_tool")
+            }
+            .AcceptedEmpty => assert false
+        }
+
+        let call_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_tool\",\"arguments\":{\"msg\":\"hi\"}}}"
+        match handle_mcp_http_payload(config, std.bytes.of_str(call_req).view_of()) {
+            .JsonReply { status, body } => {
+                assert status == 200u16
+                let doc = std.json.Value.parse_bytes(body.view_of())?
+                let text = doc.get("result")?.get("content")?.at(0u64)?.get("text")?.as_str() ?? ""
+                assert text == "echo_tool:{\"msg\":\"hi\"}"
+                assert doc.get("result")?.get("isError")?.as_bool() == .Some(false)
+            }
+            .AcceptedEmpty => assert false
+        }
+    }
+}

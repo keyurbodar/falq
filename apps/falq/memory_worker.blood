@@ -315,14 +315,25 @@ pub fn maybe_compact_thread(
         }
         transcript.push("\n")
     }
+    if is_compaction_overridden_since(db_ref, thread_id, now_ms) {
+        return false
+    }
     let prompt_msgs: Vec<agent.Message> = [agent.Message {
         role: "user",
         content: "Summarize the key facts, decisions, file paths, and open tasks from this conversation concisely:\n\n${transcript}",
     }]
-    let llm_res = try agent.Llm.complete("", "You produce concise, factual conversation compaction summaries.", prompt_msgs.view_of(), { _ => true })
+    let llm_res = try agent.Llm.complete("", "You produce concise, factual conversation compaction summaries.", prompt_msgs.view_of(), { _ =>
+        !is_compaction_overridden_since(db_ref, thread_id, now_ms)
+    })
+    if is_compaction_overridden_since(db_ref, thread_id, now_ms) {
+        return false
+    }
     let summary = match llm_res {
         .Ok(reply) => if reply.text.trim().is_empty() { "Compacted ${cut} messages." } else { reply.text.trim() }
         .Err(_) => "Compacted ${cut} messages."
+    }
+    if is_compaction_overridden_since(db_ref, thread_id, now_ms) {
+        return false
     }
     store.run_store< bool>(db_ref, { mut s =>
         (try s.save_compaction(store.ThreadCompaction {

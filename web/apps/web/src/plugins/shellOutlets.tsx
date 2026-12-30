@@ -155,6 +155,35 @@ export function TitleBarItems({ side }: { readonly side: "left" | "right" }) {
   return useHasExtensions() ? <PortalOutlet name={`titleBar.${side}`} /> : null;
 }
 
+/** Pi Roam semantic token outlet for `Tokens.HeaderAction` (`shell.headerAction`). */
+export function HeaderActionOutlet({
+  thread,
+  id,
+  label,
+  onPress,
+  children,
+}: {
+  readonly thread: EnvironmentThreadShell | null;
+  readonly id?: string;
+  readonly label?: string;
+  readonly onPress?: () => void;
+  readonly children: ReactNode;
+}) {
+  return (
+    <HostOutlet
+      token={Tokens.HeaderAction}
+      model={() => ({
+        thread: thread ? threadSummary(thread) : null,
+        ...(id === undefined ? {} : { id }),
+        ...(label === undefined ? {} : { label }),
+        ...(onPress === undefined ? {} : { onPress }),
+      })}
+    >
+      {() => children}
+    </HostOutlet>
+  );
+}
+
 const neverChanges = () => () => {};
 
 /** Falq's title, which stays mounted until an extension puts one of its own there. */

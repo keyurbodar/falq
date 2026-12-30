@@ -837,12 +837,16 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
+        let started_ms = wall_ms()
         publish_thread_event(fx, id, "compaction_started", std.json.encode(CompactionStartedWire { thread_id: id.clone() }))
         // The last exchange stays as it is.
-        let compacted = provide { GuidedLlm(asked.instructions.trim()) } { maybe_compact_thread(fx.db, id, wall_ms(), 1u64, 1u64, 2u64) }
+        let compacted = provide { GuidedLlm(asked.instructions.trim()) } { maybe_compact_thread(fx.db, id, started_ms, 1u64, 1u64, 2u64) }
+        let overridden = is_compaction_overridden_since(fx.db, id, started_ms)
         let row = store.run_store< Option<store.ThreadCompaction>>(db_ref) { mut s => s.latest_compaction(id) ?? .None }
-        let reply = CompactReply { ok: true, thread_id: id.clone(), compacted: compacted, through_seq: if row is .Some(c) { c.through_seq } else { 0i64 }, summary: if row is .Some(c) { c.summary_text.clone() } else { "" } }
-        publish_thread_event(fx, id, "compaction_completed", std.json.encode(reply))
+        let reply = CompactReply { ok: true, thread_id: id.clone(), compacted: compacted && !overridden, through_seq: if row is .Some(c) { c.through_seq } else { 0i64 }, summary: if row is .Some(c) { c.summary_text.clone() } else { "" } }
+        if !overridden {
+            publish_thread_event(fx, id, "compaction_completed", std.json.encode(reply))
+        }
         reply
     }
 

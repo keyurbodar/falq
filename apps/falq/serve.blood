@@ -122,6 +122,37 @@ priv fn run_routine(
 }
 
 /// Fires every durable workflow clock and scheduled routine that came due since `last_tick`.
+/// Claims and wakes all due durable workflow clocks (sleeps, retry backoffs, SuspendOnFailure auto-resumes).
+/// Runs under the `workflows` module gate so workflow timers still fire even when `routines` is disabled.
+priv fn run_workflow_clock_tick(
+    fx: FalqRuntime,
+    now_i64: i64,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    let due_clocks = store.run_store< Vec<store.WfClockRow>>(fx.db) { mut s =>
+        (try s.wf_claim_due_clocks(now_i64, 50i64)).ok() ?? []
+    }
+    for clk in due_clocks {
+        let _ = wf_fire_due_clock_and_advance(fx, clk)
+    }
+}
+
+/// Resumes durable workflow runs that were interrupted mid-flight (`running` or `compensating`) before a server restart.
+priv fn resume_incomplete_workflows(
+    fx: FalqRuntime,
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    let all_runs = store.run_store< Vec<store.WfRunRow>>(fx.db) { mut s =>
+        (try s.wf_list_runs(200i64, false)).ok() ?? []
+    }
+    let resumed: u64 = 0u64
+    for r in all_runs {
+        if r.status != "running" && r.status != "compensating" { continue }
+        if wf_advance_run(fx, r.run_id).is_ok() {
+            resumed += 1u64
+        }
+    }
+    resumed
+}
+
 priv fn run_routine_tick(
     fx: FalqRuntime,
     last_tick: std.sync.Atomic<u64>,
@@ -130,15 +161,7 @@ priv fn run_routine_tick(
     let last_ms = last_tick.swap(now_ms, std.sync.Ordering.Relaxed)
     let now_i64 = now_ms.to_i64()
 
-    // 1. Claim and wake all due durable workflow clocks (sleeps, retry backoffs, SuspendOnFailure auto-resumes).
-    let due_clocks = store.run_store< Vec<store.WfClockRow>>(fx.db) { mut s =>
-        (try s.wf_claim_due_clocks(now_i64, 50i64)).ok() ?? []
-    }
-    for clk in due_clocks {
-        let _ = wf_fire_due_clock_and_advance(fx, clk)
-    }
-
-    // 2. Evaluate due scheduled routines with single-lock batch ext load, persisted next_run_at_ms, circuit breaker, and guard commands.
+    // Evaluate due scheduled routines with single-lock batch ext load, persisted next_run_at_ms, circuit breaker, and guard commands.
     let (rs, exts) = store.run_store< (Vec<store.RoutineRow>, Vec<store.RoutineScheduleExtRow>)>(fx.db) { mut s =>
         (s.list_routines() ?? [], (try s.list_routine_schedule_exts()).ok() ?? [])
     }
@@ -209,6 +232,7 @@ priv fn routine_loop(
             run_routine_tick(fx, last_tick, now)
         }
         if check_builtin_module_enabled(fx, "workflows") {
+            run_workflow_clock_tick(fx, now.to_i64())
             maybe_tick_durable_v2_sleepers(fx, now.to_i64())
         }
         maybe_hibernation_sweep(fx, last_hib, now)
@@ -686,12 +710,13 @@ priv fn release_tls(move server: Option<tls.TlsServer>) {
 pub fn serve_falq(
     settings: ServeSettings,
     shared: store.Store,
+    quic_cfg: Option<QuicTunnelServerConfig> = .None,
 ) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let tls_files = tls_paths(std.os.args().view_of())?
     // Held only to block the signals before any thread starts, so that `stop_on_signal` alone sees them.
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { signals.close() ?? () }
-    let _ = run_falq(settings, shared, shared, .None, tls_files)?
+    let _ = run_falq(settings, shared, shared, .None, tls_files, quic_cfg)?
 }
 
 /// Runs one turn the way [[serve_falq]] would and prints it; false when it failed. The turn is kept in `shared`, which
@@ -702,7 +727,7 @@ pub fn ask_falq(
     secrets_db: store.Store,
     ask: AskRequest,
 ) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
-    run_falq(settings, shared, secrets_db, .Some(ask.clone()), .None)?
+    run_falq(settings, shared, secrets_db, .Some(ask.clone()), .None, .None)?
 }
 
 // Every closure in [[run_falq]] carries all that function holds, and the compiler takes at most 16 MiB of that from one
@@ -748,6 +773,7 @@ priv fn run_falq(
     secrets_db: store.Store,
     ask: Option<AskRequest>,
     tls_files: Option<(str, str)>,
+    quic_cfg: Option<QuicTunnelServerConfig>,
 ) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let secure = tls_files is .Some(_)
     let otlp = OtlpSettings.from_env()
@@ -914,7 +940,8 @@ priv fn run_falq(
                 let reaped = fx.children.reap_stale()
                 restore_harness_models(fx)
                 let resumed = resume_incomplete_turns(fx)
-                log_event(logs, .Info, "falq.serve", "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, reaped_children=${reaped}, inotify=${inotify_ok})")
+                let resumed_wfs = if check_builtin_module_enabled(fx, "workflows") { resume_incomplete_workflows(fx) } else { 0u64 }
+                log_event(logs, .Info, "falq.serve", "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, resumed_workflows=${resumed_wfs}, reaped_children=${reaped}, inotify=${inotify_ok})")
                 if secure {
                     log_event(logs, .Warn, "falq.serve", "serving over TLS, which cannot carry WebSockets yet: live updates over /ws, terminals and remote nodes are unavailable")
                 }
@@ -924,6 +951,15 @@ priv fn run_falq(
                     let t_memory = fork { memory_worker_task(mem_lane, cell) }
                     let t_routines = fork { routine_task(cell, routine_stop) }
                     let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub, terminal_wake) }
+                    let t_quic = fork {
+                        if quic_cfg is .Some(qcfg) {
+                            try {
+                                serve_quic_tunnels(qcfg, registry, terms, shared, hub, watch_stop)?
+                            } catch {
+                                std.sys.IoError { path, .. } => log_event(logs, .Warn, "falq.quic", "quic tunnel io error (${path})")
+                            }
+                        }
+                    }
                     let t_mcp = fork {
                         provide { std.sys.Env.Fixed(env_snap.clone()) } {
                             connect_mcp_servers(mcp, shared, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
@@ -996,6 +1032,7 @@ priv fn run_falq(
                     std.tasks.Task.join_ok(move t_memory)
                     std.tasks.Task.join_ok(move t_routines)
                     std.tasks.Task.join_ok(move t_sockets)
+                    std.tasks.Task.join_ok(move t_quic)
                     std.tasks.Task.join_ok(move t_mcp)
                     std.tasks.Task.join_ok(move t_watch)
                     std.tasks.Task.join_ok(move t_cfg_watch)

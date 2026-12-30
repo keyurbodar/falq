@@ -1,6 +1,11 @@
 /// Exported C-ABI entry points for `libfalq_core.so` (`android-arm64`) & `libfalq_core.xcframework` (`ios-arm64`).
 /// Pure bytes-in -> bytes-out into caller-owned buffers; zero `unsafe`, zero network sockets.
 ///
+/// Auto-generate the C header directly from Blood 0.0.25:
+/// `blood build falq.core.cabi --emit cdylib --emit-header /tmp/falq_core_auto.h`
+/// C11 and Swift struct declarations for fixed-layout ABI descriptors are also derived via Blood's `pkg/abi`
+/// (`@derive(abi.C, abi.Swift)`, `c_types_header()`, `swift_types_decls()`).
+///
 /// Return code convention for buffer-writing functions:
 /// - `>= 0`: number of UTF-8 bytes written into `out`
 /// - `-1`: invalid UTF-8 input
@@ -11,6 +16,43 @@ namespace falq.core.cabi
 pub const ERR_INVALID_UTF8: i64 = -1i64
 pub const ERR_INVALID_INPUT: i64 = -2i64
 pub const ERR_BUFFER_TOO_SMALL: i64 = -3i64
+
+/// Fixed-layout C/Swift ABI metadata descriptor derived via Blood `pkg/abi`.
+@repr(C)
+@derive(abi.C, abi.Swift, Copy, Eq, Show)
+pub struct FalqAbiHeader {
+    pub abi_version: u32
+    pub err_invalid_utf8: i32
+    pub err_invalid_input: i32
+    pub err_buffer_too_small: i32
+}
+
+/// Fixed-layout C/Swift VT cursor descriptor derived via Blood `pkg/abi`.
+@repr(C)
+@derive(abi.C, abi.Swift, Copy, Eq, Show)
+pub struct FalqVtCursorHeader {
+    pub cols: u32
+    pub rows: u32
+    pub cx: u32
+    pub cy: u32
+    pub visible: u8
+    pub style: u8
+    pub blink: u8
+    pub reserved: u8
+}
+
+/// Emits a self-contained C11 header with `@derive(abi.C)` struct layouts for native Android/iOS shells.
+pub fn c_types_header() -> str {
+    abi.c_header("FALQ_CORE_ABI_TYPES_H", [
+        abi.C.c_decl(Option<FalqAbiHeader>.None),
+        abi.C.c_decl(Option<FalqVtCursorHeader>.None),
+    ])
+}
+
+/// Emits Swift struct declarations derived via `@derive(abi.Swift)` for `libfalq_core.xcframework`.
+pub fn swift_types_decls() -> str {
+    "${abi.Swift.swift_decl(Option<FalqAbiHeader>.None)}\n${abi.Swift.swift_decl(Option<FalqVtCursorHeader>.None)}"
+}
 
 /// Bit flags for `VtRunJson.fl` matching `TerminalCanvasView` (`T3VT` v1) plus `dim` and `inverse`.
 pub const VT_FLAG_BOLD: u16 = 1u16

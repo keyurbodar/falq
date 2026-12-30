@@ -61,7 +61,7 @@ const tracedConnectionRequests = new Map([
   ["/ws", "WebSocket"],
 ]);
 
-const relayOrigin = new URL(RELAY_URL).origin;
+const relayOrigin = RELAY_URL ? new URL(RELAY_URL).origin : "";
 const relayConnectPath = /^\/v1\/environments\/[^/]+\/connect$/;
 let tracedRequestCount = 0;
 
@@ -190,8 +190,12 @@ function findServerEventEnvelope(
       if (
         candidate === "phone_rpc_request" ||
         candidate === "theme_updated" ||
+        candidate === "theme_changed" ||
+        candidate === "extension_reload" ||
         candidate === "settings_updated" ||
         candidate === "mode_open" ||
+        candidate === "mode_changed" ||
+        candidate === "request_resolved" ||
         candidate === "system_pressure_updated" ||
         candidate === "routine_alert" ||
         candidate === "mcp_tools_changed" ||
@@ -229,7 +233,7 @@ export function dispatchLiveFalqWsEvent(
 ): void {
   const extEvent = parseMobileExtensionEvent(rawData);
   if (extEvent !== null) {
-    if (extEvent.name === "theme_updated") {
+    if (extEvent.name === "theme_updated" || extEvent.name === "theme_changed") {
       const rec = isRecordObject(extEvent.data) ? extEvent.data : null;
       const themeId =
         (typeof rec?.theme === "string" && rec.theme) ||
@@ -245,6 +249,16 @@ export function dispatchLiveFalqWsEvent(
       applyThemeFromServerEvent(themeId, appearance);
       return;
     }
+    if (extEvent.name === "mode_changed") {
+      const rec = isRecordObject(extEvent.data) ? extEvent.data : null;
+      const modeId =
+        (typeof rec?.mode_id === "string" && rec.mode_id) ||
+        (typeof rec?.modeId === "string" && rec.modeId) ||
+        (typeof rec?.id === "string" && rec.id) ||
+        "";
+      const path = typeof rec?.path === "string" ? rec.path : undefined;
+      setActiveMode(modeId || null, path);
+    }
     mobileExtensionHost.handleExtensionEvent(extEvent);
   }
 
@@ -253,8 +267,12 @@ export function dispatchLiveFalqWsEvent(
     if (
       !rawData.includes("phone_rpc_request") &&
       !rawData.includes("theme_updated") &&
+      !rawData.includes("theme_changed") &&
+      !rawData.includes("extension_reload") &&
       !rawData.includes("settings_updated") &&
       !rawData.includes("mode_open") &&
+      !rawData.includes("mode_changed") &&
+      !rawData.includes("request_resolved") &&
       !rawData.includes("system_pressure_updated") &&
       !rawData.includes("routine_alert") &&
       !rawData.includes("mcp_tools_changed") &&
@@ -294,7 +312,8 @@ export function dispatchLiveFalqWsEvent(
       });
       break;
     }
-    case "theme_updated": {
+    case "theme_updated":
+    case "theme_changed": {
       const rec = isRecordObject(envelope.payload) ? envelope.payload : null;
       const themeId =
         (typeof rec?.theme === "string" && rec.theme) ||
@@ -308,6 +327,19 @@ export function dispatchLiveFalqWsEvent(
         (typeof rec?.color_scheme === "string" && rec.color_scheme) ||
         undefined;
       applyThemeFromServerEvent(themeId, appearance);
+      break;
+    }
+    case "extension_reload": {
+      if (extEvent === null) {
+        mobileExtensionHost.handleExtensionEvent({
+          name: "extension_reload",
+          data: envelope.payload,
+        });
+      }
+      break;
+    }
+    case "request_resolved": {
+      mobileExtensionHost.topics.publish("request_resolved", envelope.payload);
       break;
     }
     case "settings_updated": {
@@ -342,7 +374,8 @@ export function dispatchLiveFalqWsEvent(
       }
       break;
     }
-    case "mode_open": {
+    case "mode_open":
+    case "mode_changed": {
       const rec = isRecordObject(envelope.payload) ? envelope.payload : null;
       const modeId =
         (typeof rec?.mode_id === "string" && rec.mode_id) ||

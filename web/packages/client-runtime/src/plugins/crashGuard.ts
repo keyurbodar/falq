@@ -1,6 +1,6 @@
 import type { Disposer } from "@falq/sdk";
 
-import type { PluginRegistry } from "./registry";
+import type { PluginRegistry } from "./registry.ts";
 
 export const CRASH_WINDOW_MS = 10_000;
 export const CRASH_LIMIT = 3;

@@ -220,3 +220,13 @@ test "c_mirror_apply_commit and c_mirror_list_rows persist offline LocalMirror r
         assert rows_out.contains("thr-offline-1") && rows_out.contains("Offline Mirror")
     }
 }
+
+test "pkg/abi emits C11 and Swift struct declarations for FalqAbiHeader and FalqVtCursorHeader" {
+    let hdr = c_types_header()
+    assert hdr.contains("FALQ_CORE_ABI_TYPES_H")
+    assert hdr.contains("FalqAbiHeader") && hdr.contains("abi_version")
+    assert hdr.contains("FalqVtCursorHeader") && hdr.contains("visible")
+
+    let swift = swift_types_decls()
+    assert swift.contains("FalqAbiHeader") && swift.contains("FalqVtCursorHeader")
+}

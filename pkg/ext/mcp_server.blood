@@ -1,0 +1,397 @@
+/// Official Blood `pkg/mcp` Server Adapter (`pkg/ext/mcp_server.blood`).
+///
+/// Wraps Blood's official dual-era `mcp.Catalog`, `mcp.Tool`, `mcp.Schema`, and `mcp.Session`
+/// (supporting `2025-06-18`, `2025-11-25`, and modern handshake-free `2026-07-28` + `server/discover`)
+/// for Falq's streamable HTTP JSON-RPC endpoint (`/mcp/orchestrator`), while preserving backward
+/// compatibility with legacy MCP handshake clients (`2025-03-26`, `2024-11-05`) and JSON-RPC batches.
+namespace ext
+
+pub const MCP_PROTOCOL_LEGACY_2025_03: str = "2025-03-26"
+pub const MCP_PROTOCOL_LEGACY_2024_11: str = "2024-11-05"
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolDef {
+    pub name: str
+    pub description: str
+    /// A JSON Schema object encoded as text; invalid or non-object schemas fall back to `mcp.Schema.empty_object()`.
+    pub input_schema_json: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolReply {
+    pub text: str
+    pub is_error: bool = false
+}
+
+/// Configuration for `McpHttpServer` / `handle_mcp_http_payload`.
+@derive(Eq, Show)
+pub struct McpServerConfig {
+    pub server_name: str
+    pub server_version: str
+    pub instructions: Option<str> = .None
+    /// Default protocol version returned to legacy handshake clients requesting unknown/pre-2025-06-18 versions.
+    pub legacy_default_protocol: str = MCP_PROTOCOL_LEGACY_2025_03
+    /// Include `"isError":false` explicitly on handshake-era `tools/call` success replies for legacy clients.
+    pub explicit_is_error_false: bool = true
+}
+
+/// Outcome of handling one streamable-HTTP MCP POST payload.
+pub enum McpHttpOutcome {
+    /// Body contained only JSON-RPC notifications (HTTP `202 Accepted`, empty body).
+    AcceptedEmpty
+    /// Encoded JSON-RPC response or batch response bytes with HTTP status (`200` or `400`).
+    JsonReply { status: u16, body: std.bytes.Bytes }
+}
+
+/// Application tool provider wired into Blood's `mcp.Session` lifecycle.
+pub shareable service McpToolProvider default NoopMcpToolProvider {
+    fn list_tools() -> Vec<McpToolDef>
+    fn call_tool(name: str, args_json: str) -> McpToolReply
+}
+
+/// Default provider that exposes no tools and fails every tool invocation.
+pub layer NoopMcpToolProvider: McpToolProvider {
+    fn list_tools() -> Vec<McpToolDef> { [] }
+    fn call_tool(name: str, _args_json: str) -> McpToolReply {
+        McpToolReply { text: "mcp tool '${name}' is not available", is_error: true }
+    }
+}
+
+/// Builds a Blood `mcp.Catalog` from `defs`, validating each `input_schema_json` with `mcp.Schema.parse`
+/// (falling back to `mcp.Schema.empty_object()` so one malformed schema never drops the catalog).
+/// Optionally ensures `extra_tool_name` is present for dynamically dispatched tool calls.
+pub fn build_mcp_catalog(defs: [McpToolDef], extra_tool_name: Option<str> = .None) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    let seen: Vec<str> = []
+    for def in defs {
+        let name = def.name.trim()
+        if name.is_empty() || seen.contains(name) {
+            continue
+        }
+        seen.push(name.clone())
+        let schema = match try mcp.Schema.parse(def.input_schema_json) {
+            .Ok(s) => move s
+            .Err(_) => mcp.Schema.empty_object()
+        }
+        tools.push(mcp.Tool.new(name, def.description.clone(), move schema))
+    }
+    if extra_tool_name is .Some(extra) {
+        let trimmed = extra.trim()
+        if !trimmed.is_empty() && !seen.contains(trimmed) {
+            tools.push(mcp.Tool.new(trimmed, "", mcp.Schema.empty_object()))
+        }
+    }
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+/// Constructs a Blood `mcp.Session` configured from `config` and `catalog`.
+pub fn new_mcp_session(config: McpServerConfig, move catalog: mcp.Catalog) -> mcp.Session fails { mcp.Error } {
+    let scfg = mcp.Session.Config {
+        server: mcp.Implementation {
+            name: config.server_name.clone(),
+            version: config.server_version.clone(),
+        },
+        instructions: config.instructions.clone(),
+        tool_changes: .Notify,
+        ..mcp.Session.Config.new(config.server_name.clone(), config.server_version.clone())
+    }
+    mcp.Session.new(move scfg, move catalog)?
+}
+
+/// Primes a fresh `mcp.Session` to `Phase.Ready` (using `mcp.Version.latest_handshake()`)
+/// so stateless single-POST HTTP calls (`tools/list`, `tools/call`, `ping`) flow natively through `mcp.Session`.
+priv fn prime_handshake_session(mut session: mcp.Session) {
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${mcp.Version.latest_handshake().to_str()}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"falq-http\",\"version\":\"1.0.0\"}}}"
+    let _ = session.feed(std.bytes.of_str(init_req).view_of())
+    let _ = session.take_outbound()
+    let ready_note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let _ = session.feed(std.bytes.of_str(ready_note).view_of())
+    let _ = session.take_outbound()
+}
+
+priv fn has_modern_meta(params_json: str) -> bool {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(params_json)
+    if parsed is .Ok(v) && v.get_view("_meta") is .Some(m) {
+        return m.get_view("io.modelcontextprotocol/protocolVersion").is_some()
+    }
+    false
+}
+
+priv fn extract_protocol_version(params_json: str) -> Option<str> {
+    let asked: Result<Option<str>, std.json.Bad> = try std.json.Cursor.new(params_json).opt_str("protocolVersion")
+    match asked {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+priv fn encode_rpc_error_bytes(id: jsonrpc.Id, err: jsonrpc.RpcError) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, err, mut out)
+    out
+}
+
+/// Validates and normalizes `tools/call` params (accepting missing or `null` `arguments` as `{}`).
+/// Returns `(tool_name, normalized_params_json, is_modern)`.
+priv fn normalize_tool_call_params(params_json: str) -> (str, str, bool) fails { jsonrpc.RpcError } {
+    try {
+        let doc = std.json.Value.parse(params_json)?
+        if !doc.is_object() {
+            fail jsonrpc.RpcError.invalid_params("tools/call params must be an object")
+        }
+        let name = match doc.get_view("name") {
+            .Some(nv) => nv.as_str() ?? ""
+            .None => ""
+        }
+        if name.is_empty() {
+            fail jsonrpc.RpcError.invalid_params("tools/call needs a tool name")
+        }
+        let args_raw = "{}"
+        let needs_rewrite = false
+        if doc.get_view("arguments") is .Some(av) {
+            match av {
+                .Null => {
+                    args_raw = "{}"
+                    needs_rewrite = true
+                }
+                .Object { .. } => {
+                    // Preserve exact raw bytes from the original JSON cursor so large u64 literals survive untouched.
+                    let cur = std.json.Cursor.new(params_json)
+                    if cur.get_field("arguments")? is .Some(af) {
+                        args_raw = std.text.from_utf8_slice(af.raw()?)?
+                    }
+                }
+                _ => fail jsonrpc.RpcError.invalid_params("arguments must be an object")
+            }
+        }
+        let is_modern = has_modern_meta(params_json)
+        if !needs_rewrite {
+            return (name, params_json.clone(), is_modern)
+        }
+        // Rewrite `arguments: null` to `arguments: {}` while keeping `_meta` if present.
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("name", name)
+        w.key("arguments")
+        let _ = (try w.raw(args_raw)).is_ok()
+        if doc.get_view("_meta") is .Some(mv) {
+            w.key("_meta")
+            w.value(mv.to_owned())
+        }
+        w.end_object()
+        (name, w.finish(), is_modern)
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("malformed tools/call params")
+        jsonrpc.RpcError { code, message, data } => fail jsonrpc.RpcError { code: code, message: message, data: data }
+    }
+}
+
+priv fn inject_explicit_is_error_false(move reply_bytes: std.bytes.Bytes) -> std.bytes.Bytes {
+    let raw = std.text.from_utf8_lossy(reply_bytes.view_of())
+    let .Ok(doc) = (try std.json.Value.parse(raw)) else { return reply_bytes }
+    let .Some(res) = doc.get_view("result") else { return reply_bytes }
+    if !res.is_object() || res.get_view("isError").is_some() {
+        return reply_bytes
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.key("result")
+    w.begin_object()
+    if res is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            w.key(keys[i])
+            w.value(values[i].clone())
+        }
+    }
+    w.field_bool("isError", false)
+    w.end_object()
+    if doc.get_view("id") is .Some(idv) {
+        w.key("id")
+        w.value(idv.to_owned())
+    }
+    w.end_object()
+    let encoded = std.bytes.of_str(w.finish())
+    std.bytes.Bytes.from_vec(move encoded)
+}
+
+@derive(std.Json, Copy)
+priv struct LegacyMcpEmpty {}
+
+@derive(std.Json, Copy)
+priv struct LegacyMcpCapabilities {
+    pub tools: LegacyMcpEmpty = LegacyMcpEmpty {}
+}
+
+@derive(std.Json)
+priv struct LegacyMcpInitializeResult {
+    pub protocolVersion: str
+    pub capabilities: LegacyMcpCapabilities = LegacyMcpCapabilities {}
+    pub serverInfo: mcp.Implementation
+}
+
+/// Runs one JSON-RPC request through Blood's official `mcp.Session`.
+priv fn dispatch_mcp_request(
+    cfg: McpServerConfig,
+    request: jsonrpc.Request,
+) -> std.bytes.Bytes needs { McpToolProvider } {
+    let params = request.params.clone() ?? "{}"
+    let modern = has_modern_meta(params)
+
+    // 1. `initialize`: Blood `pkg/mcp` natively handles 2025-06-18 / 2025-11-25;
+    //    legacy clients requesting 2024-11-05, 2025-03-26, unknown versions, or bare params
+    //    get clean legacy handshake negotiation while Blood `mcp.Version.parse` drives official versions.
+    if request.method == "initialize" {
+        if !modern {
+            let asked = extract_protocol_version(params)
+            if asked is .Some(ver_str) && mcp.Version.parse(ver_str) is .Some(v) && v.era() is .Handshake {
+                let defs = McpToolProvider.list_tools()
+                let .Ok(catalog) = (try build_mcp_catalog(defs.view_of())) else {
+                    return encode_rpc_error_bytes(request.id, jsonrpc.RpcError.internal_error("failed to build mcp catalog"))
+                }
+                let .Ok(session) = (try new_mcp_session(cfg, move catalog)) else {
+                    return encode_rpc_error_bytes(request.id, jsonrpc.RpcError.internal_error("failed to initialize mcp session"))
+                }
+                let init_params = if (try std.json.Cursor.new(params).get_field("clientInfo")).ok() is .Some(.Some(_)) {
+                    params
+                } else {
+                    "{\"protocolVersion\":\"${ver_str}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"mcp-client\",\"version\":\"0.0.0\"}}"
+                }
+                let frame = std.bytes.Bytes.new()
+                if (try jsonrpc.encode_request_raw_into(request.id, "initialize", .Some(init_params), mut frame)) is .Err(_) {
+                    return encode_rpc_error_bytes(request.id, jsonrpc.RpcError.invalid_params("malformed initialize params"))
+                }
+                let _ = session.feed(frame.view_of())
+                let out = session.take_outbound()
+                if !out.is_empty() {
+                    return out[0u64].bytes.clone()
+                }
+            }
+            let settled = if asked == .Some(MCP_PROTOCOL_LEGACY_2024_11) {
+                MCP_PROTOCOL_LEGACY_2024_11
+            } else {
+                cfg.legacy_default_protocol.clone()
+            }
+            let out = std.bytes.Bytes.new()
+            jsonrpc.encode_result_into<LegacyMcpInitializeResult>(
+                request.id,
+                LegacyMcpInitializeResult {
+                    protocolVersion: settled,
+                    serverInfo: mcp.Implementation {
+                        name: cfg.server_name.clone(),
+                        version: cfg.server_version.clone(),
+                    },
+                },
+                mut out,
+            )
+            return out
+        }
+    }
+
+    // 2. `tools/call`: normalize optional/null arguments and register dynamic tool in transient catalog
+    //    so Blood's `mcp.Session` drives `Event.CallTool` and `reply_tool`.
+    let extra_tool: Option<str> = .None
+    let effective_params: Option<str> = request.params.clone()
+    if request.method == "tools/call" {
+        match try normalize_tool_call_params(params) {
+            .Ok((tool_name, norm_params, _)) => {
+                extra_tool = .Some(tool_name)
+                effective_params = .Some(norm_params)
+            }
+            .Err(err) => return encode_rpc_error_bytes(request.id, err)
+        }
+    }
+
+    // 3. Build Blood `mcp.Catalog` + `mcp.Session` and feed the JSON-RPC frame directly into `mcp.Session`.
+    let defs = if request.method == "tools/list" || request.method == "tools/call" || request.method == "server/discover" {
+        McpToolProvider.list_tools()
+    } else {
+        []
+    }
+    let .Ok(catalog) = (try build_mcp_catalog(defs.view_of(), extra_tool)) else {
+        return encode_rpc_error_bytes(request.id, jsonrpc.RpcError.internal_error("failed to build mcp catalog"))
+    }
+    let .Ok(session) = (try new_mcp_session(cfg, move catalog)) else {
+        return encode_rpc_error_bytes(request.id, jsonrpc.RpcError.internal_error("failed to create mcp session"))
+    }
+    if !modern && request.method != "initialize" {
+        prime_handshake_session(mut session)
+    }
+
+    let frame = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_request_raw_into(request.id, request.method, effective_params, mut frame)) is .Err(_) {
+        return encode_rpc_error_bytes(request.id, jsonrpc.RpcError.invalid_request())
+    }
+    let event = session.feed(frame.view_of())
+    if event is .Some(.CallTool { call }) {
+        let reply = McpToolProvider.call_tool(call.name, call.arguments_raw)
+        let tool_res = if reply.is_error {
+            mcp.Tool.Result.error(reply.text)
+        } else {
+            mcp.Tool.Result.text(reply.text)
+        }
+        let _ = session.reply_tool(call.id, move tool_res)
+    }
+    let outbound = session.take_outbound()
+    if outbound.is_empty() {
+        return encode_rpc_error_bytes(request.id, jsonrpc.RpcError.method_not_found_name(request.method))
+    }
+    let reply_bytes = outbound[0u64].bytes.clone()
+    if request.method == "tools/call" && !modern && cfg.explicit_is_error_false {
+        return inject_explicit_is_error_false(move reply_bytes)
+    }
+    reply_bytes
+}
+
+priv fn answer_mcp_item(
+    cfg: McpServerConfig,
+    item: jsonrpc.IncomingItem,
+) -> Option<std.bytes.Bytes> needs { McpToolProvider } {
+    match item {
+        .Notification { .. } => .None
+        .Invalid { id, error } => .Some(encode_rpc_error_bytes(id, error))
+        .Request { request } => .Some(dispatch_mcp_request(cfg, request))
+    }
+}
+
+/// Processes a streamable-HTTP MCP POST payload (single JSON-RPC request, notification, or batch)
+/// through Blood's official `pkg/mcp` (`mcp.Catalog` / `mcp.Tool` / `mcp.Schema` / `mcp.Session`)
+/// and `pkg/jsonrpc`.
+pub fn handle_mcp_http_payload(
+    config: McpServerConfig,
+    body_bytes: [u8],
+) -> McpHttpOutcome needs { McpToolProvider } {
+    let incoming = try {
+        jsonrpc.parse_incoming_bytes(body_bytes)?
+    } catch {
+        jsonrpc.Error { kind, .. } => {
+            let err = if kind is .ParseError {
+                jsonrpc.RpcError.parse_error()
+            } else {
+                jsonrpc.RpcError.invalid_request()
+            }
+            return .JsonReply { status: 400u16, body: encode_rpc_error_bytes(.Null, err) }
+        }
+    }
+    match incoming {
+        .Single { item } => {
+            let status = if item is .Invalid { .. } { 400u16 } else { 200u16 }
+            let .Some(reply) = answer_mcp_item(config, item) else { return .AcceptedEmpty }
+            .JsonReply { status: status, body: move reply }
+        }
+        .Batch { items } => {
+            let out = std.bytes.Bytes.new()
+            for item in items {
+                if answer_mcp_item(config, item) is .Some(reply) {
+                    out.push_byte(if out.is_empty() { '[' } else { ',' })
+                    out.push_bytes(reply.view_of())
+                }
+            }
+            if out.is_empty() {
+                return .AcceptedEmpty
+            }
+            out.push_byte(']')
+            .JsonReply { status: 200u16, body: move out }
+        }
+    }
+}

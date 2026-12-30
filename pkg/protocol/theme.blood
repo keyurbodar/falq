@@ -1,7 +1,7 @@
 /// Shared theme specification (`theme.json`) for Web and native clients.
 namespace protocol
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ThemeSpec {
     pub id: str
     pub name: str

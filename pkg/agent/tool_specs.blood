@@ -13,6 +13,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     out.append_move(orchestrator_tool_specs())
     out.append_move(ext_tool_specs())
     out.append_move(control_plane_tool_specs())
+    out.append_move(schedule_tool_specs())
     out.append_move(service_tool_specs())
     out
 }
@@ -170,8 +171,8 @@ priv fn workspace_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash",
-            description: "Run a shell command; without timeout_ms it may run 10 minutes while it keeps printing, or 60s in silence.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}",
+            description: "Run a shell command; without timeout_ms it may run 10 minutes while it keeps printing, or 60s in silence. Set cache_key (or 'auto') to cache deterministic read-only/check commands.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"cache_key\":{\"type\":\"string\",\"description\":\"Optional action-cache key ('auto' or custom key) for read-only/check commands.\"}},\"required\":[\"command\"]}",
         },
         ToolSpec {
             name: "glob",
@@ -230,13 +231,13 @@ pub fn orchestrator_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_thread",
-            description: "Read the transcript of another thread or subagent, a page at a time.",
-            params_json: r#"{"type":"object","properties":{"thread_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["thread_id"]}"#,
+            description: "Read the transcript or live tool activity of another thread or subagent, a page at a time.",
+            params_json: r#"{"type":"object","properties":{"thread_id":{"type":"string"},"environmentId":{"type":"string"},"offset":{"type":"integer"},"afterPosition":{"type":"integer"},"beforePosition":{"type":"integer"},"limit":{"type":"integer"},"view":{"type":"string","enum":["full","summary","activity"]},"itemId":{"type":"string"},"textOffset":{"type":"integer"},"maxCharsPerItem":{"type":"integer"}},"required":["thread_id"]}"#,
         },
         ToolSpec {
             name: "t3_thread_read",
-            description: "Read the transcript of another thread or sidechat referenced by threadId/environmentId (T3-compatible alias for read_thread).",
-            params_json: r#"{"type":"object","properties":{"threadId":{"type":"string"},"thread_id":{"type":"string"},"environmentId":{"type":"string"},"afterPosition":{"type":"integer"},"beforePosition":{"type":"integer"},"offset":{"type":"integer"},"limit":{"type":"integer"},"view":{"type":"string"}}}"#,
+            description: "Read the transcript, live tool activity, or single item slice of another thread or sidechat referenced by threadId/environmentId (T3-compatible).",
+            params_json: r#"{"type":"object","properties":{"threadId":{"type":"string"},"thread_id":{"type":"string"},"environmentId":{"type":"string"},"afterPosition":{"type":"integer"},"beforePosition":{"type":"integer"},"offset":{"type":"integer"},"limit":{"type":"integer"},"view":{"type":"string","enum":["full","summary","activity"]},"itemId":{"type":"string"},"textOffset":{"type":"integer"},"maxCharsPerItem":{"type":"integer"}}}"#,
         },
         ToolSpec {
             name: "send_to_thread",

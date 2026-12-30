@@ -1,5 +1,5 @@
 import type { DeclarativePanelDocument } from "@falq/client-runtime/plugins";
-import type { Slot, SlotId } from "@falq/sdk";
+import { type Slot, type SlotId, type Token, type TokenId, type TokenPropsMap } from "@falq/sdk";
 import { Component, type ComponentType, type ReactNode, useSyncExternalStore } from "react";
 import { View } from "nitro-ui-renderer";
 
@@ -13,6 +13,14 @@ export type MobileSlotName =
   | "thread.belowComposer"
   | "settings.top"
   | "settings.footer"
+  | "chat.runHead"
+  | "chat.runLine"
+  | "chat.answerFoot"
+  | "chat.messageFooter"
+  | "chat.composerFooter"
+  | "shell.statusBar"
+  | "shell.sidebarRow"
+  | "shell.headerAction"
   | (string & {});
 
 export interface MobileSlotProps {
@@ -30,53 +38,41 @@ interface SlotErrorBoundaryProps {
   readonly children: ReactNode;
 }
 
-interface SlotErrorBoundaryState {
-  readonly crashed: boolean;
-}
-
-class SlotErrorBoundary extends Component<SlotErrorBoundaryProps, SlotErrorBoundaryState> {
-  override state: SlotErrorBoundaryState = { crashed: false };
-
-  static getDerivedStateFromError(): Partial<SlotErrorBoundaryState> {
+class SlotErrorBoundary extends Component<SlotErrorBoundaryProps, { readonly crashed: boolean }> {
+  override state = { crashed: false };
+  static getDerivedStateFromError() {
     return { crashed: true };
   }
-
   override componentDidUpdate(prevProps: SlotErrorBoundaryProps): void {
     if (prevProps.resetKey !== this.props.resetKey && this.state.crashed) {
       this.setState({ crashed: false });
     }
   }
-
-  override componentDidCatch(
-    error: unknown,
-    info: { readonly componentStack?: string | null },
-  ): void {
+  override componentDidCatch(error: unknown, info: { readonly componentStack?: string | null }): void {
     this.props.host.crashGuard.recordCrash(
-      {
-        extId: this.props.extId,
-        bundleHash: this.props.versionHash,
-        surface: `slot:${this.props.slotName}`,
-      },
+      { extId: this.props.extId, bundleHash: this.props.versionHash, surface: `slot:${this.props.slotName}` },
       error,
       info.componentStack ?? "",
     );
   }
-
   override render(): ReactNode {
-    if (this.state.crashed) return null;
-    return this.props.children;
+    return this.state.crashed ? null : this.props.children;
   }
 }
 
+/**
+ * Maps mobile slot names to canonical SDK `SlotId`s (including Pi Roam parity slots).
+ */
 const MOBILE_TO_SDK_SLOT_ALIASES: Readonly<Record<string, SlotId>> = {
   "home.header": "sidebar.header",
   "home.footer": "sidebar.footer",
+  "thread.header": "header.actions",
+  "thread.belowComposer": "composer.below",
+  "shell.headerAction": "header.actions",
+  "chat.composerFooter": "composer.footer",
+  "shell.statusBar": "statusBar.right",
 };
 
-/**
- * Resolves registered `[mobile]` slot components for `slotName`.
- * Returns an empty summary when nothing is mounted so `<MobileSlot>` renders `null` with zero layout impact.
- */
 export function resolveMobileSlotContent(
   host: MobileExtensionHost,
   slotName: string,
@@ -104,25 +100,16 @@ export function resolveMobileSlotContent(
     for (const entry of entries) {
       if (host.registry.isQuarantined(entry.extId)) continue;
       const contribution = entry.contribution as unknown;
-      let Comp: ComponentType<Record<string, unknown>> | null = null;
-      if (typeof contribution === "function") {
-        Comp = contribution as ComponentType<Record<string, unknown>>;
-      } else if (
-        typeof contribution === "object" &&
-        contribution !== null &&
-        typeof (contribution as Record<string, unknown>).component === "function"
-      ) {
-        Comp = (contribution as Record<string, unknown>).component as ComponentType<
-          Record<string, unknown>
-        >;
-      }
+      const Comp =
+        typeof contribution === "function"
+          ? (contribution as ComponentType<Record<string, unknown>>)
+          : typeof contribution === "object" &&
+              contribution !== null &&
+              typeof (contribution as Record<string, unknown>).component === "function"
+            ? ((contribution as Record<string, unknown>).component as ComponentType<Record<string, unknown>>)
+            : null;
       if (Comp !== null) {
-        components.push({
-          id: entry.id,
-          extId: entry.extId,
-          versionHash: entry.versionHash,
-          Component: Comp,
-        });
+        components.push({ id: entry.id, extId: entry.extId, versionHash: entry.versionHash, Component: Comp });
       }
     }
   }
@@ -144,10 +131,6 @@ export interface SlotDeclarativePanelEntry {
   readonly document: DeclarativePanelDocument;
 }
 
-/**
- * Resolves declarative `ui: "components"` panel cards published for `slotName`
- * on either `slot_declarative:<slotName>` or `slot_ui:<slotName>`.
- */
 export function resolveMobileSlotDeclarativePanels(
   host: MobileExtensionHost,
   slotName: string,
@@ -160,7 +143,7 @@ export function resolveMobileSlotDeclarativePanels(
       const extId =
         typeof (item as Record<string, unknown>).ext_id === "string"
           ? String((item as Record<string, unknown>).ext_id)
-          : item.id ?? "declarative";
+          : (item.id ?? "declarative");
       if (host.registry.isQuarantined(extId)) continue;
       out.push({ extId, document: item });
     }
@@ -170,16 +153,55 @@ export function resolveMobileSlotDeclarativePanels(
   return out;
 }
 
+export interface MobileTokenOutletProps<Id extends TokenId> {
+  readonly token: Token<Id>;
+  readonly props: TokenPropsMap[Id];
+  readonly builtIn: ComponentType<TokenPropsMap[Id]>;
+  readonly tokenKey?: string;
+  readonly host?: MobileExtensionHost;
+}
+
 /**
- * Declarative extension outlet for mobile screens.
- * Renders registered `[mobile]` slot components, `ui.lua` trees, and declarative `ui: "components"`
- * cards (all guarded by `CrashGuard` ErrorBoundary). Renders `null` with zero layout impact when empty.
+ * Full Pi Roam semantic token outlet on Android (`RunHead`, `RunLine`, `AnswerFoot`,
+ * `MessageFoot`, `ComposerFooter`, `StatusBar`, `SidebarRow`, `HeaderAction`, etc.).
  */
-export function MobileSlot({
-  name,
+export function MobileTokenOutlet<Id extends TokenId>({
+  token,
+  props,
+  builtIn: BuiltIn,
+  tokenKey,
   host = mobileExtensionHost,
-  context,
-}: MobileSlotProps) {
+}: MobileTokenOutletProps<Id>) {
+  useSyncExternalStore(host.registry.subscribe, host.registry.getVersion, host.registry.getVersion);
+  const chain = host.registry.resolveToken(token, tokenKey);
+  if (chain.layers.length === 0) {
+    return <BuiltIn {...props} />;
+  }
+  let inner: ComponentType<Partial<TokenPropsMap[Id]>> = (overrides) => (
+    <BuiltIn {...props} {...overrides} />
+  );
+  for (const layer of [...chain.layers].reverse()) {
+    const Next = inner;
+    const LayerComp = layer.component as unknown as ComponentType<
+      TokenPropsMap[Id] & { readonly BuiltIn: ComponentType<Partial<TokenPropsMap[Id]>> }
+    >;
+    inner = (overrides) => (
+      <SlotErrorBoundary
+        extId={layer.extId}
+        versionHash={layer.versionHash}
+        slotName={token.id}
+        resetKey={host.registry.getResetKey(layer.extId)}
+        host={host}
+      >
+        <LayerComp {...props} {...overrides} BuiltIn={Next} />
+      </SlotErrorBoundary>
+    );
+  }
+  const Outermost = inner;
+  return <Outermost />;
+}
+
+export function MobileSlot({ name, host = mobileExtensionHost, context }: MobileSlotProps) {
   useSyncExternalStore(host.registry.subscribe, host.registry.getVersion, host.registry.getVersion);
   useSyncExternalStore(host.subscribe, host.getAllMetadata, host.getAllMetadata);
   useSyncExternalStore(
@@ -195,9 +217,7 @@ export function MobileSlot({
 
   const { components } = resolveMobileSlotContent(host, name);
   const declarativePanels = resolveMobileSlotDeclarativePanels(host, name);
-  if (components.length === 0 && declarativePanels.length === 0) {
-    return null;
-  }
+  if (components.length === 0 && declarativePanels.length === 0) return null;
 
   return (
     <View layout={{ flexDirection: "column", gap: 6 }}>
@@ -222,11 +242,7 @@ export function MobileSlot({
           resetKey={host.registry.getResetKey(extId)}
           host={host}
         >
-          <DeclarativePanelView
-            document={document}
-            extId={extId}
-            connection={host.getLastConnection()}
-          />
+          <DeclarativePanelView document={document} extId={extId} connection={host.getLastConnection()} />
         </SlotErrorBoundary>
       ))}
     </View>

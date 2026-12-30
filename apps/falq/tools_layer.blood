@@ -1874,9 +1874,25 @@ priv fn run_server_tool(
             }
         }
         let started_ms = wall_ms()
+        let bash_env = fx.base_child_env.clone()
+        if !fx.vault_key.is_empty() {
+            let env_map_raw = store.run_store<str>(fx.db) { mut s =>
+                (s.get_meta("thread_secret_env:${job.thread_id}") ?? .None) ?? ""
+            }
+            if !env_map_raw.trim().is_empty() {
+                if (try std.json.decode<Vec<SecretEnvBinding>>(env_map_raw)).ok() is .Some(sec_pairs) {
+                    for binding in sec_pairs {
+                        let opened = open_secret(fx.db, fx.vault_key.view_of(), binding.vault_key)
+                        if opened.found && !opened.value.is_empty() {
+                            bash_env.push("${binding.env_name}=${opened.value}")
+                        }
+                    }
+                }
+            }
+        }
         let out = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber) } {
             provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()), RuntimeProcessTracker(fx.processes, fx.children, job.turn_id) } {
-                agent.run_bash_streaming_tracked(call.id, cmd_str, cwd_str, agent.arg_u64(a, "timeout_ms", 0u64)?, fx.base_child_env)?
+                agent.run_bash_streaming_tracked(call.id, cmd_str, cwd_str, agent.arg_u64(a, "timeout_ms", 0u64)?, bash_env)?
             }
         }
         let redacted = redact(fx, out)

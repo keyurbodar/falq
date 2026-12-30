@@ -134,6 +134,12 @@ priv fn saved_secret_keys(fx: FalqRuntime, turn_id: str, call_id: str, mcp_since
     (try std.json.decode<Vec<str>>(json_str)).ok()
 }
 
+@derive(std.Json, Eq, Show)
+pub struct SecretEnvBinding {
+    pub env_name: str
+    pub vault_key: str
+}
+
 /// Emits one atomic secret card (single-value or multi-field) and waits until the user submits or declines it.
 /// Secret values go straight into AES-256-GCM Vault and never enter the transcript, mail, or model reply.
 priv fn run_request_secret(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, mcp_since_ns: Option<u64>) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
@@ -160,8 +166,33 @@ priv fn run_request_secret(fx: FalqRuntime, job: agent.TurnJob, call: agent.Tool
     if reply != .Some(agent.SECRET_SAVED) {
         fail unanswered(fx, job, call, "secret", call.id, "secret '${key}' was declined or cancelled")
     }
+    let eff_delivery = if delivery.is_empty() { "vault" } else { delivery }
     if fields.is_empty() {
-        return "{\"ok\":true,\"saved_to_vault\":${std.json.encode(key)}}"
+        if eff_delivery == "file" && !fx.home_dir.is_empty() && !fx.vault_key.is_empty() {
+            let opened = open_secret(fx.db, fx.vault_key.view_of(), key)
+            if opened.found && !opened.value.is_empty() {
+                let sec_dir = std.path.join(fx.home_dir, ".falq/tmp/secrets")
+                let _ = (try std.sys.Fs.make_dir_all(sec_dir)).is_ok()
+                let safe_name = key.replace("/", "_").replace("..", "_").replace(" ", "_")
+                let sec_path = std.path.join(sec_dir, "${safe_name}.secret")
+                if (try std.sys.write_text(sec_path, opened.value)).is_ok() {
+                    return "{\"ok\":true,\"delivery\":\"file\",\"path\":${std.json.encode(sec_path)},\"saved_to_vault\":${std.json.encode(key)}}"
+                }
+            }
+        }
+        if eff_delivery == "env" {
+            let env_name = key.upper().replace(".", "_").replace("-", "_").replace("/", "_")
+            let meta_key = "thread_secret_env:${job.thread_id}"
+            let _ = store.run_store<bool>(fx.db) { mut s =>
+                let cur_raw = (s.get_meta(meta_key) ?? .None) ?? "[]"
+                let cur = (try std.json.decode<Vec<SecretEnvBinding>>(cur_raw)).ok() ?? []
+                let next: Vec<SecretEnvBinding> = [b.clone() for b in cur if b.env_name != env_name]
+                next.push(SecretEnvBinding { env_name: env_name.clone(), vault_key: key.clone() })
+                (try s.set_meta(meta_key, std.json.encode(next))).is_ok()
+            }
+            return "{\"ok\":true,\"delivery\":\"env\",\"env_var\":${std.json.encode(env_name)},\"saved_to_vault\":${std.json.encode(key)}}"
+        }
+        return "{\"ok\":true,\"delivery\":\"vault\",\"saved_to_vault\":${std.json.encode(key)}}"
     }
     let recorded = saved_secret_keys(fx, job.turn_id, call.id, mcp_since_ns) ?? [if f.name == key { key.clone() } else { "${key}.${f.name}" } for f in fields]
     let ordered: Vec<str> = []

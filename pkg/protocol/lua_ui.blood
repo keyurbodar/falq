@@ -34,7 +34,7 @@ pub struct LuaUiTree {
     pub nodes: Vec<LuaUiNode> = []
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct LuaUiActionReq {
     pub surface: str = ""
     pub action_id: str

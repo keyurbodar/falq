@@ -7,25 +7,25 @@ pub const DEFAULT_PAIRING_TTL_SEC: i64 = 300i64
 pub const MAX_PAIRING_TTL_SEC: i64 = 900i64
 pub const PRESENCE_TTL_MS: i64 = 30_000i64
 
-@derive(std.Json, Copy, Eq, Show)
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
 pub struct SyncCursor {
     pub epoch: u64 = 0u64
     pub seq: u64 = 0u64
 }
 
-@derive(std.Json, Copy, Eq, Show)
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
 pub struct ThreadReadReq {
     pub last_read_seq: i64 = 0i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ThreadReadEvent {
     pub thread_id: str
     pub last_read_seq: i64
     pub updated_at_ms: i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PresenceUpdateReq {
     pub device_id: str
     pub platform: str = "web"
@@ -33,7 +33,7 @@ pub struct PresenceUpdateReq {
     pub focused: bool = true
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct DevicePresence {
     pub device_id: str
     pub platform: str
@@ -42,20 +42,20 @@ pub struct DevicePresence {
     pub last_seen_ms: i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PresenceReply {
     pub ok: bool = true
     pub devices: Vec<DevicePresence> = []
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PairingCreateReq {
     pub label: str = ""
     pub server_url: str = ""
     pub ttl_sec: i64 = DEFAULT_PAIRING_TTL_SEC
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PairingTokenReply {
     pub ok: bool = true
     pub token: str
@@ -63,7 +63,7 @@ pub struct PairingTokenReply {
     pub expires_at_ms: i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PairingRedeemReq {
     pub token: str
     pub device_id: str = ""
@@ -71,7 +71,7 @@ pub struct PairingRedeemReq {
     pub label: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PairingRedeemReply {
     pub ok: bool = true
     pub access_key: str
@@ -80,7 +80,7 @@ pub struct PairingRedeemReply {
     pub routes: Vec<str> = []
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PushRegisterReq {
     pub device_id: str
     pub platform: str = "android"
@@ -89,7 +89,7 @@ pub struct PushRegisterReq {
     pub label: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PushDevice {
     pub device_id: str
     pub platform: str
@@ -100,7 +100,7 @@ pub struct PushDevice {
     pub last_seen_ms: i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PushDevicesReply {
     pub ok: bool = true
     pub devices: Vec<PushDevice> = []
@@ -108,7 +108,7 @@ pub struct PushDevicesReply {
 
 /// Blind wake-up payload dispatched to push endpoints (UnifiedPush / webhook / FCM relay).
 /// Never carries prompt text, tool output, or secret values.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct PushAlert {
     pub thread_id: str
     pub kind: str
@@ -118,7 +118,7 @@ pub struct PushAlert {
     pub created_at_ms: i64 = 0i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ParsedPairUri {
     pub server_url: str
     pub token: str

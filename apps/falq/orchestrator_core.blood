@@ -1600,23 +1600,52 @@ priv fn run_list_threads(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsC
 
 @derive(std.Json)
 priv struct ThreadMessage {
+    pub id: str = ""
+    pub seq: i64 = 0i64
+    pub kind: str = "message"
     pub author: str
     pub text: str
+    pub tool_name: str = ""
     pub created_at: i64
+    pub total_bytes: u64 = 0u64
+    pub truncated: bool = false
+}
+
+@derive(std.Json)
+priv struct SideChatSummary {
+    pub thread_id: str
+    pub title: str
+    pub updated_at: i64
 }
 
 @derive(std.Json)
 priv struct ThreadPage {
     pub thread_id: str
+    pub environment_id: str = ""
     pub title: str
+    pub view: str = "full"
     pub running: bool
     pub total: u64
     pub offset: u64
+    pub next_position: i64 = 0i64
+    pub has_more: bool = false
     pub messages: Vec<ThreadMessage>
+    pub side_chats: Vec<SideChatSummary> = []
 }
 
 /// The most bytes of one message that `read_thread` returns.
 priv const READ_MESSAGE_BYTES: u64 = 16_384u64
+
+priv fn slice_thread_text(whole: str, text_offset: u64, max_bytes: u64) -> (str, bool) {
+    let start = if text_offset >= whole.len() { whole.len() } else { whole.floor_char_boundary(text_offset) }
+    let tail = if start == 0u64 { whole.clone() } else { whole[start..whole.len()].clone() }
+    if tail.len() <= max_bytes {
+        (tail, false)
+    } else {
+        let cut = tail.floor_char_boundary(max_bytes)
+        ("${tail[0u64..cut]}\n[Truncated at offset ${start + cut}/${whole.len()} bytes. Pass textOffset=${start + cut} to continue.]", true)
+    }
+}
 
 priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let raw_id = agent.arg_str(a, "thread_id")?
@@ -1629,46 +1658,153 @@ priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCu
         }
         camel_id.trim()
     }
+    let req_env = agent.arg_str(a, "environmentId")?.trim()
+    if !req_env.is_empty() && req_env != fx.environment_id && req_env != "local" {
+        fail tool_error(a.tool, "thread '${id}' belongs to remote environment '${req_env}' (local environment is '${fx.environment_id}')")
+    }
     let after_pos = agent.arg_u64(a, "afterPosition", 0u64)?
     let before_pos = agent.arg_u64(a, "beforePosition", 0u64)?
     let view_mode = agent.arg_str(a, "view", "full")?.trim().lower()
+    if view_mode != "full" && view_mode != "summary" && view_mode != "activity" {
+        view_mode = "full"
+    }
+    let item_id = agent.arg_str(a, "itemId")?.trim()
+    let text_offset = agent.arg_u64(a, "textOffset", 0u64)?
+    let raw_max_chars = agent.arg_u64(a, "maxCharsPerItem", 0u64)?
     let raw_offset = agent.arg_u64(a, "offset", 0u64)?
     let offset = if raw_offset > 0u64 { raw_offset } else { after_pos }
     let limit = std.num.min(std.num.max(agent.arg_u64(a, "limit", 20u64)?, 1u64), 100u64)
-    let max_msg_bytes = if view_mode == "summary" { 240u64 } else { READ_MESSAGE_BYTES }
+    let default_bytes = if view_mode == "summary" { 240u64 } else { READ_MESSAGE_BYTES }
+    let max_msg_bytes = if raw_max_chars > 0u64 { std.num.min(raw_max_chars, 65_536u64) } else { default_bytes }
     check_visible(fx, job, a.tool, id)?
     let .Some(t) = load_thread(fx, id) else {
         fail tool_error(a.tool, "thread '${id}' does not exist")
     }
-    let read = store.run_store< Result<(u64, Vec<ThreadMessage>), sql.Error>>(fx.db) { mut _s =>
+    let read = store.run_store< Result<(u64, Vec<ThreadMessage>, i64, bool, Vec<SideChatSummary>), sql.Error>>(fx.db) { mut _s =>
         try {
+            let side_params: Vec<sql.Val> = [.Text(id.clone())]
+            let side_rows = store.db_query(
+                "SELECT t.id, t.title, t.updated_at FROM threads t INNER JOIN thread_lineage l ON l.thread_id = t.id WHERE l.parent_thread_id = ? AND l.relationship IN ('side_chat', 'sidechat', 'btw') ORDER BY t.updated_at DESC LIMIT 20",
+                side_params.view_of(),
+            )?
+            let side_chats: Vec<SideChatSummary> = []
+            for sr in side_rows.items {
+                if sr.vals[0] is .Text(sid) && sr.vals[1] is .Text(stitle) && sr.vals[2] is .Int(supd) {
+                    side_chats.push(SideChatSummary { thread_id: sid.clone(), title: stitle.clone(), updated_at: supd })
+                }
+            }
+            if !item_id.is_empty() || view_mode == "activity" {
+                let cparams: Vec<sql.Val> = [.Text(id.clone())]
+                let count = store.db_query("SELECT COUNT(*) FROM turn_items WHERE thread_id = ?", cparams.view_of())?
+                let total = if count.items[0].vals[0] is .Int(n) { n.to_u64() } else { 0u64 }
+                let out: Vec<ThreadMessage> = []
+                let next_pos: i64 = 0i64
+                let has_more = false
+                if !item_id.is_empty() {
+                    let iparams: Vec<sql.Val> = [.Text(id.clone()), .Text(item_id.clone())]
+                    let page = store.db_query(
+                        "SELECT id, seq, kind, name, content, meta_json, created_at FROM turn_items WHERE thread_id = ? AND id = ? LIMIT 1",
+                        iparams.view_of(),
+                    )?
+                    for r in page.items {
+                        let rid = store.val_text(r.vals[0])
+                        let rseq = if r.vals[1] is .Int(sq) { sq } else { 0i64 }
+                        let rkind = store.val_text(r.vals[2])
+                        let rtool = store.val_text(r.vals[3])
+                        let rcontent = store.val_text(r.vals[4])
+                        let rmeta = store.val_text(r.vals[5])
+                        let rat = if r.vals[6] is .Int(at) { at } else { 0i64 }
+                        let whole = if !rcontent.is_empty() { rcontent } else { rmeta }
+                        let (shown, trunc) = slice_thread_text(whole, text_offset, max_msg_bytes)
+                        out.push(ThreadMessage { id: rid, seq: rseq, kind: rkind.clone(), author: rkind, text: shown, tool_name: rtool, created_at: rat, total_bytes: whole.len(), truncated: trunc })
+                        next_pos = rseq
+                    }
+                } else {
+                    let qparams: Vec<sql.Val> = [.Text(id.clone())]
+                    let sql_q = if before_pos > 0u64 {
+                        qparams.push(.Int(before_pos.to_i64()))
+                        qparams.push(.Int((limit + 1u64).to_i64()))
+                        "SELECT id, seq, kind, name, content, meta_json, created_at FROM (SELECT id, seq, kind, name, content, meta_json, created_at FROM turn_items WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC"
+                    } else if after_pos > 0u64 {
+                        qparams.push(.Int(after_pos.to_i64()))
+                        qparams.push(.Int((limit + 1u64).to_i64()))
+                        "SELECT id, seq, kind, name, content, meta_json, created_at FROM turn_items WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?"
+                    } else {
+                        qparams.push(.Int((limit + 1u64).to_i64()))
+                        qparams.push(.Int(raw_offset.to_i64()))
+                        "SELECT id, seq, kind, name, content, meta_json, created_at FROM turn_items WHERE thread_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?"
+                    }
+                    let page = store.db_query(sql_q, qparams.view_of())?
+                    let take = if page.items.len() > limit { has_more = true; limit } else { page.items.len() }
+                    for idx in 0u64..take {
+                        let r = page.items[idx]
+                        let rid = store.val_text(r.vals[0])
+                        let rseq = if r.vals[1] is .Int(sq) { sq } else { 0i64 }
+                        let rkind = store.val_text(r.vals[2])
+                        let rtool = store.val_text(r.vals[3])
+                        let rcontent = store.val_text(r.vals[4])
+                        let rmeta = store.val_text(r.vals[5])
+                        let rat = if r.vals[6] is .Int(at) { at } else { 0i64 }
+                        let whole = if !rcontent.is_empty() { rcontent } else { rmeta }
+                        let (shown, trunc) = slice_thread_text(whole, text_offset, max_msg_bytes)
+                        out.push(ThreadMessage { id: rid, seq: rseq, kind: rkind.clone(), author: rkind, text: shown, tool_name: rtool, created_at: rat, total_bytes: whole.len(), truncated: trunc })
+                        next_pos = rseq
+                    }
+                }
+                return .Ok((total, out, next_pos, has_more, side_chats))
+            }
             let find: Vec<sql.Val> = [.Text(id.clone())]
             let count = store.db_query("SELECT COUNT(*) FROM session_events WHERE thread_id = ?", find.view_of())?
             let total = if count.items[0].vals[0] is .Int(n) { n.to_u64() } else { 0u64 }
-            let eff_offset = if before_pos > 0u64 {
-                if before_pos > limit { before_pos - limit } else { 0u64 }
+            let qparams: Vec<sql.Val> = [.Text(id.clone())]
+            let sql_q = if before_pos > 0u64 {
+                qparams.push(.Int(before_pos.to_i64()))
+                qparams.push(.Int((limit + 1u64).to_i64()))
+                "SELECT id, seq, author, text, created_at FROM (SELECT id, seq, author, text, created_at FROM session_events WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC"
+            } else if after_pos > 0u64 && raw_offset == 0u64 {
+                qparams.push(.Int(after_pos.to_i64()))
+                qparams.push(.Int((limit + 1u64).to_i64()))
+                "SELECT id, seq, author, text, created_at FROM session_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?"
             } else {
-                std.num.min(offset, total)
+                qparams.push(.Int((limit + 1u64).to_i64()))
+                qparams.push(.Int(std.num.min(offset, total).to_i64()))
+                "SELECT id, seq, author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?"
             }
-            let eff_limit = if before_pos > 0u64 && before_pos < limit { before_pos } else { limit }
-            find.push(.Int(eff_limit.to_i64()))
-            find.push(.Int(eff_offset.to_i64()))
-            let page = store.db_query("SELECT author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?", find.view_of())?
-            let out: Vec<ThreadMessage> = Vec.with_capacity(page.items.len())
-            for r in page.items {
-                if r.vals[0] is .Text(author) && r.vals[1] is .Text(text) && r.vals[2] is .Int(at) {
-                    let whole = text.clone()
-                    let shown = if whole.len() <= max_msg_bytes { whole } else { "${whole[0u64..whole.floor_char_boundary(max_msg_bytes)]}\n[Truncated: ${whole.len()} bytes in full.]" }
-                    out.push(ThreadMessage { author: author.clone(), text: shown, created_at: at })
-                }
+            let page = store.db_query(sql_q, qparams.view_of())?
+            let has_more = page.items.len() > limit
+            let take = if has_more { limit } else { page.items.len() }
+            let out: Vec<ThreadMessage> = Vec.with_capacity(take)
+            let next_pos: i64 = 0i64
+            for idx in 0u64..take {
+                let r = page.items[idx]
+                let eid = store.val_text(r.vals[0])
+                let eseq = if r.vals[1] is .Int(sq) { sq } else { 0i64 }
+                let author = store.val_text(r.vals[2])
+                let text = store.val_text(r.vals[3])
+                let at = if r.vals[4] is .Int(a_ts) { a_ts } else { 0i64 }
+                let (shown, trunc) = slice_thread_text(text, text_offset, max_msg_bytes)
+                out.push(ThreadMessage { id: eid, seq: eseq, kind: "message", author: author, text: shown, created_at: at, total_bytes: text.len(), truncated: trunc })
+                next_pos = eseq
             }
-            (total, out)
+            (total, out, next_pos, has_more, side_chats)
         }
     }
-    let .Ok((total, messages)) = read else {
+    let .Ok((total, messages, next_pos, has_more, side_chats)) = read else {
         fail tool_error(a.tool, "failed to read thread '${id}'")
     }
-    std.json.encode(ThreadPage { thread_id: id, title: t.title.clone(), running: fx.turns.active_turn(t.id) is .Some(_), total: total, offset: offset, messages: messages })
+    std.json.encode(ThreadPage {
+        thread_id: id,
+        environment_id: fx.environment_id.clone(),
+        title: t.title.clone(),
+        view: view_mode,
+        running: fx.turns.active_turn(t.id) is .Some(_),
+        total: total,
+        offset: offset,
+        next_position: next_pos,
+        has_more: has_more,
+        messages: messages,
+        side_chats: side_chats,
+    })
 }
 
 priv fn run_send_to_thread(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, over_mcp: bool) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {

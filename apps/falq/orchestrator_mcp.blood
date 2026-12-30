@@ -1,4 +1,5 @@
-/// The orchestrator as an MCP server over streamable HTTP, so that any harness that speaks MCP can use it.
+/// The orchestrator as an MCP server over streamable HTTP, backed by Blood's official `pkg/mcp`
+/// via `pkg/ext/mcp_server.blood`.
 ///
 /// Each turn gets a token of its own naming the calling thread and its limits. The handler takes these from the
 /// verified token and never from tool arguments, so a harness cannot claim to be another thread.
@@ -6,11 +7,8 @@ namespace falq
 
 pub const ORCHESTRATOR_MCP_NAME: str = "falq-orchestrator"
 priv const ORCHESTRATOR_MCP_VERSION: str = "0.2.0"
-priv const MCP_PROTOCOL_LATEST: str = "2025-03-26"
-priv const MCP_PROTOCOL_LEGACY: str = "2024-11-05"
 /// The JWT `typ` of orchestrator tokens. API and node tokens share the secret, and this keeps them out.
 priv const ORCHESTRATOR_TOKEN_TYP: str = "falq-orchestrator+jwt"
-priv const EMPTY_INPUT_SCHEMA: str = "{\"type\":\"object\"}"
 
 /// Who is calling the orchestrator, and what its turn may do.
 @derive(std.Json, Eq, Show)
@@ -83,10 +81,26 @@ pub layer NoopOrchestratorDispatch: OrchestratorDispatch {
     }
 }
 
-/// Answers one POST to the MCP endpoint: a JSON-RPC message or a batch of them.
-///
-/// A body with nothing to answer gets an empty 202. Errors of a method are JSON-RPC errors under 200, and a body that
-/// is no JSON-RPC at all gets one under 400.
+priv layer ClaimsMcpToolProvider(claims: OrchestratorClaims): ext.McpToolProvider needs { OrchestratorDispatch } {
+    fn list_tools() -> Vec<ext.McpToolDef> {
+        let out: Vec<ext.McpToolDef> = []
+        for def in OrchestratorDispatch.list_tools(claims) {
+            out.push(ext.McpToolDef {
+                name: def.name.clone(),
+                description: def.description.clone(),
+                input_schema_json: def.input_schema_json.clone(),
+            })
+        }
+        out
+    }
+    fn call_tool(name: str, args_json: str) -> ext.McpToolReply {
+        let reply = OrchestratorDispatch.call_tool(claims, name, args_json)
+        ext.McpToolReply { text: reply.text, is_error: reply.is_error }
+    }
+}
+
+/// Answers one POST to the MCP endpoint: a JSON-RPC message or a batch of them,
+/// delegating MCP lifecycle & protocol framing to `ext.handle_mcp_http_payload` (`pkg/mcp`).
 pub fn handle_orchestrator_mcp_http(req: http.Request, secret: str, now_s: i64) -> http.Response needs { OrchestratorDispatch } {
     let .Some(claims) = verify_orchestrator_token(secret, req.bearer() ?? "", now_s) else {
         return orchestrator_refusal()
@@ -94,147 +108,17 @@ pub fn handle_orchestrator_mcp_http(req: http.Request, secret: str, now_s: i64) 
     if req.method() != .Post {
         return http.Response.wrong_method_json("POST")
     }
-    let incoming = try {
-        jsonrpc.parse_incoming_bytes(req.body_bytes())?
-    } catch {
-        jsonrpc.Error { kind, .. } => {
-            let err = if kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() }
-            return rpc_http_response(400u16, error_message(.Null, err))
-        }
+    let config = ext.McpServerConfig {
+        server_name: ORCHESTRATOR_MCP_NAME,
+        server_version: ORCHESTRATOR_MCP_VERSION,
     }
-    match incoming {
-        .Single { item } => {
-            let status = if item is .Invalid { .. } { 400u16 } else { 200u16 }
-            let .Some(reply) = answer_mcp_item(claims, item) else { return http.Response.empty(202u16) }
-            rpc_http_response(status, reply)
-        }
-        .Batch { items } => {
-            let out = std.bytes.Bytes.new()
-            for item in items {
-                if answer_mcp_item(claims, item) is .Some(reply) {
-                    out.push_byte(if out.is_empty() { '[' } else { ',' })
-                    out.push_bytes(reply.view_of())
-                }
+    provide { ClaimsMcpToolProvider(claims) } {
+        match ext.handle_mcp_http_payload(config, req.body_bytes()) {
+            .AcceptedEmpty => http.Response.empty(202u16)
+            .JsonReply { status, body } => {
+                http.Response.bytes(status, std.bytes.Bytes.into_vec(move body)).with_content_type("application/json")
             }
-            if out.is_empty() {
-                return http.Response.empty(202u16)
-            }
-            out.push_byte(']')
-            rpc_http_response(200u16, out)
         }
-    }
-}
-
-priv fn rpc_http_response(status: u16, move body: std.bytes.Bytes) -> http.Response {
-    http.Response.bytes(status, std.bytes.Bytes.into_vec(move body)).with_content_type("application/json")
-}
-
-/// The encoded response to `item`, or `None` for a notification.
-priv fn answer_mcp_item(claims: OrchestratorClaims, item: jsonrpc.IncomingItem) -> Option<std.bytes.Bytes> needs { OrchestratorDispatch } {
-    match item {
-        .Notification { .. } => .None
-        .Invalid { id, error } => .Some(error_message(id, error))
-        .Request { request } => {
-            let answered: Result<std.bytes.Bytes, jsonrpc.RpcError> = try answer_mcp_request(claims, request)
-            .Some(match move answered {
-                .Ok(reply) => reply
-                .Err(err) => error_message(request.id, err)
-            })
-        }
-    }
-}
-
-priv fn answer_mcp_request(claims: OrchestratorClaims, request: jsonrpc.Request) -> std.bytes.Bytes needs { OrchestratorDispatch } fails { jsonrpc.RpcError } {
-    let params = request.params ?? "{}"
-    match request.method {
-        "initialize" => result_message<McpInitializeResult>(request.id, McpInitializeResult { protocolVersion: negotiated_protocol(params) })
-        "ping" => result_message<McpEmpty>(request.id, McpEmpty {})
-        "tools/list" => {
-            let tools: Vec<McpToolWire> = []
-            for def in OrchestratorDispatch.list_tools(claims) {
-                tools.push(McpToolWire { name: def.name.clone(), description: def.description.clone(), inputSchema: input_schema(def) })
-            }
-            result_message<McpToolsResult>(request.id, McpToolsResult { tools: tools })
-        }
-        "tools/call" => {
-            let (name, args_json) = tool_call_params(params)?
-            let reply = OrchestratorDispatch.call_tool(claims, name, args_json)
-            result_message<McpCallResult>(request.id, McpCallResult { content: [McpTextContent { text: reply.text }], isError: reply.is_error })
-        }
-        _ => fail jsonrpc.RpcError.method_not_found()
-    }
-}
-
-@derive(std.Json, Copy)
-priv struct McpEmpty {}
-
-@derive(std.Json)
-priv struct McpServerInfo {
-    pub name: str = ORCHESTRATOR_MCP_NAME
-    pub version: str = ORCHESTRATOR_MCP_VERSION
-}
-
-@derive(std.Json, Copy)
-priv struct McpCapabilities { pub tools: McpEmpty = McpEmpty {} }
-
-@derive(std.Json)
-priv struct McpInitializeResult {
-    pub protocolVersion: str
-    pub capabilities: McpCapabilities = McpCapabilities {}
-    pub serverInfo: McpServerInfo = McpServerInfo {}
-}
-
-@derive(std.Json)
-priv struct McpToolWire {
-    pub name: str
-    pub description: str
-    pub inputSchema: std.json.Value
-}
-
-@derive(std.Json)
-priv struct McpToolsResult { pub tools: Vec<McpToolWire> }
-
-@derive(std.Json)
-priv struct McpTextContent {
-    pub r#type: str = "text"
-    pub text: str
-}
-
-@derive(std.Json)
-priv struct McpCallResult {
-    pub content: Vec<McpTextContent>
-    pub isError: bool
-}
-
-/// The version the client asked for if it is one spoken here, else the latest.
-priv fn negotiated_protocol(params_json: str) -> str {
-    let asked: Result<Option<str>, std.json.Bad> = try std.json.Cursor.new(params_json).opt_str("protocolVersion")
-    if asked is .Ok(.Some(version)) && version == MCP_PROTOCOL_LEGACY { MCP_PROTOCOL_LEGACY } else { MCP_PROTOCOL_LATEST }
-}
-
-/// The schema of `def` as an object. MCP allows nothing else, and one bad schema would make clients drop the whole list.
-priv fn input_schema(def: OrchestratorToolDef) -> std.json.Value {
-    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(def.input_schema_json)
-    if parsed is .Ok(schema) && schema.is_object() { schema } else { std.json.Value.parse(EMPTY_INPUT_SCHEMA) ?? .Null }
-}
-
-/// The tool name and the arguments of a `tools/call`, the latter as the JSON text the client sent.
-priv fn tool_call_params(params_json: str) -> (str, str) fails { jsonrpc.RpcError } {
-    try {
-        let params = std.json.Cursor.new(params_json)
-        let name = params.opt_str("name")? ?? ""
-        if name.is_empty() {
-            fail jsonrpc.RpcError.invalid_params("tools/call needs a tool name")
-        }
-        let .Some(args) = params.get_field("arguments")? else { return (name, "{}") }
-        match args.kind()? {
-            .Null => (name, "{}")
-            .Object => (name, std.text.from_utf8_slice(args.raw()?)?)
-            _ => fail jsonrpc.RpcError.invalid_params("arguments must be an object")
-        }
-    } catch {
-        std.json.Bad { .. } | std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("malformed tools/call params")
-        jsonrpc.RpcError { code, message, data } => fail jsonrpc.RpcError { code: code, message: message, data: data }
     }
 }
 

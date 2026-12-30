@@ -1,8 +1,10 @@
 /**
- * Cross-plugin singleton React Context factory (`namedContext`).
- * Canonical UI extension tokens live in `./tokens.ts` (`Tokens`).
+ * Cross-plugin singleton React Context factory (`namedContext`) and canonical Pi Roam semantic
+ * UI token parity catalog (`RoamTokens`).
  */
 import { createContext, type Context } from "react";
+
+import { type Token, Tokens } from "./tokens.ts";
 
 const NAMED_CONTEXTS_KEY = Symbol.for("falq.sdk.namedContexts");
 
@@ -29,3 +31,30 @@ export function namedContext<T>(name: string, defaultValue: T): Context<T> {
   map.set(name, created);
   return created;
 }
+
+export interface RoamTokenCatalog {
+  readonly RunHead: Token<"chat.runHead">;
+  readonly RunLine: Token<"chat.runLine">;
+  readonly AnswerFoot: Token<"chat.answerFoot">;
+  readonly MessageFoot: Token<"chat.messageFooter">;
+  readonly ComposerFooter: Token<"chat.composerFooter">;
+  readonly StatusBar: Token<"shell.statusBar">;
+  readonly SidebarRow: Token<"shell.sidebarRow">;
+  readonly HeaderAction: Token<"shell.headerAction">;
+}
+
+/** Canonical Pi Roam semantic UI tokens supported on both Web and Android. */
+export const RoamTokens: RoamTokenCatalog = Object.freeze({
+  RunHead: Tokens.RunHead,
+  RunLine: Tokens.RunLine,
+  AnswerFoot: Tokens.AnswerFoot,
+  MessageFoot: Tokens.MessageFoot,
+  ComposerFooter: Tokens.ComposerFooter,
+  StatusBar: Tokens.StatusBar,
+  SidebarRow: Tokens.SidebarRow,
+  HeaderAction: Tokens.HeaderAction,
+});
+
+export const PI_ROAM_TOKEN_IDS: readonly string[] = Object.freeze(
+  Object.values(RoamTokens).map((t) => t.id),
+);

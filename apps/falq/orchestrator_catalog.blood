@@ -520,7 +520,7 @@ priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
             spec: agent.ToolSpec {
                 name: "request_secret",
                 description: "Prompt the user with a secure secret input card (login, API token, PIN, pairing code, or sudo password) without exposing the secret in chat.",
-                params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"env\",\"file\",\"value\"]}},\"required\":[\"key\",\"prompt\"]}",
+                params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"vault\",\"env\",\"file\"]},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"},\"secret\":{\"type\":\"boolean\"},\"optional\":{\"type\":\"boolean\"}},\"required\":[\"name\"]}}},\"required\":[\"key\",\"prompt\"]}",
             },
         },
         DeferredToolEntry {
@@ -701,9 +701,9 @@ priv fn execute_deferred_entry(
         "preview_status" => run_deferred_preview_status(fx)
         "preview_snapshot" => run_deferred_preview_snapshot(fx, call)?
         "preview_screenshot" => run_deferred_preview_screenshot(fx, call)?
-        "html_preview" => run_deferred_html_preview(fx, call)?
+        "html_preview" => run_deferred_html_preview(fx, job, call)?
         "html_render" => run_html_render(fx, call)?
-        "request_secret" => fail tool_error(name, "invoke the eager 'request_secret' tool directly so the interactive secret card waits for the user")
+        "request_secret" => run_request_secret(fx, job, call, .None)?
         "phone_bridge" => run_deferred_phone_bridge(fx, call)?
         _ => fail tool_error(name, "deferred tool '${name}' is not implemented")
     }
@@ -1487,6 +1487,32 @@ priv fn run_deferred_ci_logs(fx: FalqRuntime, call: agent.ToolCall) -> str needs
     "{\"ok\":true,\"run_id\":${std.json.encode(run_id)},\"logs\":${std.json.encode(logs)}}"
 }
 
+priv fn parse_issue_url_parts(url: str) -> Option<(str, str, i64)> {
+    let trimmed = url.trim()
+    let rest = if trimmed.starts_with("https://") {
+        trimmed[8u64..trimmed.len()].clone()
+    } else if trimmed.starts_with("http://") {
+        trimmed[7u64..trimmed.len()].clone()
+    } else {
+        return .None
+    }
+    let parts = rest.split("/")
+    // <host>/<owner>/<repo>/issues/<number>
+    if parts.len() < 5u64 { return .None }
+    let host = parts[0u64].trim().lower()
+    let owner = parts[1u64].trim()
+    let repo = parts[2u64].trim()
+    if host.is_empty() || owner.is_empty() || repo.is_empty() || parts[3u64].trim() != "issues" {
+        return .None
+    }
+    let raw_num = parts[4u64].trim()
+    let num_parts = raw_num.split("#")
+    let q_parts = num_parts[0u64].split("?")
+    let num = (try std.text.parse_i64(q_parts[0u64].trim())).ok() ?? 0i64
+    if num <= 0i64 { return .None }
+    .Some((host, "${owner}/${repo}", num))
+}
+
 priv fn run_deferred_link_issue(
     fx: FalqRuntime,
     job: agent.TurnJob,
@@ -1494,23 +1520,44 @@ priv fn run_deferred_link_issue(
 ) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let url = agent.arg_req_str(a, "url")?.trim()
-    if !valid_preview_url(url) || !url.contains("/issues/") {
+    let title = agent.arg_str(a, "title")?.trim()
+    let parsed = parse_issue_url_parts(url)
+    let .Some((host, repository, number)) = parsed else {
+        fail tool_error(call.name, "provide a valid issue URL (https://<host>/<owner>/<repo>/issues/<number>)")
+    }
+    if !valid_preview_url(url) {
         fail tool_error(call.name, "provide a valid issue URL (https://<host>/<owner>/<repo>/issues/<number>)")
     }
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
     let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
-    let meta_key = "thread_linked_issues:${tid}"
-    let urls = store.run_store< Vec<str>>(fx.db) { mut s =>
-        let cur_json = ((try s.get_meta(meta_key)).ok() ?? .None) ?? "[]"
-        let list = (try std.json.decode<Vec<str>>(cur_json)).ok() ?? []
-        if !list.contains(url) {
-            list.push(url.clone())
-            let _ = (try s.set_meta(meta_key, std.json.encode(list))).is_ok()
+    let now_ms = wall_ms()
+    let urls = store.run_store< Vec<str>>(fx.db) { mut _s =>
+        let ins_params: Vec<sql.Val> = [
+            .Text(tid.clone()),
+            .Text(host.clone()),
+            .Text(repository.clone()),
+            .Int(number),
+            .Text(url.clone()),
+            .Text(title.clone()),
+            .Int(now_ms),
+        ]
+        let _ = (try store.db_exec(
+            "INSERT INTO thread_issue_links (thread_id, host, repository, number, url, title, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id, host, repository, number) DO UPDATE SET url = excluded.url, title = CASE WHEN excluded.title != '' THEN excluded.title ELSE thread_issue_links.title END",
+            ins_params.view_of(),
+        )).is_ok()
+        let q_params: Vec<sql.Val> = [.Text(tid.clone())]
+        let out: Vec<str> = []
+        if (try store.db_query("SELECT url FROM thread_issue_links WHERE thread_id = ? ORDER BY created_at_ms ASC", q_params.view_of())).ok() is .Some(rs) {
+            for r in rs.items {
+                if r.vals[0u64] is .Text(u) && !u.is_empty() {
+                    out.push(u.clone())
+                }
+            }
         }
-        list
+        out
     }
-    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_issue_linked", "{\"thread_id\":${std.json.encode(tid)},\"url\":${std.json.encode(url)}}")
-    "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"url\":${std.json.encode(url)},\"linked_issues\":${std.json.encode(urls)}}"
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_issue_linked", "{\"thread_id\":${std.json.encode(tid)},\"host\":${std.json.encode(host)},\"repository\":${std.json.encode(repository)},\"number\":${number},\"url\":${std.json.encode(url)}}")
+    "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"host\":${std.json.encode(host)},\"repository\":${std.json.encode(repository)},\"number\":${number},\"url\":${std.json.encode(url)},\"linked_issues\":${std.json.encode(urls)}}"
 }
 
 priv fn run_deferred_review_annotations_list(
@@ -1591,7 +1638,23 @@ priv fn run_deferred_review_annotations_send_batch(
     "{\"ok\":true,\"count\":${ids.len()},\"annotation_ids\":${std.json.encode(ids)},\"prompt\":${std.json.encode(prompt)}}"
 }
 
-priv fn run_deferred_html_preview(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv const HTML_PREVIEW_MAX_BYTES: u64 = 2_097_152u64
+
+priv fn path_is_confined_under(target: str, root: str) -> bool {
+    let norm_root = root.trim()
+    while norm_root.len() > 1u64 && norm_root.ends_with("/") {
+        norm_root = norm_root[0u64..norm_root.len() - 1u64].clone()
+    }
+    let norm_target = target.trim()
+    if norm_root.is_empty() || norm_target.is_empty() { return false }
+    if norm_target.contains("\0") { return false }
+    for seg in norm_target.split("/") {
+        if seg == ".." { return false }
+    }
+    norm_target == norm_root || norm_target.starts_with("${norm_root}/")
+}
+
+priv fn run_deferred_html_preview(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let html = agent.arg_str(a, "html")?
     let path = agent.arg_str(a, "path")?.trim()
@@ -1601,11 +1664,21 @@ priv fn run_deferred_html_preview(fx: FalqRuntime, call: agent.ToolCall) -> str 
         if !std.path.is_abs(path) || path.contains("\0") {
             fail tool_error(call.name, "'path' must be an absolute path")
         }
+        let thread_cwd = store.run_store<str>(fx.db) { mut s =>
+            if (s.get_thread(job.thread_id) ?? .None) is .Some(t) { t.cwd.trim() } else { "" }
+        }
+        let allowed_root = if !thread_cwd.is_empty() { thread_cwd } else { fx.home_dir.trim() }
+        if !path_is_confined_under(path, allowed_root) {
+            fail tool_error(call.name, "HTML preview path '${path}' is outside workspace root '${allowed_root}'")
+        }
         let content = try {
             std.sys.Fs.read_text(path)?
         } catch {
             std.sys.IoError { .. } => fail tool_error(call.name, "cannot read HTML file '${path}'")
             std.Malformed { .. } => fail tool_error(call.name, "HTML file '${path}' is not UTF-8")
+        }
+        if content.len() > HTML_PREVIEW_MAX_BYTES {
+            fail tool_error(call.name, "HTML file '${path}' exceeds 2 MiB preview limit (${content.len()} bytes)")
         }
         html = content
         if title.is_empty() {

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { toOklchCss } from "../src/color.ts";
 import {
   computeAnchoredPosition,
+  defineFalqPlugin,
   definePlugin,
   findNonJsonPath,
   getSlot,
@@ -10,25 +11,32 @@ import {
   isJsonValue,
   isReservedCommandId,
   isSealedSurface,
+  PI_ROAM_TOKEN_IDS,
+  RoamTokens,
   SEALED_SURFACES,
   Slots,
   Tokens,
 } from "../src/index.ts";
 
 describe("Tokens and Slots", () => {
-  it("name every surface of the plan", () => {
-    expect(Object.values(Tokens).map(({ id }) => id)).toEqual([
+  it("name every surface of the plan including Pi Roam semantic tokens", () => {
+    const uniqueTokenIds = Array.from(new Set(Object.values(Tokens).map(({ id }) => id)));
+    expect(uniqueTokenIds).toEqual([
       "shell.app",
       "shell.workspaceLayout",
       "shell.sidebar",
       "shell.sidebarRow",
       "shell.header",
+      "shell.headerAction",
       "shell.rightPanel",
       "shell.statusBar",
       "shell.commandPalette",
       "chat.transcript",
       "chat.message",
       "chat.messageFooter",
+      "chat.runHead",
+      "chat.runLine",
+      "chat.answerFoot",
       "chat.emptyState",
       "chat.composer",
       "chat.composerFooter",
@@ -37,6 +45,26 @@ describe("Tokens and Slots", () => {
       "renderer.fileViewer",
       "renderer.messagePart",
       "ui.icon",
+    ]);
+    expect(Object.keys(RoamTokens)).toEqual([
+      "RunHead",
+      "RunLine",
+      "AnswerFoot",
+      "MessageFoot",
+      "ComposerFooter",
+      "StatusBar",
+      "SidebarRow",
+      "HeaderAction",
+    ]);
+    expect(PI_ROAM_TOKEN_IDS).toEqual([
+      "chat.runHead",
+      "chat.runLine",
+      "chat.answerFoot",
+      "chat.messageFooter",
+      "chat.composerFooter",
+      "shell.statusBar",
+      "shell.sidebarRow",
+      "shell.headerAction",
     ]);
     expect(Object.values(Slots).map(({ id }) => id)).toEqual([
       "sidebar.header",
@@ -58,9 +86,15 @@ describe("Tokens and Slots", () => {
   });
 
   it("have a symbol each, found again by id", () => {
-    const all = [...Object.values(Tokens), ...Object.values(Slots)];
+    const uniqueTokens = Array.from(new Set(Object.values(Tokens)));
+    const all = [...uniqueTokens, ...Object.values(Slots)];
     expect(new Set(all.map(({ symbol }) => symbol)).size).toBe(all.length);
     expect(getToken("chat.message")).toBe(Tokens.ChatMessage);
+    expect(getToken("chat.runHead")).toBe(Tokens.RunHead);
+    expect(getToken("chat.runLine")).toBe(Tokens.RunLine);
+    expect(getToken("chat.answerFoot")).toBe(Tokens.AnswerFoot);
+    expect(getToken("chat.messageFoot")).toBe(Tokens.MessageFoot);
+    expect(getToken("shell.headerAction")).toBe(Tokens.HeaderAction);
     expect(getSlot("overlays")).toBe(Slots.Overlays);
     expect(getToken("nope")).toBeUndefined();
   });
@@ -184,7 +218,25 @@ describe("toOklchCss", () => {
   );
 });
 
-it("definePlugin keeps the setup function", () => {
+it("definePlugin keeps the setup function and unifies declarative specs with defineFalqPlugin", () => {
   const setup = () => {};
   expect(definePlugin(setup)).toEqual({ kind: "falq-plugin", setup });
+  expect(defineFalqPlugin(setup)).toEqual({ kind: "falq-plugin", setup });
+
+  const declared = definePlugin({
+    id: "demo",
+    title: "Demo",
+    tables: [{ name: "items", columns: ["id", "title"] }],
+    preferences: [{ key: "mode", label: "Mode", kind: "string", defaultValue: "fast" }],
+    actions: { ping: () => ({ ok: true }) },
+    commands: [{ id: "demo:ping", title: "Ping", run: () => "pong" }],
+    themes: [{ id: "demo-dark", name: "Demo Dark", dark: { background: "#111111" } }],
+  });
+  expect(declared.kind).toBe("falq-plugin");
+  expect(declared.__falqPlugin).toBe(true);
+  expect(typeof declared.setup).toBe("function");
+  expect(declared.schemaPayload.plugin_id).toBe("demo");
+  expect(declared.schemaPayload.actions).toEqual([{ name: "ping" }]);
+  expect(declared.schemaPayload.commands).toEqual([{ id: "demo:ping", title: "Ping" }]);
+  expect(declared.schemaPayload.themes).toHaveLength(1);
 });

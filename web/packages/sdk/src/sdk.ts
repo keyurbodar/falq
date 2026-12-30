@@ -292,8 +292,3 @@ export interface PluginDefinition {
   readonly kind: "falq-plugin";
   readonly setup: PluginSetup;
 }
-
-/** The default export of `ui/index.tsx`. */
-export function definePlugin(setup: PluginSetup): PluginDefinition {
-  return { kind: "falq-plugin", setup };
-}

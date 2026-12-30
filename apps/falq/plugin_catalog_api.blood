@@ -1,14 +1,11 @@
-/// Wave C: Plugin & Theme System 2.0 Backend (`plugin_catalog_api.blood`).
+/// Thin HTTP adapter for Plugin & Theme System 2.0 (`plugin_catalog_api.blood`).
 ///
-/// Provides:
-/// - Git-Based Plugin Catalogs (`falq-catalog.json`): list, add, delete, refresh, install
-/// - Cross-Platform Declarative `ui: "components"` Panel API: get, action, check
-/// - WCAG 4.5:1 2-Token Auto-Derived Theme Engine API: derive, optional save + live apply
+/// Delegates WCAG 2.1 theme derivation (`pkg/color`), declarative `ui: "components"` panel
+/// validation & state merging, and git-based plugin catalog parsing/SemVer checks (`pkg/semver`)
+/// to capability-tight `pkg/ext/catalog_theme.blood`.
 ///
-/// Route IDs: `9880u32..9889u32` (disjoint from all other modules).
+/// Route IDs: `9880u32..9888u32` (disjoint from all other modules).
 namespace falq
-
-// ---- Route IDs (9880..9889) ----
 
 priv const ROUTE_PLUGIN_CATALOGS_LIST: u32 = 9880u32
 priv const ROUTE_PLUGIN_CATALOGS_ADD: u32 = 9881u32
@@ -22,47 +19,17 @@ priv const ROUTE_THEME_DERIVE: u32 = 9888u32
 
 priv const PLUGIN_CATALOGS_META_KEY: str = "plugin_catalogs_json"
 
-// ---- DTOs ----
-
-@derive(std.Json, Eq, Show)
-pub struct PluginCatalogEntry {
-    pub id: str
-    pub name: str = ""
-    pub kind: str = "plugin"
-    pub version: str = "1.0.0"
-    pub description: str = ""
-    pub path: str = ""
-    pub git_url: str = ""
-    pub git_ref: str = ""
-    pub author: str = ""
-    pub tags: Vec<str> = []
-    pub catalog_id: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct PluginCatalogSource {
-    pub id: str
-    pub name: str
-    pub git_url: str = ""
-    pub git_ref: str = "main"
-    pub local_path: str = ""
-    pub commit_sha: str = ""
-    pub updated_at_ms: i64 = 0i64
-    pub error: str = ""
-    pub entries: Vec<PluginCatalogEntry> = []
-}
-
 @derive(std.Json)
 priv struct PluginCatalogsListReply {
     pub ok: bool = true
-    pub catalogs: Vec<PluginCatalogSource> = []
-    pub entries: Vec<PluginCatalogEntry> = []
+    pub catalogs: Vec<ext.PluginCatalogSource> = []
+    pub entries: Vec<ext.PluginCatalogEntry> = []
 }
 
 @derive(std.Json)
 priv struct PluginCatalogAddReply {
     pub ok: bool = true
-    pub catalog: PluginCatalogSource
+    pub catalog: ext.PluginCatalogSource
 }
 
 @derive(std.Json)
@@ -75,7 +42,7 @@ priv struct PluginCatalogDeleteReply {
 priv struct PluginCatalogRefreshReply {
     pub ok: bool = true
     pub refreshed: u64
-    pub catalogs: Vec<PluginCatalogSource> = []
+    pub catalogs: Vec<ext.PluginCatalogSource> = []
 }
 
 @derive(std.Json)
@@ -83,7 +50,7 @@ priv struct PluginCatalogInstallReply {
     pub ok: bool = true
     pub plugin_id: str
     pub installed_path: str
-    pub panel_check: Option<agent.PanelCheckResult> = .None
+    pub panel_check: Option<ext.PanelCheckResult> = .None
 }
 
 @derive(std.Json)
@@ -93,101 +60,16 @@ priv struct PanelUiUpdatedEvent {
     pub state_json: str
 }
 
-// ---- Helpers ----
-
 priv fn pc_now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
 }
 
-priv fn pc_sanitize_slug(raw: str) -> str {
-    let s = raw.trim().lower()
-    let out: Vec<u8> = []
-    let prev_dash = false
-    for b in std.bytes.of_str(s) {
-        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-        if is_alnum {
-            out.push(b)
-            prev_dash = false
-        } else if (b == '-' || b == '_' || b == '.' || b == ' ' || b == '/') && !out.is_empty() && !prev_dash {
-            out.push('-')
-            prev_dash = true
-        }
-    }
-    let end = out.len()
-    while end > 0u64 && out[end - 1u64] == '-' {
-        end -= 1u64
-    }
-    let res = std.text.from_utf8_slice(out.view_of()[0u64..end]) ?? ""
-    if res.len() > 64u64 { res[0u64..64u64].clone() } else { res }
-}
-
-priv fn pc_is_safe_id(id: str) -> bool {
-    if id.is_empty() || id.starts_with(".") || id.starts_with("-") || id.len() > 64u64 {
-        return false
-    }
-    for bad in ["..", "/", "\\", ":", "=", "__"] {
-        if id.contains(bad) {
-            return false
-        }
-    }
-    for b in std.bytes.of_str(id) {
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
-        if !ok {
-            return false
-        }
-    }
-    true
-}
-
-priv fn pc_is_safe_git_url(url: str) -> bool {
-    let u = url.trim()
-    if u.is_empty() || u.len() > 512u64 || u.starts_with("-") {
-        return false
-    }
-    let allowed_scheme = u.starts_with("https://")
-        || u.starts_with("http://")
-        || u.starts_with("ssh://")
-        || u.starts_with("git@")
-        || u.starts_with("file://")
-    if !allowed_scheme {
-        return false
-    }
-    for bad in [";", "|", "&", "$", "`", "\n", "\r", " ", "\t", "(", ")", "<", ">", "'", "\""] {
-        if u.contains(bad) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn pc_is_safe_git_ref(ref_name: str) -> bool {
-    let r = ref_name.trim()
-    if r.is_empty() || r.len() > 128u64 || r.starts_with("-") || r.contains("..") {
-        return false
-    }
-    for b in std.bytes.of_str(r) {
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/'
-        if !ok {
-            return false
-        }
-    }
-    true
-}
-
 priv fn pc_json_str(v: std.json.Value, key: str) -> str {
-    if v.get_view(key) is .Some(val) && val.as_str() is .Some(s) {
-        s.trim()
-    } else {
-        ""
-    }
+    if v.get_view(key) is .Some(val) && val.as_str() is .Some(s) { s.trim() } else { "" }
 }
 
 priv fn pc_json_bool(v: std.json.Value, key: str) -> bool {
-    if v.get_view(key) is .Some(val) && val.as_bool() is .Some(b) {
-        b
-    } else {
-        false
-    }
+    if v.get_view(key) is .Some(val) && val.as_bool() is .Some(b) { b } else { false }
 }
 
 priv fn pc_parse_body_json(req: http.Request) -> Result<std.json.Value, http.Response> {
@@ -208,210 +90,23 @@ priv fn pc_data_dir(fx: FalqRuntime) -> str {
     if dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { dir }
 }
 
-priv fn pc_load_catalogs(fx: FalqRuntime) -> Vec<PluginCatalogSource> needs { store.FalqDb, std.sys.Fs } {
-    let raw: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
+priv fn pc_load_catalogs(fx: FalqRuntime) -> Vec<ext.PluginCatalogSource> needs { store.FalqDb, std.sys.Fs } {
+    let raw: Option<str> = store.run_store<Option<str>>(fx.db) { mut s =>
         (try s.get_meta(PLUGIN_CATALOGS_META_KEY)).ok() ?? .None
     }
     let text = raw ?? ""
-    if text.trim().is_empty() {
-        return []
-    }
-    std.json.decode<Vec<PluginCatalogSource>>(text) catch {
-        std.json.Bad { .. } => []
-    }
+    if text.trim().is_empty() { return [] }
+    std.json.decode<Vec<ext.PluginCatalogSource>>(text) catch { std.json.Bad { .. } => [] }
 }
 
-priv fn pc_save_catalogs(fx: FalqRuntime, catalogs: Vec<PluginCatalogSource>) -> Result<(), str> needs { store.FalqDb, std.sys.Fs } {
+priv fn pc_save_catalogs(fx: FalqRuntime, catalogs: Vec<ext.PluginCatalogSource>) -> Result<(), str> needs { store.FalqDb, std.sys.Fs } {
     let encoded = std.json.encode(catalogs)
-    store.run_store< Result<(), str>>(fx.db) { mut s =>
+    store.run_store<Result<(), str>>(fx.db) { mut s =>
         match try s.set_meta(PLUGIN_CATALOGS_META_KEY, encoded) {
             .Ok(()) => .Ok(())
             .Err(e) => .Err(std.text.show(e))
         }
     }
-}
-
-priv fn pc_parse_catalog_entries(raw_val: std.json.Value, catalog_id: str) -> Vec<PluginCatalogEntry> {
-    let out: Vec<PluginCatalogEntry> = []
-    let arr_val: Option<std.json.Value> = if raw_val.get_view("entries") is .Some(v) {
-        .Some(v.to_owned())
-    } else if raw_val.get_view("plugins") is .Some(v) {
-        .Some(v.to_owned())
-    } else if raw_val.get_view("items") is .Some(v) {
-        .Some(v.to_owned())
-    } else {
-        .None
-    }
-    if arr_val is .Some(.List { items }) {
-        for i in 0u64..items.len() {
-            let item = items[i].clone()
-            if !item.is_object() {
-                continue
-            }
-            let eid = pc_json_str(item, "id")
-            if eid.is_empty() || !pc_is_safe_id(eid) {
-                continue
-            }
-            let name = pc_json_str(item, "name")
-            let kind = pc_json_str(item, "kind").lower()
-            let norm_kind = if kind == "mode" || kind == "theme" || kind == "plugin" { kind } else { "plugin" }
-            let version = pc_json_str(item, "version")
-            let tags: Vec<str> = []
-            if item.get_view("tags") is .Some(.List { items: tag_items }) {
-                for j in 0u64..tag_items.len() {
-                    if tag_items[j].as_str() is .Some(ts) && !ts.trim().is_empty() {
-                        tags.push(ts.trim())
-                    }
-                }
-            }
-            out.push(PluginCatalogEntry {
-                id: eid.clone(),
-                name: if name.is_empty() { eid } else { name },
-                kind: norm_kind,
-                version: if version.is_empty() { "1.0.0" } else { version },
-                description: pc_json_str(item, "description"),
-                path: pc_json_str(item, "path"),
-                git_url: pc_json_str(item, "git_url"),
-                git_ref: pc_json_str(item, "git_ref"),
-                author: pc_json_str(item, "author"),
-                tags: tags,
-                catalog_id: catalog_id.clone(),
-            })
-        }
-    }
-    out
-}
-
-priv fn pc_git_rev_parse_head(dir: str) -> str needs { std.sys.Process } {
-    let out = try std.sys.Process.run_status(std.sys.Command {
-        program: "git",
-        args: ["-C", dir.clone(), "rev-parse", "HEAD"],
-        cwd: "",
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 5_000_000_000u64,
-    })
-    match out {
-        .Ok(o) => if o.status is .Code { code: 0u8 } {
-            o.stdout.trim()
-        } else {
-            ""
-        }
-        .Err(_) => ""
-    }
-}
-
-priv fn pc_sync_git_catalog(fx: FalqRuntime, mut src: PluginCatalogSource) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    src.updated_at_ms = pc_now_ms()
-    src.error = ""
-    if !src.local_path.is_empty() {
-        let cat_file = std.path.join(src.local_path, "falq-catalog.json")
-        if !(std.sys.Fs.exists(cat_file) ?? false) {
-            src.error = "falq-catalog.json not found in local_path"
-            return
-        }
-        let text_opt: Option<str> = try std.sys.Fs.read_text(cat_file)
-        let .Some(text) = text_opt else {
-            src.error = "failed to read falq-catalog.json"
-            return
-        }
-        match try std.json.Value.parse(text) {
-            .Ok(v) => {
-                src.entries = pc_parse_catalog_entries(v, src.id)
-                let sha = pc_git_rev_parse_head(src.local_path)
-                if !sha.is_empty() {
-                    src.commit_sha = sha
-                }
-            }
-            .Err(_) => {
-                src.error = "falq-catalog.json is not valid JSON"
-            }
-        }
-        return
-    }
-    if src.git_url.is_empty() {
-        return
-    }
-    let clone_root = std.path.join(std.path.join(pc_data_dir(fx), "catalogs"), src.id)
-    if (try std.sys.Fs.make_dir_all(std.path.join(pc_data_dir(fx), "catalogs"))) is .Err(e) {
-        src.error = "failed to prepare catalogs dir: ${std.text.show(e)}"
-        return
-    }
-    let git_dir = std.path.join(clone_root, ".git")
-    let sync_ok = if std.sys.Fs.exists(git_dir) ?? false {
-        let fetched = try std.sys.Process.run_status(std.sys.Command {
-            program: "git",
-            args: ["-C", clone_root.clone(), "fetch", "--depth", "1", "origin", src.git_ref.clone()],
-            cwd: "",
-            stdout: .Capture,
-            stderr: .Capture,
-            timeout_ns: 15_000_000_000u64,
-        })
-        if fetched is .Ok(r) && r.status is .Code { code: 0u8 } {
-            let reset = try std.sys.Process.run_status(std.sys.Command {
-                program: "git",
-                args: ["-C", clone_root.clone(), "reset", "--hard", "FETCH_HEAD"],
-                cwd: "",
-                stdout: .Capture,
-                stderr: .Capture,
-                timeout_ns: 10_000_000_000u64,
-            })
-            reset is .Ok(r2) && r2.status is .Code { code: 0u8 }
-        } else {
-            false
-        }
-    } else {
-        let cloned = try std.sys.Process.run_status(std.sys.Command {
-            program: "git",
-            args: ["clone", "--depth", "1", "--branch", src.git_ref.clone(), "--", src.git_url.clone(), clone_root.clone()],
-            cwd: "",
-            stdout: .Capture,
-            stderr: .Capture,
-            timeout_ns: 20_000_000_000u64,
-        })
-        cloned is .Ok(r) && r.status is .Code { code: 0u8 }
-    }
-    if !sync_ok {
-        src.error = "git sync failed for ${src.git_url}"
-        return
-    }
-    src.commit_sha = pc_git_rev_parse_head(clone_root)
-    let cat_file = std.path.join(clone_root, "falq-catalog.json")
-    if std.sys.Fs.exists(cat_file) ?? false {
-        let text_opt: Option<str> = try std.sys.Fs.read_text(cat_file)
-        if text_opt is .Some(text) && (try std.json.Value.parse(text)) is .Ok(v) {
-            src.entries = pc_parse_catalog_entries(v, src.id)
-        } else {
-            src.error = "falq-catalog.json could not be parsed"
-        }
-    }
-}
-
-priv fn pc_copy_dir(src_dir: str, dst_dir: str) -> Result<(), str> needs { std.sys.Fs } {
-    if (try std.sys.Fs.make_dir_all(dst_dir)) is .Err(e) {
-        return .Err(std.text.show(e))
-    }
-    let entries = std.sys.Fs.list(src_dir) catch {
-        std.sys.IoError { .. } => return .Err("failed to list ${src_dir}")
-    }
-    for entry in entries {
-        if entry.name == ".git" {
-            continue
-        }
-        let s_path = std.path.join(src_dir, entry.name)
-        let d_path = std.path.join(dst_dir, entry.name)
-        if entry.kind == .Dir {
-            pc_copy_dir(s_path, d_path)?
-        } else {
-            let bytes = std.sys.Fs.read(s_path) catch {
-                std.sys.IoError { .. } => return .Err("failed to read ${s_path}")
-            }
-            if (try std.sys.Fs.write(d_path, bytes)) is .Err(e) {
-                return .Err(std.text.show(e))
-            }
-        }
-    }
-    .Ok(())
 }
 
 priv fn pc_json_raw_response(status: u16, json_text: str) -> http.Response {
@@ -422,17 +117,8 @@ priv fn pc_json_raw_response(status: u16, json_text: str) -> http.Response {
 
 priv fn handle_catalogs_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let catalogs = pc_load_catalogs(fx)
-    let all_entries: Vec<PluginCatalogEntry> = []
-    for c in catalogs {
-        for e in c.entries {
-            all_entries.push(e.clone())
-        }
-    }
-    http.Response.json(200u16, PluginCatalogsListReply {
-        ok: true,
-        catalogs: catalogs,
-        entries: all_entries,
-    })
+    let entries = ext.flatten_catalog_entries(catalogs.view_of())
+    http.Response.json(200u16, PluginCatalogsListReply { ok: true, catalogs, entries })
 }
 
 priv fn handle_catalogs_add(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -449,35 +135,21 @@ priv fn handle_catalogs_add(fx: FalqRuntime, req: http.Request) -> http.Response
     if git_url.is_empty() && local_path.is_empty() && !has_inline {
         return http.Response.error_json(400u16, "bad_request", "git_url, local_path, or inline_catalog is required")
     }
-    if !git_url.is_empty() && !pc_is_safe_git_url(git_url) {
+    if !git_url.is_empty() && !ext.is_safe_git_url(git_url) {
         return http.Response.error_json(400u16, "invalid_url", "git_url is unsafe or uses an unsupported scheme")
     }
     let git_ref = pc_json_str(body, "git_ref")
-    if git_ref.is_empty() {
-        git_ref = "main"
-    }
-    if !pc_is_safe_git_ref(git_ref) {
+    if git_ref.is_empty() { git_ref = "main" }
+    if !ext.is_safe_git_ref(git_ref) {
         return http.Response.error_json(400u16, "invalid_ref", "git_ref contains invalid characters")
     }
     let req_name = pc_json_str(body, "name")
-    let req_id = pc_json_str(body, "id")
-    let slug = if !req_id.is_empty() {
-        pc_sanitize_slug(req_id)
-    } else if !req_name.is_empty() {
-        pc_sanitize_slug(req_name)
-    } else if !git_url.is_empty() {
-        let parts = git_url.split("/")
-        let last = if parts.is_empty() { "catalog" } else { parts[parts.len() - 1u64] }
-        let cleaned = if last.ends_with(".git") { last[0u64..last.len() - 4u64].clone() } else { last.clone() }
-        pc_sanitize_slug(cleaned)
-    } else {
-        "local-catalog"
-    }
-    if slug.is_empty() || !pc_is_safe_id(slug) {
+    let slug = ext.derive_catalog_slug(pc_json_str(body, "id"), req_name, git_url)
+    if slug.is_empty() || !ext.is_safe_id(slug) {
         return http.Response.error_json(400u16, "invalid_id", "unable to derive safe catalog id")
     }
 
-    let src = PluginCatalogSource {
+    let src = ext.PluginCatalogSource {
         id: slug.clone(),
         name: if req_name.is_empty() { slug.clone() } else { req_name },
         git_url: git_url,
@@ -485,27 +157,19 @@ priv fn handle_catalogs_add(fx: FalqRuntime, req: http.Request) -> http.Response
         local_path: local_path,
         updated_at_ms: pc_now_ms(),
     }
-
     if body.get_view("inline_catalog") is .Some(inline_val) {
         if inline_val.is_object() {
-            src.entries = pc_parse_catalog_entries(inline_val.to_owned(), src.id)
+            src.entries = ext.parse_catalog_entries(inline_val.to_owned(), src.id)
         } else if inline_val.as_str() is .Some(raw_str) {
             if (try std.json.Value.parse(raw_str)) is .Ok(parsed_inline) {
-                src.entries = pc_parse_catalog_entries(parsed_inline, src.id)
+                src.entries = ext.parse_catalog_entries(parsed_inline, src.id)
             }
         }
     } else {
-        pc_sync_git_catalog(fx, mut src)
+        ext.sync_git_catalog(pc_data_dir(fx), mut src)
     }
 
-    let catalogs = pc_load_catalogs(fx)
-    let next: Vec<PluginCatalogSource> = []
-    for c in catalogs {
-        if c.id != src.id {
-            next.push(c.clone())
-        }
-    }
-    next.push(src.clone())
+    let next = ext.upsert_catalog_source(pc_load_catalogs(fx).view_of(), src)
     if pc_save_catalogs(fx, next) is .Err(e) {
         return http.Response.error_json(500u16, "db_error", e)
     }
@@ -513,19 +177,10 @@ priv fn handle_catalogs_add(fx: FalqRuntime, req: http.Request) -> http.Response
 }
 
 priv fn handle_catalogs_delete(fx: FalqRuntime, id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
-    if !pc_is_safe_id(id) {
+    if !ext.is_safe_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid catalog id")
     }
-    let catalogs = pc_load_catalogs(fx)
-    let next: Vec<PluginCatalogSource> = []
-    let found = false
-    for c in catalogs {
-        if c.id == id {
-            found = true
-        } else {
-            next.push(c.clone())
-        }
-    }
+    let (next, found) = ext.remove_catalog_source(pc_load_catalogs(fx).view_of(), id)
     if !found {
         return http.Response.error_json(404u16, "not_found", "catalog '${id}' not found")
     }
@@ -541,14 +196,14 @@ priv fn handle_catalogs_refresh(fx: FalqRuntime, req: http.Request) -> http.Resp
         .Err(resp) => return resp
     }
     let target_id = if body.is_object() { pc_json_str(body, "id") } else { "" }
-    let catalogs = pc_load_catalogs(fx)
+    let data_dir = pc_data_dir(fx)
     let refreshed: u64 = 0u64
-    let updated: Vec<PluginCatalogSource> = []
-    for c in catalogs {
+    let updated: Vec<ext.PluginCatalogSource> = []
+    for c in pc_load_catalogs(fx) {
         let cur = c.clone()
         if target_id.is_empty() || cur.id == target_id {
             if !cur.local_path.is_empty() || !cur.git_url.is_empty() {
-                pc_sync_git_catalog(fx, mut cur)
+                ext.sync_git_catalog(data_dir, mut cur)
             } else {
                 cur.updated_at_ms = pc_now_ms()
             }
@@ -562,11 +217,7 @@ priv fn handle_catalogs_refresh(fx: FalqRuntime, req: http.Request) -> http.Resp
     if pc_save_catalogs(fx, updated) is .Err(e) {
         return http.Response.error_json(500u16, "db_error", e)
     }
-    http.Response.json(200u16, PluginCatalogRefreshReply {
-        ok: true,
-        refreshed: refreshed,
-        catalogs: updated,
-    })
+    http.Response.json(200u16, PluginCatalogRefreshReply { ok: true, refreshed, catalogs: updated })
 }
 
 priv fn handle_catalogs_install(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
@@ -578,109 +229,50 @@ priv fn handle_catalogs_install(fx: FalqRuntime, req: http.Request) -> http.Resp
         return http.Response.error_json(400u16, "bad_request", "JSON object body is required")
     }
     let raw_pid = pc_json_str(body, "plugin_id")
-    let pid = pc_sanitize_slug(raw_pid)
-    if pid.is_empty() || !pc_is_safe_id(pid) {
+    let pid = ext.sanitize_slug(raw_pid)
+    if pid.is_empty() || !ext.is_safe_id(pid) {
         return http.Response.error_json(400u16, "invalid_plugin_id", "valid plugin_id is required")
     }
-    let catalog_id = pc_json_str(body, "catalog_id")
-    let git_url = pc_json_str(body, "git_url")
-    let git_ref = pc_json_str(body, "git_ref")
-    if git_ref.is_empty() {
-        git_ref = "main"
-    }
-    let local_path = pc_json_str(body, "local_path")
-
-    // Resolve from persisted catalog if catalog_id is provided or plugin_id matches an indexed catalog entry.
-    let src_dir = local_path.clone()
-    if src_dir.is_empty() && git_url.is_empty() {
-        let catalogs = pc_load_catalogs(fx)
-        for c in catalogs {
-            if !catalog_id.is_empty() && c.id != catalog_id {
-                continue
-            }
-            for e in c.entries {
-                if e.id == raw_pid || e.id == pid {
-                    if !e.git_url.is_empty() {
-                        git_url = e.git_url.clone()
-                        if !e.git_ref.is_empty() {
-                            git_ref = e.git_ref.clone()
-                        }
-                    } else {
-                        let base = if !c.local_path.is_empty() {
-                            c.local_path.clone()
-                        } else {
-                            std.path.join(std.path.join(pc_data_dir(fx), "catalogs"), c.id)
-                        }
-                        let sub = if e.path.is_empty() { e.id.clone() } else { e.path.clone() }
-                        if !sub.contains("..") && !sub.starts_with("/") {
-                            src_dir = std.path.join(base, sub)
-                        }
-                    }
-                    break
-                }
-            }
-        }
-    }
+    let target = ext.resolve_catalog_install_source(
+        pc_load_catalogs(fx).view_of(),
+        ext.CatalogInstallRequest {
+            data_dir: pc_data_dir(fx),
+            raw_pid: raw_pid,
+            pid: pid.clone(),
+            catalog_id: pc_json_str(body, "catalog_id"),
+            local_path: pc_json_str(body, "local_path"),
+            git_url: pc_json_str(body, "git_url"),
+            git_ref: pc_json_str(body, "git_ref"),
+        },
+    )
 
     let ext_root = agent.extensions_dir(fx.home_dir)
     let dest_dir = std.path.join(ext_root, pid)
-    if !src_dir.is_empty() {
-        if !(std.sys.Fs.exists(src_dir) ?? false) {
+    if !target.src_dir.is_empty() {
+        if !(std.sys.Fs.exists(target.src_dir) ?? false) {
             return http.Response.error_json(404u16, "source_not_found", "plugin source directory not found")
         }
-        if pc_copy_dir(src_dir, dest_dir) is .Err(msg) {
+        if ext.copy_plugin_dir(target.src_dir, dest_dir) is .Err(msg) {
             return http.Response.error_json(500u16, "install_failed", msg)
         }
-    } else if !git_url.is_empty() {
-        if !pc_is_safe_git_url(git_url) || !pc_is_safe_git_ref(git_ref) {
+    } else if !target.git_url.is_empty() {
+        if !ext.is_safe_git_url(target.git_url) || !ext.is_safe_git_ref(target.git_ref) {
             return http.Response.error_json(400u16, "invalid_url", "unsafe git_url or git_ref")
         }
         if (try std.sys.Fs.make_dir_all(ext_root)) is .Err(e) {
             return http.Response.error_json(500u16, "io_error", "failed to prepare extensions dir: ${std.text.show(e)}")
         }
-        let cloned = try std.sys.Process.run_status(std.sys.Command {
-            program: "git",
-            args: ["clone", "--depth", "1", "--branch", git_ref.clone(), "--", git_url.clone(), dest_dir.clone()],
-            cwd: "",
-            stdout: .Capture,
-            stderr: .Capture,
-            timeout_ns: 20_000_000_000u64,
-        })
-        if !(cloned is .Ok(r) && r.status is .Code { code: 0u8 }) {
-            return http.Response.error_json(502u16, "clone_failed", "failed to clone plugin repository")
+        if ext.clone_plugin_repo(target.git_url, target.git_ref, dest_dir) is .Err(msg) {
+            return http.Response.error_json(502u16, "clone_failed", msg)
         }
     } else {
         return http.Response.error_json(404u16, "not_found", "plugin '${pid}' not found in catalogs and no git_url/local_path provided")
     }
 
-    // Validate installed extension.toml / panel.json / theme.json.
-    let toml_path = std.path.join(dest_dir, "extension.toml")
-    let panel_path = std.path.join(dest_dir, "panel.json")
-    let theme_path = std.path.join(dest_dir, "theme.json")
-    let has_toml = std.sys.Fs.exists(toml_path) ?? false
-    let has_panel = std.sys.Fs.exists(panel_path) ?? false
-    let has_theme = std.sys.Fs.exists(theme_path) ?? false
-    if !has_toml && !has_panel && !has_theme {
-        return http.Response.error_json(400u16, "invalid_plugin", "installed plugin must include extension.toml, panel.json, or theme.json")
+    let panel_check = match ext.validate_installed_plugin_dir(dest_dir) {
+        .Ok(chk) => chk
+        .Err((code, msg)) => return http.Response.error_json(400u16, code, msg)
     }
-    if has_toml {
-        let toml_opt: Option<str> = try std.sys.Fs.read_text(toml_path)
-        let toml_text = toml_opt ?? ""
-        if toml_text.trim().is_empty() {
-            return http.Response.error_json(400u16, "invalid_manifest", "extension.toml must not be empty")
-        }
-    }
-    let panel_check: Option<agent.PanelCheckResult> = .None
-    if has_panel {
-        let panel_opt: Option<str> = try std.sys.Fs.read_text(panel_path)
-        let panel_text = panel_opt ?? ""
-        let check = agent.validate_declarative_panel(panel_text)
-        if !check.ok {
-            return http.Response.error_json(400u16, "invalid_panel", "panel.json failed declarative validation")
-        }
-        panel_check = .Some(check)
-    }
-
     let _ = bump_and_broadcast_reload(fx, fx.ext_host, "catalog_install", pid)
     http.Response.json(200u16, PluginCatalogInstallReply {
         ok: true,
@@ -693,7 +285,7 @@ priv fn handle_catalogs_install(fx: FalqRuntime, req: http.Request) -> http.Resp
 // ---- Handlers: Cross-Platform Declarative `ui: "components"` Panel API ----
 
 priv fn handle_ext_panel_get(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
-    if !pc_is_safe_id(id) {
+    if !ext.is_safe_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id")
     }
     let ext_dir = std.path.join(agent.extensions_dir(fx.home_dir), id)
@@ -705,32 +297,18 @@ priv fn handle_ext_panel_get(fx: FalqRuntime, id: str) -> http.Response needs { 
     let .Some(raw_panel) = raw_panel_opt else {
         return http.Response.error_json(500u16, "io_error", "failed to read panel.json")
     }
-    let check = agent.validate_declarative_panel(raw_panel)
+    let check = ext.validate_declarative_panel(raw_panel)
     let state_path = std.path.join(ext_dir, "panel_state.json")
     let raw_state = if std.sys.Fs.exists(state_path) ?? false {
-        let st_opt: Option<str> = try std.sys.Fs.read_text(state_path)
-        st_opt ?? "{}"
+        (try std.sys.Fs.read_text(state_path)).ok() ?? "{}"
     } else {
         "{}"
     }
-    let panel_val = (try std.json.Value.parse(raw_panel)).ok() ?? .Null
-    let state_val = (try std.json.Value.parse(raw_state)).ok() ?? (std.json.Value.parse("{}") ?? .Null)
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("id", id)
-    w.key("panel")
-    w.value(panel_val)
-    w.key("state")
-    w.value(state_val)
-    w.key("check")
-    w.value(check)
-    w.end_object()
-    pc_json_raw_response(200u16, w.finish())
+    pc_json_raw_response(200u16, ext.encode_panel_get_reply_json(id, raw_panel, raw_state, check))
 }
 
 priv fn handle_ext_panel_action(fx: FalqRuntime, req: http.Request, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    if !pc_is_safe_id(id) {
+    if !ext.is_safe_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id")
     }
     let ext_dir = std.path.join(agent.extensions_dir(fx.home_dir), id)
@@ -749,111 +327,59 @@ priv fn handle_ext_panel_action(fx: FalqRuntime, req: http.Request, id: str) -> 
         return http.Response.error_json(400u16, "missing_action", "action is required")
     }
     let state_path = std.path.join(ext_dir, "panel_state.json")
-    let prev_count: i64 = 0i64
-    let merged_values: Map<str, std.json.Value> = Map.new()
-    if std.sys.Fs.exists(state_path) ?? false {
-        let prev_opt: Option<str> = try std.sys.Fs.read_text(state_path)
-        if prev_opt is .Some(prev_raw) && (try std.json.Value.parse(prev_raw)) is .Ok(prev_val) {
-            if prev_val.get_view("action_count") is .Some(cv) && cv.as_i64() is .Some(n) {
-                prev_count = n
-            }
-            if prev_val.get_view("form_values") is .Some(.Object { keys, values }) {
-                for i in 0u64..keys.len() {
-                    merged_values.insert(keys[i].clone(), values[i].clone())
-                }
-            }
-        }
+    let prev_raw = if std.sys.Fs.exists(state_path) ?? false {
+        (try std.sys.Fs.read_text(state_path)).ok() ?? ""
+    } else {
+        ""
     }
-    if body.get_view("form_values") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            merged_values.insert(keys[i].clone(), values[i].clone())
-        }
-    }
-    let sw = std.json.Writer.new()
-    sw.begin_object()
-    sw.field_str("last_action", action)
-    sw.field_i64("last_action_at_ms", pc_now_ms())
-    sw.field_i64("action_count", prev_count + 1i64)
-    if body.get_view("payload") is .Some(pv) {
-        sw.key("last_payload")
-        sw.value(pv.to_owned())
-    }
-    sw.key("form_values")
-    sw.begin_object()
-    for k in merged_values.keys() {
-        if (try merged_values.get(k)) is .Ok(v) {
-            sw.key(k)
-            sw.value(v.clone())
-        }
-    }
-    sw.end_object()
-    sw.end_object()
-    let state_json = sw.finish()
+    let state_json = ext.merge_panel_action_state(prev_raw, action, body, pc_now_ms())
     if (try std.sys.write_text(state_path, state_json)) is .Err(e) {
         return http.Response.error_json(500u16, "io_error", std.text.show(e))
     }
-
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "ext_ui_updated", std.json.encode(PanelUiUpdatedEvent {
         ext_id: id.clone(),
         action: action.clone(),
         state_json: state_json.clone(),
     }))
-
     let panel_path = std.path.join(ext_dir, "panel.json")
-    let has_panel = std.sys.Fs.exists(panel_path) ?? false
-    let panel_raw = if has_panel {
-        let p_opt: Option<str> = try std.sys.Fs.read_text(panel_path)
-        p_opt ?? ""
+    let panel_raw = if std.sys.Fs.exists(panel_path) ?? false {
+        (try std.sys.Fs.read_text(panel_path)).ok() ?? ""
     } else {
         ""
     }
-
-    let state_val = (try std.json.Value.parse(state_json)).ok() ?? .Null
-    let rw = std.json.Writer.new()
-    rw.begin_object()
-    rw.field_bool("ok", true)
-    rw.field_str("id", id)
-    rw.field_str("action", action)
-    rw.key("state")
-    rw.value(state_val)
-    if !panel_raw.trim().is_empty() && (try std.json.Value.parse(panel_raw)) is .Ok(pv) {
-        rw.key("panel")
-        rw.value(pv)
-    }
-    rw.end_object()
-    pc_json_raw_response(200u16, rw.finish())
+    pc_json_raw_response(200u16, ext.encode_panel_action_reply_json(ext.PanelActionReplyInput {
+        id: id.clone(),
+        action: action,
+        state_json: state_json,
+        panel_raw: panel_raw,
+    }))
 }
 
 priv fn handle_ext_panel_check(fx: FalqRuntime, req: http.Request, id: str) -> http.Response needs { std.sys.Fs } {
-    if !pc_is_safe_id(id) {
+    if !ext.is_safe_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id")
     }
     let raw_body = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "request body must be valid UTF-8")
     }
-    let to_check = raw_body.trim()
-    if to_check.is_empty() {
-        let panel_path = std.path.join(std.path.join(agent.extensions_dir(fx.home_dir), id), "panel.json")
-        if !(std.sys.Fs.exists(panel_path) ?? false) {
-            return http.Response.error_json(404u16, "not_found", "panel.json not found for extension '${id}'")
-        }
-        let p_opt: Option<str> = try std.sys.Fs.read_text(panel_path)
-        let .Some(p_str) = p_opt else {
-            return http.Response.error_json(500u16, "io_error", "failed to read panel.json")
-        }
-        to_check = p_str
-    } else if (try std.json.Value.parse(to_check)) is .Ok(v) && v.is_object() {
-        if v.get_view("raw_json") is .Some(rj) && rj.as_str() is .Some(s) {
-            to_check = s.clone()
-        } else if v.get_view("panel") is .Some(pv) && pv.is_object() {
-            to_check = std.json.encode(pv.to_owned())
+    let to_check = match ext.extract_panel_check_source(raw_body) {
+        .Some(src) => src
+        .None => {
+            let panel_path = std.path.join(std.path.join(agent.extensions_dir(fx.home_dir), id), "panel.json")
+            if !(std.sys.Fs.exists(panel_path) ?? false) {
+                return http.Response.error_json(404u16, "not_found", "panel.json not found for extension '${id}'")
+            }
+            let p_opt: Option<str> = try std.sys.Fs.read_text(panel_path)
+            let .Some(p_str) = p_opt else {
+                return http.Response.error_json(500u16, "io_error", "failed to read panel.json")
+            }
+            p_str
         }
     }
-    let result = agent.validate_declarative_panel(to_check)
-    http.Response.json(200u16, result)
+    http.Response.json(200u16, ext.validate_declarative_panel(to_check))
 }
 
-// ---- Handler: WCAG 2-Token Auto-Derived Theme Engine API ----
+// ---- Handler: WCAG 2-Token Auto-Derived Theme Engine API (via `pkg/ext` + `pkg/color`) ----
 
 priv fn handle_theme_derive(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = match pc_parse_body_json(req) {
@@ -863,51 +389,32 @@ priv fn handle_theme_derive(fx: FalqRuntime, req: http.Request) -> http.Response
     if !body.is_object() {
         return http.Response.error_json(400u16, "bad_request", "JSON object body is required")
     }
-    let derived = match agent.derive_theme_from_seed_json(body) {
+    let derived = match ext.derive_theme_from_seed_json(body) {
         .Ok(v) => v
         .Err(msg) => return http.Response.error_json(400u16, "invalid_theme_seed", msg)
     }
     let raw_id = pc_json_str(body, "id")
-    let sanitized_id = pc_sanitize_slug(if raw_id.is_empty() { "custom" } else { raw_id })
-    if sanitized_id.is_empty() || !pc_is_safe_id(sanitized_id) {
-        sanitized_id = "custom"
-    }
+    let sanitized_id = ext.sanitize_slug(if raw_id.is_empty() { "custom" } else { raw_id })
+    if sanitized_id.is_empty() || !ext.is_safe_id(sanitized_id) { sanitized_id = "custom" }
     let theme_name = pc_json_str(body, "name")
-    if theme_name.is_empty() {
-        theme_name = sanitized_id.clone()
-    }
+    if theme_name.is_empty() { theme_name = sanitized_id.clone() }
     let derived_mode = pc_json_str(derived, "mode")
-    if derived_mode.is_empty() {
-        derived_mode = "dark"
-    }
+    if derived_mode.is_empty() { derived_mode = "dark" }
 
     let do_save = pc_json_bool(body, "save")
     let do_apply = pc_json_bool(body, "apply")
     let saved_path = ""
-
     if do_save {
         let ext_dir = std.path.join(agent.extensions_dir(fx.home_dir), sanitized_id)
         if (try std.sys.Fs.make_dir_all(ext_dir)) is .Err(e) {
             return http.Response.error_json(500u16, "io_error", std.text.show(e))
         }
-        let theme_json = std.json.encode(derived)
         let theme_file = std.path.join(ext_dir, "theme.json")
-        if (try std.sys.write_text(theme_file, theme_json)) is .Err(e) {
+        if (try std.sys.write_text(theme_file, std.json.encode(derived))) is .Err(e) {
             return http.Response.error_json(500u16, "io_error", std.text.show(e))
         }
-        let manifest_toml = """
-id = "${sanitized_id}"
-name = "${theme_name}"
-version = "1.0.0"
-api = "1.0"
-kind = "theme"
-
-[theme]
-file = "theme.json"
-appearance = "${derived_mode}"
-"""
         let toml_file = std.path.join(ext_dir, "extension.toml")
-        if (try std.sys.write_text(toml_file, manifest_toml)) is .Err(e) {
+        if (try std.sys.write_text(toml_file, ext.build_theme_manifest_toml(sanitized_id, theme_name, derived_mode))) is .Err(e) {
             return http.Response.error_json(500u16, "io_error", std.text.show(e))
         }
         saved_path = theme_file
@@ -925,20 +432,15 @@ appearance = "${derived_mode}"
             .Err(msg) => return http.Response.error_json(500u16, "theme_apply_failed", msg)
         }
     }
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("id", sanitized_id)
-    w.field_bool("saved", do_save)
-    w.field_bool("applied", applied)
-    if !saved_path.is_empty() {
-        w.field_str("saved_path", saved_path)
-    }
-    w.key("theme")
-    w.value(derived)
-    w.end_object()
-    pc_json_raw_response(200u16, w.finish())
+    pc_json_raw_response(200u16, ext.encode_theme_derive_reply_json(
+        ext.ThemeDeriveOutcome {
+            id: sanitized_id,
+            saved: do_save,
+            applied: applied,
+            saved_path: saved_path,
+        },
+        derived,
+    ))
 }
 
 // ---- Exported Router Registration & Dispatch ----
@@ -956,7 +458,7 @@ pub fn add_plugin_catalog_routes(mut b: http.RouterBuilder, policy: http.RoutePo
     b.add(.Post, "/api/v1/theme/derive", ROUTE_THEME_DERIVE, policy)?
 }
 
-/// Dispatches a matched Plugin & Theme System 2.0 route (`9880u32..9889u32`), returning `.Some(response)` when matched.
+/// Dispatches a matched Plugin & Theme System 2.0 route (`9880u32..9888u32`), returning `.Some(response)` when matched.
 pub fn dispatch_plugin_catalog_route(
     route_id: u32,
     fx: FalqRuntime,

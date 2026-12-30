@@ -530,8 +530,8 @@ pub struct WfDeferredResolution {
     pub resolved_at_ms: i64 = 0i64
 }
 
-/// Atomically resolves a pending deferred exactly once.
-/// Returns `false` if the deferred does not exist, was already resolved, or `exit_status` is invalid.
+/// Atomically resolves a deferred exactly once, supporting early signal delivery before the step creates the row.
+/// Returns `false` if the deferred was already resolved or `exit_status` is invalid.
 pub fn Store.wf_resolve_deferred(
     mut s: Store,
     run_id: str,
@@ -543,14 +543,15 @@ pub fn Store.wf_resolve_deferred(
         return false
     }
     let params: Vec<sql.Val> = [
+        sql_text(run_id),
+        sql_text(deferred_name),
         sql_text(resolution.exit_status),
         sql_text(resolution.exit_json),
         .Int(resolution.resolved_at_ms),
-        sql_text(run_id),
-        sql_text(deferred_name),
+        .Int(resolution.resolved_at_ms),
     ]
     db_exec(
-        "UPDATE wf_deferreds SET exit_status = ?, exit_json = ?, resolved_at_ms = ? WHERE run_id = ? AND deferred_name = ? AND exit_status = 'pending'",
+        "INSERT INTO wf_deferreds (run_id, deferred_name, token, kind, request_json, exit_status, exit_json, thread_id, environment_id, asked_at_ms, resolved_at_ms) VALUES (?, ?, '', 'signal', '{}', ?, ?, '', '', ?, ?) ON CONFLICT(run_id, deferred_name) DO UPDATE SET exit_status = excluded.exit_status, exit_json = excluded.exit_json, resolved_at_ms = excluded.resolved_at_ms WHERE wf_deferreds.exit_status = 'pending'",
         params.view_of(),
     )? > 0i64
 }

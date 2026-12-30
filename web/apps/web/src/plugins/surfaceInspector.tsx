@@ -1,31 +1,17 @@
-import type { Disposer } from "@falq/sdk";
+import {
+  type ExtensionErrorReporter,
+  InspectorState,
+  TOGGLE_INSPECTOR_COMMAND,
+  TOGGLE_INSPECTOR_KEYS,
+  type TokenChain,
+  usePluginRuntime,
+} from "@falq/client-runtime/plugins";
 import { useGT } from "gt-react";
 import { type ReactNode, useSyncExternalStore } from "react";
 
-import type { ExtensionErrorReporter } from "./crashGuard";
 import type { PluginLoader } from "./loader";
-import type { TokenChain } from "./registry";
-import { usePluginRuntime } from "./runtimeContext";
 
-export const TOGGLE_INSPECTOR_COMMAND = "core:inspector.toggle";
-export const TOGGLE_INSPECTOR_KEYS = "Mod+Shift+I";
-
-export class InspectorState {
-  readonly #listeners = new Set<() => void>();
-  #open = false;
-
-  readonly subscribe = (listener: () => void): Disposer => {
-    this.#listeners.add(listener);
-    return () => void this.#listeners.delete(listener);
-  };
-
-  readonly isOpen = (): boolean => this.#open;
-
-  readonly toggle = (): void => {
-    this.#open = !this.#open;
-    for (const listener of Array.from(this.#listeners)) listener();
-  };
-}
+export { InspectorState, TOGGLE_INSPECTOR_COMMAND, TOGGLE_INSPECTOR_KEYS };
 
 interface SurfaceInspectorProps {
   readonly state: InspectorState;
@@ -33,7 +19,6 @@ interface SurfaceInspectorProps {
   readonly loader: PluginLoader;
 }
 
-/** What each extension changed, in the order it applies, and what went wrong. */
 export function SurfaceInspector(props: SurfaceInspectorProps) {
   const open = useSyncExternalStore(props.state.subscribe, props.state.isOpen);
   return open ? <InspectorPanel {...props} /> : null;
@@ -62,11 +47,7 @@ function InspectorPanel({ state, reporter, loader }: SurfaceInspectorProps) {
     >
       <header className="flex items-center justify-between gap-2 border-border border-b px-4 py-2">
         <h2 className="font-semibold">{gt`Surface Inspector`}</h2>
-        <button
-          type="button"
-          className="rounded-md px-2 py-1 hover:bg-accent focus-visible:outline-2 pointer-coarse:min-h-11"
-          onClick={state.toggle}
-        >
+        <button type="button" className="rounded-md px-2 py-1 hover:bg-accent focus-visible:outline-2 pointer-coarse:min-h-11" onClick={state.toggle}>
           {gt`Close`}
         </button>
       </header>
@@ -77,11 +58,7 @@ function InspectorPanel({ state, reporter, loader }: SurfaceInspectorProps) {
               {quarantine && (
                 <div className="flex items-start justify-between gap-2 text-destructive-foreground">
                   <span>{gt`Quarantined: ${{ reason: quarantine.reason }}`}</span>
-                  <button
-                    type="button"
-                    className="shrink-0 underline"
-                    onClick={() => registry.retry(id)}
-                  >
+                  <button type="button" className="shrink-0 underline" onClick={() => registry.retry(id)}>
                     {gt`Try again`}
                   </button>
                 </div>
@@ -93,9 +70,7 @@ function InspectorPanel({ state, reporter, loader }: SurfaceInspectorProps) {
           <Section title={gt`Did not load`}>
             {failedLoads.map(({ id, error, activeHash }) => (
               <Row key={id} name={id} detail={error}>
-                {activeHash && (
-                  <span>{gt`Still running ${{ hash: activeHash.slice(0, 12) }}`}</span>
-                )}
+                {activeHash && <span>{gt`Still running ${{ hash: activeHash.slice(0, 12) }}`}</span>}
               </Row>
             ))}
           </Section>
@@ -103,60 +78,42 @@ function InspectorPanel({ state, reporter, loader }: SurfaceInspectorProps) {
         {conflicts.length > 0 && (
           <Section title={gt`Conflicts`}>
             {conflicts.map(({ kind, tokenId, key, severity, message }) => (
-              <Row
-                key={`${kind}:${tokenId}:${key}`}
-                name={surfaceName(tokenId, key)}
-                detail={severity}
-              >
+              <Row key={`${kind}:${tokenId}:${key}`} name={surfaceName(tokenId, key)} detail={severity}>
                 {message}
               </Row>
             ))}
           </Section>
         )}
         <Section title={gt`Surfaces`} empty={gt`Every surface is Falq's own.`}>
-          {chains.map((chain) => (
-            <ChainRow key={surfaceName(chain.tokenId, chain.key)} chain={chain} />
-          ))}
+          {chains.map((chain) => <ChainRow key={surfaceName(chain.tokenId, chain.key)} chain={chain} />)}
         </Section>
         {pinEntries.length > 0 && (
           <Section title="[ui.tokens]">
-            {pinEntries.map(([surface, extId]) => (
-              <Row key={surface} name={surface} detail={extId} />
-            ))}
+            {pinEntries.map(([surface, extId]) => <Row key={surface} name={surface} detail={extId} />)}
           </Section>
         )}
         <Section title={gt`Slots`} empty={gt`Every slot is empty.`}>
           {slots.map(({ slotId, entries }) => (
             <Row key={slotId} name={slotId}>
-              {entries.map(({ id, extId, order }) => (
-                <div key={id}>{`${order} · ${extId}`}</div>
-              ))}
+              {entries.map(({ id, extId, order }) => <div key={id}>{`${order} · ${extId}`}</div>)}
             </Row>
           ))}
         </Section>
         {routes.length > 0 && (
           <Section title={gt`Routes`}>
-            {routes.map(({ id, path, extId, chrome }) => (
-              <Row key={id} name={path} detail={`${extId} · ${chrome}`} />
-            ))}
+            {routes.map(({ id, path, extId, chrome }) => <Row key={id} name={path} detail={`${extId} · ${chrome}`} />)}
           </Section>
         )}
         {keyDiagnostics.length > 0 && (
           <Section title={gt`Keybindings`}>
             {keyDiagnostics.map(({ kind, keys, winner, message }) => (
-              <Row key={`${kind}:${keys}:${winner}:${message}`} name={keys} detail={kind}>
-                {message}
-              </Row>
+              <Row key={`${kind}:${keys}:${winner}:${message}`} name={keys} detail={kind}>{message}</Row>
             ))}
           </Section>
         )}
         <Section title={gt`Recent errors`} empty={gt`No errors.`}>
           {errors.map(({ extId, bundleHash, surface, message, stack, count, atMs }) => (
-            <Row
-              key={`${extId}:${bundleHash}:${surface}:${message}`}
-              name={`${extId} · ${surface}`}
-              detail={`${new Date(atMs).toLocaleTimeString()} ×${count}`}
-            >
+            <Row key={`${extId}:${bundleHash}:${surface}:${message}`} name={`${extId} · ${surface}`} detail={`${new Date(atMs).toLocaleTimeString()} ×${count}`}>
               <details>
                 <summary className="wrap-anywhere">{message}</summary>
                 <pre className="max-h-48 overflow-auto whitespace-pre-wrap text-xs">{stack}</pre>
@@ -176,24 +133,14 @@ function ChainRow({ chain }: { readonly chain: TokenChain }) {
   return (
     <Row name={surfaceName(chain.tokenId, chain.key)}>
       <ol>
-        {chain.layers.map(({ id, kind, extId, priority }) => (
-          <li key={id}>{`${kind} · ${extId} · ${priority}`}</li>
-        ))}
+        {chain.layers.map(({ id, kind, extId, priority }) => <li key={id}>{`${kind} · ${extId} · ${priority}`}</li>)}
         <li className="text-muted-foreground">{gt`Falq's own`}</li>
       </ol>
     </Row>
   );
 }
 
-function Section({
-  title,
-  empty,
-  children,
-}: {
-  readonly title: string;
-  readonly empty?: string;
-  readonly children: readonly ReactNode[];
-}) {
+function Section({ title, empty, children }: { readonly title: string; readonly empty?: string; readonly children: readonly ReactNode[] }) {
   return (
     <section>
       <h3 className="mb-1 font-medium text-muted-foreground text-xs">{title}</h3>
@@ -202,15 +149,7 @@ function Section({
   );
 }
 
-function Row({
-  name,
-  detail,
-  children,
-}: {
-  readonly name: string;
-  readonly detail?: string;
-  readonly children?: ReactNode;
-}) {
+function Row({ name, detail, children }: { readonly name: string; readonly detail?: string; readonly children?: ReactNode }) {
   return (
     <li className="flex flex-col gap-0.5">
       <div className="flex justify-between gap-2">

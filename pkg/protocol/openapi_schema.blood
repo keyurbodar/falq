@@ -1,0 +1,190 @@
+/// Pure Blood (`caps: []`) OpenAPI 3.1 schema enrichment powered by compile-time `@derive(std.JsonSchema)`.
+///
+/// Blood's `http.openapi()` emits summary-level path/method/status records; this module attaches
+/// authoritative `components.schemas`, `requestBody`, and JSON `responses` `$ref`s generated in
+/// lockstep with `@derive(std.Json)` so TypeScript SDK codegen (`scripts/gen_ts_sdk.mjs`) receives
+/// 100% zero-drift DTO schemas straight from Blood structs.
+namespace protocol
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct RouteSchemaBinding {
+    pub method: str
+    pub path: str
+    pub request_schema: str = ""
+    pub response_schema: str = ""
+}
+
+/// Returns compile-time `@derive(std.JsonSchema)` definitions for all canonical `pkg/protocol` DTOs.
+pub fn protocol_component_schemas() -> Vec<(str, std.json.Value)> {
+    [
+        ("FalqSettings", std.JsonSchema.json_schema<FalqSettings>()),
+        ("SyncCursor", std.JsonSchema.json_schema<SyncCursor>()),
+        ("ThreadReadReq", std.JsonSchema.json_schema<ThreadReadReq>()),
+        ("ThreadReadEvent", std.JsonSchema.json_schema<ThreadReadEvent>()),
+        ("PresenceUpdateReq", std.JsonSchema.json_schema<PresenceUpdateReq>()),
+        ("DevicePresence", std.JsonSchema.json_schema<DevicePresence>()),
+        ("PresenceReply", std.JsonSchema.json_schema<PresenceReply>()),
+        ("PairingCreateReq", std.JsonSchema.json_schema<PairingCreateReq>()),
+        ("PairingTokenReply", std.JsonSchema.json_schema<PairingTokenReply>()),
+        ("PairingRedeemReq", std.JsonSchema.json_schema<PairingRedeemReq>()),
+        ("PairingRedeemReply", std.JsonSchema.json_schema<PairingRedeemReply>()),
+        ("PushRegisterReq", std.JsonSchema.json_schema<PushRegisterReq>()),
+        ("PushDevice", std.JsonSchema.json_schema<PushDevice>()),
+        ("PushDevicesReply", std.JsonSchema.json_schema<PushDevicesReply>()),
+        ("PushAlert", std.JsonSchema.json_schema<PushAlert>()),
+        ("ParsedPairUri", std.JsonSchema.json_schema<ParsedPairUri>()),
+        ("ThemeSpec", std.JsonSchema.json_schema<ThemeSpec>()),
+        ("LuaUiActionReq", std.JsonSchema.json_schema<LuaUiActionReq>()),
+    ]
+}
+
+/// Canonical route-to-DTO bindings for `pkg/protocol`-backed endpoints.
+pub fn protocol_route_bindings() -> Vec<RouteSchemaBinding> {
+    [
+        RouteSchemaBinding { method: "post", path: "/api/v1/threads/{id}/read", request_schema: "ThreadReadReq", response_schema: "ThreadReadEvent" },
+        RouteSchemaBinding { method: "get", path: "/api/v1/presence", response_schema: "PresenceReply" },
+        RouteSchemaBinding { method: "post", path: "/api/v1/presence", request_schema: "PresenceUpdateReq", response_schema: "PresenceReply" },
+        RouteSchemaBinding { method: "post", path: "/api/v1/pairing/token", request_schema: "PairingCreateReq", response_schema: "PairingTokenReply" },
+        RouteSchemaBinding { method: "post", path: "/api/v1/pairing/redeem", request_schema: "PairingRedeemReq", response_schema: "PairingRedeemReply" },
+        RouteSchemaBinding { method: "get", path: "/api/v1/push/devices", response_schema: "PushDevicesReply" },
+        RouteSchemaBinding { method: "post", path: "/api/v1/push/devices", request_schema: "PushRegisterReq", response_schema: "PushDevicesReply" },
+        RouteSchemaBinding { method: "get", path: "/api/v1/settings", response_schema: "FalqSettings" },
+        RouteSchemaBinding { method: "patch", path: "/api/v1/settings", request_schema: "FalqSettings", response_schema: "FalqSettings" },
+    ]
+}
+
+priv fn make_json_object(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let out = "{"
+    let i = 0u64
+    while i < keys.len() && i < values.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(std.json.encode(keys[i]))
+        out.push(":")
+        out.push(std.json.encode(values[i]))
+        i += 1u64
+    }
+    out.push("}")
+    std.json.Value.parse(out) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn json_ref(schema_name: str) -> std.json.Value {
+    make_json_object(["$$ref"], [std.json.Value.Str { value: "#/components/schemas/${schema_name}" }])
+}
+
+priv fn json_media_content(schema_name: str) -> std.json.Value {
+    make_json_object(["application/json"], [make_json_object(["schema"], [json_ref(schema_name)])])
+}
+
+priv fn set_object_field(mut keys: Vec<str>, mut values: Vec<std.json.Value>, key: str, val: std.json.Value) {
+    let i = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == key {
+            values[i] = val.clone()
+            return
+        }
+        i += 1u64
+    }
+    keys.push(key.clone())
+    values.push(val.clone())
+}
+
+priv fn buf_str_to_vec(b: buf<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..b.len() { out.push(b[i].clone()) }
+    out
+}
+
+priv fn buf_val_to_vec(b: buf<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..b.len() { out.push(b[i].clone()) }
+    out
+}
+
+priv fn attach_binding_to_op(op: std.json.Value, b: RouteSchemaBinding) -> std.json.Value {
+    let .Object { keys, values } = op else { return op.clone() }
+    let ok_keys = buf_str_to_vec(keys)
+    let ok_vals = buf_val_to_vec(values)
+    if !b.request_schema.is_empty() {
+        let req_body = make_json_object(["required", "content"], [std.json.Value.Bool { value: true }, json_media_content(b.request_schema)])
+        set_object_field(mut ok_keys, mut ok_vals, "requestBody", req_body)
+    }
+    if !b.response_schema.is_empty() {
+        let resp_200 = make_json_object(["description", "content"], [std.json.Value.Str { value: "OK" }, json_media_content(b.response_schema)])
+        let responses = make_json_object(["200"], [resp_200])
+        set_object_field(mut ok_keys, mut ok_vals, "responses", responses)
+    }
+    make_json_object(ok_keys, ok_vals)
+}
+
+/// Enriches a summary-level OpenAPI 3.1 JSON string (from `http.openapi()`) with real
+/// `components.schemas` generated by `@derive(std.JsonSchema)` plus `requestBody` / `responses` `$ref`s.
+pub fn enrich_openapi_json(
+    base_openapi_json: str,
+    schemas: Vec<(str, std.json.Value)>,
+    bindings: Vec<RouteSchemaBinding>,
+) -> str {
+    let parsed = std.json.Value.parse(base_openapi_json) catch {
+        std.json.Bad { .. } => return base_openapi_json.clone()
+    }
+    let .Object { keys, values } = parsed else { return base_openapi_json.clone() }
+    let root_keys = buf_str_to_vec(keys)
+    let root_vals = buf_val_to_vec(values)
+
+    // 1. Attach requestBody / responses $refs onto matching path operations.
+    let paths_idx: Option<u64> = .None
+    let pi = 0u64
+    while pi < root_keys.len() {
+        if root_keys[pi] == "paths" {
+            paths_idx = .Some(pi)
+            break
+        }
+        pi += 1u64
+    }
+    if paths_idx is .Some(pidx) && root_vals[pidx] is .Object { keys: p_keys, values: p_vals } {
+        let p_key_vec = buf_str_to_vec(p_keys)
+        let next_p_vals = buf_val_to_vec(p_vals)
+        for i in 0u64..p_key_vec.len() {
+            let route_path = p_key_vec[i].clone()
+            if next_p_vals[i] is .Object { keys: m_keys, values: m_vals } {
+                let m_key_vec = buf_str_to_vec(m_keys)
+                let next_m_vals = buf_val_to_vec(m_vals)
+                let changed = false
+                for j in 0u64..m_key_vec.len() {
+                    let method_lower = std.text.ascii_lower_str(m_key_vec[j])
+                    for b in bindings {
+                        if b.path == route_path && std.text.ascii_lower_str(b.method) == method_lower {
+                            next_m_vals[j] = attach_binding_to_op(next_m_vals[j].clone(), b)
+                            changed = true
+                        }
+                    }
+                }
+                if changed {
+                    next_p_vals[i] = make_json_object(m_key_vec, next_m_vals)
+                }
+            }
+        }
+        root_vals[pidx] = make_json_object(p_key_vec, next_p_vals)
+    }
+
+    // 2. Emit `components.schemas`.
+    let schema_keys: Vec<str> = []
+    let schema_vals: Vec<std.json.Value> = []
+    for (name, schema) in schemas {
+        set_object_field(mut schema_keys, mut schema_vals, name, schema)
+    }
+    let components = make_json_object(["schemas"], [make_json_object(schema_keys, schema_vals)])
+    set_object_field(mut root_keys, mut root_vals, "components", components)
+    std.json.encode(make_json_object(root_keys, root_vals))
+}
+
+test "protocol @derive(std.JsonSchema) emits real OpenAPI 3.1 components.schemas and route bindings" {
+    let schemas = protocol_component_schemas()
+    assert schemas.len() == 18u64
+    let base = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Falq\",\"version\":\"1.0\"},\"paths\":{\"/api/v1/settings\":{\"get\":{\"summary\":\"Read settings\"},\"patch\":{\"summary\":\"Patch settings\"}},\"/api/v1/presence\":{\"post\":{\"summary\":\"Update presence\"}}}}"
+    let enriched = enrich_openapi_json(base, schemas, protocol_route_bindings())
+    let doc = std.json.Value.parse(enriched)?
+    assert doc.get("components")?.get("schemas")?.get("FalqSettings")?.get("properties")?.get("theme_id")?.get("type")?.as_str() == .Some("string")
+    assert doc.get("components")?.get("schemas")?.get("PresenceUpdateReq")?.get("properties")?.get("device_id")?.get("type")?.as_str() == .Some("string")
+    assert doc.get("paths")?.get("/api/v1/settings")?.get("get")?.get("responses")?.get("200")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() == .Some("#/components/schemas/FalqSettings")
+    assert doc.get("paths")?.get("/api/v1/presence")?.get("post")?.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() == .Some("#/components/schemas/PresenceUpdateReq")
+}

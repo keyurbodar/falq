@@ -336,6 +336,21 @@ priv fn limit_resume_routine_id(thread_id: str) -> str {
     "${LIMIT_RESUME_ROUTINE_PREFIX}${thread_id}"
 }
 
+priv fn compaction_override_meta_key(thread_id: str) -> str {
+    "compaction_override:${thread_id}"
+}
+
+pub fn load_thread_limit_recovery(db_ref: store.Store, thread_id: str) -> Option<ThreadLimitRecovery> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store<Option<ThreadLimitRecovery>>(db_ref) { mut s => load_limit_recovery_locked(mut s, thread_id) }
+}
+
+pub fn is_compaction_overridden_since(db_ref: store.Store, thread_id: str, started_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let raw = store.run_store<Option<str>>(db_ref) { mut s => s.get_meta(compaction_override_meta_key(thread_id)) ?? .None }
+    let .Some(text) = raw else { return false }
+    let parsed = (try std.text.parse_i64(text.trim())).ok() ?? 0i64
+    parsed >= started_ms
+}
+
 priv fn load_limit_recovery_locked(mut s: store.Store, thread_id: str) -> Option<ThreadLimitRecovery> needs { store.FalqDb, std.sys.Fs } {
     let raw = (s.get_meta(limit_recovery_meta_key(thread_id)) ?? .None) ?? return .None
     let trimmed = raw.trim()
@@ -596,6 +611,10 @@ priv fn handle_compaction_override(
     }
 
     // Interrupt any in-flight compaction/turn cleanly while preserving full transcript history.
+    let override_ms = wall_ms()
+    let _ = store.run_store<bool>(fx.db) { mut s =>
+        (try s.set_meta(compaction_override_meta_key(thread_id), "${override_ms}")).is_ok()
+    }
     let active_turn_id = fx.turns.running_turn(thread_id) ?? ""
     let _ = fx.turns.cancel_thread(thread_id)
 

@@ -98,6 +98,38 @@ export interface HeaderProps {
   readonly project: ProjectSummary | null;
 }
 
+export interface HeaderActionProps {
+  readonly thread: ThreadSummary | null;
+  readonly id?: string;
+  readonly label?: string;
+  readonly onPress?: () => void;
+}
+
+export interface RunHeadProps {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly status: ThreadStatus;
+  readonly model?: string | null;
+  readonly label?: string | null;
+  readonly startedAtMs?: number;
+}
+
+export interface RunLineProps {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly lineId: string;
+  readonly kind: string;
+  readonly text: string;
+  readonly status?: ToolCallStatus;
+  readonly durationMs?: number;
+}
+
+export interface AnswerFootProps {
+  readonly threadId: string;
+  readonly message: MessageSummary;
+  readonly usage?: MessageUsage | null;
+}
+
 export interface RightPanelProps {
   readonly threadId: string | null;
   readonly open: boolean;
@@ -232,12 +264,16 @@ export interface TokenPropsMap {
   readonly "shell.sidebar": SidebarProps;
   readonly "shell.sidebarRow": SidebarRowProps;
   readonly "shell.header": HeaderProps;
+  readonly "shell.headerAction": HeaderActionProps;
   readonly "shell.rightPanel": RightPanelProps;
   readonly "shell.statusBar": StatusBarProps;
   readonly "shell.commandPalette": CommandPaletteProps;
   readonly "chat.transcript": ChatTranscriptProps;
   readonly "chat.message": ChatMessageProps;
   readonly "chat.messageFooter": ChatMessageFooterProps;
+  readonly "chat.runHead": RunHeadProps;
+  readonly "chat.runLine": RunLineProps;
+  readonly "chat.answerFoot": AnswerFootProps;
   readonly "chat.emptyState": ChatEmptyStateProps;
   readonly "chat.composer": ChatComposerProps;
   readonly "chat.composerFooter": ChatComposerFooterProps;

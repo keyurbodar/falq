@@ -42,7 +42,7 @@ vi.mock("../platform/globals.ts", () => ({
 }));
 
 import { DEFAULT_MOBILE_THEME_ID, getMobileThemeVariables } from "@falq/shared/mobileTheme";
-import { Slots } from "@falq/sdk";
+import { RoamTokens, Slots } from "@falq/sdk";
 
 import { buildMobileModePaletteItems } from "../features/keyboard/commandPaletteItems.ts";
 import { mergeThemeOverlayVariables, themeFor } from "../ui/theme.ts";
@@ -228,5 +228,37 @@ describe("MobileSlot resolution and Command Palette mode items", () => {
     const base = getMobileThemeVariables(DEFAULT_MOBILE_THEME_ID, "light");
     const skin: MobileThemeSkin | null = null;
     expect(mergeThemeOverlayVariables(base, skin, "light")).toBe(base);
+  });
+
+  it("supports all 8 Pi Roam semantic tokens and the 4 P2 WS events on Android", () => {
+    const host = new MobileExtensionHost();
+    const Comp = () => null;
+    const reg = host.registry.stage({
+      id: "pi-roam-mobile",
+      versionHash: "v1",
+      topoOrder: 0,
+      caps: new Set(["ui_replace", "ui_slots"]),
+      trustScope: "user",
+    });
+    for (const token of Object.values(RoamTokens)) {
+      reg.addLayer("wrap", token as never, Comp as never);
+    }
+    host.registry.activate(reg);
+    for (const token of Object.values(RoamTokens)) {
+      expect(host.registry.resolveToken(token).layers).toHaveLength(1);
+    }
+
+    const received: string[] = [];
+    for (const name of ["extension_reload", "theme_changed", "mode_changed", "request_resolved"] as const) {
+      host.topics.subscribe(name, () => received.push(name));
+      host.handleExtensionEvent({ name, data: { ok: true } });
+    }
+    expect(received).toEqual([
+      "extension_reload",
+      "theme_changed",
+      "mode_changed",
+      "request_resolved",
+    ]);
+    host.dispose();
   });
 });

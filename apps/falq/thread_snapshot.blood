@@ -55,6 +55,8 @@ pub struct ThreadSnapshotReply {
     pub attachments: Vec<BlobMetaWire> = []
     /// The last turns that completed, latest first.
     pub recent_turn_files: Vec<TurnFilesSummary> = []
+    /// Persisted usage-limit auto-resume/snooze state so Web & Android survive reload without losing recovery controls.
+    pub limit_recovery: Option<ThreadLimitRecovery> = .None
     /// Where the channel `thread:<id>` stood before any of this was read. A client that subscribes from there misses nothing
     /// that came after, and may get again what is in here. Empty with `before_seq`.
     pub epoch: str = ""
@@ -273,6 +275,7 @@ priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mute
         return out
     }
     out.todos = store.run_store< Result<Vec<store.TodoRow>, sql.Error>>(fx.db) { mut s => try s.list_todos(id) }?
+    out.limit_recovery = load_thread_limit_recovery(fx.db, id)
     out.context_tokens = context_tokens_of(fx, thread)
     let checkpoints = worktree_checkpoints(fx, turns.view_of())
     out.recent_turn_files = [summarize_turn(fx, cache, t, checkpoints.get_cloned(t)) for t in turns]

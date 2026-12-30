@@ -152,6 +152,19 @@ test "initialize names the server and settles the protocol version" {
     assert orch_body(bare)?.get("result")?.get("protocolVersion")?.as_str() == .Some("2025-03-26")
 }
 
+test "official Blood pkg/mcp dual-era 2025-11-25 initialize and 2026-07-28 server/discover work over /mcp/orchestrator" {
+    let init_2025 = orch_post("{\"jsonrpc\":\"2.0\",\"id\":\"m1\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"harness\",\"version\":\"1.0\"}}}")?
+    assert init_2025.status == 200u16
+    assert orch_body(init_2025)?.get("result")?.get("protocolVersion")?.as_str() == .Some("2025-11-25")
+
+    let discover = orch_post("{\"jsonrpc\":\"2.0\",\"id\":\"m2\",\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")?
+    assert discover.status == 200u16
+    let res = orch_body(discover)?.get("result")?
+    assert res.get("resultType")?.as_str() == .Some("complete")
+    assert res.get("supportedVersions")?.encode().contains("2026-07-28")
+    assert res.get("_meta")?.get("io.modelcontextprotocol/serverInfo")?.get("name")?.as_str() == .Some("falq-orchestrator")
+}
+
 test "a notification is accepted with an empty body" {
     for method in ["notifications/initialized", "notifications/cancelled"] {
         let r = orch_post("{\"jsonrpc\":\"2.0\",\"method\":\"${method}\"}")?

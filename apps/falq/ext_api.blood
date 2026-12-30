@@ -567,6 +567,21 @@ priv fn copy_dir_recursive_simple(src: str, dst: str) -> bool needs { std.sys.Fs
 priv fn is_builtin_theme_id(id: str) -> bool {
     let lower = std.text.ascii_lower_str(id.trim())
     lower == "default" || lower == "system" || lower == "dark" || lower == "light" || lower == "material-you"
+        || lower == "gruvbox" || lower == "rose-pine" || lower == "blood" || lower == "catppuccin" || lower == "nord" || lower == "tokyo-night"
+}
+
+/// Bundled dark+light token palettes for built-in preset themes so `falq_set_theme("gruvbox")` works
+/// out of the box on a fresh install with zero external theme extensions installed.
+priv fn builtin_theme_palette_json(id: str) -> str {
+    match std.text.ascii_lower_str(id.trim()) {
+        "gruvbox" => r##"{"id":"gruvbox","dark":{"bg":"#282828","surface":"#32302f","elevated":"#3c3836","fg":"#ebdbb2","muted":"#a89984","accent":"#fe8019","border":"#504945","success":"#b8bb26","warning":"#fabd2f","danger":"#fb4934"},"light":{"bg":"#fbf1c7","surface":"#f2e5bc","elevated":"#ebdbb2","fg":"#3c3836","muted":"#7c6f64","accent":"#d65d0e","border":"#d5c4a1","success":"#79740e","warning":"#b57614","danger":"#cc241d"}}"##
+        "rose-pine" => r##"{"id":"rose-pine","dark":{"bg":"#191724","surface":"#1f1d2e","elevated":"#26233a","fg":"#e0def4","muted":"#908caa","accent":"#ebbcba","border":"#403d52","success":"#9ccfd8","warning":"#f6c177","danger":"#eb6f92"},"light":{"bg":"#faf4ed","surface":"#fffaf3","elevated":"#f2e9e1","fg":"#575279","muted":"#797593","accent":"#d7827e","border":"#dfdad9","success":"#56949f","warning":"#ea9d34","danger":"#b4637a"}}"##
+        "blood" => r##"{"id":"blood","dark":{"bg":"#110c0e","surface":"#1b1215","elevated":"#26191d","fg":"#f5ecee","muted":"#a38a90","accent":"#e11d48","border":"#3b262c","success":"#22c55e","warning":"#f59e0b","danger":"#f43f5e"},"light":{"bg":"#fff5f6","surface":"#ffeef0","elevated":"#ffe0e5","fg":"#241115","muted":"#6e4d55","accent":"#be123c","border":"#f2c6ce","success":"#15803d","warning":"#b45309","danger":"#e11d48"}}"##
+        "catppuccin" => r##"{"id":"catppuccin","dark":{"bg":"#1e1e2e","surface":"#181825","elevated":"#313244","fg":"#cdd6f4","muted":"#a6adc8","accent":"#cba6f7","border":"#45475a","success":"#a6e3a1","warning":"#f9e2af","danger":"#f38ba8"},"light":{"bg":"#eff1f5","surface":"#e6e9ef","elevated":"#dce0e8","fg":"#4c4f69","muted":"#6c6f85","accent":"#8839ef","border":"#bcc0cc","success":"#40a02b","warning":"#df8e1d","danger":"#d20f39"}}"##
+        "nord" => r##"{"id":"nord","dark":{"bg":"#2e3440","surface":"#3b4252","elevated":"#434c5e","fg":"#eceff4","muted":"#d8dee9","accent":"#88c0d0","border":"#4c566a","success":"#a3be8c","warning":"#ebcb8b","danger":"#bf616a"},"light":{"bg":"#eceff4","surface":"#e5e9f0","elevated":"#d8dee9","fg":"#2e3440","muted":"#4c566a","accent":"#5e81ac","border":"#cbd5e1","success":"#689d6a","warning":"#d08770","danger":"#bf616a"}}"##
+        "tokyo-night" => r##"{"id":"tokyo-night","dark":{"bg":"#1a1b26","surface":"#24283b","elevated":"#292e42","fg":"#c0caf5","muted":"#565f89","accent":"#7aa2f7","border":"#3b4261","success":"#9ece6a","warning":"#e0af68","danger":"#f7768e"},"light":{"bg":"#d5d6db","surface":"#e1e2e7","elevated":"#cbccd1","fg":"#343b58","muted":"#565a6e","accent":"#34548a","border":"#b4b5b9","success":"#485e30","warning":"#8f5e15","danger":"#8c4351"}}"##
+        _ => ""
+    }
 }
 
 /// Activates `theme_id` across Web + Android in 1 atomic operation:
@@ -933,6 +948,13 @@ priv fn build_extensions_json(
     w.begin_object()
     w.field_u64("epoch", epoch)
     w.field_str("active_theme", cfg.ui.theme)
+    let preset_json = builtin_theme_palette_json(cfg.ui.theme)
+    if !preset_json.is_empty() {
+        if (try std.json.Value.parse(preset_json)).ok() is .Some(pv) {
+            w.key("builtin_theme_palette")
+            w.value(pv)
+        }
+    }
     w.key("conflicts")
     w.value(tool_conflicts)
     w.key("token_conflicts")

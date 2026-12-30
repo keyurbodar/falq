@@ -571,3 +571,299 @@ export function deriveWcagThemePreview(
     },
   };
 }
+
+// ---- Shared Cross-Platform DeclarativePanelModel (Web + Android) ----
+
+export interface DeclarativePanelActionResult {
+  readonly ok: boolean;
+  readonly panel?: DeclarativePanelDocument;
+  readonly message?: string;
+}
+
+export interface DeclarativeActionConnection {
+  readonly httpBaseUrl: string;
+  readonly bearerToken?: string | null;
+  readonly fetchFn?: typeof globalThis.fetch;
+}
+
+export interface DispatchDeclarativePanelActionParams {
+  readonly connection: DeclarativeActionConnection;
+  readonly extId: string;
+  readonly action: string;
+  readonly payload?: Record<string, unknown>;
+  readonly formValues?: Readonly<Record<string, string | boolean>>;
+}
+
+export interface DeclarativeThemeSource {
+  readonly screen: string;
+  readonly groupedCard: string;
+  readonly card: string;
+  readonly cardAlt: string;
+  readonly foreground: string;
+  readonly muted: string;
+  readonly border: string;
+  readonly primary: string;
+  readonly primaryForeground: string;
+  readonly online: string;
+  readonly warningForeground: string;
+  readonly danger: string;
+  readonly appearance: "dark" | "light";
+}
+
+const MAX_DECL_DEPTH = 16;
+
+function isPlainObj(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isDeclarativePanelDocument(value: unknown): value is DeclarativePanelDocument {
+  if (!isPlainObj(value)) return false;
+  if (Array.isArray(value.nodes)) return false;
+  return (
+    isPlainObj(value.body) ||
+    Array.isArray(value.children) ||
+    typeof value.type === "string" ||
+    typeof value.kind === "string"
+  );
+}
+
+export function themeToDeclarativePalette(
+  theme: DeclarativeThemeSource,
+  overrides?: DeclarativePanelThemeOverrides,
+): DeclarativeThemePalette {
+  const isDark = theme.appearance === "dark";
+  return {
+    screen: theme.screen,
+    surface: overrides?.surface?.trim() || theme.groupedCard || theme.card,
+    elevated: overrides?.elevated?.trim() || theme.cardAlt || theme.card,
+    text: overrides?.text?.trim() || theme.foreground,
+    muted: overrides?.muted?.trim() || theme.muted,
+    border: overrides?.border?.trim() || theme.border,
+    accent: overrides?.accent?.trim() || theme.primary,
+    accentFg: theme.primaryForeground,
+    success: theme.online,
+    warning: theme.warningForeground,
+    danger: theme.danger,
+    diffAdd: isDark ? "#133925" : "#dcfce7",
+    diffDel: isDark ? "#431820" : "#fee2e2",
+  };
+}
+
+export function parseDeclarativeRadius(raw: number | string | undefined, fallback: number): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return Math.max(0, raw);
+  if (typeof raw === "string") {
+    const num = Number.parseFloat(raw);
+    if (Number.isFinite(num)) return Math.max(0, num);
+  }
+  return fallback;
+}
+
+export function declarativeDensityScale(density: DeclarativePanelThemeOverrides["density"]): number {
+  switch (density) {
+    case "compact":
+      return 0.75;
+    case "spacious":
+      return 1.3;
+    default:
+      return 1;
+  }
+}
+
+export function resolveDeclarativeNodeStyle(
+  nodeStyle: DeclarativeStyle | undefined,
+  palette: DeclarativeThemePalette,
+  defaultRadius = 12,
+): {
+  readonly bg?: string;
+  readonly fg?: string;
+  readonly border?: string;
+  readonly radius: number;
+  readonly padding?: number;
+  readonly gap?: number;
+  readonly flex?: number;
+  readonly width?: number;
+  readonly minWidth?: number;
+  readonly maxWidth?: number;
+  readonly minHeight?: number;
+  readonly alignSelf?: DeclarativeStyle["alignSelf"];
+} {
+  if (!nodeStyle) {
+    return { radius: defaultRadius };
+  }
+  const bg = resolveSemanticToken(nodeStyle.bg, palette);
+  const fg = resolveSemanticToken(nodeStyle.fg, palette);
+  const border = resolveSemanticToken(nodeStyle.border, palette);
+  return {
+    ...(bg ? { bg } : {}),
+    ...(fg ? { fg } : {}),
+    ...(border ? { border } : {}),
+    radius: parseDeclarativeRadius(nodeStyle.radius, defaultRadius),
+    ...(nodeStyle.padding !== undefined ? { padding: nodeStyle.padding } : {}),
+    ...(nodeStyle.gap !== undefined ? { gap: nodeStyle.gap } : {}),
+    ...(nodeStyle.flex !== undefined ? { flex: nodeStyle.flex } : {}),
+    ...(nodeStyle.width !== undefined ? { width: nodeStyle.width } : {}),
+    ...(nodeStyle.minWidth !== undefined ? { minWidth: nodeStyle.minWidth } : {}),
+    ...(nodeStyle.maxWidth !== undefined ? { maxWidth: nodeStyle.maxWidth } : {}),
+    ...(nodeStyle.minHeight !== undefined ? { minHeight: nodeStyle.minHeight } : {}),
+    ...(nodeStyle.alignSelf !== undefined ? { alignSelf: nodeStyle.alignSelf } : {}),
+  };
+}
+
+export function collectInitialFormValues(
+  doc: DeclarativePanelDocument,
+): Record<string, string | boolean> {
+  const values: Record<string, string | boolean> = {};
+  const visit = (node: DeclarativeNode | undefined, depth: number) => {
+    if (!node || depth > MAX_DECL_DEPTH) return;
+    const kind = String(node.type ?? node.kind ?? "").toLowerCase();
+    const name = node.name?.trim();
+    if (name) {
+      if (kind === "toggle") {
+        values[name] = Boolean(node.checked ?? node.value ?? false);
+      } else if (kind === "input" || kind === "select") {
+        values[name] =
+          node.value !== undefined && node.value !== null
+            ? String(node.value)
+            : kind === "select" && Array.isArray(node.options) && node.options[0]
+              ? node.options[0].value
+              : "";
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) visit(child, depth + 1);
+    }
+    if (Array.isArray(node.fields)) {
+      for (const field of node.fields) visit(field, depth + 1);
+    }
+    if (kind === "tabs" && Array.isArray(node.items)) {
+      for (const item of node.items) {
+        if (isPlainObj(item) && isPlainObj(item.content)) {
+          visit(item.content as unknown as DeclarativeNode, depth + 1);
+        }
+      }
+    }
+    if (node.footer) visit(node.footer, depth + 1);
+  };
+  if (doc.body) visit(doc.body, 0);
+  if (Array.isArray(doc.children)) {
+    for (const child of doc.children) visit(child, 0);
+  }
+  return values;
+}
+
+export function applyDeclarativeFormField(
+  state: Readonly<Record<string, string | boolean>>,
+  name: string,
+  value: string | boolean,
+): Record<string, string | boolean> {
+  return { ...state, [name]: value };
+}
+
+export async function dispatchDeclarativePanelAction(
+  params: DispatchDeclarativePanelActionParams,
+  defaultFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, init),
+): Promise<DeclarativePanelActionResult> {
+  const base = params.connection.httpBaseUrl.trim().replace(/\/+$/, "");
+  const extId = params.extId.trim();
+  if (!base || !extId) {
+    return { ok: false, message: "Missing server URL or extension id" };
+  }
+  const fetcher = params.connection.fetchFn ?? defaultFetch;
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  const token = params.connection.bearerToken?.trim();
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  const res = await fetcher(
+    `${base}/api/v1/extensions/${encodeURIComponent(extId)}/panel/action`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: params.action,
+        payload: {
+          ...(params.payload ?? {}),
+          ...(params.formValues ? { values: params.formValues } : {}),
+        },
+      }),
+    },
+  );
+  if (!res.ok) {
+    return { ok: false, message: `Action failed (${res.status})` };
+  }
+  try {
+    const text = await res.text();
+    if (!text.trim()) return { ok: true };
+    const parsed: unknown = JSON.parse(text);
+    if (isPlainObj(parsed)) {
+      const candidate = parsed.panel ?? parsed.document ?? parsed;
+      const panel = isDeclarativePanelDocument(candidate) ? candidate : undefined;
+      const message = typeof parsed.message === "string" ? parsed.message : undefined;
+      return {
+        ok: true,
+        ...(panel ? { panel } : {}),
+        ...(message ? { message } : {}),
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: true };
+  }
+}
+
+export function declarativeToneColors(
+  tone: DeclarativeNode["tone"] | string | undefined,
+  palette: DeclarativeThemePalette,
+): { readonly bg: string; readonly fg: string; readonly border: string } {
+  switch (tone) {
+    case "accent":
+    case "primary":
+      return { bg: palette.accent, fg: palette.accentFg, border: palette.accent };
+    case "success":
+      return { bg: palette.diffAdd, fg: palette.success, border: palette.success };
+    case "warning":
+      return { bg: palette.elevated, fg: palette.warning, border: palette.warning };
+    case "danger":
+    case "destructive":
+      return { bg: palette.diffDel, fg: palette.danger, border: palette.danger };
+    default:
+      return { bg: palette.elevated, fg: palette.text, border: palette.border };
+  }
+}
+
+export function mapDeclarativeAlign(
+  align: DeclarativeNode["align"],
+): "flex-start" | "center" | "flex-end" | "stretch" | undefined {
+  switch (align) {
+    case "start":
+      return "flex-start";
+    case "center":
+      return "center";
+    case "end":
+      return "flex-end";
+    case "stretch":
+      return "stretch";
+    default:
+      return undefined;
+  }
+}
+
+export function mapDeclarativeJustify(
+  justify: DeclarativeNode["justify"],
+): "flex-start" | "center" | "flex-end" | "space-between" | undefined {
+  switch (justify) {
+    case "start":
+      return "flex-start";
+    case "center":
+      return "center";
+    case "end":
+      return "flex-end";
+    case "between":
+      return "space-between";
+    default:
+      return undefined;
+  }
+}

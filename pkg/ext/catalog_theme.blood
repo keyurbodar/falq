@@ -1,0 +1,1443 @@
+/// Plugin Catalogs, Declarative `ui: "components"` Panel Validation, and WCAG 2.1 Theme Engine
+/// (`pkg/ext/catalog_theme.blood`).
+///
+/// Uses Blood's official `pkg/color` for normative WCAG 2.1 sRGB transfer, relative luminance,
+/// and contrast ratio computation, plus `pkg/semver` for plugin version validation & comparison.
+/// Capability-tight: ZERO `.Env` required.
+namespace ext
+
+// ============================================================================
+// 1. WCAG 2.1 2-Token Auto-Derived Theme Engine (powered by Blood `pkg/color`)
+// ============================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct ThemeSeedSpec {
+    pub id: str = "custom"
+    pub name: str = "Custom Theme"
+    pub mode: str = "dark"
+    pub surface: str = "#18181b"
+    pub accent: str = "#3b82f6"
+    pub surface_alt: str = ""
+    pub font_family: str = ""
+    pub mono_font_family: str = ""
+    pub radius: str = ""
+    pub density: str = "comfortable"
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct WcagContrastReport {
+    pub text_on_surface: f64
+    pub muted_on_surface: f64
+    pub accent_fg_on_accent: f64
+    pub accent_on_surface: f64
+    pub min_ratio: f64
+    pub aa_passed: bool
+}
+
+/// Parses a hex color (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, or bare hex without `#`)
+/// into linear sRGB `color.Rgb` using Blood's `pkg/color`.
+pub fn parse_hex_color(raw: str) -> Option<color.Rgb> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let normalized = if s.starts_with("#") { s } else { "#${s}" }
+    let packed = color.parse_hex(std.bytes.of_str(normalized).view_of())?
+    .Some(color.from_rgba_u32(packed).rgb())
+}
+
+/// Parses any CSS color supported by Blood `pkg/color` (`#hex`, `rgb(...)`, `oklch(...)`, or SVG named color).
+pub fn parse_css_color(raw: str) -> Option<color.Rgb> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let bs = std.bytes.of_str(s)
+    if color.parse_hex(bs.view_of()) is .Some(p) {
+        return .Some(color.from_rgba_u32(p).rgb())
+    }
+    if color.parse_rgb(bs.view_of()) is .Some(p) {
+        return .Some(color.from_rgba_u32(p).rgb())
+    }
+    if color.parse_oklch(bs.view_of()) is .Some(p) {
+        return .Some(color.from_rgba_u32(p).rgb())
+    }
+    if color.lookup_named(bs.view_of()) is .Some(p) {
+        return .Some(color.from_rgba_u32(p).rgb())
+    }
+    .None
+}
+
+priv fn u8_to_hex(v: u8) -> str {
+    let lut = "0123456789abcdef"
+    let hi = (v >> 4u8).to_u64()
+    let lo = (v & 0x0Fu8).to_u64()
+    "${lut[hi..hi + 1u64]}${lut[lo..lo + 1u64]}"
+}
+
+/// Formats a linear sRGB `color.Rgb` as lowercase `#rrggbb` via `color.Rgb.to_srgb_u8`.
+pub fn color_to_hex(c: color.Rgb) -> str {
+    let rgb = c.to_srgb_u8()
+    "#${u8_to_hex(rgb[0u64])}${u8_to_hex(rgb[1u64])}${u8_to_hex(rgb[2u64])}"
+}
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0f64 { 0u8 } else if v >= 255.0f64 { 255u8 } else { v.to_u8() }
+}
+
+priv fn mix_srgb(a: color.Rgb, b: color.Rgb, t: f64) -> color.Rgb {
+    let clamped = if t < 0.0f64 { 0.0f64 } else if t > 1.0f64 { 1.0f64 } else { t }
+    let inv = 1.0f64 - clamped
+    let sa = a.to_srgb_u8()
+    let sb = b.to_srgb_u8()
+    let r = clamp_u8_f64(sa[0u64].to_f64() * inv + sb[0u64].to_f64() * clamped + 0.5f64)
+    let g = clamp_u8_f64(sa[1u64].to_f64() * inv + sb[1u64].to_f64() * clamped + 0.5f64)
+    let bl = clamp_u8_f64(sa[2u64].to_f64() * inv + sb[2u64].to_f64() * clamped + 0.5f64)
+    color.Rgb.from_srgb_u8(r, g, bl)
+}
+
+/// Computes WCAG 2.1 relative luminance (`0.0..=1.0`) for a hex color via `pkg/color`.
+pub fn relative_luminance_hex(hex: str) -> Option<f64> {
+    parse_hex_color(hex).map({ move c => c.relative_luminance() })
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between two hex colors via `color.contrast_ratio`.
+pub fn wcag_contrast_ratio(hex_a: str, hex_b: str) -> f64 {
+    let a = parse_hex_color(hex_a) ?? color.Rgb.from_srgb_u8(0u8, 0u8, 0u8)
+    let b = parse_hex_color(hex_b) ?? color.Rgb.from_srgb_u8(255u8, 255u8, 255u8)
+    color.contrast_ratio(a, b)
+}
+
+/// Moves `fg` toward white or dark ink until `color.contrast_ratio(fg, bg) >= min_ratio` (WCAG AA = 4.5).
+priv fn ensure_contrast(fg: color.Rgb, bg: color.Rgb, min_ratio: f64) -> color.Rgb {
+    if color.contrast_ratio(fg, bg) >= min_ratio {
+        return fg
+    }
+    let white = color.Rgb.from_srgb_u8(255u8, 255u8, 255u8)
+    let black = color.Rgb.from_srgb_u8(12u8, 12u8, 14u8)
+    let target = if color.contrast_ratio(white, bg) >= color.contrast_ratio(black, bg) { white } else { black }
+    let lo = 0.0f64
+    let hi = 1.0f64
+    let best = target
+    for _ in 0u64..14u64 {
+        let mid = (lo + hi) * 0.5f64
+        let cand = mix_srgb(fg, target, mid)
+        if color.contrast_ratio(cand, bg) >= min_ratio {
+            best = cand
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    best
+}
+
+priv fn best_ink_on(bg: color.Rgb) -> color.Rgb {
+    let white = color.Rgb.from_srgb_u8(252u8, 252u8, 254u8)
+    let dark = color.Rgb.from_srgb_u8(14u8, 14u8, 18u8)
+    if color.contrast_ratio(white, bg) >= color.contrast_ratio(dark, bg) { white } else { dark }
+}
+
+priv fn round2(v: f64) -> f64 {
+    let scaled = ((v * 100.0f64) + 0.5f64).to_i64()
+    scaled.to_f64() / 100.0f64
+}
+
+priv fn write_palette_object(
+    mut w: std.json.Writer,
+    surface: color.Rgb,
+    surface_alt: color.Rgb,
+    accent: color.Rgb,
+    is_dark: bool,
+    spec: ThemeSeedSpec,
+    extra_overrides: Option<std.json.Value>,
+) -> WcagContrastReport {
+    let white = color.Rgb.from_srgb_u8(255u8, 255u8, 255u8)
+    let black = color.Rgb.from_srgb_u8(10u8, 10u8, 12u8)
+    let ink_dir = if is_dark { white } else { black }
+    let raw_fg = if is_dark { mix_srgb(surface, white, 0.90f64) } else { mix_srgb(surface, black, 0.88f64) }
+    let fg = ensure_contrast(raw_fg, surface, 7.0f64)
+    let raw_muted = mix_srgb(surface, fg, 0.62f64)
+    let muted = ensure_contrast(raw_muted, surface, 4.5f64)
+    let card = surface_alt
+    let popover = mix_srgb(card, ink_dir, if is_dark { 0.05f64 } else { 0.02f64 })
+    let secondary = mix_srgb(surface, ink_dir, if is_dark { 0.09f64 } else { 0.06f64 })
+    let border = mix_srgb(surface, ink_dir, if is_dark { 0.16f64 } else { 0.14f64 })
+    let input = mix_srgb(surface, ink_dir, if is_dark { 0.12f64 } else { 0.09f64 })
+    let accent_checked = ensure_contrast(accent, surface, 4.5f64)
+    let accent_fg = ensure_contrast(best_ink_on(accent_checked), accent_checked, 4.5f64)
+    let success = ensure_contrast(
+        if is_dark { color.Rgb.from_srgb_u8(74u8, 222u8, 128u8) } else { color.Rgb.from_srgb_u8(21u8, 128u8, 61u8) },
+        surface,
+        4.5f64,
+    )
+    let warning = ensure_contrast(
+        if is_dark { color.Rgb.from_srgb_u8(250u8, 204u8, 21u8) } else { color.Rgb.from_srgb_u8(161u8, 98u8, 7u8) },
+        surface,
+        4.5f64,
+    )
+    let danger = ensure_contrast(
+        if is_dark { color.Rgb.from_srgb_u8(248u8, 113u8, 113u8) } else { color.Rgb.from_srgb_u8(185u8, 28u8, 28u8) },
+        surface,
+        4.5f64,
+    )
+    let diff_add_bg = mix_srgb(surface, success, if is_dark { 0.18f64 } else { 0.14f64 })
+    let diff_del_bg = mix_srgb(surface, danger, if is_dark { 0.18f64 } else { 0.14f64 })
+
+    w.begin_object()
+    w.field_str("background", color_to_hex(surface))
+    w.field_str("card", color_to_hex(card))
+    w.field_str("popover", color_to_hex(popover))
+    w.field_str("sidebar", color_to_hex(card))
+    w.field_str("secondary", color_to_hex(secondary))
+    w.field_str("foreground", color_to_hex(fg))
+    w.field_str("muted-foreground", color_to_hex(muted))
+    w.field_str("border", color_to_hex(border))
+    w.field_str("input", color_to_hex(input))
+    w.field_str("primary", color_to_hex(accent_checked))
+    w.field_str("primary-foreground", color_to_hex(accent_fg))
+    w.field_str("accent", color_to_hex(accent_checked))
+    w.field_str("accent-foreground", color_to_hex(accent_fg))
+    w.field_str("ring", color_to_hex(accent_checked))
+    w.field_str("success", color_to_hex(success))
+    w.field_str("warning", color_to_hex(warning))
+    w.field_str("destructive", color_to_hex(danger))
+    w.field_str("diff-add-bg", color_to_hex(diff_add_bg))
+    w.field_str("diff-del-bg", color_to_hex(diff_del_bg))
+    if !spec.font_family.trim().is_empty() {
+        w.field_str("font-sans", spec.font_family.trim())
+    }
+    if !spec.mono_font_family.trim().is_empty() {
+        w.field_str("font-mono", spec.mono_font_family.trim())
+    }
+    if !spec.radius.trim().is_empty() {
+        w.field_str("radius", spec.radius.trim())
+    }
+    if !spec.density.trim().is_empty() {
+        w.field_str("density", spec.density.trim())
+    }
+    if extra_overrides is .Some(ov) && ov is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if values[i].as_str() is .Some(v) && !v.trim().is_empty() {
+                w.field_str(keys[i], v.trim())
+            }
+        }
+    }
+    w.end_object()
+
+    let r1 = color.contrast_ratio(fg, surface)
+    let r2 = color.contrast_ratio(muted, surface)
+    let r3 = color.contrast_ratio(accent_fg, accent_checked)
+    let r4 = color.contrast_ratio(accent_checked, surface)
+    let min_r = r1
+    if r2 < min_r { min_r = r2 }
+    if r3 < min_r { min_r = r3 }
+    if r4 < min_r { min_r = r4 }
+    WcagContrastReport {
+        text_on_surface: round2(r1),
+        muted_on_surface: round2(r2),
+        accent_fg_on_accent: round2(r3),
+        accent_on_surface: round2(r4),
+        min_ratio: round2(min_r),
+        aa_passed: min_r >= 4.5f64,
+    }
+}
+
+priv fn write_mobile_palette_object(
+    mut w: std.json.Writer,
+    surface: color.Rgb,
+    surface_alt: color.Rgb,
+    accent: color.Rgb,
+    is_dark: bool,
+    spec: ThemeSeedSpec,
+    extra_overrides: Option<std.json.Value>,
+) {
+    let white = color.Rgb.from_srgb_u8(255u8, 255u8, 255u8)
+    let black = color.Rgb.from_srgb_u8(10u8, 10u8, 12u8)
+    let ink_dir = if is_dark { white } else { black }
+    let fg = ensure_contrast(
+        if is_dark { mix_srgb(surface, white, 0.90f64) } else { mix_srgb(surface, black, 0.88f64) },
+        surface,
+        7.0f64,
+    )
+    let muted = ensure_contrast(mix_srgb(surface, fg, 0.62f64), surface, 4.5f64)
+    let elevated = mix_srgb(surface_alt, ink_dir, if is_dark { 0.06f64 } else { 0.03f64 })
+    let border = mix_srgb(surface, ink_dir, if is_dark { 0.16f64 } else { 0.14f64 })
+    let accent_checked = ensure_contrast(accent, surface, 4.5f64)
+    let accent_fg = ensure_contrast(best_ink_on(accent_checked), accent_checked, 4.5f64)
+    let success = ensure_contrast(
+        if is_dark { color.Rgb.from_srgb_u8(74u8, 222u8, 128u8) } else { color.Rgb.from_srgb_u8(21u8, 128u8, 61u8) },
+        surface,
+        4.5f64,
+    )
+    let warning = ensure_contrast(
+        if is_dark { color.Rgb.from_srgb_u8(250u8, 204u8, 21u8) } else { color.Rgb.from_srgb_u8(161u8, 98u8, 7u8) },
+        surface,
+        4.5f64,
+    )
+    let danger = ensure_contrast(
+        if is_dark { color.Rgb.from_srgb_u8(248u8, 113u8, 113u8) } else { color.Rgb.from_srgb_u8(185u8, 28u8, 28u8) },
+        surface,
+        4.5f64,
+    )
+    let diff_add = mix_srgb(surface, success, if is_dark { 0.20f64 } else { 0.15f64 })
+    let diff_del = mix_srgb(surface, danger, if is_dark { 0.20f64 } else { 0.15f64 })
+
+    w.begin_object()
+    w.field_str("--color-screen", color_to_hex(surface))
+    w.field_str("--color-surface", color_to_hex(surface_alt))
+    w.field_str("--color-elevated", color_to_hex(elevated))
+    w.field_str("--color-text", color_to_hex(fg))
+    w.field_str("--color-muted", color_to_hex(muted))
+    w.field_str("--color-border", color_to_hex(border))
+    w.field_str("--color-primary", color_to_hex(accent_checked))
+    w.field_str("--color-primary-fg", color_to_hex(accent_fg))
+    w.field_str("--color-success", color_to_hex(success))
+    w.field_str("--color-warning", color_to_hex(warning))
+    w.field_str("--color-danger", color_to_hex(danger))
+    w.field_str("--color-diff-add", color_to_hex(diff_add))
+    w.field_str("--color-diff-del", color_to_hex(diff_del))
+    if !spec.radius.trim().is_empty() {
+        w.field_str("--radius-md", spec.radius.trim())
+    }
+    if !spec.density.trim().is_empty() {
+        w.field_str("--density", spec.density.trim())
+    }
+    if extra_overrides is .Some(ov) && ov is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if values[i].as_str() is .Some(v) && !v.trim().is_empty() {
+                w.field_str(keys[i], v.trim())
+            }
+        }
+    }
+    w.end_object()
+}
+
+priv fn json_opt_str(raw: std.json.Value, k: str) -> Option<str> {
+    if raw.get_view(k) is .Some(v) { v.as_str().map({ move s => s }) } else { .None }
+}
+
+/// Derives a full Web + Android + ANSI theme JSON value with WCAG 4.5:1 contrast enforcement
+/// using Blood's `pkg/color` from a seed JSON object `{ id?, name?, mode?, surface, accent, ... }`.
+pub fn derive_theme_from_seed_json(raw: std.json.Value) -> Result<std.json.Value, str> {
+    let surface_hex = json_opt_str(raw, "surface") ?? "#18181b"
+    let accent_hex = json_opt_str(raw, "accent") ?? "#3b82f6"
+    let .Some(seed_surface) = parse_hex_color(surface_hex) else { return .Err("invalid surface hex color") }
+    let .Some(seed_accent) = parse_hex_color(accent_hex) else { return .Err("invalid accent hex color") }
+    let mode_raw = (json_opt_str(raw, "mode") ?? "").trim().lower()
+    let is_primary_dark = if mode_raw == "light" {
+        false
+    } else if mode_raw == "dark" {
+        true
+    } else {
+        seed_surface.relative_luminance() < 0.35f64
+    }
+    let id = json_opt_str(raw, "id") ?? "custom"
+    let name = json_opt_str(raw, "name") ?? id
+    let spec = ThemeSeedSpec {
+        id: id.clone(),
+        name: name.clone(),
+        mode: if is_primary_dark { "dark" } else { "light" },
+        surface: color_to_hex(seed_surface),
+        accent: color_to_hex(seed_accent),
+        surface_alt: json_opt_str(raw, "surface_alt") ?? "",
+        font_family: json_opt_str(raw, "font_family") ?? "",
+        mono_font_family: json_opt_str(raw, "mono_font_family") ?? "",
+        radius: json_opt_str(raw, "radius") ?? "",
+        density: json_opt_str(raw, "density") ?? "comfortable",
+    }
+
+    let dark_base = color.Rgb.from_srgb_u8(22u8, 22u8, 26u8)
+    let light_base = color.Rgb.from_srgb_u8(250u8, 250u8, 252u8)
+    let white = color.Rgb.from_srgb_u8(255u8, 255u8, 255u8)
+    let black = color.Rgb.from_srgb_u8(0u8, 0u8, 0u8)
+
+    let dark_surface = if is_primary_dark { seed_surface } else { mix_srgb(dark_base, seed_accent, 0.04f64) }
+    let light_surface = if !is_primary_dark { seed_surface } else { mix_srgb(light_base, seed_accent, 0.03f64) }
+
+    let custom_alt: Option<color.Rgb> = if !spec.surface_alt.is_empty() { parse_hex_color(spec.surface_alt) } else { .None }
+    let dark_alt = if is_primary_dark {
+        custom_alt ?? mix_srgb(dark_surface, white, 0.05f64)
+    } else {
+        mix_srgb(dark_surface, white, 0.05f64)
+    }
+    let light_alt = if !is_primary_dark {
+        custom_alt ?? mix_srgb(light_surface, black, 0.04f64)
+    } else {
+        mix_srgb(light_surface, black, 0.04f64)
+    }
+
+    let token_ov: Option<std.json.Value> = if raw.get_view("token_overrides") is .Some(v) { .Some(v.to_owned()) } else { .None }
+    let mobile_ov: Option<std.json.Value> = if raw.get_view("mobile_overrides") is .Some(v) { .Some(v.to_owned()) } else { .None }
+    let ansi_ov: Option<std.json.Value> = if raw.get_view("ansi_overrides") is .Some(v) { .Some(v.to_owned()) } else { .None }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", spec.id)
+    w.field_str("name", spec.name)
+    w.field_str("mode", spec.mode)
+    w.key("seed")
+    w.begin_object()
+    w.field_str("surface", spec.surface)
+    w.field_str("accent", spec.accent)
+    if !spec.surface_alt.is_empty() { w.field_str("surface_alt", spec.surface_alt) }
+    w.field_str("mode", spec.mode)
+    if !spec.font_family.is_empty() { w.field_str("font_family", spec.font_family) }
+    if !spec.mono_font_family.is_empty() { w.field_str("mono_font_family", spec.mono_font_family) }
+    if !spec.radius.is_empty() { w.field_str("radius", spec.radius) }
+    w.field_str("density", spec.density)
+    w.end_object()
+
+    w.key("dark")
+    let dark_report = write_palette_object(mut w, dark_surface, dark_alt, seed_accent, true, spec.clone(), token_ov)
+    w.key("light")
+    let light_report = write_palette_object(mut w, light_surface, light_alt, seed_accent, false, spec.clone(), token_ov)
+
+    w.key("mobile")
+    w.begin_object()
+    w.key("dark")
+    write_mobile_palette_object(mut w, dark_surface, dark_alt, seed_accent, true, spec.clone(), mobile_ov)
+    w.key("light")
+    write_mobile_palette_object(mut w, light_surface, light_alt, seed_accent, false, spec.clone(), mobile_ov)
+    w.end_object()
+
+    w.key("tokens")
+    if is_primary_dark {
+        write_mobile_palette_object(mut w, dark_surface, dark_alt, seed_accent, true, spec.clone(), mobile_ov)
+    } else {
+        write_mobile_palette_object(mut w, light_surface, light_alt, seed_accent, false, spec.clone(), mobile_ov)
+    }
+
+    w.key("ansi")
+    w.begin_object()
+    let ansi_bg = if is_primary_dark { dark_surface } else { light_surface }
+    let ansi_fg = ensure_contrast(
+        if is_primary_dark { color.Rgb.from_srgb_u8(235u8, 235u8, 240u8) } else { color.Rgb.from_srgb_u8(24u8, 24u8, 27u8) },
+        ansi_bg,
+        7.0f64,
+    )
+    w.field_str("background", color_to_hex(ansi_bg))
+    w.field_str("foreground", color_to_hex(ansi_fg))
+    w.field_str("cursor", color_to_hex(ensure_contrast(seed_accent, ansi_bg, 4.5f64)))
+    w.field_str("red", color_to_hex(ensure_contrast(color.Rgb.from_srgb_u8(239u8, 68u8, 68u8), ansi_bg, 4.5f64)))
+    w.field_str("green", color_to_hex(ensure_contrast(color.Rgb.from_srgb_u8(34u8, 197u8, 94u8), ansi_bg, 4.5f64)))
+    w.field_str("yellow", color_to_hex(ensure_contrast(color.Rgb.from_srgb_u8(234u8, 179u8, 8u8), ansi_bg, 4.5f64)))
+    w.field_str("blue", color_to_hex(ensure_contrast(seed_accent, ansi_bg, 4.5f64)))
+    w.field_str("magenta", color_to_hex(ensure_contrast(color.Rgb.from_srgb_u8(192u8, 132u8, 252u8), ansi_bg, 4.5f64)))
+    w.field_str("cyan", color_to_hex(ensure_contrast(color.Rgb.from_srgb_u8(34u8, 211u8, 238u8), ansi_bg, 4.5f64)))
+    if ansi_ov is .Some(ov) && ov is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if values[i].as_str() is .Some(v) && !v.trim().is_empty() {
+                w.field_str(keys[i], v.trim())
+            }
+        }
+    }
+    w.end_object()
+
+    w.key("wcag")
+    w.begin_object()
+    w.key("dark")
+    w.value<WcagContrastReport>(dark_report)
+    w.key("light")
+    w.value<WcagContrastReport>(light_report)
+    w.field_bool("aa_passed", dark_report.aa_passed && light_report.aa_passed)
+    w.end_object()
+
+    w.end_object()
+    match try std.json.Value.parse(w.finish()) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err("failed to encode derived theme json")
+    }
+}
+
+/// Renders an `extension.toml` manifest for a saved auto-derived theme.
+pub fn build_theme_manifest_toml(id: str, name: str, mode: str) -> str {
+    """
+id = "${id}"
+name = "${name}"
+version = "1.0.0"
+api = "1.0"
+kind = "theme"
+
+[theme]
+file = "theme.json"
+appearance = "${mode}"
+"""
+}
+
+@derive(Eq, Show)
+pub struct ThemeDeriveOutcome {
+    pub id: str
+    pub saved: bool = false
+    pub applied: bool = false
+    pub saved_path: str = ""
+}
+
+/// Encodes the `/api/v1/theme/derive` HTTP response body.
+pub fn encode_theme_derive_reply_json(
+    outcome: ThemeDeriveOutcome,
+    derived: std.json.Value,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("id", outcome.id)
+    w.field_bool("saved", outcome.saved)
+    w.field_bool("applied", outcome.applied)
+    if !outcome.saved_path.is_empty() {
+        w.field_str("saved_path", outcome.saved_path)
+    }
+    w.key("theme")
+    w.value(derived)
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// 2. Declarative `ui: "components"` Panel Validation & State Merging
+// ============================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct PanelCheckDiagnostic {
+    pub severity: str
+    pub path: str
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PanelCheckResult {
+    pub ok: bool
+    pub node_count: u64
+    pub max_depth: u64
+    pub interactive_count: u64
+    pub mobile_ready: bool
+    pub web_ready: bool
+    pub diagnostics: Vec<PanelCheckDiagnostic>
+}
+
+priv const PANEL_MAX_NODES: u64 = 512u64
+priv const PANEL_MAX_DEPTH: u64 = 16u64
+
+priv fn is_valid_declarative_kind(kind: str) -> bool {
+    match kind {
+        "stack" | "grid" | "split" | "card" | "tabs" | "divider" | "spacer"
+        | "text" | "stat" | "badge" | "progress" | "list" | "table" | "kv"
+        | "code" | "markdown" | "diff" | "chart" | "empty"
+        | "button" | "actions" | "input" | "select" | "toggle" | "form" => true
+        _ => false
+    }
+}
+
+priv fn is_interactive_kind(kind: str) -> bool {
+    match kind {
+        "button" | "input" | "select" | "toggle" | "form" | "tabs" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_semantic_token(raw: str) -> bool {
+    let s = raw.trim()
+    if !s.starts_with("$") {
+        return true
+    }
+    let name = s[1u64..s.len()]
+    match name {
+        "screen" | "surface" | "elevated" | "card" | "text" | "fg"
+        | "muted" | "border" | "accent" | "primary" | "accentFg" | "primaryFg"
+        | "success" | "warning" | "danger" | "diffAdd" | "diffDel" => true
+        _ => false
+    }
+}
+
+priv struct PanelCheckCounters {
+    pub nodes: u64 = 0u64
+    pub max_depth: u64 = 0u64
+    pub interactive: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub form_fields: Vec<str> = []
+}
+
+priv fn push_panel_diag(mut diags: Vec<PanelCheckDiagnostic>, mut c: PanelCheckCounters, diag: PanelCheckDiagnostic) {
+    if diag.severity == "error" {
+        c.errors += 1u64
+    }
+    diags.push(diag.clone())
+}
+
+priv fn check_panel_node(
+    node: std.json.Value,
+    path: str,
+    depth: u64,
+    mut diags: Vec<PanelCheckDiagnostic>,
+    mut c: PanelCheckCounters,
+) {
+    c.nodes += 1u64
+    if depth > c.max_depth {
+        c.max_depth = depth
+    }
+    if c.nodes > PANEL_MAX_NODES {
+        if c.nodes == PANEL_MAX_NODES + 1u64 {
+            push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                severity: "error",
+                path: path.clone(),
+                code: "node_budget_exceeded",
+                message: "declarative tree exceeds maximum ${PANEL_MAX_NODES} nodes",
+            })
+        }
+        return
+    }
+    if depth > PANEL_MAX_DEPTH {
+        push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+            severity: "error",
+            path: path.clone(),
+            code: "max_depth_exceeded",
+            message: "declarative tree nesting exceeds depth ${PANEL_MAX_DEPTH}",
+        })
+        return
+    }
+    if !node.is_object() {
+        push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+            severity: "error",
+            path: path.clone(),
+            code: "invalid_node",
+            message: "component node must be a JSON object",
+        })
+        return
+    }
+    let kind = (json_opt_str(node, "type") ?? json_opt_str(node, "kind") ?? "").trim().lower()
+    if kind.is_empty() || !is_valid_declarative_kind(kind) {
+        push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+            severity: "error",
+            path: path.clone(),
+            code: "unknown_component",
+            message: "unsupported declarative component type '${kind}'",
+        })
+        return
+    }
+    if is_interactive_kind(kind) {
+        c.interactive += 1u64
+    }
+
+    if node.get_view("style") is .Some(st) {
+        if st is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if values[i].as_str() is .Some(sv) {
+                    if !is_valid_semantic_token(sv) {
+                        push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                            severity: "error",
+                            path: "${path}.style.${k}",
+                            code: "unknown_theme_token",
+                            message: "unknown semantic theme token '${sv}'",
+                        })
+                    }
+                }
+                if (k == "minWidth" || k == "width") && values[i].as_i64() is .Some(px) && px > 390i64 {
+                    push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                        severity: "warning",
+                        path: "${path}.style.${k}",
+                        code: "mobile_overflow_risk",
+                        message: "fixed width ${px}dp exceeds standard 390dp phone viewport",
+                    })
+                }
+                if k == "minHeight" && is_interactive_kind(kind) && values[i].as_i64() is .Some(h) && h > 0i64 && h < 44i64 {
+                    push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                        severity: "warning",
+                        path: "${path}.style.${k}",
+                        code: "small_touch_target",
+                        message: "interactive touch target height ${h}dp is below 44dp mobile minimum",
+                    })
+                }
+            }
+        } else {
+            push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                severity: "error",
+                path: "${path}.style",
+                code: "invalid_style",
+                message: "style must be an object",
+            })
+        }
+    }
+
+    if kind == "button" {
+        let label = json_opt_str(node, "label") ?? ""
+        let action = json_opt_str(node, "action") ?? ""
+        if label.trim().is_empty() {
+            push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                severity: "error",
+                path: "${path}.label",
+                code: "missing_label",
+                message: "button requires a non-empty label",
+            })
+        }
+        if action.trim().is_empty() {
+            push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                severity: "error",
+                path: "${path}.action",
+                code: "missing_action",
+                message: "button requires a non-empty action id",
+            })
+        }
+    } else if kind == "input" || kind == "select" || kind == "toggle" {
+        let fname = (json_opt_str(node, "name") ?? "").trim()
+        if fname.is_empty() {
+            push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                severity: "error",
+                path: "${path}.name",
+                code: "missing_field_name",
+                message: "${kind} requires a non-empty field name",
+            })
+        } else if c.form_fields.contains(fname) {
+            push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                severity: "warning",
+                path: "${path}.name",
+                code: "duplicate_field_name",
+                message: "duplicate form field name '${fname}'",
+            })
+        } else {
+            c.form_fields.push(fname.clone())
+        }
+    } else if kind == "form" {
+        let act = json_opt_str(node, "submitAction") ?? ""
+        if act.trim().is_empty() {
+            push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                severity: "error",
+                path: "${path}.submitAction",
+                code: "missing_submit_action",
+                message: "form requires submitAction",
+            })
+        }
+    } else if kind == "grid" {
+        if node.get_view("columns") is .Some(cv) && cv.as_i64() is .Some(cols) && (cols < 1i64 || cols > 6i64) {
+            push_panel_diag(mut diags, mut c, PanelCheckDiagnostic {
+                severity: "warning",
+                path: "${path}.columns",
+                code: "grid_columns_range",
+                message: "grid columns (${cols}) should be between 1 and 6 for mobile/web legibility",
+            })
+        }
+    }
+
+    match node.get_view("children") {
+        .Some(.List { items }) => for i in 0u64..items.len() {
+            check_panel_node(items[i].clone(), "${path}.children[${i}]", depth + 1u64, mut diags, mut c)
+        }
+        _ => {}
+    }
+    match node.get_view("fields") {
+        .Some(.List { items }) => for i in 0u64..items.len() {
+            check_panel_node(items[i].clone(), "${path}.fields[${i}]", depth + 1u64, mut diags, mut c)
+        }
+        _ => {}
+    }
+    if kind == "tabs" {
+        match node.get_view("items") {
+            .Some(.List { items }) => for i in 0u64..items.len() {
+                if items[i].get_view("content") is .Some(ct) {
+                    check_panel_node(ct.to_owned(), "${path}.items[${i}].content", depth + 1u64, mut diags, mut c)
+                }
+            }
+            _ => {}
+        }
+    }
+    if node.get_view("footer") is .Some(ft) && ft.is_object() {
+        check_panel_node(ft.to_owned(), "${path}.footer", depth + 1u64, mut diags, mut c)
+    }
+}
+
+/// Validates a build-less declarative `ui: "components"` panel document (`panel.check`).
+pub fn validate_declarative_panel(raw_json: str) -> PanelCheckResult {
+    let diags: Vec<PanelCheckDiagnostic> = []
+    let counters = PanelCheckCounters {}
+    let parsed = match try std.json.Value.parse(raw_json) {
+        .Ok(v) => v
+        .Err(_) => {
+            push_panel_diag(mut diags, mut counters, PanelCheckDiagnostic {
+                severity: "error",
+                path: "$",
+                code: "invalid_json",
+                message: "panel definition is not valid JSON",
+            })
+            return PanelCheckResult {
+                ok: false,
+                node_count: 0u64,
+                max_depth: 0u64,
+                interactive_count: 0u64,
+                mobile_ready: false,
+                web_ready: false,
+                diagnostics: move diags,
+            }
+        }
+    }
+    if !parsed.is_object() {
+        push_panel_diag(mut diags, mut counters, PanelCheckDiagnostic {
+            severity: "error",
+            path: "$",
+            code: "root_not_object",
+            message: "panel root must be a JSON object",
+        })
+    } else {
+        if json_opt_str(parsed, "placement") is .Some(p) {
+            let lp = p.trim().lower()
+            if !lp.is_empty() && lp != "panel" && lp != "slot" && lp != "mode" && lp != "drawer" {
+                push_panel_diag(mut diags, mut counters, PanelCheckDiagnostic {
+                    severity: "error",
+                    path: "$.placement",
+                    code: "invalid_placement",
+                    message: "placement must be panel, slot, mode, or drawer",
+                })
+            }
+        }
+        if parsed.get_view("body") is .Some(body) {
+            check_panel_node(body.to_owned(), "$.body", 1u64, mut diags, mut counters)
+        } else if parsed.get_view("children") is .Some(ch) {
+            match ch {
+                .List { items } => for i in 0u64..items.len() {
+                    check_panel_node(items[i].clone(), "$.children[${i}]", 1u64, mut diags, mut counters)
+                }
+                _ => push_panel_diag(mut diags, mut counters, PanelCheckDiagnostic {
+                    severity: "error",
+                    path: "$.children",
+                    code: "invalid_children",
+                    message: "children must be an array",
+                })
+            }
+        } else if parsed.get_view("type").is_some() || parsed.get_view("kind").is_some() {
+            check_panel_node(parsed.clone(), "$", 1u64, mut diags, mut counters)
+        } else {
+            push_panel_diag(mut diags, mut counters, PanelCheckDiagnostic {
+                severity: "error",
+                path: "$",
+                code: "missing_body",
+                message: "declarative panel requires a 'body' node or 'children' array",
+            })
+        }
+    }
+    let has_mobile_warn = false
+    for d in diags {
+        if d.code == "mobile_overflow_risk" || d.code == "small_touch_target" {
+            has_mobile_warn = true
+        }
+    }
+    let ok = counters.errors == 0u64
+    PanelCheckResult {
+        ok: ok,
+        node_count: counters.nodes,
+        max_depth: counters.max_depth,
+        interactive_count: counters.interactive,
+        mobile_ready: ok && !has_mobile_warn,
+        web_ready: ok,
+        diagnostics: move diags,
+    }
+}
+
+/// Extracts the panel JSON payload from a `/panel/check` request body (supporting raw panel JSON,
+/// `{ "raw_json": "..." }`, or `{ "panel": { ... } }`). Returns `.None` when body is empty.
+pub fn extract_panel_check_source(raw_body: str) -> Option<str> {
+    let trimmed = raw_body.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if (try std.json.Value.parse(trimmed)) is .Ok(v) && v.is_object() {
+        if v.get_view("raw_json") is .Some(rj) && rj.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+        if v.get_view("panel") is .Some(pv) && pv.is_object() {
+            return .Some(std.json.encode(pv.to_owned()))
+        }
+    }
+    .Some(trimmed)
+}
+
+priv fn upsert_form_value(mut items: Vec<(str, std.json.Value)>, key: str, value: std.json.Value) {
+    for i in 0u64..items.len() {
+        if items[i].0 == key {
+            items[i].1 = value.clone()
+            return
+        }
+    }
+    items.push((key.clone(), value.clone()))
+}
+
+/// Merges a declarative panel action payload into the previous `panel_state.json`, incrementing
+/// `action_count` and preserving deterministic `form_values` order (zero `Map.new`).
+pub fn merge_panel_action_state(
+    prev_raw: str,
+    action: str,
+    body: std.json.Value,
+    now_ms: i64,
+) -> str {
+    let prev_count: i64 = 0i64
+    let merged: Vec<(str, std.json.Value)> = []
+    if !prev_raw.trim().is_empty() && (try std.json.Value.parse(prev_raw)) is .Ok(prev_val) {
+        if prev_val.get_view("action_count") is .Some(cv) && cv.as_i64() is .Some(n) {
+            prev_count = n
+        }
+        if prev_val.get_view("form_values") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                upsert_form_value(mut merged, keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    if body.get_view("form_values") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            upsert_form_value(mut merged, keys[i].clone(), values[i].clone())
+        }
+    }
+    let sw = std.json.Writer.new()
+    sw.begin_object()
+    sw.field_str("last_action", action)
+    sw.field_i64("last_action_at_ms", now_ms)
+    sw.field_i64("action_count", prev_count + 1i64)
+    if body.get_view("payload") is .Some(pv) {
+        sw.key("last_payload")
+        sw.value(pv.to_owned())
+    }
+    sw.key("form_values")
+    sw.begin_object()
+    for (k, v) in merged {
+        sw.key(k)
+        sw.value(v)
+    }
+    sw.end_object()
+    sw.end_object()
+    sw.finish()
+}
+
+/// Encodes the `GET /api/v1/extensions/{id}/panel` reply JSON.
+pub fn encode_panel_get_reply_json(
+    id: str,
+    raw_panel: str,
+    raw_state: str,
+    check: PanelCheckResult,
+) -> str {
+    let panel_val = (try std.json.Value.parse(raw_panel)).ok() ?? .Null
+    let state_val = (try std.json.Value.parse(raw_state)).ok() ?? (std.json.Value.parse("{}") ?? .Null)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("id", id)
+    w.key("panel")
+    w.value(panel_val)
+    w.key("state")
+    w.value(state_val)
+    w.key("check")
+    w.value(check)
+    w.end_object()
+    w.finish()
+}
+
+@derive(Eq, Show)
+pub struct PanelActionReplyInput {
+    pub id: str
+    pub action: str
+    pub state_json: str
+    pub panel_raw: str = ""
+}
+
+/// Encodes the `POST /api/v1/extensions/{id}/panel/action` reply JSON.
+pub fn encode_panel_action_reply_json(input: PanelActionReplyInput) -> str {
+    let state_val = (try std.json.Value.parse(input.state_json)).ok() ?? .Null
+    let rw = std.json.Writer.new()
+    rw.begin_object()
+    rw.field_bool("ok", true)
+    rw.field_str("id", input.id)
+    rw.field_str("action", input.action)
+    rw.key("state")
+    rw.value(state_val)
+    if !input.panel_raw.trim().is_empty() && (try std.json.Value.parse(input.panel_raw)) is .Ok(pv) {
+        rw.key("panel")
+        rw.value(pv)
+    }
+    rw.end_object()
+    rw.finish()
+}
+
+// ============================================================================
+// 3. Git-Based Plugin Catalogs, SemVer Validation, Merging & Sync
+// ============================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct PluginCatalogEntry {
+    pub id: str
+    pub name: str = ""
+    pub kind: str = "plugin"
+    pub version: str = "1.0.0"
+    pub description: str = ""
+    pub path: str = ""
+    pub git_url: str = ""
+    pub git_ref: str = ""
+    pub author: str = ""
+    pub tags: Vec<str> = []
+    pub catalog_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginCatalogSource {
+    pub id: str
+    pub name: str
+    pub git_url: str = ""
+    pub git_ref: str = "main"
+    pub local_path: str = ""
+    pub commit_sha: str = ""
+    pub updated_at_ms: i64 = 0i64
+    pub error: str = ""
+    pub entries: Vec<PluginCatalogEntry> = []
+}
+
+@derive(Eq, Show)
+pub struct CatalogInstallTarget {
+    pub src_dir: str = ""
+    pub git_url: str = ""
+    pub git_ref: str = "main"
+}
+
+/// Validates a SemVer 2.0.0 version string via Blood's `pkg/semver`.
+pub fn is_valid_semver(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    (try semver.Version.parse(s)).is_ok()
+}
+
+/// Normalizes a plugin version via `pkg/semver`, defaulting to `"1.0.0"` when omitted or malformed.
+pub fn normalize_semver_version(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "1.0.0" }
+    match try semver.Version.parse(s) {
+        .Ok(v) => v.to_str()
+        .Err(_) => s
+    }
+}
+
+/// Compares two SemVer 2.0.0 version strings by precedence using `pkg/semver`.
+pub fn compare_semver(a: str, b: str) -> Option<Ordering> {
+    let va = (try semver.Version.parse(a.trim())).ok()?
+    let vb = (try semver.Version.parse(b.trim())).ok()?
+    .Some(semver.Version.cmp_precedence(va, vb))
+}
+
+/// Converts arbitrary text into a lowercase URL/filesystem-safe slug (`<= 64` chars).
+pub fn sanitize_slug(raw: str) -> str {
+    let s = raw.trim().lower()
+    let out: Vec<u8> = []
+    let prev_dash = false
+    for b in std.bytes.of_str(s) {
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            out.push(b)
+            prev_dash = false
+        } else if (b == '-' || b == '_' || b == '.' || b == ' ' || b == '/') && !out.is_empty() && !prev_dash {
+            out.push('-')
+            prev_dash = true
+        }
+    }
+    let end = out.len()
+    while end > 0u64 && out[end - 1u64] == '-' {
+        end -= 1u64
+    }
+    let res = std.text.from_utf8_slice(out.view_of()[0u64..end]) ?? ""
+    if res.len() > 64u64 { res[0u64..64u64].clone() } else { res }
+}
+
+/// Checks that `id` is a safe extension/catalog identifier free of traversal or control chars.
+pub fn is_safe_id(id: str) -> bool {
+    if id.is_empty() || id.starts_with(".") || id.starts_with("-") || id.len() > 64u64 {
+        return false
+    }
+    for bad in ["..", "/", "\\", ":", "=", "__"] {
+        if id.contains(bad) {
+            return false
+        }
+    }
+    for b in std.bytes.of_str(id) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a git catalog/plugin URL (scheme allow-list, no option or shell injection).
+pub fn is_safe_git_url(url: str) -> bool {
+    let u = url.trim()
+    if u.is_empty() || u.len() > 512u64 || u.starts_with("-") {
+        return false
+    }
+    let allowed_scheme = u.starts_with("https://")
+        || u.starts_with("http://")
+        || u.starts_with("ssh://")
+        || u.starts_with("git@")
+        || u.starts_with("file://")
+    if !allowed_scheme {
+        return false
+    }
+    for bad in [";", "|", "&", "$", "`", "\n", "\r", " ", "\t", "(", ")", "<", ">", "'", "\""] {
+        if u.contains(bad) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a git ref name (branch/tag) without option injection or `..` traversal.
+pub fn is_safe_git_ref(ref_name: str) -> bool {
+    let r = ref_name.trim()
+    if r.is_empty() || r.len() > 128u64 || r.starts_with("-") || r.contains("..") {
+        return false
+    }
+    for b in std.bytes.of_str(r) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cat_json_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(val) && val.as_str() is .Some(s) {
+        s.trim()
+    } else {
+        ""
+    }
+}
+
+/// Derives a safe catalog slug from explicit `id`, `name`, or repository URL basename.
+pub fn derive_catalog_slug(req_id: str, req_name: str, git_url: str) -> str {
+    if !req_id.is_empty() {
+        sanitize_slug(req_id)
+    } else if !req_name.is_empty() {
+        sanitize_slug(req_name)
+    } else if !git_url.is_empty() {
+        let parts = git_url.split("/")
+        let last = if parts.is_empty() { "catalog" } else { parts[parts.len() - 1u64] }
+        let cleaned = if last.ends_with(".git") { last[0u64..last.len() - 4u64].clone() } else { last.clone() }
+        sanitize_slug(cleaned)
+    } else {
+        "local-catalog"
+    }
+}
+
+/// Parses `falq-catalog.json` (`entries` | `plugins` | `items`), normalizing SemVer versions
+/// via `pkg/semver` and filtering entries whose explicit `api_range` is incompatible with this host.
+pub fn parse_catalog_entries(raw_val: std.json.Value, catalog_id: str) -> Vec<PluginCatalogEntry> {
+    let out: Vec<PluginCatalogEntry> = []
+    let arr_val: Option<std.json.Value> = if raw_val.get_view("entries") is .Some(v) {
+        .Some(v.to_owned())
+    } else if raw_val.get_view("plugins") is .Some(v) {
+        .Some(v.to_owned())
+    } else if raw_val.get_view("items") is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+    if arr_val is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let item = items[i].clone()
+            if !item.is_object() {
+                continue
+            }
+            let eid = cat_json_str(item, "id")
+            if eid.is_empty() || !is_safe_id(eid) {
+                continue
+            }
+            let api_range = cat_json_str(item, "api_range")
+            if !api_range.is_empty() && !satisfies_api_range(api_range) {
+                continue
+            }
+            let name = cat_json_str(item, "name")
+            let kind = cat_json_str(item, "kind").lower()
+            let norm_kind = if kind == "mode" || kind == "theme" || kind == "plugin" { kind } else { "plugin" }
+            let version = normalize_semver_version(cat_json_str(item, "version"))
+            let tags: Vec<str> = []
+            if item.get_view("tags") is .Some(.List { items: tag_items }) {
+                for j in 0u64..tag_items.len() {
+                    if tag_items[j].as_str() is .Some(ts) && !ts.trim().is_empty() {
+                        tags.push(ts.trim())
+                    }
+                }
+            }
+            out.push(PluginCatalogEntry {
+                id: eid.clone(),
+                name: if name.is_empty() { eid } else { name },
+                kind: norm_kind,
+                version: version,
+                description: cat_json_str(item, "description"),
+                path: cat_json_str(item, "path"),
+                git_url: cat_json_str(item, "git_url"),
+                git_ref: cat_json_str(item, "git_ref"),
+                author: cat_json_str(item, "author"),
+                tags: tags,
+                catalog_id: catalog_id.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Flattens entries across all catalog sources in order.
+pub fn flatten_catalog_entries(catalogs: [PluginCatalogSource]) -> Vec<PluginCatalogEntry> {
+    let all_entries: Vec<PluginCatalogEntry> = []
+    for c in catalogs {
+        for e in c.entries {
+            all_entries.push(e.clone())
+        }
+    }
+    all_entries
+}
+
+/// Inserts or replaces a catalog source by `id`.
+pub fn upsert_catalog_source(catalogs: [PluginCatalogSource], src: PluginCatalogSource) -> Vec<PluginCatalogSource> {
+    let next: Vec<PluginCatalogSource> = []
+    for c in catalogs {
+        if c.id != src.id {
+            next.push(c.clone())
+        }
+    }
+    next.push(src.clone())
+    next
+}
+
+/// Removes a catalog source by `id`, returning `(remaining, found)`.
+pub fn remove_catalog_source(catalogs: [PluginCatalogSource], id: str) -> (Vec<PluginCatalogSource>, bool) {
+    let next: Vec<PluginCatalogSource> = []
+    let found = false
+    for c in catalogs {
+        if c.id == id {
+            found = true
+        } else {
+            next.push(c.clone())
+        }
+    }
+    (next, found)
+}
+
+@derive(Eq, Show)
+pub struct CatalogInstallRequest {
+    pub data_dir: str
+    pub raw_pid: str
+    pub pid: str
+    pub catalog_id: str = ""
+    pub local_path: str = ""
+    pub git_url: str = ""
+    pub git_ref: str = "main"
+}
+
+/// Resolves a plugin's install source (`src_dir` or `git_url`/`git_ref`) from indexed catalogs.
+pub fn resolve_catalog_install_source(
+    catalogs: [PluginCatalogSource],
+    req: CatalogInstallRequest,
+) -> CatalogInstallTarget {
+    let target = CatalogInstallTarget {
+        src_dir: req.local_path.clone(),
+        git_url: req.git_url.clone(),
+        git_ref: if req.git_ref.is_empty() { "main" } else { req.git_ref.clone() },
+    }
+    if !target.src_dir.is_empty() || !target.git_url.is_empty() {
+        return target
+    }
+    for c in catalogs {
+        if !req.catalog_id.is_empty() && c.id != req.catalog_id {
+            continue
+        }
+        for e in c.entries {
+            if e.id == req.raw_pid || e.id == req.pid {
+                if !e.git_url.is_empty() {
+                    target.git_url = e.git_url.clone()
+                    if !e.git_ref.is_empty() {
+                        target.git_ref = e.git_ref.clone()
+                    }
+                } else {
+                    let base = if !c.local_path.is_empty() {
+                        c.local_path.clone()
+                    } else {
+                        std.path.join(std.path.join(req.data_dir, "catalogs"), c.id)
+                    }
+                    let sub = if e.path.is_empty() { e.id.clone() } else { e.path.clone() }
+                    if !sub.contains("..") && !sub.starts_with("/") {
+                        target.src_dir = std.path.join(base, sub)
+                    }
+                }
+                return target
+            }
+        }
+    }
+    target
+}
+
+priv fn git_rev_parse_head_full(dir: str) -> str needs { std.sys.Process } {
+    let out = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["-C", dir.clone(), "rev-parse", "HEAD"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    })
+    match out {
+        .Ok(o) => if o.status is .Code { code: 0u8 } { o.stdout.trim() } else { "" }
+        .Err(_) => ""
+    }
+}
+
+/// Synchronizes a local or git-backed plugin catalog (`falq-catalog.json`) and populates `src.entries`.
+pub fn sync_git_catalog(data_dir: str, mut src: PluginCatalogSource) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    src.updated_at_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    src.error = ""
+    if !src.local_path.is_empty() {
+        let cat_file = std.path.join(src.local_path, "falq-catalog.json")
+        if !(std.sys.Fs.exists(cat_file) ?? false) {
+            src.error = "falq-catalog.json not found in local_path"
+            return
+        }
+        let text_opt: Option<str> = try std.sys.Fs.read_text(cat_file)
+        let .Some(text) = text_opt else {
+            src.error = "failed to read falq-catalog.json"
+            return
+        }
+        match try std.json.Value.parse(text) {
+            .Ok(v) => {
+                src.entries = parse_catalog_entries(v, src.id)
+                let sha = git_rev_parse_head_full(src.local_path)
+                if !sha.is_empty() {
+                    src.commit_sha = sha
+                }
+            }
+            .Err(_) => {
+                src.error = "falq-catalog.json is not valid JSON"
+            }
+        }
+        return
+    }
+    if src.git_url.is_empty() {
+        return
+    }
+    let catalogs_dir = std.path.join(data_dir, "catalogs")
+    let clone_root = std.path.join(catalogs_dir, src.id)
+    if (try std.sys.Fs.make_dir_all(catalogs_dir)) is .Err(e) {
+        src.error = "failed to prepare catalogs dir: ${std.text.show(e)}"
+        return
+    }
+    let git_dir = std.path.join(clone_root, ".git")
+    let sync_ok = if std.sys.Fs.exists(git_dir) ?? false {
+        let fetched = try std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["-C", clone_root.clone(), "fetch", "--depth", "1", "origin", src.git_ref.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 15_000_000_000u64,
+        })
+        if fetched is .Ok(r) && r.status is .Code { code: 0u8 } {
+            let reset = try std.sys.Process.run_status(std.sys.Command {
+                program: "git",
+                args: ["-C", clone_root.clone(), "reset", "--hard", "FETCH_HEAD"],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 10_000_000_000u64,
+            })
+            reset is .Ok(r2) && r2.status is .Code { code: 0u8 }
+        } else {
+            false
+        }
+    } else {
+        let cloned = try std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["clone", "--depth", "1", "--branch", src.git_ref.clone(), "--", src.git_url.clone(), clone_root.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 20_000_000_000u64,
+        })
+        cloned is .Ok(r) && r.status is .Code { code: 0u8 }
+    }
+    if !sync_ok {
+        src.error = "git sync failed for ${src.git_url}"
+        return
+    }
+    src.commit_sha = git_rev_parse_head_full(clone_root)
+    let cat_file = std.path.join(clone_root, "falq-catalog.json")
+    if std.sys.Fs.exists(cat_file) ?? false {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(cat_file)
+        if text_opt is .Some(text) && (try std.json.Value.parse(text)) is .Ok(v) {
+            src.entries = parse_catalog_entries(v, src.id)
+        } else {
+            src.error = "falq-catalog.json could not be parsed"
+        }
+    }
+}
+
+/// Recursively copies a local plugin directory (excluding `.git`) into `dst_dir`.
+pub fn copy_plugin_dir(src_dir: str, dst_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dst_dir)) is .Err(e) {
+        return .Err(std.text.show(e))
+    }
+    let entries = std.sys.Fs.list(src_dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to list ${src_dir}")
+    }
+    for entry in entries {
+        if entry.name == ".git" {
+            continue
+        }
+        let s_path = std.path.join(src_dir, entry.name)
+        let d_path = std.path.join(dst_dir, entry.name)
+        if entry.kind == .Dir {
+            copy_plugin_dir(s_path, d_path)?
+        } else {
+            let bytes = std.sys.Fs.read(s_path) catch {
+                std.sys.IoError { .. } => return .Err("failed to read ${s_path}")
+            }
+            if (try std.sys.Fs.write(d_path, bytes)) is .Err(e) {
+                return .Err(std.text.show(e))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Clones a git plugin repository (`--depth 1`) into `dest_dir`.
+pub fn clone_plugin_repo(git_url: str, git_ref: str, dest_dir: str) -> Result<(), str> needs { std.sys.Process } {
+    let cloned = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["clone", "--depth", "1", "--branch", git_ref.clone(), "--", git_url.clone(), dest_dir.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 20_000_000_000u64,
+    })
+    if cloned is .Ok(r) && r.status is .Code { code: 0u8 } {
+        .Ok(())
+    } else {
+        .Err("failed to clone plugin repository")
+    }
+}
+
+/// Validates an installed plugin directory (`extension.toml`, `panel.json`, or `theme.json`).
+/// Returns `Ok(panel_check)` or `Err((error_code, message))`.
+pub fn validate_installed_plugin_dir(dest_dir: str) -> Result<Option<PanelCheckResult>, (str, str)> needs { std.sys.Fs } {
+    let toml_path = std.path.join(dest_dir, "extension.toml")
+    let panel_path = std.path.join(dest_dir, "panel.json")
+    let theme_path = std.path.join(dest_dir, "theme.json")
+    let has_toml = std.sys.Fs.exists(toml_path) ?? false
+    let has_panel = std.sys.Fs.exists(panel_path) ?? false
+    let has_theme = std.sys.Fs.exists(theme_path) ?? false
+    if !has_toml && !has_panel && !has_theme {
+        return .Err(("invalid_plugin", "installed plugin must include extension.toml, panel.json, or theme.json"))
+    }
+    if has_toml {
+        let toml_opt: Option<str> = try std.sys.Fs.read_text(toml_path)
+        let toml_text = toml_opt ?? ""
+        if toml_text.trim().is_empty() {
+            return .Err(("invalid_manifest", "extension.toml must not be empty"))
+        }
+    }
+    if has_panel {
+        let panel_opt: Option<str> = try std.sys.Fs.read_text(panel_path)
+        let panel_text = panel_opt ?? ""
+        let check = validate_declarative_panel(panel_text)
+        if !check.ok {
+            return .Err(("invalid_panel", "panel.json failed declarative validation"))
+        }
+        return .Ok(.Some(check))
+    }
+    .Ok(.None)
+}

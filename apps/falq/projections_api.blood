@@ -71,6 +71,10 @@ pub struct OnePasswordProbeStatus {
 @derive(std.Json, Eq, Show)
 pub struct SecretsCheckReply {
     pub ok: bool = true
+    pub resolved: bool = false
+    pub provider: str = ""
+    pub reference: str = ""
+    pub error: str = ""
     pub vault_unlocked: bool = false
     pub onepassword: OnePasswordProbeStatus
 }
@@ -112,12 +116,175 @@ pub fn probe_onepassword_cli(op_bin: str = "op") -> OnePasswordProbeStatus needs
     }
 }
 
-/// `GET /api/v1/secrets/check`: reports Falq Vault unlock state and 1Password CLI availability/auth.
-pub fn handle_secrets_check(fx: FalqRuntime, op_bin: str = "op") -> http.Response needs { std.sys.Process } {
+priv fn strip_prefix_str(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s }
+}
+
+priv fn secrets_query_param(req: http.Request, key: str) -> str {
+    let raw = std.text.from_utf8_slice(req.query()) ?? ""
+    if raw.is_empty() { return "" }
+    let trimmed = if raw.starts_with("?") { raw[1u64..raw.len()].clone() } else { raw }
+    for pair in trimmed.split("&") {
+        if pair.starts_with("${key}=") {
+            return decode_path_segment(pair[key.len() + 1u64..pair.len()].clone()).trim()
+        }
+    }
+    ""
+}
+
+/// `GET /api/v1/secrets/check`: validates a concrete `provider` + `reference` when supplied,
+/// or reports Falq Vault unlock state and 1Password CLI availability/auth when omitted.
+pub fn handle_secrets_check(
+    fx: FalqRuntime,
+    req: http.Request,
+    op_bin: str = "op",
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
     let op_status = probe_onepassword_cli(op_bin)
+    let vault_unlocked = !fx.vault_key.is_empty()
+    let provider = secrets_query_param(req, "provider").lower()
+    let reference = secrets_query_param(req, "reference")
+    if reference.is_empty() { reference = secrets_query_param(req, "ref") }
+    if provider.is_empty() && reference.is_empty() {
+        return http.Response.json(200u16, SecretsCheckReply {
+            ok: true,
+            resolved: vault_unlocked || op_status.authenticated,
+            vault_unlocked: vault_unlocked,
+            onepassword: op_status,
+        })
+    }
+    let eff_provider = if !provider.is_empty() {
+        provider
+    } else if reference.starts_with("op://") {
+        "1password"
+    } else if reference.starts_with("vault://") {
+        "vault"
+    } else if reference.starts_with("env://") {
+        "env"
+    } else if reference.starts_with("file://") || std.path.is_abs(reference) {
+        "file"
+    } else {
+        "vault"
+    }
+    if reference.is_empty() {
+        return http.Response.json(200u16, SecretsCheckReply {
+            ok: false,
+            resolved: false,
+            provider: eff_provider,
+            reference: "",
+            error: "secret reference is required",
+            vault_unlocked: vault_unlocked,
+            onepassword: op_status,
+        })
+    }
+    if eff_provider == "vault" || eff_provider == "falq" || eff_provider == "local" {
+        let key = strip_prefix_str(reference, "vault://").trim()
+        if !vault_unlocked {
+            return http.Response.json(200u16, SecretsCheckReply {
+                ok: false,
+                resolved: false,
+                provider: "vault",
+                reference: reference,
+                error: "Falq vault is locked",
+                vault_unlocked: false,
+                onepassword: op_status,
+            })
+        }
+        let opened = open_secret(fx.db, fx.vault_key.view_of(), key)
+        let ok = opened.found && !opened.value.is_empty()
+        return http.Response.json(200u16, SecretsCheckReply {
+            ok: ok,
+            resolved: ok,
+            provider: "vault",
+            reference: reference,
+            error: if ok { "" } else { "secret '${key}' not found in Falq vault" },
+            vault_unlocked: true,
+            onepassword: op_status,
+        })
+    }
+    if eff_provider == "1password" || eff_provider == "op" || eff_provider == "onepassword" {
+        if !reference.starts_with("op://") || reference.len() <= 5u64 {
+            return http.Response.json(200u16, SecretsCheckReply {
+                ok: false,
+                resolved: false,
+                provider: "1password",
+                reference: reference,
+                error: "1Password reference must start with op://vault/item/field",
+                vault_unlocked: vault_unlocked,
+                onepassword: op_status,
+            })
+        }
+        if !op_status.installed {
+            return http.Response.json(200u16, SecretsCheckReply {
+                ok: false,
+                resolved: false,
+                provider: "1password",
+                reference: reference,
+                error: "1Password CLI (op) is not installed",
+                vault_unlocked: vault_unlocked,
+                onepassword: op_status,
+            })
+        }
+        let read_res = try std.sys.Process.run_status(std.sys.Command {
+            program: if op_bin.trim().is_empty() { "op" } else { op_bin.trim() },
+            args: ["read", "--no-newline", reference.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })
+        let (ok, err_msg) = match read_res {
+            .Ok(out) => if out.status is .Code { code: 0u8 } { (true, "") } else { (false, out.stderr.trim()) }
+            .Err(_) => (false, "failed to invoke op read")
+        }
+        return http.Response.json(200u16, SecretsCheckReply {
+            ok: ok,
+            resolved: ok,
+            provider: "1password",
+            reference: reference,
+            error: if !ok && err_msg.is_empty() { "1Password reference could not be resolved" } else { err_msg },
+            vault_unlocked: vault_unlocked,
+            onepassword: op_status,
+        })
+    }
+    if eff_provider == "env" {
+        let var_name = strip_prefix_str(reference, "env://").trim()
+        let found = false
+        for kv in fx.base_child_env {
+            if kv.starts_with("${var_name}=") && kv.len() > var_name.len() + 1u64 {
+                found = true
+                break
+            }
+        }
+        return http.Response.json(200u16, SecretsCheckReply {
+            ok: found,
+            resolved: found,
+            provider: "env",
+            reference: reference,
+            error: if found { "" } else { "environment variable '${var_name}' is not set" },
+            vault_unlocked: vault_unlocked,
+            onepassword: op_status,
+        })
+    }
+    if eff_provider == "file" {
+        let path = strip_prefix_str(reference, "file://").trim()
+        let ok = std.path.is_abs(path) && !path.contains("\0") && (std.sys.Fs.exists(path) ?? false)
+        return http.Response.json(200u16, SecretsCheckReply {
+            ok: ok,
+            resolved: ok,
+            provider: "file",
+            reference: reference,
+            error: if ok { "" } else { "secret file '${path}' does not exist or is not an absolute path" },
+            vault_unlocked: vault_unlocked,
+            onepassword: op_status,
+        })
+    }
     http.Response.json(200u16, SecretsCheckReply {
-        ok: true,
-        vault_unlocked: !fx.vault_key.is_empty(),
+        ok: false,
+        resolved: false,
+        provider: eff_provider,
+        reference: reference,
+        error: "unsupported secret provider '${eff_provider}'",
+        vault_unlocked: vault_unlocked,
         onepassword: op_status,
     })
 }
@@ -599,7 +766,7 @@ pub fn dispatch_parity_route(
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_PARITY_THEME => .Some(handle_theme_activate(fx, req))
-        ROUTE_PARITY_SECRETS_CHECK => .Some(handle_secrets_check(fx))
+        ROUTE_PARITY_SECRETS_CHECK => .Some(handle_secrets_check(fx, req))
         ROUTE_PARITY_WORKFLOWS_LIST => .Some(handle_workflows_list(fx, ext_host))
         ROUTE_PARITY_WORKFLOWS_COUNTS => .Some(handle_workflows_counts(fx))
         ROUTE_PARITY_WORKFLOWS_ABOUT => .Some(handle_workflows_about(fx, ext_host))

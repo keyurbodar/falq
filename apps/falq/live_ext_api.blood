@@ -1398,7 +1398,7 @@ priv fn handle_ext_sources_get(fx: FalqRuntime) -> http.Response needs { store.F
     http.Response.json(200u16, ExtSourcesListReply { ok: true, sources: load_ext_sources(fx) })
 }
 
-priv fn handle_ext_sources_install(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn handle_ext_sources_install(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let body = match le_parse_obj(req) {
         .Ok(v) => v
         .Err(r) => return r
@@ -1464,6 +1464,9 @@ priv fn handle_ext_sources_install(fx: FalqRuntime, req: http.Request) -> http.R
     if save_ext_sources(fx, next) is .Err(e) {
         return http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
+    std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+    let reload_payload = "{\"reason\":\"source_installed\",\"plugin_id\":${std.json.encode(pid)},\"entry\":${std.json.encode(rec.entry)},\"pinned_sha\":${std.json.encode(rec.pinned_sha)}}"
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "extensions_reloaded", reload_payload)
     http.Response.json(200u16, ExtSourceInstallReply { ok: true, source: rec, docs_count: docs.len() })
 }
 
@@ -1524,12 +1527,18 @@ priv fn handle_ext_sources_update(fx: FalqRuntime, raw_id: str) -> http.Response
     })
 }
 
-priv fn handle_ext_sources_docs(fx: FalqRuntime, raw_id: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_ext_sources_docs(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let pid = raw_id.trim()
     if !ext.is_valid_ident(pid) {
         return http.Response.error_json(400u16, "bad_request", "invalid plugin_id")
     }
     let dir = std.path.join(trusted_plugins_root(fx), pid)
+    for src in load_ext_sources(fx) {
+        if src.plugin_id == pid && !src.install_dir.trim().is_empty() {
+            dir = src.install_dir.trim()
+            break
+        }
+    }
     let docs = ext.index_plugin_docs(dir)
     http.Response.json(200u16, ExtSourceDocsReply { ok: true, plugin_id: pid, docs: docs })
 }

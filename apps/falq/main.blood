@@ -131,6 +131,7 @@ pub fn main() -> u8 {
             "thread" => run_cli_thread(rest.view_of()).to_u8()
             "review" => run_cli_review(rest.view_of()).to_u8()
             "plugin" => run_cli_plugin(rest.view_of()).to_u8()
+            "call" => run_cli_call(rest.view_of()).to_u8()
             "theme" => run_cli_theme(rest.view_of()).to_u8()
             "schedule" => run_cli_schedule(rest.view_of()).to_u8()
             "search" => run_cli_search(rest.view_of()).to_u8()

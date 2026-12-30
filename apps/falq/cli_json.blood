@@ -567,12 +567,13 @@ pub fn run_cli_review(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
 // 4. falq plugin
 // ============================================================================
 
-priv const PLUGIN_USAGE: str = "usage: falq plugin list|check|catalog-list|catalog-add|catalog-refresh|catalog-remove|install [<file_or_id>] [--url <git_url>] [--ref <ref>] [--catalog <id>] [--json]"
+priv const PLUGIN_USAGE: str = "usage: falq plugin list|new|use|check|catalog-list|catalog-add|catalog-refresh|catalog-remove|install [<id_or_path>] [<provider_plugin>] [--url <git_url>] [--ref <ref>] [--catalog <id>] [--json]"
 
 @derive(Eq, Show)
 pub struct PluginCliArgs {
     pub action: str = "list"
     pub target: str = ""
+    pub second: str = ""
     pub url: str = ""
     pub git_ref: str = ""
     pub catalog: str = ""
@@ -613,18 +614,27 @@ pub fn parse_plugin_cli_args(args: [str]) -> Result<PluginCliArgs, str> {
         } else if out.target.is_empty() {
             out.target = a.clone()
             i += 1u64
+        } else if out.second.is_empty() {
+            out.second = a.clone()
+            i += 1u64
         } else {
             return .Err("unexpected argument '${a}'")
         }
     }
     if !out.help {
-        if out.action != "list" && out.action != "check" && out.action != "catalog-list"
-            && out.action != "catalog-add" && out.action != "catalog-refresh"
+        if out.action != "list" && out.action != "new" && out.action != "use" && out.action != "check"
+            && out.action != "catalog-list" && out.action != "catalog-add" && out.action != "catalog-refresh"
             && out.action != "catalog-remove" && out.action != "install" {
             return .Err("unknown plugin subcommand '${out.action}'")
         }
+        if out.action == "new" && out.target.is_empty() {
+            return .Err("plugin new requires <plugin_id>")
+        }
+        if out.action == "use" && (out.target.is_empty() || out.second.is_empty()) {
+            return .Err("plugin use requires <contract_id> <plugin_id>")
+        }
         if out.action == "check" && out.target.is_empty() {
-            return .Err("plugin check requires <path/to/panel.json>")
+            return .Err("plugin check requires <path/to/panel.json or plugin_dir>")
         }
         if out.action == "catalog-add" && out.url.is_empty() {
             return .Err("plugin catalog-add requires --url <git_url>")
@@ -658,7 +668,38 @@ pub fn run_cli_plugin(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
         return 0i32
     }
     match parsed.action {
+        "new" => {
+            let pid = parsed.target.trim()
+            if !ext.is_valid_ident(pid) {
+                return cj_emit_error(parsed.json, "invalid_id", "plugin id '${pid}' must match [a-zA-Z0-9._-]+", 2i32)
+            }
+            let dir = if parsed.second.is_empty() { pid.clone() } else { parsed.second.clone() }
+            let ui_dir = std.path.join(dir, "ui")
+            if (try std.sys.Fs.make_dir_all(ui_dir)).is_err() {
+                return cj_emit_error(parsed.json, "io_error", "cannot create directory '${dir}'", 1i32)
+            }
+            let manifest_json = "{\n  \"id\": ${std.json.encode(pid)},\n  \"version\": \"0.1.0\",\n  \"api_range\": \"^1.0.0\",\n  \"name\": ${std.json.encode(pid)},\n  \"docs_paths\": [\"README.md\"]\n}\n"
+            let ui_tsx = "import { definePlugin, Tokens } from \"@falq/sdk\";\n\nexport default definePlugin({\n  id: ${std.json.encode(pid)},\n  version: \"0.1.0\",\n  apiRange: \"^1.0.0\",\n  ui: {\n    tokens: [[Tokens.RunHead, ({ BuiltIn }) => <BuiltIn />]],\n  },\n});\n"
+            let readme = "# ${pid}\n\nFalq plugin scaffolded with `falq plugin new ${pid}`.\n"
+            let _ = (try std.sys.write_text(std.path.join(dir, "manifest.json"), manifest_json)).is_ok()
+            let _ = (try std.sys.write_text(std.path.join(ui_dir, "index.tsx"), ui_tsx)).is_ok()
+            let _ = (try std.sys.write_text(std.path.join(dir, "README.md"), readme)).is_ok()
+            let _ = cj_print("{\"ok\":true,\"plugin_id\":${std.json.encode(pid)},\"dir\":${std.json.encode(dir)}}\n")
+            0i32
+        }
+        "use" => {
+            let body = "{\"contract_id\":${std.json.encode(parsed.target)},\"plugin_id\":${std.json.encode(parsed.second)}}"
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/extensions/services/use", body), parsed.json)
+        }
         "check" => {
+            let manifest_candidate = std.path.join(parsed.target, "manifest.json")
+            if std.sys.Fs.exists(manifest_candidate) ?? false {
+                let raw_m = (try std.sys.Fs.read_text(manifest_candidate)).ok() ?? ""
+                let has_readme = std.sys.Fs.exists(std.path.join(parsed.target, "README.md")) ?? false
+                let ok_json = (try std.json.Value.parse(raw_m)).is_ok()
+                let _ = cj_print("{\"ok\":${ok_json},\"kind\":\"plugin_dir\",\"dir\":${std.json.encode(parsed.target)},\"has_readme\":${has_readme}}\n")
+                return if ok_json { 0i32 } else { 1i32 }
+            }
             let raw = try {
                 std.sys.Fs.read_text(parsed.target)?
             } catch {
@@ -709,6 +750,30 @@ pub fn run_cli_plugin(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
         }
         _ => cj_emit_usage(parsed.json, PLUGIN_USAGE)
     }
+}
+
+/// `falq call <plugin>.<op> [json_payload] [--json]`: invokes a 1-manifest projected plugin action.
+pub fn run_cli_call(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let as_json = cj_has_json_flag(args)
+    let pos: Vec<str> = []
+    for a in args {
+        if a == "--help" || a == "-h" {
+            let _ = cj_print("usage: falq call <plugin>.<op> [json_body] [--json]\n")
+            return 0i32
+        }
+        if a != "--json" { pos.push(a.clone()) }
+    }
+    if pos.is_empty() || !pos[0u64].contains(".") {
+        return cj_emit_error(as_json, "invalid_args", "usage: falq call <plugin>.<op> [json_body] [--json]", 2i32)
+    }
+    let parts = pos[0u64].split(".")
+    if parts.len() < 2u64 || parts[0u64].is_empty() || parts[1u64].is_empty() {
+        return cj_emit_error(as_json, "invalid_args", "target must be <plugin>.<op>", 2i32)
+    }
+    let plugin_id = parts[0u64].clone()
+    let op = parts[1u64].clone()
+    let body = if pos.len() >= 2u64 { pos[1u64].clone() } else { "{}" }
+    cj_emit_http_result(cli_http_json("POST", "/api/v1/extensions/${cj_url_encode(plugin_id)}/call/${cj_url_encode(op)}", body), as_json)
 }
 
 // ============================================================================

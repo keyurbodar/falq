@@ -35,8 +35,13 @@ priv const ROUTE_EXT_SOURCES_GET: u32 = 10120u32
 priv const ROUTE_EXT_SOURCES_INSTALL: u32 = 10121u32
 priv const ROUTE_EXT_SOURCES_UPDATE: u32 = 10122u32
 priv const ROUTE_EXT_SOURCES_DOCS: u32 = 10123u32
+priv const ROUTE_EXT_SERVICES_USE: u32 = 10124u32
+priv const ROUTE_EXT_PLUGIN_CALL: u32 = 10125u32
+priv const ROUTE_EXT_SERVICES_LIST: u32 = 10126u32
 
 priv const EXT_SOURCES_META_KEY: str = "ext_sources_json"
+priv const EXT_SERVICE_CHOICES_META_KEY: str = "ext_service_choices_json"
+priv const EXT_HOOK_MASK_META_KEY: str = "ext_hook_mask_u64"
 
 priv const BUN_RPC_TIMEOUT_MS: u64 = 8_000u64
 priv const BUN_RPC_POLL_MS: u64 = 10u64
@@ -1640,6 +1645,82 @@ pub fn add_live_ext_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) 
     b.add(.Post, "/api/v1/ext/sources/install", ROUTE_EXT_SOURCES_INSTALL, policy)?
     b.add(.Post, "/api/v1/ext/sources/{id}/update", ROUTE_EXT_SOURCES_UPDATE, policy)?
     b.add(.Get, "/api/v1/ext/sources/{id}/docs", ROUTE_EXT_SOURCES_DOCS, policy)?
+    b.add(.Get, "/api/v1/extensions/services", ROUTE_EXT_SERVICES_LIST, policy)?
+    b.add(.Post, "/api/v1/extensions/services/use", ROUTE_EXT_SERVICES_USE, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/call/{op}", ROUTE_EXT_PLUGIN_CALL, policy)?
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ServiceChoiceReply {
+    pub ok: bool
+    pub choices: Vec<ext.ServiceChoice> = []
+    pub hook_mask: u64 = 0u64
+}
+
+priv fn load_service_choices(fx: FalqRuntime) -> Vec<ext.ServiceChoice> needs { store.FalqDb, std.sys.Fs } {
+    let raw = store.run_store<str>(fx.db) { mut s => (s.get_meta(EXT_SERVICE_CHOICES_META_KEY) ?? .None) ?? "[]" }
+    (try std.json.decode<Vec<ext.ServiceChoice>>(raw)).ok() ?? []
+}
+
+priv fn load_hook_mask(fx: FalqRuntime) -> u64 needs { store.FalqDb, std.sys.Fs } {
+    let raw = store.run_store<str>(fx.db) { mut s => (s.get_meta(EXT_HOOK_MASK_META_KEY) ?? .None) ?? "0" }
+    std.num.parse_u64(raw.trim()) ?? 0u64
+}
+
+/// Runs synchronous in-process Lua `onTurnWrite` hooks inside an isolated SQLite `SAVEPOINT`
+/// when `ext.hook_enabled(hook_mask, ext.HOOK_ON_TURN_WRITE)` is set (1 CPU instruction skip when 0!).
+pub fn run_savepoint_on_turn_write_hook(
+    fx: FalqRuntime,
+    hook_mask: u64,
+    script: str,
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    if !ext.hook_enabled(hook_mask, ext.HOOK_ON_TURN_WRITE) || script.trim().is_empty() {
+        return true
+    }
+    let tx_id = (try store.FalqDb.begin(.Immediate)).ok() ?? return false
+    let res = ext.eval_codemode_lua(script, fx.lua_limits)
+    if res.ok {
+        let _ = (try store.FalqDb.commit(tx_id)).is_ok()
+        true
+    } else {
+        let _ = (try store.FalqDb.rollback(tx_id)).is_ok()
+        false
+    }
+}
+
+priv fn handle_ext_services_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    http.Response.json(200u16, ServiceChoiceReply {
+        ok: true,
+        choices: load_service_choices(fx),
+        hook_mask: load_hook_mask(fx),
+    })
+}
+
+priv fn handle_ext_services_use(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let body = match le_parse_obj(req) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let contract_id = le_str(body, "contract_id").trim()
+    let plugin_id = le_str(body, "plugin_id").trim()
+    if contract_id.is_empty() || !ext.is_valid_ident(plugin_id) {
+        return http.Response.error_json(400u16, "bad_request", "contract_id and valid plugin_id are required")
+    }
+    let choices = load_service_choices(fx)
+    let next: Vec<ext.ServiceChoice> = []
+    for c in choices {
+        if c.contract_id != contract_id {
+            next.push(c)
+        }
+    }
+    next.push(ext.ServiceChoice { contract_id: contract_id.clone(), plugin_id: plugin_id.clone() })
+    let encoded = std.json.encode(next)
+    let saved = store.run_store<bool>(fx.db) { mut s => (try s.set_meta(EXT_SERVICE_CHOICES_META_KEY, encoded)).is_ok() }
+    if !saved {
+        return http.Response.error_json(500u16, "storage_error", "failed to persist service choice")
+    }
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "extensions_reloaded", "{\"contract_id\":${std.json.encode(contract_id)},\"plugin_id\":${std.json.encode(plugin_id)}}")
+    http.Response.json(200u16, ServiceChoiceReply { ok: true, choices: next, hook_mask: load_hook_mask(fx) })
 }
 
 pub fn dispatch_live_ext_route(
@@ -1691,6 +1772,14 @@ pub fn dispatch_live_ext_route(
         ROUTE_EXT_SOURCES_INSTALL => .Some(handle_ext_sources_install(fx, req))
         ROUTE_EXT_SOURCES_UPDATE => .Some(handle_ext_sources_update(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_EXT_SOURCES_DOCS => .Some(handle_ext_sources_docs(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_EXT_SERVICES_LIST => .Some(handle_ext_services_list(fx))
+        ROUTE_EXT_SERVICES_USE => .Some(handle_ext_services_use(fx, req))
+        ROUTE_EXT_PLUGIN_CALL => .Some(handle_ext_plugin_action(
+            fx,
+            decode_path_segment(req.param(0u64) ?? ""),
+            decode_path_segment(req.param(1u64) ?? ""),
+            req,
+        ))
         _ => .None
     }
 }

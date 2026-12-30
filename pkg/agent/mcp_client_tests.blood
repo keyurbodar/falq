@@ -371,3 +371,57 @@ test "MCP resources, prompts, notifications, ACP serialization, and reload_specs
         }
     }
 }
+
+test "official mcp.testing.Pair drives mcp.client.Client against mcp.Session in memory" {
+    let schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}}}")?
+    let catalog = mcp.Catalog.new(tools: [mcp.Tool.new("greet", "Say hi", move schema)])?
+    let session = mcp.Session.new(mcp.Session.Config.new("falq-pair-srv", "0.2.0"), move catalog)?
+    let client = mcp.client.Client.new(mcp.client.Client.Config {
+        mode: .Auto,
+        ..mcp.client.Client.Config.new("falq-pair-cli", "0.2.0")
+    })?
+    let pair = mcp.testing.Pair.new(move client, move session)
+    let _ = pair.client.start()?
+    let _ = pair.pump()
+    assert pair.client.protocol_version() == .Some("2026-07-28")
+
+    let list_id = pair.client.list_tools_page(.None)?
+    let listed = pair.pump()
+    let saw_greet = false
+    for ev in listed.client_events {
+        if ev is .Response { call, response: .Tools { page } } && call == list_id {
+            assert page.tools.len() == 1u64 && page.tools[0].name == "greet"
+            saw_greet = true
+        }
+    }
+    assert saw_greet
+
+    let call_id = pair.client.call_tool("greet", .Some(mcp.JsonObject.parse("{\"name\":\"blood\"}")?))?
+    let srv_evs = pair.pump_client_to_server()
+    for ev in srv_evs {
+        if ev is .CallTool { call } {
+            let _ = pair.server.reply_tool(call.id, mcp.Tool.Result.text("hello blood"))
+        }
+    }
+    let cli_evs = pair.pump_server_to_client()
+    let saw_hello = false
+    for ev in cli_evs {
+        if ev is .Response { call, response: .CallTool { outcome: .Complete { result } } } && call == call_id {
+            if result.content.len() == 1u64 && result.content[0] is .Text { text } {
+                assert text == "hello blood"
+                saw_hello = true
+            }
+        }
+    }
+    assert saw_hello
+}
+
+test "official mcp.http.SseDecoder handles framed SSE replies without trailing blank line" {
+    let client = jsonrpc.Client.new()
+    let body = std.bytes.Bytes.new()
+    let id = client.call_raw_into("ping", .Some("{}"), mut body)?
+    let reply = rpc_reply(id, "{}")
+    let sse = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: ${reply}"
+    let got = http_reply_for(mut client, id, "text/event-stream", std.bytes.of_str(sse).view_of())
+    assert got is .Some(resp) && resp.id == id
+}

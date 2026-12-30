@@ -10,6 +10,11 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "cache", source: .Blood }
         Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.oauth", source: .Blood }
+        Dep { name: "mcp.client", source: .Blood }
+        Dep { name: "mcp.process", source: .Blood, caps: [.Clock, .Process] }
+        Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "decimal", source: .Blood }
         Dep { name: "ansi", source: .Blood }
         Dep { name: "md", source: .Blood }
@@ -36,5 +41,6 @@ Package {
     test_deps: [
         Dep { name: "verify", source: .Blood }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mcp.testing", source: .Blood }
     ]
 }

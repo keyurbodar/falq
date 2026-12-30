@@ -277,6 +277,58 @@ Lock {
       deps: ["jsonrpc"]
     }
     LockedDep {
+      name: "mcp.client"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:f5b8d7df26a6cbdbc6341111a8b68575ee0b8c024daffe672e368a7def113476"
+      path: "pkg/mcp/client"
+      deps: ["jsonrpc", "mcp"]
+    }
+    LockedDep {
+      name: "mcp.http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:168ba75d5989af440aad75a41fe456b31fbc732960cad8a3cb4796c7482fc7c6"
+      path: "pkg/mcp/http"
+      deps: ["http", "jsonrpc", "mcp", "mcp.client"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "mcp.oauth"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:4751b53612fdb76796cc419d52b359331842b5cdf27a972047a164f1de401bba"
+      path: "pkg/mcp/oauth"
+    }
+    LockedDep {
+      name: "mcp.process"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:a7a623f7bf1ec7d514d93cabbd194fab223b6978d6ddd082f110f4aa76d41636"
+      path: "pkg/mcp/process"
+      deps: ["mcp", "mcp.client"]
+      caps: [.Clock, .Process]
+    }
+    LockedDep {
+      name: "mcp.testing"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:ebf0030be5537890bb1b97304f4807e92da470508c7928bea6e64ffc9b8ed4e7"
+      path: "pkg/mcp/testing"
+      deps: ["mcp", "mcp.client"]
+      test_only: true
+    }
+    LockedDep {
       name: "md"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

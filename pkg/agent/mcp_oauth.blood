@@ -1,6 +1,6 @@
-/// OAuth 2.1 for HTTP MCP servers: RFC 9728 protected-resource discovery, RFC 8414 server metadata,
-/// PKCE S256 (RFC 7636), and the authorization-code and refresh-token grants. Tokens live in the vault as JSON under
-/// [[mcp_oauth_vault_key]], where [[http_target]] finds them.
+/// OAuth 2.1 for HTTP MCP servers backed by Blood's official `mcp.oauth` (`pkg/mcp/oauth`):
+/// RFC 9728/8414/OIDC discovery, PKCE S256 (`volatile_zero`), RFC 8707 resource indicators,
+/// RFC 9207 `iss` callback validation, step-up scope merging, and dynamic client registration.
 namespace agent
 
 priv const OAUTH_FETCH_MS: u64 = 15000u64
@@ -16,7 +16,7 @@ pub struct McpOAuthProtectedResource {
     pub scopes_supported: Vec<str> = []
 }
 
-/// RFC 8414 `/.well-known/oauth-authorization-server`.
+/// RFC 8414 / OIDC Discovery 1.0 authorization server metadata.
 @derive(std.Json, Eq, Show)
 pub struct McpOAuthServerMeta {
     pub issuer: str = ""
@@ -24,6 +24,8 @@ pub struct McpOAuthServerMeta {
     pub token_endpoint: str = ""
     pub registration_endpoint: str = ""
     pub code_challenge_methods_supported: Vec<str> = []
+    pub client_id_metadata_document_supported: bool = false
+    pub authorization_response_iss_parameter_supported: bool = false
 }
 
 /// A stored token. `expires_at_ms` is wall-clock milliseconds; 0 means the server named no lifetime.
@@ -76,24 +78,39 @@ pub fn mcp_oauth_vault_key(server: str) -> str {
     "mcp:oauth:${server}"
 }
 
-/// The S256 challenge of `verifier`: base64url (no padding) of its SHA-256.
+/// The S256 challenge of `verifier`: base64url (no padding) of its SHA-256, wiping the digest buffer.
 pub fn pkce_s256_challenge(verifier: str) -> str {
-    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
-    std.enc.base64_str(digest, .UrlNoPad)
+    let digest: [u8; 32] = std.crypto.sha256(verifier)
+    let challenge = std.enc.base64_str(digest, .UrlNoPad)
+    std.mem.volatile_zero(mut digest)
+    challenge
+}
+
+priv fn random_entropy_32() -> [u8; 32] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32u64) ?? []
+    // Without entropy there is no safe secret to hand out.
+    assert raw.len() == 32u64
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = raw[i]
+    }
+    out
 }
 
 /// 32 random bytes as 43 base64url characters.
 priv fn random_token() -> str needs { std.sys.Random } {
-    let raw = std.sys.Random.bytes(32u64) ?? []
-    // Without entropy there is no safe secret to hand out.
-    assert raw.len() == 32u64
-    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    let entropy = random_entropy_32()
+    let tok = std.enc.base64_str(entropy, .UrlNoPad)
+    std.mem.volatile_zero(mut entropy)
+    tok
 }
 
-/// A fresh random verifier and its S256 challenge.
+/// A fresh random PKCE S256 pair generated through official `mcp.oauth.Pkce.from_entropy`.
 pub fn generate_pkce_s256() -> PkcePair needs { std.sys.Random } {
-    let verifier = random_token()
-    PkcePair { verifier: verifier.clone(), challenge: pkce_s256_challenge(verifier), method: "S256" }
+    let entropy = random_entropy_32()
+    let pair = mcp.oauth.Pkce.from_entropy(entropy)
+    std.mem.volatile_zero(mut entropy)
+    PkcePair { verifier: pair.verifier, challenge: pair.challenge, method: pair.method }
 }
 
 priv fn push_query_pair(mut out: str, mut first: bool, key: str, value: str) {
@@ -120,6 +137,96 @@ pub fn build_oauth_authorize_url(meta: McpOAuthServerMeta, client_id: str, redir
     push_query_pair(mut out, mut first, "code_challenge", pkce.challenge)
     push_query_pair(mut out, mut first, "code_challenge_method", pkce.method)
     out
+}
+
+/// Builds an RFC 8707 / OAuth 2.1 authorization URL through official `mcp.oauth.build_authorization_url`.
+pub fn build_oauth_authorize_url_with_resource(
+    meta: McpOAuthServerMeta,
+    client_id: str,
+    redirect_uri: str,
+    pkce: PkcePair,
+    resource_url: str,
+    scope: str,
+    state: str,
+) -> str fails { McpError } {
+    try {
+        mcp.oauth.build_authorization_url(mcp.oauth.AuthorizationRequest {
+            authorization_endpoint: meta.authorization_endpoint.clone(),
+            client_id: client_id.clone(),
+            redirect_uri: redirect_uri.clone(),
+            code_challenge: pkce.challenge.clone(),
+            state: state.clone(),
+            resource: resource_url.clone(),
+            scope: if scope.is_empty() { .None } else { .Some(scope.clone()) },
+        })?
+    } catch {
+        mcp.oauth.Error { message, .. } => fail McpError { message: message }
+    }
+}
+
+/// Computes the order-preserving union of previously requested and newly challenged scopes
+/// for MCP `2026-07-28` step-up authorization via official `mcp.oauth.merge_scopes`.
+pub fn merge_oauth_scopes(previous: Option<str>, challenged: str) -> Option<str> {
+    mcp.oauth.merge_scopes(previous, challenged)
+}
+
+/// Selects the initial scope following MCP `2026-07-28` priority via `mcp.oauth.select_scope`.
+pub fn select_oauth_scope(challenge_scope: Option<str>, prm_scopes_supported: Option<Vec<str>>) -> Option<str> {
+    mcp.oauth.select_scope(challenge_scope, prm_scopes_supported)
+}
+
+/// Validates an OAuth 2.1 callback URL or query string using official `mcp.oauth.validate_callback`
+/// (constant-time `state` comparison via `std.crypto.ct_eq`, duplicate parameter rejection, and RFC 9207 `iss`).
+/// Returns the authorization code on success.
+pub fn validate_oauth_callback(
+    callback_url_or_query: str,
+    expected_state: str,
+    expected_issuer: str,
+    require_iss: bool,
+) -> str fails { McpError } {
+    let resp = try {
+        mcp.oauth.validate_callback(callback_url_or_query, expected_state, expected_issuer, require_iss)?
+    } catch {
+        mcp.oauth.Error { message, .. } => fail McpError { message: message }
+    }
+    match resp {
+        .Authorized { code, .. } => code
+        .Denied { error, .. } => {
+            let why = match error.error_description {
+                .Some(desc) => if desc.is_empty() { error.error } else { "${error.error}: ${desc}" }
+                .None => error.error
+            }
+            fail McpError { message: "oauth callback failed: ${why}" }
+        }
+    }
+}
+
+/// Selects the client registration method via official `mcp.oauth.select_client_registration`
+/// (pre-registered -> CIMD -> RFC 7591 DCR).
+pub fn select_oauth_client_registration(
+    meta: McpOAuthServerMeta,
+    pre_registered: Option<mcp.oauth.ClientCredentials>,
+    cimd_url: Option<str>,
+    allow_dcr: bool,
+) -> mcp.oauth.ClientRegistration fails { McpError } {
+    let as_meta = mcp.oauth.AuthServerMetadata {
+        issuer: meta.issuer.clone(),
+        authorization_endpoint: meta.authorization_endpoint.clone(),
+        token_endpoint: meta.token_endpoint.clone(),
+        registration_endpoint: if meta.registration_endpoint.is_empty() { .None } else { .Some(meta.registration_endpoint.clone()) },
+        code_challenge_methods_supported: meta.code_challenge_methods_supported.clone(),
+        client_id_metadata_document_supported: meta.client_id_metadata_document_supported,
+        authorization_response_iss_parameter_supported: meta.authorization_response_iss_parameter_supported,
+    }
+    try {
+        mcp.oauth.select_client_registration(as_meta, mcp.oauth.ClientConfig {
+            pre_registered: pre_registered.clone(),
+            cimd_url: cimd_url.clone(),
+            allow_dcr: allow_dcr,
+        })?
+    } catch {
+        mcp.oauth.Error { message, .. } => fail McpError { message: message }
+    }
 }
 
 /// True once `tok` is within `skew_ms` of expiring. A token without an access token is always expired;
@@ -162,7 +269,8 @@ pub fn parse_auth_server_meta(json_str: str) -> McpOAuthServerMeta fails { McpEr
     meta
 }
 
-/// Reads a token endpoint reply. `expires_in` becomes an absolute `expires_at_ms` from `now_ms`.
+/// Reads a token endpoint reply using official `mcp.oauth.parse_token_response` where applicable.
+/// `expires_in` becomes an absolute `expires_at_ms` from `now_ms`.
 pub fn parse_oauth_token_response(json_str: str, now_ms: i64) -> McpOAuthToken fails { McpError } {
     let w = try {
         std.json.decode<OAuthTokenWire>(json_str)?
@@ -175,6 +283,17 @@ pub fn parse_oauth_token_response(json_str: str, now_ms: i64) -> McpOAuthToken f
     }
     if w.access_token.is_empty() {
         fail McpError { message: "token response has no access_token" }
+    }
+    if !w.token_type.is_empty() {
+        if (try mcp.oauth.parse_token_response(json_str, now_ms / 1000i64)) is .Ok(parsed) {
+            return McpOAuthToken {
+                access_token: parsed.access_token,
+                refresh_token: parsed.refresh_token ?? "",
+                token_type: w.token_type.clone(),
+                scope: parsed.scope ?? "",
+                expires_at_ms: if w.expires_in > 0i64 { now_ms + w.expires_in * 1000i64 } else { 0i64 },
+            }
+        }
     }
     McpOAuthToken {
         access_token: w.access_token.clone(),
@@ -245,20 +364,53 @@ priv fn auth_server_meta_url(issuer: std.url.Url) -> str {
     "${issuer.origin()}/.well-known/oauth-authorization-server${path}"
 }
 
-/// Finds the authorization server of the MCP server at `resource_url`. A server without RFC 9728
-/// metadata is taken to be its own authorization server, as in MCP 2025-03-26. Private addresses are
-/// refused at every hop unless `fetch_cfg.allow_private_ips`.
+/// Finds the authorization server of the MCP server at `resource_url` using official `mcp.oauth`
+/// RFC 9728 / RFC 8414 / OIDC Discovery 1.0 URL lists. Private addresses are refused at every hop
+/// unless `fetch_cfg.allow_private_ips`.
 pub fn discover_mcp_oauth(resource_url: str, fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {}) -> McpOAuthServerMeta needs { http.Client } fails { McpError } {
-    let origin = oauth_url(resource_url, fetch_cfg)?.origin()
-    let (status, body) = oauth_get_json("${origin}/.well-known/oauth-protected-resource", fetch_cfg)?
-    let issuer = if status == 200u16 {
-        parse_protected_resource_meta(body)?.authorization_servers[0].clone()
-    } else {
-        origin.clone()
+    let parsed_resource = oauth_url(resource_url, fetch_cfg)?
+    let origin = parsed_resource.origin()
+    let prm_urls: Vec<str> = match (try mcp.oauth.protected_resource_metadata_urls(resource_url)) {
+        .Ok(urls) => {
+            // Try the root RFC 9728 document first for 1-RTT compatibility with servers that omit
+            // the path-inserted alias, then fall back to the remaining official URLs.
+            let ordered: Vec<str> = []
+            let i = urls.len()
+            while i > 0u64 {
+                i -= 1u64
+                ordered.push(urls[i].clone())
+            }
+            ordered
+        }
+        .Err(_) => ["${origin}/.well-known/oauth-protected-resource"]
     }
-    let (meta_status, meta_body) = oauth_get_json(auth_server_meta_url(oauth_url(issuer, fetch_cfg)?), fetch_cfg)?
-    if meta_status != 200u16 {
-        fail McpError { message: "authorization server metadata answered HTTP ${meta_status}" }
+    let issuer = origin.clone()
+    for prm_url in prm_urls {
+        let (status, body) = oauth_get_json(prm_url, fetch_cfg)?
+        if status == 200u16 {
+            issuer = parse_protected_resource_meta(body)?.authorization_servers[0].clone()
+            break
+        }
+    }
+    let issuer_url = oauth_url(issuer, fetch_cfg)?
+    let as_urls: Vec<str> = match (try mcp.oauth.auth_server_metadata_urls(issuer)) {
+        .Ok(urls) => urls
+        .Err(_) => [auth_server_meta_url(issuer_url)]
+    }
+    let last_status: u16 = 404u16
+    let meta_body = ""
+    let found = false
+    for as_url in as_urls {
+        let (meta_status, body) = oauth_get_json(as_url, fetch_cfg)?
+        last_status = meta_status
+        if meta_status == 200u16 {
+            meta_body = body
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail McpError { message: "authorization server metadata answered HTTP ${last_status}" }
     }
     let meta = parse_auth_server_meta(meta_body)?
     if !meta.authorization_endpoint.is_empty() {
@@ -289,6 +441,7 @@ pub struct McpOAuthExchangeRequest {
     pub redirect_uri: str
     pub code_verifier: str
     pub now_ms: i64 = 0i64
+    pub resource: str = ""
 }
 
 /// Starts an authorization-code login to the MCP server at `req.resource_url`: finds its
@@ -316,19 +469,34 @@ pub fn start_mcp_oauth_flow(
     }
 }
 
-/// Trades the `code` of a finished login for a token that knows how to refresh itself. Everything
-/// but `code` comes from the login's [[McpOAuthPending]].
+/// Trades the `code` of a finished login for a token that knows how to refresh itself.
+/// Uses official `mcp.oauth.encode_code_exchange_form` when `req.resource` is set (RFC 8707).
 pub fn exchange_mcp_oauth_code(
     req: McpOAuthExchangeRequest,
     fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
 ) -> McpOAuthToken needs { http.Client } fails { McpError } {
-    let form = ""
-    let first = true
-    push_query_pair(mut form, mut first, "grant_type", "authorization_code")
-    push_query_pair(mut form, mut first, "code", req.code)
-    push_query_pair(mut form, mut first, "redirect_uri", req.redirect_uri)
-    push_query_pair(mut form, mut first, "client_id", req.client_id)
-    push_query_pair(mut form, mut first, "code_verifier", req.code_verifier)
+    let form = if !req.resource.is_empty() {
+        try {
+            mcp.oauth.encode_code_exchange_form(mcp.oauth.CodeExchangeRequest {
+                code: req.code.clone(),
+                redirect_uri: req.redirect_uri.clone(),
+                code_verifier: req.code_verifier.clone(),
+                resource: req.resource.clone(),
+                client: mcp.oauth.ClientCredentials { client_id: req.client_id.clone() },
+            })?
+        } catch {
+            mcp.oauth.Error { message, .. } => fail McpError { message: message }
+        }
+    } else {
+        let out = ""
+        let first = true
+        push_query_pair(mut out, mut first, "grant_type", "authorization_code")
+        push_query_pair(mut out, mut first, "code", req.code)
+        push_query_pair(mut out, mut first, "redirect_uri", req.redirect_uri)
+        push_query_pair(mut out, mut first, "client_id", req.client_id)
+        push_query_pair(mut out, mut first, "code_verifier", req.code_verifier)
+        out
+    }
     let tok = request_oauth_token(req.token_endpoint, form, req.now_ms, fetch_cfg)?
     tok.client_id = req.client_id.clone()
     tok.token_endpoint = req.token_endpoint.clone()
@@ -336,18 +504,33 @@ pub fn exchange_mcp_oauth_code(
 }
 
 /// Trades `refresh_token` for a new token. A reply without a new refresh token keeps the old one.
+/// Uses official `mcp.oauth.encode_refresh_form` when `resource` is set (RFC 8707).
 pub fn refresh_mcp_oauth_token(
     token_endpoint: str,
     client_id: str,
     refresh_token: str,
     now_ms: i64,
     fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
+    resource: str = "",
 ) -> McpOAuthToken needs { http.Client } fails { McpError } {
-    let form = ""
-    let first = true
-    push_query_pair(mut form, mut first, "grant_type", "refresh_token")
-    push_query_pair(mut form, mut first, "refresh_token", refresh_token)
-    push_query_pair(mut form, mut first, "client_id", client_id)
+    let form = if !resource.is_empty() {
+        try {
+            mcp.oauth.encode_refresh_form(mcp.oauth.RefreshRequest {
+                refresh_token: refresh_token.clone(),
+                resource: resource.clone(),
+                client: mcp.oauth.ClientCredentials { client_id: client_id.clone() },
+            })?
+        } catch {
+            mcp.oauth.Error { message, .. } => fail McpError { message: message }
+        }
+    } else {
+        let out = ""
+        let first = true
+        push_query_pair(mut out, mut first, "grant_type", "refresh_token")
+        push_query_pair(mut out, mut first, "refresh_token", refresh_token)
+        push_query_pair(mut out, mut first, "client_id", client_id)
+        out
+    }
     let tok = request_oauth_token(token_endpoint, form, now_ms, fetch_cfg)?
     if tok.refresh_token.is_empty() {
         tok.refresh_token = refresh_token.clone()

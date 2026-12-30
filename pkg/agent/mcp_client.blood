@@ -693,7 +693,8 @@ priv fn stdio_exchange(
     }
 }
 
-/// The response to `id` in an HTTP reply body: the body itself, or one event of an SSE stream.
+/// The response to `id` in an HTTP reply body: the body itself, or one event of an SSE stream
+/// decoded by official `mcp.http.SseDecoder` (16 MiB bound, SEP-2575 framing).
 priv fn http_reply_for(mut client: jsonrpc.Client, id: jsonrpc.Id, content_type: str, body: [u8]) -> Option<jsonrpc.Response> {
     if !content_type.lower().starts_with("text/event-stream") {
         return matching_response(mut client, id, body)
@@ -702,15 +703,15 @@ priv fn http_reply_for(mut client: jsonrpc.Client, id: jsonrpc.Id, content_type:
     let stream = std.bytes.Bytes.with_capacity(body.len() + 2u64)
     stream.push_bytes(body)
     stream.push_str("\n\n")
-    let parser = http.SseParser.new()
-    let at: u64 = 0u64
-    while at < stream.len() {
-        let ev = try {
-            parser.step(stream.view_of(), mut at)?
-        } catch {
-            http.BadReply { .. } => return .None
-        }
-        let .Some(e) = ev else { return .None }
+    let decoder = match (try mcp.http.SseDecoder.new(MCP_MAX_REPLY_BYTES)) {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    let events = match (try decoder.feed(stream.view_of())) {
+        .Ok(evs) => evs
+        .Err(_) => return .None
+    }
+    for e in events {
         if matching_response(mut client, id, std.bytes.of_str(e.data).view_of()) is .Some(r) {
             return .Some(r)
         }
@@ -1516,6 +1517,105 @@ pub layer McpToolsLive(
     fn read_resource(server: str, uri: str) -> str fails { ToolError } { mcp_resource_text(state, env_map, server, uri)? }
     fn list_prompts() -> Vec<McpPrompt> { mcp_all_prompts(state, env_map) }
     fn get_prompt(server: str, name: str, args_json: str) -> str fails { ToolError } { mcp_prompt_text(state, env_map, server, name, args_json)? }
+}
+
+/// Official `mcp.http.Client` helper: connects to a Streamable HTTP MCP server using
+/// dual-era `Auto` negotiation (`2026-07-28` `server/discover` with legacy fallback).
+pub fn open_mcp_http_client(
+    endpoint: str,
+    headers: [(str, str)] = [],
+    bearer: Option<str> = .None,
+    mode: mcp.client.ProtocolMode = .Auto,
+) -> mcp.http.Client needs { http.Client, std.sys.Clock } fails { McpError } {
+    let hdrs: Vec<mcp.http.Header> = Vec.with_capacity(headers.len())
+    for (name, value) in headers {
+        hdrs.push(mcp.http.Header { name: name.clone(), value: value.clone() })
+    }
+    let ccfg = mcp.client.Client.Config {
+        mode: mode,
+        max_message_bytes: MCP_MAX_REPLY_BYTES,
+        ..mcp.client.Client.Config.new("falq", "0.2.0")
+    }
+    let cfg = mcp.http.Client.Config {
+        endpoint: endpoint.clone(),
+        client: move ccfg,
+        headers: move hdrs,
+        bearer: bearer.clone(),
+    }
+    try {
+        mcp.http.Client.connect(move cfg)?
+    } catch {
+        mcp.http.Client.Error { inner, .. } => fail McpError { message: inner.message }
+    }
+}
+
+/// Official `mcp.http.Client` helper: fetches all tool pages from a connected Streamable HTTP server.
+pub fn mcp_http_list_all_tools(
+    mut client: mcp.http.Client,
+    server: str,
+) -> Vec<store.McpToolRow> needs { http.Client, std.sys.Clock } fails { McpError } {
+    let tools = try {
+        client.list_tools()?
+    } catch {
+        mcp.http.Client.Error { inner, .. } => fail McpError { message: inner.message }
+    }
+    let rows: Vec<store.McpToolRow> = Vec.with_capacity(tools.len())
+    for t in tools {
+        rows.push(store.McpToolRow {
+            id: "${server}/${t.name}",
+            server: server.clone(),
+            name: t.name.clone(),
+            description: (t.description ?? "").clone(),
+            input_schema_json: t.input_schema.as_str().to_owned(),
+        })
+    }
+    rows
+}
+
+/// Official `mcp.http.Client` helper: invokes a tool and preserves open `CallOutcome`
+/// (`Complete`, SEP-2322 `InputRequired`, or `Other`).
+pub fn mcp_http_call_tool_outcome(
+    mut client: mcp.http.Client,
+    name: str,
+    args_json: str = "{}",
+) -> mcp.client.CallOutcome needs { http.Client, std.sys.Clock } fails { McpError } {
+    let args = try {
+        mcp.JsonObject.parse(if args_json.is_empty() { "{}" } else { args_json })?
+    } catch {
+        mcp.Error { message, .. } => fail McpError { message: message }
+    }
+    try {
+        client.call_tool(name, .Some(args))?
+    } catch {
+        mcp.http.Client.Error { inner, .. } => fail McpError { message: inner.message }
+    }
+}
+
+/// Official `mcp.process.connect` helper: spawns a stdio MCP server with bounded UTF-8-safe
+/// stderr tail and dual-era `Auto` probe + restart-once-in-legacy negotiation.
+pub fn open_mcp_process(
+    cmd: std.sys.Command,
+    mode: mcp.client.ProtocolMode = .Auto,
+    startup_timeout_ms: u64 = MCP_CONNECT_MS,
+) -> (mcp.process.Child, mcp.client.Client) needs { std.sys.Process, std.sys.Clock } fails { McpError } {
+    let pcfg = mcp.process.Config {
+        startup_timeout: std.time.millis(startup_timeout_ms.to_i64()),
+    }
+    let ccfg = mcp.client.Client.Config {
+        mode: mode,
+        max_message_bytes: MCP_MAX_REPLY_BYTES,
+        ..mcp.client.Client.Config.new("falq", "0.2.0")
+    }
+    try {
+        mcp.process.connect(cmd, move ccfg, pcfg)?
+    } catch {
+        mcp.client.Error { message, .. } => fail McpError { message: message }
+    }
+}
+
+/// Reads the bounded, UTF-8-safe stderr tail from a `mcp.process.Child`.
+pub fn mcp_process_stderr_tail(child: mcp.process.Child) -> str {
+    child.stderr_tail() ?? ""
 }
 
 /// [[McpToolsLive]] whose tool calls request progress and answer `elicitation/create` through

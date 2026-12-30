@@ -15,6 +15,8 @@ pub struct McpToolDef {
     pub description: str
     /// A JSON Schema object encoded as text; invalid or non-object schemas fall back to `mcp.Schema.empty_object()`.
     pub input_schema_json: str
+    /// When true, registers the tool with `mcp.Tool.Visibility.Unlisted` (callable, omitted from `tools/list`).
+    pub unlisted: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -33,6 +35,8 @@ pub struct McpServerConfig {
     pub legacy_default_protocol: str = MCP_PROTOCOL_LEGACY_2025_03
     /// Include `"isError":false` explicitly on handshake-era `tools/call` success replies for legacy clients.
     pub explicit_is_error_false: bool = true
+    /// Optional `tools/list` page size passed to `mcp.Catalog.Spec.tools_page_size`.
+    pub tools_page_size: Option<u64> = .None
 }
 
 /// Outcome of handling one streamable-HTTP MCP POST payload.
@@ -60,7 +64,11 @@ pub layer NoopMcpToolProvider: McpToolProvider {
 /// Builds a Blood `mcp.Catalog` from `defs`, validating each `input_schema_json` with `mcp.Schema.parse`
 /// (falling back to `mcp.Schema.empty_object()` so one malformed schema never drops the catalog).
 /// Optionally ensures `extra_tool_name` is present for dynamically dispatched tool calls.
-pub fn build_mcp_catalog(defs: [McpToolDef], extra_tool_name: Option<str> = .None) -> mcp.Catalog fails { mcp.Error } {
+pub fn build_mcp_catalog(
+    defs: [McpToolDef],
+    extra_tool_name: Option<str> = .None,
+    tools_page_size: Option<u64> = .None,
+) -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = []
     let seen: Vec<str> = []
     for def in defs {
@@ -73,15 +81,21 @@ pub fn build_mcp_catalog(defs: [McpToolDef], extra_tool_name: Option<str> = .Non
             .Ok(s) => move s
             .Err(_) => mcp.Schema.empty_object()
         }
-        tools.push(mcp.Tool.new(name, def.description.clone(), move schema))
+        let tool = mcp.Tool.new(name, def.description.clone(), move schema)
+        if def.unlisted {
+            tool.visibility = .Unlisted
+        }
+        tools.push(move tool)
     }
     if extra_tool_name is .Some(extra) {
         let trimmed = extra.trim()
         if !trimmed.is_empty() && !seen.contains(trimmed) {
-            tools.push(mcp.Tool.new(trimmed, "", mcp.Schema.empty_object()))
+            let dyn_tool = mcp.Tool.new(trimmed, "", mcp.Schema.empty_object())
+            dyn_tool.visibility = .Unlisted
+            tools.push(move dyn_tool)
         }
     }
-    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools, tools_page_size: tools_page_size })?
 }
 
 /// Constructs a Blood `mcp.Session` configured from `config` and `catalog`.
@@ -308,7 +322,7 @@ priv fn dispatch_mcp_request(
     } else {
         []
     }
-    let .Ok(catalog) = (try build_mcp_catalog(defs.view_of(), extra_tool)) else {
+    let .Ok(catalog) = (try build_mcp_catalog(defs.view_of(), extra_tool, cfg.tools_page_size)) else {
         return encode_rpc_error_bytes(request.id, jsonrpc.RpcError.internal_error("failed to build mcp catalog"))
     }
     let .Ok(session) = (try new_mcp_session(cfg, move catalog)) else {

@@ -130,7 +130,12 @@ priv fn complete_mcp_oauth_from_url(
         return OkReply { ok: false, error: "this login is for another server or has expired; start it again" }
     }
     if !code.is_empty() {
-        return seal_mcp_oauth(fx.db, vault_key, p, code, route.fetch_cfg)
+        let verified = try {
+            agent.validate_oauth_callback(raw_url, state, p.token_endpoint, false)?
+        } catch {
+            agent.McpError { message } => return OkReply { ok: false, error: message }
+        }
+        return seal_mcp_oauth(fx.db, vault_key, p, verified, route.fetch_cfg)
     }
     let expires_in = std.num.parse_i64(callback_param(u, "expires_in")) ?? 0i64
     let now_ms = wall_ms()

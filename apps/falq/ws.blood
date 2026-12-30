@@ -93,6 +93,8 @@ pub struct WsPort {
     priv clients: std.sync.Shared<std.sync.Mutex<NotedClients>>
     /// Set when a live frame did not fit in `inbox`; no more are queued until the loop has caught up.
     priv lagged: std.sync.Shared<std.sync.Atomic<bool>>
+    /// Optional LiveGrid hub attached at server startup for WS-session LiveView auto-GC on disconnect.
+    priv live_hub: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.Mutex<store.LiveStoreHub>>>>>
 }
 
 /// Traps when the system has no entropy: an unkeyed map would let clients choose colliding keys.
@@ -112,7 +114,27 @@ pub fn WsPort.new() -> WsPort needs { std.sys.Random } {
         waker: std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None),
         clients: std.sync.Shared.new_mutex<NotedClients>(NotedClients { by_conn: std.SecureMap.with_key(ws_map_key()), next_seq: 0u64 }),
         lagged: std.sync.Shared.new_atomic<bool>(false),
+        live_hub: std.sync.Shared.new_mutex<Option<std.sync.Shared<std.sync.Mutex<store.LiveStoreHub>>>>(.None),
     }
+}
+
+/// Attaches the server's `LiveStoreHub` so disconnected `/ws` sessions automatically reap owned LiveViews.
+pub fn WsPort.attach_live_hub(p: WsPort, move hub: std.sync.Shared<std.sync.Mutex<store.LiveStoreHub>>) {
+    std.sync.Shared.with_mutex<Option<std.sync.Shared<std.sync.Mutex<store.LiveStoreHub>>>, ()>(p.live_hub, { mut held =>
+        if move std.mem.replace(mut held, .Some(move hub)) is .Some(old) {
+            std.sync.Shared.release_mutex<store.LiveStoreHub>(move old)
+        }
+    })
+}
+
+priv fn WsPort.reap_live_owner(p: WsPort, owner_id: u64) {
+    std.sync.Shared.with_mutex<Option<std.sync.Shared<std.sync.Mutex<store.LiveStoreHub>>>, ()>(p.live_hub, { mut held =>
+        if held is .Some(lh) {
+            let _ = std.sync.Shared.with_mutex<store.LiveStoreHub, u64>(lh) { mut h =>
+                h.unregister_owner(owner_id)
+            }
+        }
+    })
 }
 
 /// Says goodbye to every client and ends `run_ws_loop` and `run_ws_jobs`.
@@ -123,11 +145,14 @@ pub fn WsPort.stop(p: WsPort) needs { std.sys.Net } {
 }
 
 pub fn WsPort.close(move p: WsPort) needs { std.sys.Net } {
-    let WsPort { inbox, jobs, waker, clients, lagged } = move p
+    let WsPort { inbox, jobs, waker, clients, lagged, live_hub } = move p
     std.sync.Channel.close_drain<WsCommand>(move inbox, { move c => discard_command(move c) })
     std.sync.Channel.release<WsJob>(move jobs)
     std.sync.Shared.release_mutex<NotedClients>(move clients)
     std.sync.Shared.release_atomic<bool>(move lagged)
+    std.sync.Shared.release_mutex_with<Option<std.sync.Shared<std.sync.Mutex<store.LiveStoreHub>>>>(move live_hub, { move held =>
+        if move held is .Some(lh) { std.sync.Shared.release_mutex<store.LiveStoreHub>(move lh) }
+    })
     std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move waker, { move held =>
         if move held is .Some(w) { w.release() }
     })
@@ -524,7 +549,9 @@ pub fn run_ws_loop(
                 p.session.close(http.WS_CLOSE_GOING_AWAY, "server shutting down", mut p.tx)
             }
         }
-        table.flush(mut poll)
+        for gone_id in table.flush(mut poll) {
+            port.reap_live_owner(gone_id)
+        }
         m.ws_clients.set(table.peers.len().to_i64())
     }
     m.ws_clients.set(0i64)
@@ -655,17 +682,21 @@ priv fn WsTable.keep_alive(mut t: WsTable, now: u64, wall_sec: i64) {
     }
 }
 
-/// Writes what each socket takes and drops the connections that are finished.
-priv fn WsTable.flush(mut t: WsTable, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+/// Writes what each socket takes, drops finished connections, and returns their dropped socket IDs.
+priv fn WsTable.flush(mut t: WsTable, mut poll: std.sys.Poller) -> Vec<u64> needs { std.sys.Net, std.sys.Poll } {
+    let dropped: Vec<u64> = []
     let i = t.peers.len()
     while i > 0u64 {
         i -= 1u64
         t.write(i, mut poll)
         let drained = t.peers[i].tx.is_empty()
         if t.peers[i].dead || (t.peers[i].session.is_closing() && drained) {
-            t.drop_at(i, mut poll)
+            if t.drop_at(i, mut poll) is .Some(id) {
+                dropped.push(id)
+            }
         }
     }
+    dropped
 }
 
 priv fn WsTable.write(mut t: WsTable, i: u64, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
@@ -696,16 +727,18 @@ priv fn WsTable.write(mut t: WsTable, i: u64, mut poll: std.sys.Poller) needs { 
     }
 }
 
-priv fn WsTable.drop_at(mut t: WsTable, i: u64, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+priv fn WsTable.drop_at(mut t: WsTable, i: u64, mut poll: std.sys.Poller) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
     let last = t.peers.len() - 1u64
     t.peers.swap(i, last)
     t.peers.truncate(last)
     match move (try t.sockets.pop_linear()) {
         .Ok(tail) => {
             let gone = if i == last { move tail } else { std.mem.replace(mut t.sockets[i], move tail) }
+            let gone_id = gone.id
             close_socket(move gone, mut poll)
+            .Some(gone_id)
         }
-        .Err(_) => ()
+        .Err(_) => .None
     }
 }
 
@@ -980,10 +1013,10 @@ test "a closing connection is not watched for input, and ends when its client ha
 
         // Its client reads nothing, so what is left to send keeps it open.
         table.peers[0].tx.push_str("x".repeat(4_194_304u64))
-        table.flush(mut poll)
+        let _ = table.flush(mut poll)
         assert is_watched && table.peers[0].watched == PollWant { readable: true, writable: true }
         table.peers[0].session.close(http.WS_CLOSE_GOING_AWAY, "", mut table.peers[0].tx)
-        table.flush(mut poll)
+        let _ = table.flush(mut poll)
         assert table.peers.len() == 1u64 && table.peers[0].watched == PollWant { readable: false, writable: true }
 
         // Bytes nobody will read do not wake the loop.
@@ -998,7 +1031,8 @@ test "a closing connection is not watched for input, and ends when its client ha
         let chunk = std.bytes.Bytes.new()
         table.take_event(0u64, events[0], mut chunk, 1u64)
         assert table.peers[0].dead
-        table.flush(mut poll)
+        let dropped = table.flush(mut poll)
+        assert dropped.len() == 1u64 && dropped[0u64] == 1u64
         assert table.peers.is_empty()
         let WsTable { sockets, .. } = move table
         for s in move sockets { close_socket(move s, mut poll) }

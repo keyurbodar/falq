@@ -118,12 +118,17 @@ pub fn LiveStoreHub.register_view(
     scope: str,
     col_mask: u64 = live.COL_ALL,
     limit: u64 = 0u64,
+    owner_id: u64 = 0u64,
 ) -> u64 {
-    hub.registry.register_view(table, scope, col_mask, limit)
+    hub.registry.register_view(table, scope, col_mask, limit, owner_id)
 }
 
 pub fn LiveStoreHub.unregister_view(mut hub: LiveStoreHub, view_id: u64) -> bool {
     hub.registry.unregister_view(view_id)
+}
+
+pub fn LiveStoreHub.unregister_owner(mut hub: LiveStoreHub, owner_id: u64) -> u64 {
+    hub.registry.unregister_owner(owner_id)
 }
 
 pub fn LiveStoreHub.record_commit(mut hub: LiveStoreHub, commit: live.CommitRecord) -> Vec<live.RowSplice> {

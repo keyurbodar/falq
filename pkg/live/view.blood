@@ -20,6 +20,7 @@ pub struct ViewSlot {
     pub scope_hash: u64
     pub col_mask: u64
     pub limit: u64
+    pub owner_id: u64 = 0u64
     pub active: bool
 }
 
@@ -31,6 +32,7 @@ pub struct ViewWindow {
     pub scope: str
     pub col_mask: u64
     pub limit: u64
+    pub owner_id: u64 = 0u64
     /// Full deterministically sorted rows for `(table, scope)`; visible window is `0..min(len, limit)`.
     pub rows: Vec<WindowRow> = []
 }
@@ -308,6 +310,7 @@ pub fn ViewRegistry.register_view(
     scope: str,
     col_mask: u64 = COL_ALL,
     limit: u64 = 0u64,
+    owner_id: u64 = 0u64,
 ) -> u64 {
     let vid = r.next_view_id
     r.next_view_id += 1u64
@@ -318,6 +321,7 @@ pub fn ViewRegistry.register_view(
         scope_hash: sh,
         col_mask: col_mask,
         limit: limit,
+        owner_id: owner_id,
         active: true,
     }
     let win = ViewWindow {
@@ -326,6 +330,7 @@ pub fn ViewRegistry.register_view(
         scope: scope.clone(),
         col_mask: col_mask,
         limit: limit,
+        owner_id: owner_id,
         rows: [],
     }
     if (try r.free_slots.pop()).ok() is .Some(reuse_idx) && reuse_idx < r.windows.len() {
@@ -352,6 +357,7 @@ pub fn ViewRegistry.unregister_view(mut r: ViewRegistry, view_id: u64) -> bool {
                 scope_hash: v.scope_hash[i],
                 col_mask: v.col_mask[i],
                 limit: v.limit[i],
+                owner_id: v.owner_id[i],
                 active: false,
             })
             break
@@ -364,6 +370,36 @@ pub fn ViewRegistry.unregister_view(mut r: ViewRegistry, view_id: u64) -> bool {
         return true
     }
     false
+}
+
+/// Reaps every active view belonging to disconnected WebSocket/QUIC session `owner_id`,
+/// returning all freed slots to `free_slots` in O(V) so dropped tabs/phones never leak views.
+pub fn ViewRegistry.unregister_owner(mut r: ViewRegistry, owner_id: u64) -> u64 {
+    if owner_id == 0u64 { return 0u64 }
+    let to_reap: Vec<(u64, ViewSlot)> = []
+    let v = r.slots.view_of()
+    for i in 0u64..v.owner_id.len() {
+        if v.active[i] && v.owner_id[i] == owner_id {
+            to_reap.push((
+                i,
+                ViewSlot {
+                    view_id: v.view_id[i],
+                    table: v.table[i],
+                    scope_hash: v.scope_hash[i],
+                    col_mask: v.col_mask[i],
+                    limit: v.limit[i],
+                    owner_id: 0u64,
+                    active: false,
+                },
+            ))
+        }
+    }
+    for (idx, next_slot) in to_reap {
+        let _ = (try r.slots.set(idx, next_slot)).is_ok()
+        r.windows[idx].rows.clear()
+        r.free_slots.push(idx)
+    }
+    to_reap.len()
 }
 
 /// Seeds initial snapshot rows for a registered view (maintaining deterministic sort order).

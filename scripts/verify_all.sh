@@ -93,8 +93,9 @@ DEVICE_GEN="$ROOT_DIR/web/apps/mobile-nitro/src/features/devices/deviceStream.ge
     --output "$VERIFY_MN_BUNDLE")
 rm -rf "$VERIFY_MN_ASSETS" "$VERIFY_MN_BUNDLE"
 
-echo "==> [Stage 5] 8-Layer Cross-Layer Contract Audit (--strict), OpenAPI SDK Freshness & Live Two-Node E2E Suite"
+echo "==> [Stage 5] 8-Layer Cross-Layer Contract Audit (--strict), Zero-Legacy Ratchet, OpenAPI SDK Freshness & Live Two-Node E2E Suite"
 node "$ROOT_DIR/scripts/audit_contracts.mjs" --strict
+node "$ROOT_DIR/scripts/audit_zero_legacy.mjs"
 if [[ -x "$ROOT_DIR/bin/falq" ]]; then
   "$ROOT_DIR/bin/falq" config check --json >/dev/null
   node "$ROOT_DIR/scripts/gen_ts_sdk.mjs" --check

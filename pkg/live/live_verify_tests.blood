@@ -371,3 +371,19 @@ test "ReplicaState: monotonic (epoch, seq) cursor + optimistic outbox overlay & 
     let after = rep.effective_rows(TABLE_THREADS, "p1")
     assert after.len() == 1u64 && after[0u64].payload_json == "{\"title\":\"Server\"}" && after[0u64].sort_key == 100i64
 }
+
+test "ViewRegistry.unregister_owner reaps WS-session views and recycles slots in O(1)" {
+    let reg = ViewRegistry.new(1u64, 16u64)
+    let _v1 = reg.register_view(TABLE_THREADS, "s1", COL_ALL, 10u64, 42u64)
+    let _v2 = reg.register_view(TABLE_THREADS, "s2", COL_ALL, 10u64, 42u64)
+    let v3 = reg.register_view(TABLE_THREADS, "s3", COL_ALL, 10u64, 99u64)
+    assert reg.stats().active_views == 3u64
+    let reaped = reg.unregister_owner(42u64)
+    assert reaped == 2u64 && reg.stats().active_views == 1u64
+    // Unowned (0) is never bulk-reaped, and surviving owner 99 stays active
+    assert reg.unregister_owner(0u64) == 0u64
+    assert reg.view_rows(v3) is .Some(_)
+    // New view reuses freed slot without growing slot_capacity
+    let _v4 = reg.register_view(TABLE_THREADS, "s4", COL_ALL, 10u64, 100u64)
+    assert reg.slot_capacity() == 3u64
+}

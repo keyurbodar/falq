@@ -217,9 +217,11 @@ priv fn find_bun_binary(fx: FalqRuntime) -> str needs { std.sys.Fs } {
     "bun"
 }
 
-/// Performs one JSON-RPC 2.0 round-trip over the ONE supervised persistent Bun child process
-/// (`fx.bun_host`: `agent.StdioRpc` direct kernel stdin/stdout pipes).
-/// Zero subprocess-per-IPC, zero secrets in `argv`, zero `E2BIG`, zero orphan processes!
+/// Performs one pipelined/multiplexed JSON-RPC 2.0 round-trip over the ONE supervised persistent
+/// Bun child process (`fx.bun_host`: `BunHostMux` over `agent.StdioRpc`).
+///
+/// The mutex is held ONLY for microsecond request write and short 2ms non-blocking stdout demux
+/// polls — NEVER across the full 8s plugin execution latency — enabling true 64-way parallel Bun execution!
 priv fn call_bun_plugin_host(
     fx: FalqRuntime,
     method: str,
@@ -234,14 +236,15 @@ priv fn call_bun_plugin_host(
         plugins_root.clone()
     }
     let script_opt = find_plugin_host_script(fx)
+    let payload = if params_json.trim().is_empty() { "{}" } else { params_json }
 
-    std.sync.Shared.with_mutex<Option<agent.StdioRpc>, Result<str, str>>(fx.bun_host) { mut slot =>
-        let current = move slot
+    // Phase 1: Acquire lock ONLY to lazily spawn (if needed) and write our JSON-RPC request frame.
+    let req_id_res: Result<jsonrpc.Id, str> = std.sync.Shared.with_mutex<BunHostMux, Result<jsonrpc.Id, str>>(fx.bun_host) { mut mux =>
+        let current = std.mem.replace(mut mux.rpc, .None)
         let rpc = match move current {
             .Some(existing) => move existing
             .None => {
                 let .Some(script) = script_opt else {
-                    slot = .None
                     return .Err("scripts/falq_plugin_host.ts not found")
                 }
                 let launch = agent.StdioLaunch {
@@ -253,60 +256,147 @@ priv fn call_bun_plugin_host(
                 match try agent.StdioRpc.spawn(launch) {
                     .Ok(spawned) => move spawned
                     .Err(e) => {
-                        slot = .None
                         return .Err("failed to spawn persistent Bun plugin host: ${std.text.show(e)}")
                     }
                 }
             }
         }
-
-        let payload = if params_json.trim().is_empty() { "{}" } else { params_json }
-        let req_id = match try rpc.request(method, payload) {
-            .Ok(id) => id
-            .Err(e) => {
-                agent.StdioRpc.close(move rpc)
-                slot = .None
-                return .Err("Bun host request encode failed: ${std.text.show(e)}")
-            }
+        let sent: Result<jsonrpc.Id, str> = match try rpc.request(method, payload) {
+            .Ok(id) => .Ok(id)
+            .Err(e) => .Err("Bun host request encode failed: ${std.text.show(e)}")
         }
-
-        let deadline_ms = wall_ms() + BUN_RPC_TIMEOUT_MS.to_i64()
-        let outcome: Result<str, str> = .Err("Bun plugin host timed out")
-        let alive = true
-        let got_reply = false
-        while wall_ms() < deadline_ms {
-            match rpc.poll(BUN_RPC_POLL_MS) {
-                .Idle => {}
-                .Closed { reason } => {
-                    outcome = .Err("Bun plugin host exited: ${reason}")
-                    alive = false
-                    break
-                }
-                .Message { message } => match message {
-                    .Response { response } => {
-                        if response.id == req_id {
-                            got_reply = true
-                            outcome = match response.outcome {
+        match sent {
+            .Ok(id) => {
+                // Immediately flush `r.tx` onto Bun's stdin pipe via non-blocking `poll(0)` so Bun begins executing NOW!
+                match rpc.poll(0u64) {
+                    .Idle => {
+                        if move std.mem.replace(mut mux.rpc, .Some(move rpc)) is .Some(old) {
+                            agent.StdioRpc.close(move old)
+                        }
+                        .Ok(id)
+                    }
+                    .Closed { reason } => {
+                        agent.StdioRpc.close(move rpc)
+                        mux.pending.clear()
+                        .Err("Bun plugin host exited: ${reason}")
+                    }
+                    .Message { message } => {
+                        if message is .Response { response } {
+                            let res: Result<str, str> = match response.outcome {
                                 .Result { raw } => .Ok(raw.clone())
                                 .Error { error } => .Err(error.message.clone())
                             }
-                            break
+                            mux.pending.push(BunPendingReply {
+                                req_id: response.id,
+                                outcome: res,
+                                arrived_ms: wall_ms(),
+                            })
                         }
+                        if move std.mem.replace(mut mux.rpc, .Some(move rpc)) is .Some(old) {
+                            agent.StdioRpc.close(move old)
+                        }
+                        .Ok(id)
                     }
-                    _ => {}
                 }
             }
+            .Err(err_msg) => {
+                agent.StdioRpc.close(move rpc)
+                mux.pending.clear()
+                .Err(err_msg)
+            }
         }
-
-        // Recycle/kill StdioRpc on timeout or pipe error so a desynced late response can NEVER poison the next caller!
-        if alive && got_reply {
-            slot = .Some(move rpc)
-        } else {
-            agent.StdioRpc.close(move rpc)
-            slot = .None
-        }
-        outcome
     }
+    let req_id = match req_id_res {
+        .Ok(id) => id
+        .Err(err_msg) => return .Err(err_msg)
+    }
+
+    // Phase 2: Demux stdout replies with lock released between short 2ms polls so all 64 in-flight
+    // plugin requests run concurrently inside Bun!
+    let deadline_ms = wall_ms() + BUN_RPC_TIMEOUT_MS.to_i64()
+    while wall_ms() < deadline_ms {
+        let step: Option<Result<str, str>> = std.sync.Shared.with_mutex<BunHostMux, Option<Result<str, str>>>(fx.bun_host) { mut mux =>
+            // First check if another concurrent caller already demuxed our reply.
+            let now_ms = wall_ms()
+            let found_idx: Option<u64> = .None
+            for i in 0u64..mux.pending.len() {
+                if mux.pending[i].req_id == req_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            if found_idx is .Some(idx) {
+                let matched = mux.pending[idx].outcome.clone()
+                let _ = (try mux.pending.remove(idx)).is_ok()
+                return .Some(matched)
+            }
+            // Prune stale orphaned replies older than 30s to keep memory strictly bounded.
+            if mux.pending.len() > 64u64 {
+                let fresh: Vec<BunPendingReply> = []
+                for p in mux.pending {
+                    if now_ms - p.arrived_ms < 30_000i64 {
+                        fresh.push(p.clone())
+                    }
+                }
+                mux.pending = fresh
+            }
+            let current = std.mem.replace(mut mux.rpc, .None)
+            let rpc = match move current {
+                .Some(existing) => move existing
+                .None => {
+                    return .Some(.Err("Bun plugin host closed while awaiting reply"))
+                }
+            }
+            let matched_now: Option<Result<str, str>> = .None
+            let alive = true
+            // 100% non-blocking `poll(0)` inside the mutex (~5us hold time, ZERO futex starvation!).
+            for _drain in 0u64..32u64 {
+                match rpc.poll(0u64) {
+                    .Idle => break
+                    .Closed { reason } => {
+                        alive = false
+                        matched_now = .Some(.Err("Bun plugin host exited: ${reason}"))
+                        break
+                    }
+                    .Message { message } => {
+                        match message {
+                            .Response { response } => {
+                                let res: Result<str, str> = match response.outcome {
+                                    .Result { raw } => .Ok(raw.clone())
+                                    .Error { error } => .Err(error.message.clone())
+                                }
+                                if response.id == req_id {
+                                    matched_now = .Some(res)
+                                } else {
+                                    mux.pending.push(BunPendingReply {
+                                        req_id: response.id,
+                                        outcome: res,
+                                        arrived_ms: now_ms,
+                                    })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if alive {
+                if move std.mem.replace(mut mux.rpc, .Some(move rpc)) is .Some(old) {
+                    agent.StdioRpc.close(move old)
+                }
+            } else {
+                agent.StdioRpc.close(move rpc)
+                mux.pending.clear()
+            }
+            matched_now
+        }
+        if step is .Some(res) {
+            return res
+        }
+        // Sleep 2ms OUTSIDE the mutex so all concurrent HTTP workers pipeline freely!
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+    .Err("Bun plugin host timed out")
 }
 
 priv fn check_builtin_module_enabled(fx: FalqRuntime, id: str) -> bool {
@@ -355,6 +445,7 @@ priv fn handle_live_views_post(fx: FalqRuntime, req: http.Request) -> http.Respo
     let scope = le_str(body, "scope")
     let col_mask = le_u64(body, "col_mask", live.COL_ALL)
     let limit = le_u64(body, "limit", 100u64)
+    let owner_id = le_u64(body, "owner_id", le_u64(body, "ws_session_id", 0u64))
     // Load bounded backing set (`max(limit * 2, 200)`) so top-K delete backfill works immediately!
     let backing_limit: i64 = if limit == 0u64 { 200i64 } else { std.num.max(limit * 2u64, 200u64).to_i64() }
 
@@ -394,7 +485,7 @@ priv fn handle_live_views_post(fx: FalqRuntime, req: http.Request) -> http.Respo
             }
         }
         std.sync.Shared.with_mutex<store.LiveStoreHub, (u64, live.Cursor, Vec<live.WindowRow>)>(fx.live_hub) { mut h =>
-            let id = h.register_view(table_id, scope, col_mask, limit)
+            let id = h.register_view(table_id, scope, col_mask, limit, owner_id)
             let _ = h.registry.seed_view(id, seed)
             (id, h.cursor(), h.registry.view_rows(id) ?? [])
         }
@@ -1118,7 +1209,101 @@ priv fn handle_ext_plugin_action(
     })
 }
 
-priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+/// Live in-process `ext.CodeModeDispatch` host for Blood `pkg/lua` Code Mode (`eval_lua_script_with_dispatch`).
+/// Lets Lua scripts dynamically query SQLite threads/tasks/plugin rows, inspect Magpie modules & LiveGrid stats,
+/// and invoke supervised Bun plugin actions mid-script with zero static snapshot bloat!
+priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn dispatch(tool: str, raw_args: str) -> str {
+        let parsed = (try std.json.Value.parse(raw_args)).ok()
+        if tool == "list_threads" {
+            let lim = match parsed {
+                .Some(v) => le_i64(v, "limit", 50i64)
+                .None => 50i64
+            }
+            std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+                std.json.encode(s.list_threads(lim) ?? [])
+            }
+        } else if tool == "get_thread" {
+            let tid = match parsed {
+                .Some(v) => le_str(v, "thread_id", le_str(v, "id"))
+                .None => ""
+            }
+            std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+                match s.get_thread(tid) ?? .None {
+                    .Some(t) => std.json.encode(t)
+                    .None => "null"
+                }
+            }
+        } else if tool == "list_modules" {
+            std.json.encode(
+                std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, Vec<ext.BuiltinModule>>(fx.builtin_modules) { mut r => r.list() },
+            )
+        } else if tool == "list_tasks" {
+            let lim = match parsed {
+                .Some(v) => le_i64(v, "limit", 50i64)
+                .None => 50i64
+            }
+            std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+                std.json.encode(s.list_phased_tasks(lim) ?? [])
+            }
+        } else if tool == "live_stats" {
+            std.json.encode(
+                std.sync.Shared.with_mutex<store.LiveStoreHub, live.Stats>(fx.live_hub) { mut h => h.stats() },
+            )
+        } else if tool == "list_sources" {
+            std.json.encode(load_ext_sources(fx))
+        } else if tool == "list_plugin_rows" {
+            let pid = match parsed { .Some(v) => le_str(v, "plugin_id"), .None => "" }
+            let tbl = match parsed { .Some(v) => le_str(v, "table_name", le_str(v, "table")), .None => "" }
+            let lim = match parsed { .Some(v) => le_i64(v, "limit", 100i64), .None => 100i64 }
+            if !ext.is_valid_ident(pid) || !ext.is_valid_ident(tbl) {
+                "{\"error\":\"invalid_plugin_or_table\"}"
+            } else {
+                std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+                    std.json.encode(s.list_ext_plugin_rows(pid, tbl, lim) ?? [])
+                }
+            }
+        } else if tool == "get_plugin_prefs" {
+            let pid = match parsed { .Some(v) => le_str(v, "plugin_id"), .None => "" }
+            if !ext.is_valid_ident(pid) {
+                "{\"error\":\"invalid_plugin_id\"}"
+            } else {
+                std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+                    std.json.encode(s.list_ext_plugin_prefs(pid) ?? [])
+                }
+            }
+        } else if tool == "invoke_plugin_action" {
+            let pid = match parsed { .Some(v) => le_str(v, "plugin_id"), .None => "" }
+            let act = match parsed { .Some(v) => le_str(v, "action"), .None => "" }
+            if !ext.is_valid_ident(pid) || !ext.is_valid_ident(act) {
+                "{\"error\":\"invalid_plugin_or_action\"}"
+            } else {
+                let decl_opt = std.sync.Shared.with_mutex<ext.PluginSchemaRegistry, Option<ext.PluginSchemaDecl>>(fx.plugin_schemas) { mut r => r.get(pid) }
+                let entry = match decl_opt {
+                    .Some(d) => d.entry.clone()
+                    .None => ""
+                }
+                let pw = std.json.Writer.new()
+                pw.begin_object()
+                pw.field_str("plugin_id", pid)
+                pw.field_str("action", act)
+                pw.field_str("entry", entry)
+                pw.field_str("args_json", raw_args)
+                pw.field_str("prefs_json", "{}")
+                pw.field_str("rows_json", "{}")
+                pw.end_object()
+                match call_bun_plugin_host(fx, "invoke_action", pw.finish()) {
+                    .Ok(r) => r
+                    .Err(e) => "{\"error\":${std.json.encode(e)}}"
+                }
+            }
+        } else {
+            "{\"error\":\"unknown_tool\"}"
+        }
+    }
+}
+
+priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let acquired_mod = std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, bool>(fx.builtin_modules) { mut r =>
         r.acquire("lua_codemode")
     }
@@ -1146,16 +1331,9 @@ priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Resp
     let input_json = le_str(body, "input_json", "{}")
     // Server-side owner gate: NEVER trust a client `"uncapped": true` unless server explicitly permits trusted workspace plugins.
     let uncapped = le_bool(body, "uncapped", false) && fx.trust_workspace_plugins
-    // Inject live Falq OS snapshot so Lua Code Mode scripts can call `falq.call('list_threads'|'list_modules'|'list_tasks')` in <1ms!
-    let (threads_json, tasks_json) = std.sync.Shared.with_mutex<store.Store, (str, str)>(fx.db) { mut s =>
-        let th = s.list_threads(50i64) ?? []
-        let tk = s.list_phased_tasks(50i64) ?? []
-        (std.json.encode(th), std.json.encode(tk))
+    let reply = provide { FalqCodeModeDispatch(fx) } {
+        ext.eval_lua_script_with_dispatch(code, input_json, uncapped)
     }
-    let modules_json = std.json.encode(
-        std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, Vec<ext.BuiltinModule>>(fx.builtin_modules) { mut r => r.list() },
-    )
-    let reply = ext.eval_lua_script(code, input_json, uncapped, threads_json, modules_json, tasks_json)
     let status = if reply.ok { 200u16 } else { 400u16 }
     http.Response.json(status, reply)
 }

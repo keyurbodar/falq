@@ -12,8 +12,10 @@ priv layer Wave4TestApp(
     fn handle(mut req: http.Request) -> http.Response {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        if dispatch_wave4_route(req.route_id, fx, req) is .Some(res) {
-            return res
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            if dispatch_wave4_route(req.route_id, fx, req) is .Some(res) {
+                return res
+            }
         }
         http.unmatched_response(req) ?? http.Response.error_json(404u16, "not_found", "not found")
     }
@@ -42,7 +44,7 @@ test "wave4: peer-links CRUD, tunnel machine merge, pairing flow, and peer_links
             })
         }?
 
-        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env())?
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env(), [7u8; 32u64].to_vec())?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
@@ -147,7 +149,7 @@ test "wave4: peer-links thread history and single-item lookup (local + remote pr
             }
         }?
 
-        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env())?
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env(), [7u8; 32u64].to_vec())?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
@@ -232,7 +234,7 @@ test "wave4: device panel controller endpoints, graceful adb fallback, and stric
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
 
-        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env())?
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env(), [7u8; 32u64].to_vec())?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }

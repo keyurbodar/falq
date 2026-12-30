@@ -14,6 +14,32 @@ pub fn ModelCatalogCache.models(mc: ModelCatalogCache) -> Vec<ModelInfo> {
     [model_info(m, mc.default_efforts) for m in mc.catalog.merged()]
 }
 
+/// One demuxed JSON-RPC reply buffered by `BunHostMux` for concurrent in-flight plugin callers.
+pub struct BunPendingReply {
+    pub req_id: jsonrpc.Id
+    pub outcome: Result<str, str>
+    pub arrived_ms: i64
+}
+
+/// Pipelined/multiplexed supervised Bun `StdioRpc` host state (supports 64 concurrent in-flight calls
+/// without holding the mutex across the full request latency).
+pub linear struct BunHostMux {
+    pub rpc: Option<agent.StdioRpc>
+    pub pending: Vec<BunPendingReply>
+}
+
+pub fn BunHostMux.new() -> BunHostMux {
+    BunHostMux { rpc: .None, pending: [] }
+}
+
+pub fn BunHostMux.close(move m: BunHostMux) needs { std.sys.Process } {
+    let BunHostMux { rpc, pending } = move m
+    let _ = pending
+    if move rpc is .Some(r) {
+        agent.StdioRpc.close(move r)
+    }
+}
+
 /// Everything a worker needs to run a turn. HTTP handlers and workers borrow one instance.
 pub linear struct FalqRuntime {
     pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
@@ -110,7 +136,7 @@ pub linear struct FalqRuntime {
     /// Separate credit-flow backpressure window for native Blood `pkg/lua` Code Mode.
     pub lua_credits: std.sync.Shared<std.sync.Mutex<ext.CreditWindow>>
     /// Supervised persistent Bun TS Plugin Host over direct kernel stdin/stdout pipes (`linear` `agent.StdioRpc`).
-    pub bun_host: std.sync.Shared<std.sync.Mutex<Option<agent.StdioRpc>>>
+    pub bun_host: std.sync.Shared<std.sync.Mutex<BunHostMux>>
     /// Names the database for good; see `store.Store.get_or_create_environment_id`.
     pub environment_id: str
     /// Only for the handle [[FalqRuntime.open]] made, whose close ends the runtime and so the children left in `processes`.
@@ -246,7 +272,7 @@ pub fn FalqRuntime.open(
         plugin_schemas: std.sync.Shared.new_mutex<ext.PluginSchemaRegistry>(ext.PluginSchemaRegistry.new()),
         bun_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
         lua_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
-        bun_host: std.sync.Shared.new_mutex<Option<agent.StdioRpc>>(.None),
+        bun_host: std.sync.Shared.new_mutex<BunHostMux>(BunHostMux.new()),
         environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,
     }
@@ -558,11 +584,8 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
     let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, live_hub, hot_kv, builtin_modules, plugin_schemas, bun_credits, lua_credits, bun_host, .. } = move fx
-    std.sync.Shared.release_mutex_with<Option<agent.StdioRpc>>(move bun_host) { move opt =>
-        match move opt {
-            .Some(rpc) => agent.StdioRpc.close(move rpc)
-            .None => {}
-        }
+    std.sync.Shared.release_mutex_with<BunHostMux>(move bun_host) { move mux =>
+        BunHostMux.close(move mux)
     }
     std.sync.Shared.release_mutex_with<Option<store.TelemetryStore>>(move telemetry_db) { move opt =>
         if move opt is .Some(ts) { store.TelemetryStore.close(move ts) }

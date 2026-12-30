@@ -623,7 +623,8 @@ function OpenCommandPaletteDialog(props: {
     activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
   );
   const { changeThemeItem, changeAppearanceItem } = useCommandPaletteThemeItems();
-  const falqModulesItem = useCommandPaletteFalqModulesItem(open);
+  const { item: falqModulesItem, prefDialog: falqPrefDialog } =
+    useCommandPaletteFalqModulesItem(open);
   const portForwardItem = useCommandPalettePortForwardItem({
     activeThread: activeThread ?? null,
     query: deferredQuery,
@@ -3631,6 +3632,7 @@ function OpenCommandPaletteDialog(props: {
           </CommandPaletteThreadQueryContext>
         </CommandPaletteContent>
       )}
+      {falqPrefDialog}
     </HostOutlet>
   );
 }

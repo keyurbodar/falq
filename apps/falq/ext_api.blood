@@ -2345,7 +2345,7 @@ pub layer FalqExtApi(
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        provide { agent.AcpSessions.None, agent.McpTools.None } {
+        provide { agent.AcpSessions.None, agent.McpTools.None, http.Client.Stub(http.ClientStubConfig {}) } {
             handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req)
         }
     }
@@ -2359,7 +2359,7 @@ pub fn handle_falq_ext_request(
     access_key: str,
     jwt_secret: str,
     mut req: http.Request,
-) -> http.Response needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
+) -> http.Response needs { http.App, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
         match req.route_id {
             ROUTE_EXT_AUTH_CREATE => {
                 let fx = FalqRuntime.from_cell(cell)

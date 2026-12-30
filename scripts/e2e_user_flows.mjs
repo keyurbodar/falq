@@ -145,6 +145,7 @@ async function spawnFalq(name, workdir) {
       FALQ_DB: dbPath,
       FALQ_DATA_DIR: dataDir,
       FALQ_TRUSTED_PROXIES: "127.0.0.1,::1",
+      FALQ_ALLOW_PRIVATE_IPS: "1",
     },
     stdio: ["ignore", out, out],
   });
@@ -823,9 +824,76 @@ async function main() {
     });
 
     // ------------------------------------------------------------------------
-    // FLOW 19: Supervised Bun Plugin Host Zero-Orphan Cleanup on Daemon Shutdown
+    // FLOW 19: Multiplexed 6-Way Concurrent Bun Plugin Actions + Dynamic Live Lua Host Call
     // ------------------------------------------------------------------------
-    await flow("Flow 19: Supervised StdioRpc Bun Host Auto-Exits with Zero Orphan Processes", async () => {
+    await flow("Flow 19: Multiplexed 6-Way Concurrent Bun Plugin Actions + Dynamic Live Lua falq.call", async () => {
+      // Write a tiny async sleep plugin action (60ms each) and fire 6 concurrently:
+      // Serialized mutex would take >= 360ms; multiplexed StdioRpc runs all 6 in parallel (~70-180ms)!
+      const concDir = path.join(nodeA.dataDir, "plugins", "conc-demo");
+      fs.mkdirSync(concDir, { recursive: true });
+      const concEntry = path.join(concDir, "index.ts");
+      fs.writeFileSync(
+        concEntry,
+        `export default {
+  id: "conc-demo",
+  title: "Concurrency Demo",
+  tables: [{ name: "runs", columns: ["id"] }],
+  actions: {
+    sleep_echo: async (args, _ctx) => {
+      await new Promise((r) => setTimeout(r, 80));
+      return { echoed: args?.n ?? 0 };
+    },
+  },
+};\n`,
+      );
+      const reg = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/conc-demo/schema", {
+        plugin_id: "conc-demo",
+        title: "Concurrency Demo",
+        entry: concEntry,
+        tables: [{ name: "runs", columns: ["id"] }],
+        actions: [{ name: "sleep_echo" }],
+      });
+      assert(reg.status === 200, `conc-demo schema failed: ${reg.text}`);
+      const warm = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/conc-demo/hot-reload", {
+        entry: concEntry,
+      });
+      assert(warm.status === 200 && warm.json?.ok === true, `conc-demo warm reload failed: ${warm.text}`);
+
+      const t0 = Date.now();
+      const batch = await Promise.all(
+        [1, 2, 3, 4, 5, 6].map((n) =>
+          api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/plugins/conc-demo/action/sleep_echo", {
+            args: { n },
+          }),
+        ),
+      );
+      const parMs = Date.now() - t0;
+      for (let i = 0; i < 6; i++) {
+        assert(batch[i].status === 200 && batch[i].json?.ok === true, `parallel action ${i + 1} failed: ${batch[i].text}`);
+        assert(String(batch[i].json?.result_json || "").includes(`"echoed":${i + 1}`), `wrong demuxed reply for ${i + 1}: ${batch[i].text}`);
+      }
+      assert(parMs < 300, `Bun host appears serialized! 6x80ms took ${parMs}ms (expected <300ms parallel)`);
+
+      // Verify live in-process Lua host dispatch (`falq.call('live_stats')` & `falq.call('list_sources')`)
+      const luaDyn = await api(nodeA.baseUrl, nodeA.key, "POST", "/api/v1/ext/codemode/lua", {
+        code: `
+          local st = falq.call('live_stats', '{}')
+          local srcs = falq.call('list_sources', '{}')
+          return { has_epoch = (string.find(st, 'epoch', 1, true) ~= nil), has_git = (string.find(srcs, 'git-demo', 1, true) ~= nil) }
+        `,
+      });
+      assert(luaDyn.status === 200 && luaDyn.json?.ok === true, `dynamic Lua host failed: ${luaDyn.text}`);
+      assert(
+        luaDyn.json.result_json.includes('"has_epoch":true') && luaDyn.json.result_json.includes('"has_git":true'),
+        `unexpected dynamic Lua host result: ${luaDyn.text}`,
+      );
+      return `6x60ms parallel=${parMs}ms (<300ms) dynamicLuaHost=ok`;
+    });
+
+    // ------------------------------------------------------------------------
+    // FLOW 20: Supervised Bun Plugin Host Zero-Orphan Cleanup on Daemon Shutdown
+    // ------------------------------------------------------------------------
+    await flow("Flow 20: Supervised StdioRpc Bun Host Auto-Exits with Zero Orphan Processes", async () => {
       assert(bunHostPid && bunHostPid > 0, "missing bunHostPid from Flow 15");
       nodeA.proc.kill("SIGTERM");
       const deadline = Date.now() + 4000;

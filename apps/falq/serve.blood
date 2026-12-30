@@ -381,7 +381,7 @@ priv layer FalqServeWorker(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
-): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
+): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         provide { FalqCombinedApp } {
             .Reply(handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req))
@@ -942,6 +942,7 @@ priv fn run_falq(
                     let t_cfg_watch = fork {
                         watcher_tasks(cell, ext_host, terms, watch_dir, watch_stop)
                     }
+                    port.attach_live_hub(move fx.live_hub.share())
                     let t_ws = fork { ws_tasks(port, hub, limiter, m, ws_workers, watch_stop, logs) }
                     // Turns and sockets are told first, so the HTTP drain that follows has little to wait for.
                     let t_signal = fork {

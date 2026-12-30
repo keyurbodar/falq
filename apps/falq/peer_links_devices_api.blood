@@ -752,11 +752,11 @@ priv fn w4_resolve_peer_token(fx: FalqRuntime, p: Wave4StoredPeerLink) -> str ne
 }
 
 priv fn w4_fetch_remote_peer_json(
-    fx: FalqRuntime,
+    _fx: FalqRuntime,
     base_url: str,
     path: str,
     token: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<str> needs { http.Client } {
     let trimmed = base_url.trim().clone()
     while trimmed.ends_with("/") && trimmed.len() > 1u64 {
         trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
@@ -765,39 +765,28 @@ priv fn w4_fetch_remote_peer_json(
         return .None
     }
     let full_url = "${trimmed}${path}"
-    let args: Vec<str> = ["-fsS", "--max-time", "5"]
-    let tmp_cfg = ""
+    let req = http.ClientRequest.new(.Get, full_url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 5_000u64,
+            total_ms: 6_000u64,
+            idle_ms: 5_000u64,
+        })
+        .with_max_response_bytes(4_194_304u64)
     if !token.is_empty() {
         if !w4_is_safe_token(token) {
             return .None
         }
-        let hdr_dir = std.path.join(le_data_dir(fx), "run")
-        let _ = (try std.sys.Fs.make_dir_all(hdr_dir)).is_ok()
-        tmp_cfg = std.path.join(hdr_dir, "peer-hdr-${std.sync.next_unique_id()}.cfg")
-        if (try std.sys.write_text(tmp_cfg, "header = \"Authorization: Bearer ${token}\"\n")).is_ok() {
-            args.push("-K")
-            args.push(tmp_cfg.clone())
-        } else {
-            tmp_cfg = ""
+        match try req.with_header("Authorization", "Bearer ${token}") {
+            .Ok(next) => req = next
+            .Err(_) => return .None
         }
     }
-    defer {
-        if !tmp_cfg.is_empty() {
-            let _ = (try std.sys.Fs.remove(tmp_cfg)).is_ok()
+    match try http.Client.execute(req) {
+        .Ok(resp) if resp.status >= 200u16 && resp.status < 300u16 => {
+            let txt = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+            if txt.trim().is_empty() { .None } else { .Some(txt) }
         }
-    }
-    args.push(full_url)
-    let ran = try std.sys.Process.run_status(std.sys.Command {
-        program: "curl",
-        args: args,
-        cwd: "",
-        env: .Some(fx.base_child_env.clone()),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 6_000_000_000u64,
-    })
-    match ran {
-        .Ok(out) if (out.status is .Code { code: 0u8 }) && !out.stdout.trim().is_empty() => .Some(out.stdout)
         _ => .None
     }
 }
@@ -810,9 +799,9 @@ priv struct W4PeerPostReq {
 }
 
 priv fn w4_post_remote_peer_json(
-    fx: FalqRuntime,
+    _fx: FalqRuntime,
     post: W4PeerPostReq,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<str, str> needs { http.Client } {
     let trimmed = post.base_url.trim().clone()
     while trimmed.ends_with("/") && trimmed.len() > 1u64 {
         trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
@@ -821,48 +810,33 @@ priv fn w4_post_remote_peer_json(
         return .Err("invalid peer URL")
     }
     let full_url = "${trimmed}${post.path}"
-    let hdr_dir = std.path.join(le_data_dir(fx), "run")
-    let _ = (try std.sys.Fs.make_dir_all(hdr_dir)).is_ok()
-    let seq = std.sync.next_unique_id()
-    let body_path = std.path.join(hdr_dir, "peer-body-${seq}.json")
-    if (try std.sys.write_text(body_path, post.body_json)) is .Err(e) {
-        return .Err("failed to write request body: ${std.text.show(e)}")
-    }
-    defer { let _ = (try std.sys.Fs.remove(body_path)).is_ok() }
-
-    let args: Vec<str> = ["-fsS", "--max-time", "10", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@${body_path}"]
-    let tmp_cfg = ""
+    let req = http.ClientRequest.new(.Post, full_url)
+        .with_json_body(post.body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 10_000u64,
+            total_ms: 12_000u64,
+            idle_ms: 10_000u64,
+        })
+        .with_max_response_bytes(4_194_304u64)
     if !post.token.is_empty() {
         if !w4_is_safe_token(post.token) {
             return .Err("invalid characters in peer bearer token")
         }
-        tmp_cfg = std.path.join(hdr_dir, "peer-post-hdr-${seq}.cfg")
-        if write_private(tmp_cfg, "header = \"Authorization: Bearer ${post.token}\"\n") {
-            args.push("-K")
-            args.push(tmp_cfg.clone())
-        } else {
-            return .Err("failed to write private 0600 peer auth config")
+        match try req.with_header("Authorization", "Bearer ${post.token}") {
+            .Ok(next) => req = next
+            .Err(_) => return .Err("failed to set peer Authorization header")
         }
     }
-    defer {
-        if !tmp_cfg.is_empty() {
-            let _ = (try std.sys.Fs.remove(tmp_cfg)).is_ok()
+    match try http.Client.execute(req) {
+        .Ok(resp) if resp.status >= 200u16 && resp.status < 300u16 => {
+            .Ok(std.text.from_utf8_slice(resp.body.view_of()) ?? "")
         }
-    }
-    args.push(full_url)
-    let ran = try std.sys.Process.run_status(std.sys.Command {
-        program: "curl",
-        args: args,
-        cwd: "",
-        env: .Some(fx.base_child_env.clone()),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 12_000_000_000u64,
-    })
-    match ran {
-        .Ok(out) if out.status is .Code { code: 0u8 } => .Ok(out.stdout)
-        .Ok(out) => .Err(if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "remote peer HTTP request failed" })
-        .Err(e) => .Err(std.text.show(e))
+        .Ok(resp) => {
+            let txt = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+            .Err(if !txt.trim().is_empty() { txt.trim() } else { "remote peer HTTP ${resp.status}" })
+        }
+        .Err(err) => .Err(err.describe())
     }
 }
 
@@ -941,7 +915,7 @@ priv fn handle_w4_thread_handoff_start(
     fx: FalqRuntime,
     raw_thread_id: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     let source_id = raw_thread_id.trim()
     if !w4_is_safe_id(source_id) {
         return http.Response.error_json(400u16, "bad_request", "valid thread id is required")
@@ -1140,7 +1114,7 @@ priv fn handle_w4_peer_thread_history(
     fx: FalqRuntime,
     raw_peer_id: str,
     raw_thread_id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+) -> http.Response needs { std.sys.Fs, http.Client } {
     let peer_id = raw_peer_id.trim()
     let thread_id = raw_thread_id.trim()
     if !w4_is_safe_id(peer_id) || !w4_is_safe_id(thread_id) {
@@ -1264,7 +1238,7 @@ priv fn handle_w4_peer_thread_item(
     raw_peer_id: str,
     raw_thread_id: str,
     raw_item_id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+) -> http.Response needs { std.sys.Fs, http.Client } {
     let peer_id = raw_peer_id.trim()
     let thread_id = raw_thread_id.trim()
     let item_id = raw_item_id.trim()
@@ -1955,7 +1929,7 @@ pub fn dispatch_wave4_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     if route_id >= ROUTE_W4_PEER_LINKS_LIST && route_id <= ROUTE_W4_PEER_LINKS_THREAD_ITEM {
         if !check_builtin_module_enabled(fx, "peer_links") {
             return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'peer_links' is disabled"))

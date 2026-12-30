@@ -230,3 +230,24 @@ test "bound_subagent_summary keeps whole characters within the limit and points 
     // Without room for the note there is only text, still cut between characters.
     assert bound_subagent_summary("🦀🦀🦀", 6u64) == "🦀" && bound_subagent_summary("🦀", 0u64) == ""
 }
+
+test "compute_work_state reports working, waiting_for_children, and result_available" {
+    provide { std.sys.Host } {
+        let hub = SubagentHubState.new(8u64)?
+        assert hub.compute_work_state("missing") == "working"
+        let p = hub.delegate(child_of("root", "parent"))?
+        assert p.work_state == "working"
+        assert hub.compute_work_state("parent") == "working"
+
+        let _ = hub.delegate(child_of("parent", "child"))?
+        assert hub.compute_work_state("parent") == "waiting_for_children"
+        assert hub.compute_work_state("child") == "working"
+
+        assert hub.finish("child", true, "child done")
+        assert hub.compute_work_state("child") == "result_available"
+        assert hub.compute_work_state("parent") == "working"
+
+        assert hub.finish("parent", true, "all done")
+        assert hub.compute_work_state("parent") == "result_available"
+    }
+}

@@ -603,7 +603,50 @@ test "events of a task name its harness, model and title" {
             let sent = frames_of(fx.hub, "p", event)
             assert sent.len() == 1u64
             assert sent[0].data.contains("\"harness\":\"adk\"") && sent[0].data.contains("\"model\":\"m\"") && sent[0].data.contains("\"title\":\"Counting\"")
+            assert sent[0].data.contains("\"workState\":")
         }
+    }
+        }
+    }
+}
+
+test "delegate_task supports T3 camelCase, role, nested target, clientRequestId dedup, and workState" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "p")
+
+        let args = "{\"task\":\"implement parity\",\"role\":\"implementation\",\"target\":{\"driverKind\":\"adk\",\"model\":\"m-nested\",\"options\":{\"reasoningEffort\":\"high\"},\"environmentId\":\"local\",\"projectId\":\"proj-1\"},\"clientRequestId\":\"req-123\",\"interactionMode\":\"default\",\"runtimeMode\":\"auto\",\"timeoutMs\":5000}"
+        let first_raw = orch(fx, caller_job(), "delegate_task", args)
+        let first = std.json.Value.parse(first_raw)?
+        let tid = first.get("task_id")?.as_str_view() ?? ""
+        assert !tid.is_empty()
+        assert (first.get("model")?.as_str_view() ?? "") == "m-nested"
+        assert (first.get("workState")?.as_str_view() ?? "") == "working"
+
+        // Replaying with the same clientRequestId returns the existing task idempotently.
+        let second_raw = orch(fx, caller_job(), "delegate_task", args)
+        let second = std.json.Value.parse(second_raw)?
+        assert (second.get("task_id")?.as_str_view() ?? "") == tid
+
+        // Invalid role is rejected.
+        let bad_role = orch(fx, caller_job(), "delegate_task", "{\"task\":\"x\",\"role\":\"wizard\"}")
+        assert bad_role.contains("invalid json args: 'role'")
+
+        // After completion, task_status reports result_available.
+        let _ = drain(fx)
+        let st_raw = orch(fx, caller_job(), "task_status", "{\"task_id\":\"${tid}\"}")
+        let st = std.json.Value.parse(st_raw)?
+        assert (st.get("workState")?.as_str_view() ?? "") == "result_available"
     }
         }
     }

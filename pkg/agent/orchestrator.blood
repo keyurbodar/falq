@@ -20,6 +20,8 @@ pub struct SubagentTaskRecord {
     /// Where the task works, when it has a git worktree of its own.
     pub worktree_path: str = ""
     pub worktree_branch: str = ""
+    /// Live child execution state: `working`, `waiting_for_children`, or `result_available`.
+    pub work_state: str = "working"
 }
 
 @derive(Eq, Show)
@@ -84,6 +86,7 @@ pub fn SubagentHubState.finish(mut st: SubagentHubState, task_id: str, ok: bool,
             status: if ok { "completed" } else { "failed" },
             result_text: if ok { output.clone() } else { "" },
             error_msg: if ok { "" } else { output.clone() },
+            work_state: if output.is_empty() { "working" } else { "result_available" },
             ..prev
         })
         return true
@@ -100,6 +103,7 @@ pub fn SubagentHubState.cancel(mut st: SubagentHubState, task_id: str) -> bool {
         let _ = st.pool.fail_one()
         st.tasks.insert(task_id.clone(), SubagentTaskRecord {
             status: "cancelled",
+            work_state: if prev.result_text.is_empty() && prev.error_msg.is_empty() { "working" } else { "result_available" },
             ..prev
         })
         return true
@@ -127,6 +131,31 @@ pub fn SubagentHubState.running_children_of(st: SubagentHubState, parent_thread_
     }
     out.sort()
     out
+}
+
+/// Computes the live T3-compatible `workState` for `task_id`:
+/// - `"waiting_for_children"` when active and has at least one running child task
+/// - `"result_available"` when terminal (`completed`/`failed`/`cancelled`) with a summary/result or error
+/// - `"working"` otherwise
+pub fn SubagentHubState.compute_work_state(st: SubagentHubState, task_id: str) -> str {
+    let .Some(rec) = st.tasks.get_view(task_id) else {
+        return "working"
+    }
+    let status = rec.status
+    if status == "completed" || status == "failed" || status == "cancelled" {
+        if !rec.result_text.is_empty() || !rec.error_msg.is_empty() {
+            return "result_available"
+        }
+        return "working"
+    }
+    if status == "running" {
+        for r in st.tasks.values_view() {
+            if r.parent_thread_id == task_id && r.status == "running" {
+                return "waiting_for_children"
+            }
+        }
+    }
+    "working"
 }
 
 /// The running tasks at any depth below `parent_thread_id`, those nearest to it first. A task that ended may have left

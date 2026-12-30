@@ -467,3 +467,17 @@ test "phase 1b ACP stray stdout tolerance, 40-line stderr ring buffer, and cold-
     assert !is_acp_transport_eof(agent.LlmError { status: 502u64, message: "acp agent closed (agy): 401 unauthorized" })
     assert !is_acp_transport_eof(agent.LlmError { status: 502u64, message: "acp agent closed (agy): ENOENT not found" })
 }
+
+test "delegate_task_catalog_spec exposes T3 camelCase, role, nested target, and clientRequestId" {
+    let spec = delegate_task_catalog_spec()
+    assert spec.name == "delegate_task"
+    let schema = std.json.Value.parse(spec.params_json)?
+    let props = schema.get("properties")?
+    for key in ["task", "role", "target", "clientRequestId", "interactionMode", "runtimeMode", "timeoutMs", "interaction_mode", "runtime_mode", "timeout_ms", "harness", "model", "machine_id"] {
+        assert props.get_view(key).is_some()
+    }
+    let target_props = props.get("target")?.get("properties")?
+    for tkey in ["providerInstanceId", "driverKind", "model", "options", "environmentId", "projectId"] {
+        assert target_props.get_view(tkey).is_some()
+    }
+}

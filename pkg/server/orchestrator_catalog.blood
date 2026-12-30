@@ -33,6 +33,16 @@ priv fn orchestrator_catalog_eager_specs() -> Vec<agent.ToolSpec> {
     out
 }
 
+/// T3-compatible `delegate_task` schema exposing camelCase aliases (`interactionMode`, `runtimeMode`, `timeoutMs`,
+/// `clientRequestId`), `role`, and nested `target` alongside existing flat snake_case parameters.
+pub fn delegate_task_catalog_spec() -> agent.ToolSpec {
+    agent.ToolSpec {
+        name: "delegate_task",
+        description: "Start a subagent on an independent subtask; supports both flat snake_case args and T3-compatible role, nested target, clientRequestId, interactionMode, runtimeMode, and timeoutMs.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"role\":{\"type\":\"string\",\"enum\":[\"implementation\",\"research\",\"review\",\"design\",\"test\",\"general\"]},\"target\":{\"type\":\"object\",\"properties\":{\"providerInstanceId\":{\"type\":\"string\"},\"driverKind\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"options\":{\"type\":\"object\"},\"environmentId\":{\"type\":\"string\"},\"projectId\":{\"type\":\"string\"}}},\"clientRequestId\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"},\"isolation\":{\"type\":\"string\",\"enum\":[\"shared\",\"worktree\"]},\"merge_back\":{\"type\":\"string\",\"enum\":[\"keep\",\"patch\",\"branch\"]},\"interaction_mode\":{\"type\":\"string\",\"enum\":[\"default\",\"plan\"]},\"interactionMode\":{\"type\":\"string\",\"enum\":[\"default\",\"plan\"]},\"runtime_mode\":{\"type\":\"string\",\"enum\":[\"approval-required\",\"auto\",\"full-access\"]},\"runtimeMode\":{\"type\":\"string\",\"enum\":[\"approval-required\",\"auto\",\"full-access\"]},\"reasoning_effort\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\"},\"allowed_tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"response_schema_json\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"async\",\"wait\"]},\"timeout_ms\":{\"type\":\"integer\"},\"timeoutMs\":{\"type\":\"integer\"},\"completion_wake\":{\"type\":\"string\",\"enum\":[\"settled_only\",\"always\"]},\"cohort_id\":{\"type\":\"string\"},\"resume_task_id\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"}},\"required\":[\"task\"]}",
+    }
+}
+
 priv fn deferred_schedule_task_spec() -> agent.ToolSpec {
     agent.ToolSpec {
         name: SCHEDULE_TASK_TOOL,

@@ -18,6 +18,10 @@ pub struct TaskOptions {
     pub merge_back: str = ""
     /// The turn that waits for the result, which then needs no wake; empty when none does.
     pub awaited_by: str = ""
+    /// Optional T3 role label (`implementation|research|review|design|test|general`).
+    pub role: str = ""
+    /// Optional idempotency key from T3 `clientRequestId`.
+    pub client_request_id: str = ""
 }
 
 @derive(std.Json)
@@ -28,6 +32,8 @@ priv struct SubagentStartedWire {
     pub harness: str
     pub model: str
     pub title: str
+    @std.Json(rename: "workState")
+    pub work_state: str = "working"
 }
 
 /// What a task does now, in a word or two.
@@ -36,6 +42,8 @@ priv struct SubagentProgressWire {
     pub task_id: str
     pub parent_thread_id: str
     pub progress: str
+    @std.Json(rename: "workState")
+    pub work_state: str = "working"
 }
 
 @derive(std.Json)
@@ -48,6 +56,8 @@ priv struct SubagentFinishedWire {
     pub harness: str
     pub model: str
     pub title: str
+    @std.Json(rename: "workState")
+    pub work_state: str = "result_available"
 }
 
 /// What clients show of a task besides its state.
@@ -390,9 +400,29 @@ priv fn task_usage(fx: FalqRuntime, task_id: str) -> store.UsageSummary needs { 
 /// Reads what [[store.UsageSummary.cost_usd]] writes: dollars with six decimals.
 priv fn micro_usd(cost_usd: str) -> i64 { std.num.parse_i64(cost_usd.replace(".", "")) ?? 0i64 }
 
+/// Computes live child `workState` (`working` | `waiting_for_children` | `result_available`) for a stored task.
+priv fn task_work_state(fx: FalqRuntime, row: store.SubagentRow) -> str needs { store.FalqDb, std.sys.Fs } {
+    if row.status == "completed" || row.status == "failed" || row.status == "cancelled" {
+        if !row.summary.is_empty() || !row.error_msg.is_empty() {
+            return "result_available"
+        }
+        return "working"
+    }
+    if row.status == "running" {
+        let live_child = lock_state<agent.SubagentHubState, bool>(fx.subagents) { mut st =>
+            !st.running_children_of(row.task_id).is_empty()
+        }
+        if live_child || !running_tasks_below(fx, row.task_id).is_empty() {
+            return "waiting_for_children"
+        }
+    }
+    "working"
+}
+
 /// A stored task as the live records have it.
 pub fn subagent_record(fx: FalqRuntime, row: store.SubagentRow) -> agent.SubagentTaskRecord needs { store.FalqDb, std.sys.Fs } {
     let used = task_usage(fx, row.task_id)
+    let ws = task_work_state(fx, row)
     agent.SubagentTaskRecord {
         task_id: row.task_id.clone(),
         parent_thread_id: row.parent_thread_id.clone(),
@@ -408,6 +438,7 @@ pub fn subagent_record(fx: FalqRuntime, row: store.SubagentRow) -> agent.Subagen
         cost_micro_usd: micro_usd(used.cost_usd),
         worktree_path: row.worktree_path.clone(),
         worktree_branch: row.worktree_branch.clone(),
+        work_state: ws,
     }
 }
 
@@ -667,11 +698,13 @@ pub fn start_subagent(
 priv fn announce_task(fx: FalqRuntime, inp: agent.DelegateInput) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if load_thread(fx, inp.task_id) is .Some(t) { publish_thread_row(fx.hub, t) }
     let label = task_label(fx, inp.task_id)
-    let frame = std.json.encode(SubagentStartedWire { task_id: inp.task_id.clone(), parent_thread_id: inp.parent_thread_id.clone(), prompt: inp.prompt.clone(), harness: label.harness.clone(), model: label.model.clone(), title: label.title.clone() })
+    let ws = lock_state<agent.SubagentHubState, str>(fx.subagents) { mut st => st.compute_work_state(inp.task_id) }
+    let frame = std.json.encode(SubagentStartedWire { task_id: inp.task_id.clone(), parent_thread_id: inp.parent_thread_id.clone(), prompt: inp.prompt.clone(), harness: label.harness.clone(), model: label.model.clone(), title: label.title.clone(), work_state: ws })
     publish_thread_event(fx, inp.parent_thread_id, "subagent_started", redact_json(fx, frame))
 }
 
 priv fn announce_task_end(fx: FalqRuntime, task_id: str, parent: str, status: str, end: ThreadReply, label: TaskLabel) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let ws = if !end.text.is_empty() || !end.error.is_empty() { "result_available" } else { "working" }
     publish_thread_event(fx, parent, "subagent_finished", std.json.encode(SubagentFinishedWire {
         task_id: task_id.clone(),
         parent_thread_id: parent.clone(),
@@ -681,6 +714,7 @@ priv fn announce_task_end(fx: FalqRuntime, task_id: str, parent: str, status: st
         harness: label.harness.clone(),
         model: label.model.clone(),
         title: redact(fx, label.title),
+        work_state: ws,
     }))
 }
 
@@ -1247,10 +1281,13 @@ priv struct TaskReply {
     pub output_tokens: i64 = 0i64
     pub cost_usd: str = "0.000000"
     pub note: str = ""
+    @std.Json(rename: "workState")
+    pub work_state: str = "working"
 }
 
 priv fn task_reply(fx: FalqRuntime, row: store.SubagentRow, note: str = "") -> TaskReply needs { store.FalqDb, std.sys.Fs } {
     let total = task_usage(fx, row.task_id)
+    let ws = task_work_state(fx, row)
     TaskReply {
         task_id: row.task_id.clone(),
         status: row.status.clone(),
@@ -1265,6 +1302,7 @@ priv fn task_reply(fx: FalqRuntime, row: store.SubagentRow, note: str = "") -> T
         output_tokens: total.output_tokens,
         cost_usd: total.cost_usd.clone(),
         note: note.clone(),
+        work_state: ws,
     }
 }
 
@@ -1320,6 +1358,15 @@ priv fn caller_machine(fx: FalqRuntime, job: agent.TurnJob) -> str needs { store
     if own.is_empty() || own == WORKTREE_MACHINE { "local" } else { own }
 }
 
+/// Reads a string property from a parsed JSON object view, returning "" when absent.
+priv fn orch_json_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) && v.as_str_view() is .Some(s) {
+        s.to_owned()
+    } else {
+        ""
+    }
+}
+
 /// Reads one task. It gets this turn's model unless it runs in another harness, whose model names differ. `seed` names
 /// the call: a replay of it gets the same task id. `known` is the task to resume.
 priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, seed: str, known: Option<store.SubagentRow> = .None) -> TaskCall needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
@@ -1328,11 +1375,46 @@ priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor,
     if task.trim().is_empty() {
         fail tool_error(a.tool, "invalid json args: missing 'task'")
     }
+    let role = agent.arg_str(a, "role")?
+    check_choice(a.tool, "role", role, ["implementation", "research", "review", "design", "test", "general"])?
+    let client_request_id = agent.arg_str(a, "clientRequestId")?
+    if client_request_id.is_empty() { client_request_id = agent.arg_str(a, "client_request_id")? }
     let harness = agent.arg_str(a, "harness")?
     let model = agent.arg_str(a, "model")?
     let mode = agent.arg_str(a, "interaction_mode")?
+    if mode.is_empty() { mode = agent.arg_str(a, "interactionMode")? }
+    let runtime_mode = agent.arg_str(a, "runtime_mode")?
+    if runtime_mode.is_empty() { runtime_mode = agent.arg_str(a, "runtimeMode")? }
+    let reasoning_effort = agent.arg_str(a, "reasoning_effort")?
     let isolation = agent.arg_str(a, "isolation")?
     let machine_id = agent.arg_str(a, "machine_id")?
+    let target_raw = agent.arg_raw_json(a, "target", "")?
+    if !target_raw.is_empty() {
+        let target_parsed = std.json.Value.parse(target_raw) catch {
+            std.json.Bad { .. } => fail tool_error(a.tool, "invalid json args: 'target' must be a JSON object")
+        }
+        if !target_parsed.is_object() {
+            fail tool_error(a.tool, "invalid json args: 'target' must be a JSON object")
+        }
+        let target_provider = orch_json_str(target_parsed, "providerInstanceId")
+        let target_driver = orch_json_str(target_parsed, "driverKind")
+        let target_model = orch_json_str(target_parsed, "model")
+        let target_env = orch_json_str(target_parsed, "environmentId")
+        let _target_project = orch_json_str(target_parsed, "projectId")
+        if harness.is_empty() {
+            harness = if !target_provider.is_empty() { target_provider } else { target_driver }
+        }
+        if model.is_empty() && !target_model.is_empty() {
+            model = target_model
+        }
+        if machine_id.is_empty() && !target_env.is_empty() {
+            machine_id = target_env
+        }
+        if reasoning_effort.is_empty() && target_parsed.get_view("options") is .Some(topt) && topt.is_object() {
+            let re = orch_json_str(topt, "reasoningEffort")
+            reasoning_effort = if !re.is_empty() { re } else { orch_json_str(topt, "reasoning_effort") }
+        }
+    }
     if known is .Some(row) {
         let before = last_turn_options(fx, row.task_id) ?? agent.TurnOptions {}
         // An argument that is left out asks for no change.
@@ -1376,9 +1458,16 @@ priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor,
     let wake = agent.arg_str(a, "completion_wake", "settled_only")?
     check_choice(a.tool, "completion_wake", wake, ["settled_only", "always"])?
     let task_id = agent.arg_str(a, "task_id")?
+    let resolved_task_id = if !task_id.is_empty() {
+        task_id
+    } else if !client_request_id.is_empty() {
+        "task-${agent.hash_watch_content("client:${job.thread_id}:${client_request_id}")}"
+    } else {
+        "task-${agent.hash_watch_content(seed)}"
+    }
     TaskCall {
         input: agent.DelegateInput {
-            task_id: if task_id.is_empty() { "task-${agent.hash_watch_content(seed)}" } else { task_id },
+            task_id: resolved_task_id,
             parent_thread_id: job.thread_id.clone(),
             machine_id: machine_id,
             prompt: task,
@@ -1390,12 +1479,14 @@ priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor,
         interaction_mode: mode,
         extra: TaskOptions {
             title: agent.arg_str(a, "title")?,
-            runtime_mode: agent.arg_str(a, "runtime_mode")?,
-            reasoning_effort: agent.arg_str(a, "reasoning_effort")?,
+            runtime_mode: runtime_mode,
+            reasoning_effort: reasoning_effort,
             max_steps: agent.arg_u64(a, "max_steps", 0u64)?,
             allowed_tools: agent.arg_str_vec(a, "allowed_tools")?,
             response_schema_json: schema_arg(a, "response_schema_json")?,
             merge_back: merge_back,
+            role: role,
+            client_request_id: client_request_id,
         },
     }
 }
@@ -1416,6 +1507,7 @@ priv fn most_wait_ms(over_mcp: bool) -> u64 { if over_mcp { MAX_MCP_WAIT_MS } el
 
 priv fn wait_ms_arg(a: agent.ToolArgsCursor, most: u64) -> u64 fails { agent.ToolError } {
     let asked = agent.arg_u64(a, "timeout_ms", 0u64)?
+    if asked == 0u64 { asked = agent.arg_u64(a, "timeoutMs", 0u64)? }
     std.num.min(if asked == 0u64 { REPLY_TIMEOUT_NS / 1_000_000u64 } else { asked }, most)
 }
 
@@ -2077,7 +2169,7 @@ pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRunt
             allowed = job.options.allowed_tools.clone()
             is_subagent = !job.options.parent_thread_id.is_empty()
         }
-        let specs = agent.orchestrator_tool_specs()
+        let specs = [if s.name == "delegate_task" { delegate_task_catalog_spec() } else { s.clone() } for s in agent.orchestrator_tool_specs()]
         specs.append_move(agent.ext_tool_specs())
         specs.push(ext_docs_spec())
         specs.push(html_render_spec())

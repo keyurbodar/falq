@@ -498,3 +498,21 @@ test "usage_limits: resets_in_seconds calculation, stale-bar preservation, live_
         }
     }
 }
+
+test "usage_limits: parse_codex_wham_usage_json and parse_gemini_quota_json parse upstream responses" {
+    let codex_raw = r##"{"rate_limit":{"primary_window":{"used_percent":37.4,"limit_window_seconds":18000,"reset_at":1767000000},"secondary_window":{"used_percent":82.6,"limit_window_seconds":604800,"reset_at":"2026-12-31T00:00:00Z"}}}"##
+    let codex = ul_expect(parse_codex_wham_usage_json(codex_raw, "2026-12-29T10:00:00Z"))?
+    assert codex.windows.len() == 2u64
+    assert codex.windows[0].id == "primary" && codex.windows[0].kind == "session" && codex.windows[0].used_percent == 37.4
+    assert codex.windows[0].window_duration_mins == .Some(300u64) && !codex.windows[0].resets_at.is_empty()
+    assert codex.windows[1].id == "secondary" && codex.windows[1].kind == "weekly" && codex.windows[1].used_percent == 82.6
+    assert codex.windows[1].window_duration_mins == .Some(10080u64) && codex.windows[1].resets_at == "2026-12-31T00:00:00Z"
+    assert parse_codex_wham_usage_json("{}", "2026-12-29T10:00:00Z") is .None
+
+    let gemini_raw = r##"{"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.25,"resetTime":"2026-12-30T12:00:00Z"},{"modelId":"gemini-2.5-flash","remainingFraction":0.9,"resetTime":"2026-12-30T12:00:00Z"}]}"##
+    let gemini = ul_expect(parse_gemini_quota_json(gemini_raw, "2026-12-29T10:00:00Z"))?
+    assert gemini.windows.len() == 2u64
+    assert gemini.windows[0].id == "gemini-2.5-pro" && gemini.windows[0].used_percent == 75.0 && gemini.windows[0].resets_at == "2026-12-30T12:00:00Z"
+    assert gemini.windows[1].id == "gemini-2.5-flash" && gemini.windows[1].used_percent == 10.0
+    assert parse_gemini_quota_json("{\"buckets\":[]}", "2026-12-29T10:00:00Z") is .None
+}

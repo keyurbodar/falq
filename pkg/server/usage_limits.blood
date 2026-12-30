@@ -54,6 +54,8 @@ priv const UL_HTTP_TIMEOUT_MS: u64 = 5_000u64
 priv const UL_HTTP_MAX_BYTES: u64 = 1_048_576u64
 
 priv const UL_CLAUDE_USAGE_URL: str = "https://api.anthropic.com/api/oauth/usage"
+priv const UL_CODEX_USAGE_URL: str = "https://chatgpt.com/backend-api/wham/usage"
+priv const UL_GEMINI_USAGE_URL: str = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota"
 priv const UL_OPENCODE_USAGE_URL: str = "https://opencode.ai/zen/go/v1/usage"
 priv const UL_COPILOT_USAGE_URL: str = "https://api.github.com/copilot_internal/user"
 
@@ -1066,6 +1068,100 @@ pub fn parse_codex_rate_limits_json(raw: str, checked_at: str) -> Option<Provide
     })
 }
 
+priv fn ul_push_codex_wham_window(
+    mut out: Vec<UsageWindowWire>,
+    root: std.json.Value,
+    keys: [str],
+    id: str,
+    kind: str,
+    label: str,
+    default_duration: Option<u64>,
+) {
+    let entry: Option<view std.json.Value> = .None
+    for k in keys {
+        if root.get_view(k) is .Some(v) && v.is_object() {
+            entry = .Some(v)
+            break
+        }
+    }
+    let .Some(obj) = entry else { return }
+    let .Some(pct) = ul_first_f64(obj, ["used_percent", "usedPercent", "utilization"]) else { return }
+    let resets_at = ul_first_timestamp(obj, ["reset_at", "resets_at", "resetsAt"])
+    let dur: Option<u64> = if ul_get_u64(obj, "limit_window_seconds") is .Some(secs) && secs > 0u64 {
+        .Some(secs / 60u64)
+    } else if ul_get_u64(obj, "window_duration_mins") is .Some(m) {
+        .Some(m)
+    } else if ul_get_u64(obj, "windowDurationMins") is .Some(m) {
+        .Some(m)
+    } else {
+        default_duration
+    }
+    out.push(UsageWindowWire {
+        id: id.clone(),
+        kind: kind.clone(),
+        label: label.clone(),
+        used_percent: ul_round1(pct),
+        resets_at: resets_at,
+        window_duration_mins: dur,
+    })
+}
+
+/// Parses Codex upstream WHAM usage JSON (`https://chatgpt.com/backend-api/wham/usage`)
+/// containing `rate_limit.primary_window` and `rate_limit.secondary_window`.
+pub fn parse_codex_wham_usage_json(raw: str, checked_at: str) -> Option<ProviderUsageLimitsWire> {
+    let doc = (try std.json.Value.parse(raw)).ok() ?? return .None
+    if !doc.is_object() { return .None }
+    let root = doc.get_view("rate_limit") ?? doc.get_view("rateLimits") ?? doc
+    if !root.is_object() { return .None }
+
+    let windows: Vec<UsageWindowWire> = []
+    ul_push_codex_wham_window(mut windows, root, ["primary_window", "primary"], "primary", "session", "Session", .Some(300u64))
+    ul_push_codex_wham_window(mut windows, root, ["secondary_window", "secondary"], "secondary", "weekly", "Weekly", .Some(10080u64))
+
+    if windows.is_empty() { return .None }
+    .Some(ProviderUsageLimitsWire {
+        checked_at: checked_at.clone(),
+        windows: windows,
+    })
+}
+
+/// Parses Google Cloud Code Assist quota JSON (`v1internal:retrieveUserQuota`)
+/// containing `buckets[]` with `modelId`, `remainingFraction`, and `resetTime`.
+pub fn parse_gemini_quota_json(raw: str, checked_at: str) -> Option<ProviderUsageLimitsWire> {
+    let doc = (try std.json.Value.parse(raw)).ok() ?? return .None
+    if !doc.is_object() { return .None }
+    let buckets = doc.get_view("buckets") ?? return .None
+    if !buckets.is_array() { return .None }
+
+    let windows: Vec<UsageWindowWire> = []
+    for i in 0u64..buckets.len() {
+        let .Some(bucket) = buckets.at_view(i) else { continue }
+        if !bucket.is_object() { continue }
+        let rem_opt = ul_first_f64(bucket, ["remainingFraction", "remaining_fraction"])
+        let .Some(rem) = rem_opt else { continue }
+        let used_pct = ul_round1((1.0 - rem) * 100.0)
+        let model_id = ul_get_str(bucket, "modelId")
+        if model_id.is_empty() { model_id = ul_get_str(bucket, "model_id") }
+        if model_id.is_empty() { model_id = ul_get_str(bucket, "id") }
+        let id = if model_id.is_empty() { "gemini-${i}" } else { model_id.clone() }
+        let label = if model_id.is_empty() { "Gemini Quota" } else { model_id }
+        let resets_at = ul_first_timestamp(bucket, ["resetTime", "reset_time", "resetsAt", "resets_at"])
+        windows.push(UsageWindowWire {
+            id: id,
+            kind: "session",
+            label: label,
+            used_percent: used_pct,
+            resets_at: resets_at,
+        })
+    }
+
+    if windows.is_empty() { return .None }
+    .Some(ProviderUsageLimitsWire {
+        checked_at: checked_at.clone(),
+        windows: windows,
+    })
+}
+
 // ---- 6. Cursor (`planUsage`) parser ----
 
 /// Parses Cursor usage JSON mapping `billingCycleStart`, `billingCycleEnd`, and
@@ -1238,6 +1334,70 @@ priv fn ul_http_get_client(url: str, headers: [(str, str)]) -> Result<(u16, str)
         .Ok(resp) => .Ok((resp.status, std.text.from_utf8_slice(resp.body.view_of()) ?? ""))
         .Err(err) => .Err(err.describe())
     }
+}
+
+priv fn ul_http_post_client(url: str, headers: [(str, str)], body_json: str) -> Result<(u16, str), str> needs { http.Client } {
+    let req = http.ClientRequest.new(.Post, url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: UL_HTTP_TIMEOUT_MS,
+            headers_ms: UL_HTTP_TIMEOUT_MS,
+            total_ms: UL_HTTP_TIMEOUT_MS,
+            idle_ms: UL_HTTP_TIMEOUT_MS,
+        })
+        .with_max_response_bytes(UL_HTTP_MAX_BYTES)
+    for (k, v) in headers {
+        let added = try req.with_header(k, v)
+        match added {
+            .Ok(next) => req = next
+            .Err(_) => return .Err("invalid request header")
+        }
+    }
+    let res = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => .Ok((resp.status, std.text.from_utf8_slice(resp.body.view_of()) ?? ""))
+        .Err(err) => .Err(err.describe())
+    }
+}
+
+priv fn ul_http_post_curl(url: str, headers: [(str, str)], body_json: str) -> Result<(u16, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let raw = std.sys.Random.bytes(12u64) ?? return .Err("random failed")
+    let hdr_path = "/tmp/falq-ul-${std.enc.hex_str(raw.view_of())}.cfg"
+    let cfg_lines: Vec<str> = []
+    for (k, v) in headers {
+        let clean_k = k.replace("\r", "").replace("\n", "").replace("\"", "")
+        let clean_v = v.replace("\r", "").replace("\n", "").replace("\"", "")
+        cfg_lines.push("header = \"${clean_k}: ${clean_v}\"")
+    }
+    let cfg_body = std.text.join(cfg_lines, "\n")
+    if !write_private(hdr_path, cfg_body) {
+        return .Err("failed to write curl header config")
+    }
+    defer { let _ = (try std.sys.Fs.remove(hdr_path)).is_ok() }
+    let ran = std.sys.Process.run_status(std.sys.Command {
+        program: "curl",
+        args: ["-sS", "-X", "POST", "--max-time", "5", "-K", hdr_path.clone(), "-d", body_json.clone(), "-w", "\n%{http_code}", url.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 6_000_000_000u64,
+    }) catch {
+        std.sys.IoError { .. } => return .Err("curl request failed")
+    }
+    if ran.timed_out {
+        return .Err("http request timed out")
+    }
+    let out = ran.stdout
+    let nl = (try out.rfind("\n")).ok()
+    let (body, code_str) = match nl {
+        .Some(idx) => (out[0u64..idx].clone(), out[(idx + 1u64)..out.len()].trim())
+        .None => ("", out.trim())
+    }
+    let status_u64 = (try std.num.parse_u64(code_str)).ok() ?? 0u64
+    if status_u64 == 0u64 || status_u64 > 599u64 {
+        return .Err("curl failed: ${ran.stderr.trim()}")
+    }
+    .Ok((status_u64.to_u16(), body))
 }
 
 priv fn ul_http_get_curl(url: str, headers: [(str, str)]) -> Result<(u16, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
@@ -1518,12 +1678,49 @@ priv fn ul_probe_copilot_live(home_dir: str, env: [str], checked_at: str, now_ms
     ul_decode_copilot_http(ul_http_get_curl(UL_COPILOT_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
-priv fn ul_probe_codex(
-    home_dir: str,
-    env: [str],
-    prev: Option<ProviderUsageLimitsWire>,
-    checked_at: str,
-) -> ProviderUsageLimitsWire needs { std.sys.Fs } {
+priv fn ul_read_codex_token(home_dir: str, env: [str]) -> str needs { std.sys.Fs } {
+    let home = ul_resolve_home(home_dir, env)
+    if !home.is_empty() {
+        let auth_path = std.path.join(home, ".codex/auth.json")
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(auth_path)
+        if raw_opt is .Some(raw) {
+            if (try std.json.Value.parse(raw)) is .Ok(doc) {
+                let tok = dig_str(doc, "tokens.access_token")
+                if !tok.is_empty() {
+                    return tok
+                }
+                let flat = ul_get_str(doc, "access_token")
+                if !flat.is_empty() {
+                    return flat
+                }
+            }
+        }
+    }
+    ul_env_var(env, "OPENAI_API_KEY")
+}
+
+priv fn ul_decode_codex_http(res: Result<(u16, str), str>, checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire {
+    match res {
+        .Ok((status, body)) => {
+            if status == 401u16 || status == 403u16 {
+                return ul_unavailable(checked_at, "unsupported", "Codex token unauthorized")
+            }
+            if status < 200u16 || status >= 300u16 {
+                return ul_unavailable(checked_at, "probeFailed", "Codex usage API returned HTTP ${status}")
+            }
+            if parse_codex_wham_usage_json(body, checked_at) is .Some(parsed) {
+                ul_stamp_provider(parsed, now_ms, "oauth_probe")
+            } else if parse_codex_rate_limits_json(body, checked_at) is .Some(parsed) {
+                ul_stamp_provider(parsed, now_ms, "oauth_probe")
+            } else {
+                ul_unavailable(checked_at, "probeFailed", "failed to parse Codex usage JSON")
+            }
+        }
+        .Err(msg) => ul_unavailable(checked_at, "probeFailed", msg)
+    }
+}
+
+priv fn ul_codex_fallback(home_dir: str, env: [str], prev: Option<ProviderUsageLimitsWire>, checked_at: str) -> ProviderUsageLimitsWire needs { std.sys.Fs } {
     if prev is .Some(cached) && !cached.windows.is_empty() {
         return ProviderUsageLimitsWire {
             checked_at: checked_at.clone(),
@@ -1535,6 +1732,114 @@ priv fn ul_probe_codex(
         return ul_unavailable(checked_at, "unsupported")
     }
     ul_unavailable(checked_at, "unsupported", "awaiting live codex rate limit event")
+}
+
+priv fn ul_probe_codex(
+    home_dir: str,
+    env: [str],
+    prev: Option<ProviderUsageLimitsWire>,
+    checked_at: str,
+    now_ms: i64,
+) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
+    let token = ul_read_codex_token(home_dir, env)
+    if token.is_empty() {
+        return ul_codex_fallback(home_dir, env, prev, checked_at)
+    }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("User-Agent", "falq"), ("Accept", "application/json")]
+    let probed = ul_decode_codex_http(ul_http_get_client(UL_CODEX_USAGE_URL, headers.view_of()), checked_at, now_ms)
+    if !probed.windows.is_empty() {
+        return probed
+    }
+    if prev is .Some(cached) && !cached.windows.is_empty() {
+        return merge_provider_probe_result(.Some(cached.clone()), probed)
+    }
+    probed
+}
+
+priv fn ul_probe_codex_live(
+    home_dir: str,
+    env: [str],
+    prev: Option<ProviderUsageLimitsWire>,
+    checked_at: str,
+    now_ms: i64,
+) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let token = ul_read_codex_token(home_dir, env)
+    if token.is_empty() {
+        return ul_codex_fallback(home_dir, env, prev, checked_at)
+    }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("User-Agent", "falq"), ("Accept", "application/json")]
+    let probed = ul_decode_codex_http(ul_http_get_curl(UL_CODEX_USAGE_URL, headers.view_of()), checked_at, now_ms)
+    if !probed.windows.is_empty() {
+        return probed
+    }
+    if prev is .Some(cached) && !cached.windows.is_empty() {
+        return merge_provider_probe_result(.Some(cached.clone()), probed)
+    }
+    probed
+}
+
+priv fn ul_read_gemini_token(home_dir: str, env: [str]) -> str needs { std.sys.Fs } {
+    let home = ul_resolve_home(home_dir, env)
+    if !home.is_empty() {
+        let creds_path = std.path.join(home, ".gemini/oauth_creds.json")
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(creds_path)
+        if raw_opt is .Some(raw) {
+            if (try std.json.Value.parse(raw)) is .Ok(doc) {
+                let tok = ul_get_str(doc, "access_token")
+                if !tok.is_empty() {
+                    return tok
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn ul_decode_gemini_http(res: Result<(u16, str), str>, checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire {
+    match res {
+        .Ok((status, body)) => {
+            if status == 401u16 || status == 403u16 {
+                return ul_unavailable(checked_at, "unsupported", "Gemini OAuth token unauthorized")
+            }
+            if status < 200u16 || status >= 300u16 {
+                return ul_unavailable(checked_at, "probeFailed", "Gemini quota API returned HTTP ${status}")
+            }
+            if parse_gemini_quota_json(body, checked_at) is .Some(parsed) {
+                ul_stamp_provider(parsed, now_ms, "oauth_probe")
+            } else {
+                ul_unavailable(checked_at, "probeFailed", "failed to parse Gemini quota JSON")
+            }
+        }
+        .Err(msg) => ul_unavailable(checked_at, "probeFailed", msg)
+    }
+}
+
+priv fn ul_probe_gemini(
+    home_dir: str,
+    env: [str],
+    checked_at: str,
+    now_ms: i64,
+) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
+    let token = ul_read_gemini_token(home_dir, env)
+    if token.is_empty() {
+        return ul_unavailable(checked_at, "unsupported")
+    }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("Content-Type", "application/json"), ("User-Agent", "falq")]
+    ul_decode_gemini_http(ul_http_post_client(UL_GEMINI_USAGE_URL, headers.view_of(), "{}"), checked_at, now_ms)
+}
+
+priv fn ul_probe_gemini_live(
+    home_dir: str,
+    env: [str],
+    checked_at: str,
+    now_ms: i64,
+) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let token = ul_read_gemini_token(home_dir, env)
+    if token.is_empty() {
+        return ul_unavailable(checked_at, "unsupported")
+    }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}"), ("Content-Type", "application/json"), ("User-Agent", "falq")]
+    ul_decode_gemini_http(ul_http_post_curl(UL_GEMINI_USAGE_URL, headers.view_of(), "{}"), checked_at, now_ms)
 }
 
 priv fn ul_probe_cursor(
@@ -1693,11 +1998,20 @@ priv fn ul_refresh_all(
     if !provider_filter.is_empty() {
         let prev_one = prev_providers.lookup_str(provider_filter)
         let fresh_one = match provider_filter {
-            "antigravity" => ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+            "antigravity" => {
+                let agy = ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+                if agy.windows.is_empty() {
+                    let gem = ul_probe_gemini(home, env.view_of(), checked_at, now_ms)
+                    if !gem.windows.is_empty() { gem } else { agy }
+                } else {
+                    agy
+                }
+            }
+            "gemini" => ul_probe_gemini(home, env.view_of(), checked_at, now_ms)
             "claude" => ul_probe_claude(home, env.view_of(), checked_at, now_ms)
             "opencode" => ul_probe_opencode(home, env.view_of(), checked_at, now_ms)
             "copilot" => ul_probe_copilot(home, env.view_of(), checked_at, now_ms)
-            "codex" => ul_probe_codex(home, env.view_of(), prev_one, checked_at)
+            "codex" => ul_probe_codex(home, env.view_of(), prev_one, checked_at, now_ms)
             "cursor" => ul_probe_cursor(env.view_of(), prev_one, checked_at)
             _ => ul_unavailable(checked_at, "unsupported")
         }
@@ -1715,11 +2029,17 @@ priv fn ul_refresh_all(
     let prev_cursor = prev_providers.lookup_str("cursor")
     let source_specs = ul_parse_configured_sources(env.view_of())
 
-    let agy_res = ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+    let agy_raw = ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+    let agy_res = if agy_raw.windows.is_empty() {
+        let gem = ul_probe_gemini(home, env.view_of(), checked_at, now_ms)
+        if !gem.windows.is_empty() { gem } else { agy_raw }
+    } else {
+        agy_raw
+    }
     let claude_res = ul_probe_claude(home, env.view_of(), checked_at, now_ms)
     let opencode_res = ul_probe_opencode(home, env.view_of(), checked_at, now_ms)
     let copilot_res = ul_probe_copilot(home, env.view_of(), checked_at, now_ms)
-    let codex_res = ul_probe_codex(home, env.view_of(), prev_codex, checked_at)
+    let codex_res = ul_probe_codex(home, env.view_of(), prev_codex, checked_at, now_ms)
     let cursor_res = ul_probe_cursor(env.view_of(), prev_cursor, checked_at)
     let sources_res: Vec<UsageLimitSourceSnapshotWire> = []
     for spec in source_specs {
@@ -1922,11 +2242,20 @@ priv fn ul_refresh_all_live(
     if !provider_filter.is_empty() {
         let prev_one = prev_providers.lookup_str(provider_filter)
         let fresh_one = match provider_filter {
-            "antigravity" => ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+            "antigravity" => {
+                let agy = ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+                if agy.windows.is_empty() {
+                    let gem = ul_probe_gemini_live(home, env.view_of(), checked_at, now_ms)
+                    if !gem.windows.is_empty() { gem } else { agy }
+                } else {
+                    agy
+                }
+            }
+            "gemini" => ul_probe_gemini_live(home, env.view_of(), checked_at, now_ms)
             "claude" => ul_probe_claude_live(home, env.view_of(), checked_at, now_ms)
             "opencode" => ul_probe_opencode_live(home, env.view_of(), checked_at, now_ms)
             "copilot" => ul_probe_copilot_live(home, env.view_of(), checked_at, now_ms)
-            "codex" => ul_probe_codex(home, env.view_of(), prev_one, checked_at)
+            "codex" => ul_probe_codex_live(home, env.view_of(), prev_one, checked_at, now_ms)
             "cursor" => ul_probe_cursor(env.view_of(), prev_one, checked_at)
             _ => ul_unavailable(checked_at, "unsupported")
         }
@@ -1943,11 +2272,17 @@ priv fn ul_refresh_all_live(
     let prev_codex = prev_providers.lookup_str("codex")
     let prev_cursor = prev_providers.lookup_str("cursor")
     let source_specs = ul_parse_configured_sources(env.view_of())
-    let agy_res = ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+    let agy_raw = ul_probe_antigravity(home, env.view_of(), checked_at, now_ms)
+    let agy_res = if agy_raw.windows.is_empty() {
+        let gem = ul_probe_gemini_live(home, env.view_of(), checked_at, now_ms)
+        if !gem.windows.is_empty() { gem } else { agy_raw }
+    } else {
+        agy_raw
+    }
     let claude_res = ul_probe_claude_live(home, env.view_of(), checked_at, now_ms)
     let opencode_res = ul_probe_opencode_live(home, env.view_of(), checked_at, now_ms)
     let copilot_res = ul_probe_copilot_live(home, env.view_of(), checked_at, now_ms)
-    let codex_res = ul_probe_codex(home, env.view_of(), prev_codex, checked_at)
+    let codex_res = ul_probe_codex_live(home, env.view_of(), prev_codex, checked_at, now_ms)
     let cursor_res = ul_probe_cursor(env.view_of(), prev_cursor, checked_at)
     let sources_res: Vec<UsageLimitSourceSnapshotWire> = []
     for spec in source_specs {

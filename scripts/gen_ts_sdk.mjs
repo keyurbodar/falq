@@ -20,6 +20,8 @@ const BIN = path.join(ROOT, "bin/falq");
 const GEN_DIR = path.join(ROOT, "web/packages/client-runtime/src/falq/generated");
 const ROUTES_FILE = path.join(GEN_DIR, "routes.generated.ts");
 const CLIENT_FILE = path.join(GEN_DIR, "client.generated.ts");
+const WIRE_FILE = path.join(GEN_DIR, "wire.generated.ts");
+const ENDPOINTS_FILE = path.join(GEN_DIR, "endpoints.generated.ts");
 const CHECK_ONLY = process.argv.includes("--check");
 
 const HTTP_METHODS = ["get", "post", "put", "patch", "delete", "head", "options"];
@@ -339,6 +341,12 @@ if (CHECK_ONLY) {
       console.error(
         `FAIL: ${path.relative(ROOT, file)} is out of date with './bin/falq openapi'. Run 'node scripts/gen_ts_sdk.mjs'.`,
       );
+      stale = true;
+    }
+  }
+  for (const extra of [WIRE_FILE, ENDPOINTS_FILE]) {
+    if (!fs.existsSync(extra)) {
+      console.error(`FAIL: ${path.relative(ROOT, extra)} is missing.`);
       stale = true;
     }
   }

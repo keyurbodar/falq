@@ -47,13 +47,28 @@ pub fn HotKvCache.open_disk(dir: str) -> HotKvCache needs { std.sys.Fs, std.sys.
         auto_compact: true,
         ..kv.Config {}
     }
-    match try kv.KvDb.open_with(dir, cfg) {
+    match try kv.KvDb.open_with(dir, cfg.clone()) {
         .Ok(db) => HotKvCache {
             disk: .Some(move db),
             mem: new_secure_kv_map(),
             hits: 0u64,
             misses: 0u64,
             writes: 0u64,
+        }
+        .Err(kv.Error.Corrupt { .. }) => {
+            // Auto-heal SST format upgrades (e.g. Blood kv v3 -> v4) on ephemeral hot cache.
+            let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
+            let _ = (try std.sys.Fs.make_dir_all(dir)).is_ok()
+            match try kv.KvDb.open_with(dir, cfg) {
+                .Ok(db2) => HotKvCache {
+                    disk: .Some(move db2),
+                    mem: new_secure_kv_map(),
+                    hits: 0u64,
+                    misses: 0u64,
+                    writes: 0u64,
+                }
+                .Err(_) => HotKvCache.open_memory()
+            }
         }
         .Err(_) => HotKvCache.open_memory()
     }

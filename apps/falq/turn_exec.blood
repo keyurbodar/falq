@@ -1532,6 +1532,9 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { store.FalqDb, s
     // Free the thread before telling anyone, so a waiter can message it again at once.
     let unseen = fx.turns.finish(job.thread_id)
     settle_turn(fx, job, end, ended.completed_at, ended.has_proposed_plan)
+    if check_builtin_module_enabled(fx, "workflows") {
+        wf_on_turn_settled(fx, job.thread_id, job.turn_id, end.phase == "done", end.text)
+    }
     if !job.options.parent_thread_id.is_empty() {
         let _ = cancel_matching_in_turn_timers_fx(fx, job.options.parent_thread_id, job.thread_id)
     }

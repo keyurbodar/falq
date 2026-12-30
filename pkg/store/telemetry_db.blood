@@ -101,8 +101,17 @@ pub fn TelemetryStore.open(path: str) -> TelemetryStore needs { std.sys.Clock, s
         auto_compact: true,
         ..kv.Config {}
     }
-    let db = match try kv.KvDb.open_with(dir, cfg) {
+    let db = match try kv.KvDb.open_with(dir, cfg.clone()) {
         .Ok(d) => d
+        .Err(kv.Error.Corrupt { .. }) => {
+            // Auto-heal SST format upgrades (e.g. Blood kv v3 -> v4) on ephemeral telemetry cache.
+            let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
+            let _ = (try std.sys.Fs.make_dir_all(dir)).is_ok()
+            match try kv.KvDb.open_with(dir, cfg) {
+                .Ok(d2) => d2
+                .Err(_) => fail sql.Error.Connection
+            }
+        }
         .Err(_) => fail sql.Error.Connection
     }
     let hangs: Vec<HangEventRow> = if kv_read_str(mut db, KV_KEY_HANGS) is .Some(raw) {

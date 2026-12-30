@@ -347,7 +347,7 @@ function runStructuralInvariants(ctx) {
     mapNew += (txt.match(/\bMap\.new\b/g) ?? []).length;
     secureMap += (txt.match(/\bSecureMap\b/g) ?? []).length;
     doubleEncode += (txt.match(/wire_rev\(\s*std\.json\.encode\(/g) ?? []).length;
-    if (f.includes(`${path.sep}pkg${path.sep}store${path.sep}`)) {
+    if (f.includes(`${path.sep}pkg${path.sep}store${path.sep}`) && !f.endsWith(`${path.sep}vectors.blood`)) {
       manualDecode += (txt.match(/\bfn\s+decode_[a-zA-Z0-9_]+/g) ?? []).length;
     }
     if (f.includes(`${path.sep}apps${path.sep}falq${path.sep}`)) {

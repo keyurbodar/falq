@@ -763,3 +763,62 @@ fn now_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+
+/// Sends a single live Chrome DevTools Protocol (CDP) JSON-RPC command over a `yawc` WebSocket
+/// endpoint (e.g. `ws://127.0.0.1:9222/devtools/page/<id>`) and awaits its matching response.
+pub async fn cdp_send_command(
+    ws_url: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, DomainError> {
+    use futures_util::{SinkExt, StreamExt};
+    use yawc::{Frame, OpCode, WebSocket};
+
+    let parsed: url::Url = ws_url.parse().map_err(|e| DomainError::InvalidRequest {
+        reason: "invalid_cdp_url",
+        message: format!("invalid CDP WebSocket URL: {e}"),
+        detail: None,
+    })?;
+    let mut ws = WebSocket::connect(parsed)
+        .await
+        .map_err(|e| DomainError::UpstreamUnavailable {
+            code: "cdp_connect_failed",
+            reason: "cdp_connect_failed",
+            message: format!("CDP connect failed: {e}"),
+        })?;
+    let req = serde_json::json!({
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let payload = serde_json::to_string(&req)
+        .map_err(|e| DomainError::Internal(format!("encode CDP request: {e}")))?;
+    ws.send(Frame::text(payload))
+        .await
+        .map_err(|e| DomainError::UpstreamUnavailable {
+            code: "cdp_send_failed",
+            reason: "cdp_send_failed",
+            message: format!("CDP send failed: {e}"),
+        })?;
+
+    while let Some(frame) = ws.next().await {
+        if frame.opcode() == OpCode::Text
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(frame.payload())
+            && val.get("id").and_then(serde_json::Value::as_u64) == Some(1)
+        {
+            if let Some(err) = val.get("error") {
+                return Err(DomainError::UpstreamUnavailable {
+                    code: "cdp_command_error",
+                    reason: "cdp_command_error",
+                    message: err.to_string(),
+                });
+            }
+            return Ok(val.get("result").cloned().unwrap_or(serde_json::Value::Null));
+        }
+    }
+    Err(DomainError::UpstreamUnavailable {
+        code: "cdp_closed",
+        reason: "cdp_closed",
+        message: "CDP socket closed before response".to_owned(),
+    })
+}

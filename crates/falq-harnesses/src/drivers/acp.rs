@@ -248,6 +248,63 @@ impl ProviderDriver for AcpDriver {
                                 });
                             }
                         }
+                        "available_commands_update" => {
+                            if let Some(arr) = update
+                                .and_then(|u| u.get("availableCommands"))
+                                .and_then(Value::as_array)
+                            {
+                                let commands = arr
+                                    .iter()
+                                    .filter_map(|c| {
+                                        let name = c.get("name").and_then(Value::as_str)?;
+                                        Some(crate::capabilities::SlashCommandSpec {
+                                            name: name.to_owned(),
+                                            description: c
+                                                .get("description")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .to_owned(),
+                                            argument_hint: c
+                                                .pointer("/input/hint")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_owned),
+                                            source: "acp".to_owned(),
+                                            file_path: None,
+                                        })
+                                    })
+                                    .collect();
+                                out.push(DriverEvent::AvailableCommands { commands });
+                            }
+                        }
+                        "current_mode_update" => {
+                            if let Some(mode) = update
+                                .and_then(|u| u.get("currentModeId"))
+                                .and_then(Value::as_str)
+                            {
+                                out.push(DriverEvent::ModeChanged {
+                                    mode: mode.to_owned(),
+                                });
+                            }
+                        }
+                        "usage_update" => {
+                            out.push(DriverEvent::UsageUpdated {
+                                usage: TokenUsage {
+                                    input_tokens: update
+                                        .and_then(|u| u.get("inputTokens"))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0),
+                                    output_tokens: update
+                                        .and_then(|u| u.get("outputTokens"))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0),
+                                    cache_read_tokens: update
+                                        .and_then(|u| u.get("cachedReadTokens"))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0),
+                                    cache_write_tokens: 0,
+                                },
+                            });
+                        }
                         _ => {}
                     }
                 }

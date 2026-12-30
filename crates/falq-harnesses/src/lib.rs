@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod capabilities;
 pub mod driver;
 pub mod drivers;
 pub mod env;
@@ -24,6 +25,9 @@ use falq_store::Store;
 use falq_types::RpcMethod;
 use serde_json::{Value, json};
 
+pub use capabilities::{
+    ModelContextBudget, SkillSpec, SlashCommandSpec, discover_skills, discover_slash_commands,
+};
 pub use driver::{
     BoxedStream, ChildProcessStream, CombinedStream, HarnessStream, ProviderDriver,
     pump_ndjson_events, write_json_line,

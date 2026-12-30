@@ -422,6 +422,25 @@ pub fn compute_etag(bytes: &[u8]) -> String {
     format!("\"{}\"", hex::encode(&digest[..16]))
 }
 
+/// Pure-Rust zero-dependency PDF metadata & page-count extractor for fast document previews.
+#[must_use]
+pub fn extract_pdf_metadata(bytes: &[u8]) -> Option<(String, u32)> {
+    if !bytes.starts_with(b"%PDF-") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let version = text
+        .lines()
+        .next()
+        .unwrap_or("%PDF-1.4")
+        .trim_start_matches('%')
+        .to_owned();
+    let page_count = text.matches("/Type /Page").count().saturating_sub(
+        text.matches("/Type /Pages").count(),
+    );
+    Some((version, page_count.max(1) as u32))
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

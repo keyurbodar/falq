@@ -317,6 +317,15 @@ pub enum DriverEvent {
         level: String,
         message: String,
     },
+    AvailableCommands {
+        commands: Vec<crate::capabilities::SlashCommandSpec>,
+    },
+    ModeChanged {
+        mode: String,
+    },
+    UsageUpdated {
+        usage: TokenUsage,
+    },
 }
 
 /// ChatGPT profile handoff event for `provider.chatgpt.handoff.subscribe`.

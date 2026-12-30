@@ -580,3 +580,30 @@ fn map_delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeliveryRe
         error_text: r.get(8)?,
     })
 }
+
+/// Evaluates a jq-style dot/index path expression (e.g. `.pull_request.head.sha` or `.commits[0].id`)
+/// against a webhook JSON payload.
+#[must_use]
+pub fn extract_jq_path<'a>(payload: &'a serde_json::Value, expr: &str) -> Option<&'a serde_json::Value> {
+    let trimmed = expr.trim();
+    if trimmed == "." || trimmed.is_empty() {
+        return Some(payload);
+    }
+    let mut cur = payload;
+    for raw_seg in trimmed.trim_start_matches('.').split('.') {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        if let Some((field, rest)) = raw_seg.split_once('[') {
+            if !field.is_empty() {
+                cur = cur.get(field)?;
+            }
+            let idx_str = rest.strip_suffix(']')?;
+            let idx: usize = idx_str.parse().ok()?;
+            cur = cur.get(idx)?;
+        } else {
+            cur = cur.get(raw_seg)?;
+        }
+    }
+    Some(cur)
+}

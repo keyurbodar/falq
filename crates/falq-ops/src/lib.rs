@@ -276,15 +276,63 @@ impl OpsService {
                     .await?;
                 to_val(serde_json::to_value(snap))
             }
+            RpcMethod::ServerRunStorageCleanup => {
+                let keep = std::collections::HashSet::new();
+                let gc = self
+                    .store
+                    .gc_blobs(&keep, std::time::Duration::from_secs(3600), 24 * 3600 * 1000)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
+                let reclaimed = self.telemetry.reclaim_database_space(4).await?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "staleTempFilesRemoved": gc.stale_temp_files_removed,
+                    "unreferencedBlobsRemoved": gc.unreferenced_blobs_removed,
+                    "bytesFreed": gc.bytes_freed,
+                    "reclaimedPages": reclaimed,
+                }))
+            }
+            RpcMethod::ServerGetStorageCleanupReport => {
+                let stats = self.telemetry.database_storage().await?;
+                Ok(serde_json::json!({
+                    "dbBytes": stats.db_bytes,
+                    "walBytes": stats.wal_bytes,
+                    "reclaimableBytes": stats.reclaimable_bytes,
+                    "compactionRecommended": stats.compaction_recommended,
+                    "timestampMs": auth::now_ms(),
+                }))
+            }
+            RpcMethod::ServerCheckSecretSource => {
+                let key = params
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let present = if key.is_empty() {
+                    false
+                } else {
+                    self.store.get_secret(key).await.is_ok()
+                };
+                Ok(serde_json::json!({
+                    "key": key,
+                    "present": present,
+                    "source": if present { "vault" } else { "missing" },
+                }))
+            }
+            RpcMethod::ServerGetProcessDiagnostics => {
+                let snap = self.telemetry.sample_and_record()?;
+                let db = self.telemetry.database_storage().await?;
+                Ok(serde_json::json!({
+                    "pid": std::process::id(),
+                    "telemetry": snap,
+                    "database": db,
+                }))
+            }
             RpcMethod::ServerUpdateServer
             | RpcMethod::ServerUpdateServerWithProgress
             | RpcMethod::ServerRefreshProviders
             | RpcMethod::ServerGetProviderRuntimeModeLimits
             | RpcMethod::ServerUpdateProvider
-            | RpcMethod::ServerRunStorageCleanup
-            | RpcMethod::ServerGetStorageCleanupReport
             | RpcMethod::ServerDiscoverSourceControl
-            | RpcMethod::ServerCheckSecretSource
             | RpcMethod::ServerSearchAcpRegistry
             | RpcMethod::ServerPrepareAcpRegistryAgent
             | RpcMethod::ServerUninstallAcpRegistryManagedBinary
@@ -297,7 +345,6 @@ impl OpsService {
             | RpcMethod::ServerDisableAcpRegistryProvider
             | RpcMethod::ServerLogoutAcpRegistry
             | RpcMethod::ServerGetTraceDiagnostics
-            | RpcMethod::ServerGetProcessDiagnostics
             | RpcMethod::ServerCheckOtlpEndpoint
             | RpcMethod::ServerListTextGeneratorModels
             | RpcMethod::ServerPrepareTriage

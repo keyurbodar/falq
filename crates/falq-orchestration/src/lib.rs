@@ -17,6 +17,7 @@ pub mod events;
 pub mod projections;
 pub mod schema;
 pub mod service;
+pub mod text_gen;
 pub mod voice;
 
 pub use commands::{
@@ -35,6 +36,7 @@ pub use projections::{
 };
 pub use schema::{ORCHESTRATION_SCHEMA_SQL, init_schema};
 pub use service::OrchestrationService;
+pub use text_gen::TextGenerator;
 pub use voice::{clean_transcript, is_attachment_placeholder};
 
 #[cfg(test)]

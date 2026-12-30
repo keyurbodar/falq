@@ -17,6 +17,7 @@ falq-realtime = { path = "../falq-realtime" }
 tokio = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
+yawc = { workspace = true }
 
 # PTY & VT ANSI/VT state machine (zero-alloc vte, NOT alacritty_terminal)
 portable-pty = "0.9"

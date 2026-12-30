@@ -48,4 +48,28 @@ mod tests {
         assert!(!AuthScope::RelayConfigureAdmin.is_standard_grant());
         assert!(AuthScope::RelayConfigureAdmin.is_grantable());
     }
+
+    #[test]
+    fn wire_error_never_emits_http_404_and_exports_ts_schema() {
+        use ts_rs::TS;
+        use utoipa::PartialSchema;
+
+        let err = DomainError::NotFound {
+            resource: "thread",
+            id: "thr_1".into(),
+            code: "thread_not_found",
+        };
+        assert_eq!(err.http_status(), 404);
+        let body = err.to_wire_body(Some("trace_1".into()));
+        assert_ne!(body.code, "http_404");
+        assert_eq!(body.code, "thread_not_found");
+        assert_eq!(body.reason.as_deref(), Some("thread_not_found"));
+
+        // Verify ts-rs & utoipa derivations generate real TypeScript & OpenAPI schemas.
+        let cfg = ts_rs::Config::default();
+        let ts_decl = WireErrorBody::decl(&cfg);
+        assert!(ts_decl.contains("requiredScope"));
+        assert!(AuthScope::decl(&cfg).contains("orchestration:read"));
+        let _schema = ThreadId::schema();
+    }
 }

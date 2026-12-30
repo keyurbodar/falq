@@ -4,9 +4,11 @@
 
 use serde::Serialize;
 use thiserror::Error;
+use ts_rs::TS;
+use utoipa::ToSchema;
 
 /// Canonical wire error body returned by Falq HTTP/WS boundaries.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WireErrorBody {
     pub code: String,

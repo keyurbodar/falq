@@ -8,15 +8,18 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 macro_rules! define_id {
     ($($(#[$meta:meta])* $name:ident => $prefix:literal),* $(,)?) => {
         $(
             $(#[$meta])*
-            #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+            #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS, ToSchema)]
             #[serde(transparent)]
-            pub struct $name(pub Arc<str>);
+            #[schema(value_type = String)]
+            pub struct $name(#[ts(type = "string")] pub Arc<str>);
 
             impl $name {
                 /// Creates an ID from any string-like value.

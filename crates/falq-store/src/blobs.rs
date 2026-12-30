@@ -152,6 +152,61 @@ impl BlobStore {
             Ok(stored)
         }
     }
+
+    /// Deletes a blob's backing content by SHA-256 ID (used by `Store::gc_blobs`).
+    pub(crate) fn delete_content(&self, id: &str) -> Result<bool, StoreError> {
+        if !is_valid_blob_id(id) {
+            return Ok(false);
+        }
+        match &self.backend {
+            BlobBackend::Memory(map) => {
+                let mut guard = map
+                    .lock()
+                    .map_err(|_| StoreError::Invalid("blob mem lock poisoned".to_owned()))?;
+                Ok(guard.remove(id).is_some())
+            }
+            BlobBackend::Disk(root) => {
+                let rel_path = format!("{}/{}/{id}", &id[0..2], &id[2..4]);
+                match root.remove_file(&rel_path) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(StoreError::Io(e)),
+                }
+            }
+        }
+    }
+
+    /// Sweeps stale `.tmp/*.tmp` and `.part` files older than `max_age`.
+    pub(crate) fn gc_stale_temp_files(&self, max_age: std::time::Duration) -> Result<usize, StoreError> {
+        let BlobBackend::Disk(root) = &self.backend else {
+            return Ok(0);
+        };
+        let Ok(tmp_dir) = root.open_dir(".tmp") else {
+            return Ok(0);
+        };
+        let now = std::time::SystemTime::now();
+        let mut removed = 0usize;
+        for entry in tmp_dir.entries()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !(name_str.ends_with(".tmp") || name_str.ends_with(".part")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m.into_std()).ok())
+                .is_some_and(|age| age >= max_age);
+            if stale && tmp_dir.remove_file(&name).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 fn is_valid_blob_id(id: &str) -> bool {

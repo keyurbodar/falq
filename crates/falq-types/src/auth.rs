@@ -2,11 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumCount, EnumIter, EnumString};
+use ts_rs::TS;
+use utoipa::ToSchema;
 
 /// All 18 canonical T3 `AuthEnvironmentScope` literals (Spec 02).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, Display, EnumString,
-    EnumIter, EnumCount,
+    EnumIter, EnumCount, TS, ToSchema,
 )]
 pub enum AuthScope {
     #[serde(rename = "orchestration:read")]
@@ -108,7 +110,7 @@ impl AuthScope {
 /// Controls tool/action approval ceilings across threads and subagents.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, Display,
-    EnumString,
+    EnumString, TS, ToSchema,
 )]
 pub enum RuntimeMode {
     #[serde(rename = "approval-required")]
@@ -151,7 +153,7 @@ impl RuntimeMode {
 /// Controls planning vs direct execution. `Plan` always sticks across subagent hops.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, Display,
-    EnumString,
+    EnumString, TS, ToSchema,
 )]
 pub enum InteractionMode {
     #[default]

@@ -1,4 +1,4 @@
-//! AES-256-GCM + HKDF-SHA256 Vault with wait-free `ArcSwap` `SecretScrubber`.
+//! AES-256-GCM + HKDF-SHA256 Vault with single-pass SIMD `aho-corasick` + `ArcSwap` `SecretScrubber`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -6,18 +6,20 @@ use std::sync::{Arc, Mutex};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use arc_swap::ArcSwap;
 use hkdf::Hkdf;
 use rand::RngCore;
+use rusqlite::Connection;
 use sha2::Sha256;
 
 use crate::StoreError;
 
-/// Authenticated secret encryption + wait-free log/output scrubber.
+/// Authenticated secret encryption + wait-free single-pass SIMD log/output scrubber.
 pub struct Vault {
     cipher: Aes256Gcm,
     map: Mutex<HashMap<String, String>>,
-    sorted_secrets: ArcSwap<Vec<String>>,
+    matcher: ArcSwap<Option<AhoCorasick>>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -27,7 +29,10 @@ impl std::fmt::Debug for Vault {
 }
 
 impl Vault {
-    pub(crate) fn new(data_dir: Option<&Path>, master_key: Option<[u8; 32]>) -> Result<Self, StoreError> {
+    pub(crate) fn new(
+        data_dir: Option<&Path>,
+        master_key: Option<[u8; 32]>,
+    ) -> Result<Self, StoreError> {
         let master = match master_key {
             Some(k) => k,
             None => load_or_create_master_key(data_dir)?,
@@ -44,11 +49,44 @@ impl Vault {
         Ok(Self {
             cipher,
             map: Mutex::new(HashMap::new()),
-            sorted_secrets: ArcSwap::from_pointee(Vec::new()),
+            matcher: ArcSwap::from_pointee(None),
         })
     }
 
-    pub(crate) fn encrypt(&self, key: &str, plaintext: &str) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+    /// Loads all persisted secrets from `vault_secrets` into the live SIMD scrubber at startup.
+    pub(crate) fn hydrate_from_conn(&self, conn: &Connection) -> Result<usize, StoreError> {
+        let mut stmt =
+            conn.prepare_cached("SELECT secret_key, ciphertext, nonce FROM vault_secrets")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut loaded = 0usize;
+        if let Ok(mut guard) = self.map.lock() {
+            for (key, ct, nonce) in rows {
+                if let Ok(pt) = self.decrypt(&key, &ct, &nonce)
+                    && pt.len() >= 6
+                {
+                    guard.insert(key, pt);
+                    loaded += 1;
+                }
+            }
+            self.rebuild_matcher(&guard);
+        }
+        Ok(loaded)
+    }
+
+    pub(crate) fn encrypt(
+        &self,
+        key: &str,
+        plaintext: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
         let mut nonce_bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
@@ -65,7 +103,12 @@ impl Vault {
         Ok((ct, nonce_bytes.to_vec()))
     }
 
-    pub(crate) fn decrypt(&self, key: &str, ciphertext: &[u8], nonce_bytes: &[u8]) -> Result<String, StoreError> {
+    pub(crate) fn decrypt(
+        &self,
+        key: &str,
+        ciphertext: &[u8],
+        nonce_bytes: &[u8],
+    ) -> Result<String, StoreError> {
         if nonce_bytes.len() != 12 {
             return Err(StoreError::Crypto("invalid nonce length".to_owned()));
         }
@@ -90,28 +133,55 @@ impl Vault {
             } else {
                 guard.remove(key);
             }
-            let mut vals: Vec<String> = guard.values().cloned().collect();
-            vals.sort_by_key(|a| std::cmp::Reverse(a.len()));
-            self.sorted_secrets.store(Arc::new(vals));
+            self.rebuild_matcher(&guard);
         }
     }
 
-    /// Wait-free scrubber that replaces every stored secret (`len >= 6`) with `[REDACTED]`.
+    pub(crate) fn untrack(&self, key: &str) {
+        if let Ok(mut guard) = self.map.lock()
+            && guard.remove(key).is_some()
+        {
+            self.rebuild_matcher(&guard);
+        }
+    }
+
+    fn rebuild_matcher(&self, guard: &HashMap<String, String>) {
+        if guard.is_empty() {
+            self.matcher.store(Arc::new(None));
+            return;
+        }
+        let mut patterns: Vec<&str> = guard.values().map(String::as_str).collect();
+        patterns.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        patterns.dedup();
+        if let Ok(ac) = AhoCorasickBuilder::new()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&patterns)
+        {
+            self.matcher.store(Arc::new(Some(ac)));
+        }
+    }
+
+    /// Wait-free single-pass SIMD scrubber replacing every stored secret (`len >= 6`) with `[REDACTED]`.
     #[must_use]
     pub fn scrub(&self, text: &str) -> String {
         if text.is_empty() {
             return String::new();
         }
-        let secrets = self.sorted_secrets.load();
-        if secrets.is_empty() {
+        let guard = self.matcher.load();
+        let Some(ac) = guard.as_ref().as_ref() else {
+            return text.to_owned();
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0usize;
+        for mat in ac.find_iter(text) {
+            out.push_str(&text[last..mat.start()]);
+            out.push_str("[REDACTED]");
+            last = mat.end();
+        }
+        if last == 0 {
             return text.to_owned();
         }
-        let mut out = text.to_owned();
-        for s in secrets.iter() {
-            if out.contains(s.as_str()) {
-                out = out.replace(s.as_str(), "[REDACTED]");
-            }
-        }
+        out.push_str(&text[last..]);
         out
     }
 }

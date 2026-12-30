@@ -6,6 +6,7 @@ pub mod ws;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -25,19 +26,35 @@ pub const TOKEN_EXPIRED_CLOSE_CODE: u16 = 4001;
 pub const MAX_WS_MESSAGE_BYTES: usize = 1 << 20;
 
 const CHANNEL_HISTORY_CAP: usize = 256;
+const CHANNEL_HISTORY_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Exact reconnect recovery classification for `(epoch, offset)` subscriptions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryStatus {
+    /// New subscription with no prior cursor.
+    Fresh,
+    /// Client cursor matched epoch and was within the ring buffer (`synchronized`).
+    Recovered,
+    /// Server epoch changed since client's last connection (`epoch_reset`).
+    EpochReset,
+    /// Client offset fell behind the ring buffer's oldest retained frame (`history_gap`).
+    HistoryGap,
+}
 
 /// Result of subscribing to a channel with an optional `(epoch, offset)` cursor.
 #[derive(Debug)]
 pub struct Subscription {
     pub epoch: String,
+    pub latest_offset: u64,
     pub recovered: bool,
+    pub status: RecoveryStatus,
     pub replay: Vec<EventFrame>,
     pub rx: broadcast::Receiver<EventFrame>,
 }
 
 struct ChannelState {
     next_offset: u64,
-    history: VecDeque<EventFrame>,
+    history: VecDeque<(Instant, EventFrame)>,
     tx: broadcast::Sender<EventFrame>,
 }
 
@@ -50,6 +67,28 @@ impl ChannelState {
             tx,
         }
     }
+
+    fn evict_expired(&mut self, now: Instant) {
+        while let Some((ts, _)) = self.history.front() {
+            if now.saturating_duration_since(*ts) > CHANNEL_HISTORY_TTL {
+                self.history.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Computes a Fossil binary delta (`fossil-delta`) transforming `base` into `target`.
+#[must_use]
+pub fn compute_snapshot_delta(base: &[u8], target: &[u8]) -> Bytes {
+    Bytes::from(fossil_delta::delta(target, base))
+}
+
+/// Applies a Fossil binary delta (`fossil-delta`) onto `base` to reconstruct `target`.
+#[must_use]
+pub fn apply_snapshot_delta(base: &[u8], delta: &[u8]) -> Bytes {
+    Bytes::from(fossil_delta::deltainv(base, delta))
 }
 
 /// Zero-copy realtime pub/sub hub with per-channel `(epoch, offset)` replay recovery.
@@ -83,16 +122,28 @@ impl Hub {
         &self.epoch
     }
 
-    /// Publishes an event onto `channel` and returns `(epoch, offset)`.
-    pub fn publish<T: Serialize>(&self, channel: &str, event: &str, data: &T) -> Result<(String, u64), serde_json::Error> {
-        let raw = Bytes::from(serde_json::to_vec(data)?);
+    /// Publishes an event onto `channel` using `sonic-rs` SIMD JSON and returns `(epoch, offset)`.
+    pub fn publish<T: Serialize>(
+        &self,
+        channel: &str,
+        event: &str,
+        data: &T,
+    ) -> Result<(String, u64), sonic_rs::Error> {
+        let raw = Bytes::from(sonic_rs::to_vec(data)?);
+        Ok((self.epoch.clone(), self.publish_raw(channel, event, raw)))
+    }
+
+    /// Publishes pre-encoded payload bytes onto `channel` with zero copy across subscribers.
+    pub fn publish_raw(&self, channel: &str, event: &str, data: Bytes) -> u64 {
         let state = self
             .channels
             .entry(channel.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(ChannelState::new())))
             .clone();
 
-        let offset = if let Ok(mut guard) = state.lock() {
+        if let Ok(mut guard) = state.lock() {
+            let now = Instant::now();
+            guard.evict_expired(now);
             guard.next_offset += 1;
             let off = guard.next_offset;
             let frame = EventFrame {
@@ -100,19 +151,17 @@ impl Hub {
                 epoch: self.epoch.clone(),
                 offset: off,
                 event: event.to_owned(),
-                data: raw,
+                data,
             };
             if guard.history.len() >= CHANNEL_HISTORY_CAP {
                 guard.history.pop_front();
             }
-            guard.history.push_back(frame.clone());
+            guard.history.push_back((now, frame.clone()));
             let _ = guard.tx.send(frame);
             off
         } else {
             0
-        };
-
-        Ok((self.epoch.clone(), offset))
+        }
     }
 
     /// Subscribes to `channel`, replaying missed frames if `(cursor_epoch, cursor_offset)` is within the ring.
@@ -129,32 +178,39 @@ impl Hub {
             .or_insert_with(|| Arc::new(Mutex::new(ChannelState::new())))
             .clone();
 
-        if let Ok(guard) = state.lock() {
+        if let Ok(mut guard) = state.lock() {
+            guard.evict_expired(Instant::now());
             let rx = guard.tx.subscribe();
-            let (recovered, replay) = match (cursor_epoch, cursor_offset) {
-                (Some(ep), Some(off)) if ep == self.epoch => {
-                    let earliest = guard.history.front().map(|f| f.offset);
-                    let latest = guard.next_offset;
+            let latest = guard.next_offset;
+            let (status, replay) = match (cursor_epoch, cursor_offset) {
+                (None, None) => (RecoveryStatus::Fresh, Vec::new()),
+                (Some(ep), _) if ep != self.epoch => (RecoveryStatus::EpochReset, Vec::new()),
+                (Some(_), Some(off)) => {
+                    let earliest = guard.history.front().map(|(_, f)| f.offset);
                     if off == latest {
-                        (true, Vec::new())
-                    } else if let Some(first) = earliest && off + 1 >= first {
+                        (RecoveryStatus::Recovered, Vec::new())
+                    } else if let Some(first) = earliest
+                        && off + 1 >= first
+                    {
                         let missed = guard
                             .history
                             .iter()
-                            .filter(|f| f.offset > off)
-                            .cloned()
+                            .filter(|(_, f)| f.offset > off)
+                            .map(|(_, f)| f.clone())
                             .collect();
-                        (true, missed)
+                        (RecoveryStatus::Recovered, missed)
                     } else {
-                        (false, Vec::new())
+                        (RecoveryStatus::HistoryGap, Vec::new())
                     }
                 }
-                (None, None) => (true, Vec::new()),
-                _ => (false, Vec::new()),
+                (Some(_), None) | (None, Some(_)) => (RecoveryStatus::EpochReset, Vec::new()),
             };
+            let recovered = matches!(status, RecoveryStatus::Fresh | RecoveryStatus::Recovered);
             Subscription {
                 epoch: self.epoch.clone(),
+                latest_offset: latest,
                 recovered,
+                status,
                 replay,
                 rx,
             }
@@ -163,7 +219,9 @@ impl Hub {
             drop(tx);
             Subscription {
                 epoch: self.epoch.clone(),
+                latest_offset: 0,
                 recovered: false,
+                status: RecoveryStatus::EpochReset,
                 replay: Vec::new(),
                 rx,
             }

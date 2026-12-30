@@ -22,8 +22,31 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
 pub use blobs::{BlobMeta, BlobStore};
-pub use cache::{CacheStore, ETagEntry};
+pub use cache::{CacheStore, DocPreviewEntry, ETagEntry, HostTelemetryBucket, HostTelemetrySample};
 pub use vault::Vault;
+
+/// T3 Code `DatabaseStorage.ts` compaction recommendation threshold (1 GiB).
+pub const DATABASE_COMPACTION_RECOMMENDED_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Snapshot of `falq.db` disk & freelist metrics (`server.getDatabaseStorage`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseStorageStats {
+    pub page_size: u64,
+    pub page_count: u64,
+    pub freelist_count: u64,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub compaction_recommended: bool,
+}
+
+/// Outcome of a blob garbage collection pass (`Store::gc_blobs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlobGcReport {
+    pub stale_temp_files_removed: usize,
+    pub unreferenced_blobs_removed: usize,
+    pub bytes_freed: u64,
+}
 
 const MAIN_SCHEMA_SQL: &str = include_str!("../migrations/001_main.sql");
 const CACHE_SCHEMA_SQL: &str = include_str!("../migrations/002_cache.sql");
@@ -190,6 +213,13 @@ impl Store {
         let blobs = Arc::new(BlobStore::new(opts.data_dir.as_deref())?);
         let vault = Arc::new(Vault::new(opts.data_dir.as_deref(), opts.vault_master_key)?);
 
+        // Hydrate live SIMD SecretScrubber from any persisted vault_secrets rows on startup.
+        if let Some(first_reader) = reader_conns.first()
+            && let Ok(guard) = first_reader.lock()
+        {
+            let _ = vault.hydrate_from_conn(&guard);
+        }
+
         let store = Arc::new(Self {
             data_dir: opts.data_dir,
             writer_tx,
@@ -258,6 +288,133 @@ impl Store {
         .await
     }
 
+    /// Adaptive time-bounded `PRAGMA incremental_vacuum` (4ms budget matching T3 `DatabaseStorage.ts`).
+    pub async fn reclaim_incremental_budgeted(&self, budget_ms: u64) -> Result<u32, StoreError> {
+        let budget = std::time::Duration::from_millis(budget_ms.max(1));
+        self.write(move |conn| {
+            let start = std::time::Instant::now();
+            let mut batch_pages = 8u32;
+            let mut total_reclaimed = 0u32;
+            while start.elapsed() < budget {
+                let freelist_before = conn
+                    .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))?
+                    .max(0) as u64;
+                if freelist_before == 0 {
+                    break;
+                }
+                conn.execute_batch(&format!("PRAGMA incremental_vacuum({batch_pages});"))?;
+                let freelist_after = conn
+                    .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))?
+                    .max(0) as u64;
+                let freed = freelist_before.saturating_sub(freelist_after) as u32;
+                total_reclaimed = total_reclaimed.saturating_add(freed);
+                if freed == 0 {
+                    break;
+                }
+                batch_pages = (batch_pages * 2).min(64);
+            }
+            Ok(total_reclaimed)
+        })
+        .await
+    }
+
+    /// Returns live `falq.db` page, freelist, and WAL size statistics.
+    pub async fn database_storage_stats(&self) -> Result<DatabaseStorageStats, StoreError> {
+        let wal_bytes = self
+            .data_dir
+            .as_ref()
+            .and_then(|d| std::fs::metadata(d.join("falq.db-wal")).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        self.read(move |conn| {
+            let page_size = conn
+                .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?
+                .max(0) as u64;
+            let page_count = conn
+                .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?
+                .max(0) as u64;
+            let freelist_count = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))?
+                .max(0) as u64;
+            let db_bytes = page_size.saturating_mul(page_count);
+            let reclaimable_bytes = page_size.saturating_mul(freelist_count);
+            let compaction_recommended = db_bytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES
+                || reclaimable_bytes >= (DATABASE_COMPACTION_RECOMMENDED_BYTES / 4);
+            Ok(DatabaseStorageStats {
+                page_size,
+                page_count,
+                freelist_count,
+                db_bytes,
+                wal_bytes,
+                reclaimable_bytes,
+                compaction_recommended,
+            })
+        })
+        .await
+    }
+
+    /// Garbage-collects stale `.tmp`/`.part` files and unreferenced/expired blobs.
+    pub async fn gc_blobs(
+        &self,
+        referenced_ids: &std::collections::HashSet<String>,
+        stale_tmp_age: std::time::Duration,
+        pending_ttl_ms: i64,
+    ) -> Result<BlobGcReport, StoreError> {
+        let stale_temp_files_removed = self.blobs.gc_stale_temp_files(stale_tmp_age)?;
+        let cutoff_ms = now_ms().saturating_sub(pending_ttl_ms);
+        let candidates: Vec<(String, String, i64, i64)> = self
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, thread_id, stored_bytes, created_at_ms FROM blobs",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await?;
+
+        let mut to_delete: Vec<(String, u64)> = Vec::new();
+        for (id, thread_id, stored_bytes, created_at_ms) in candidates {
+            if referenced_ids.contains(&id) {
+                continue;
+            }
+            let is_expired_pending =
+                thread_id.starts_with("pending-") && created_at_ms <= cutoff_ms;
+            let is_unreferenced = thread_id.is_empty() || is_expired_pending;
+            if is_unreferenced {
+                to_delete.push((id, stored_bytes.max(0) as u64));
+            }
+        }
+
+        let mut report = BlobGcReport {
+            stale_temp_files_removed,
+            unreferenced_blobs_removed: 0,
+            bytes_freed: 0,
+        };
+        if to_delete.is_empty() {
+            return Ok(report);
+        }
+
+        let ids_only: Vec<String> = to_delete.iter().map(|(id, _)| id.clone()).collect();
+        self.write(move |conn| {
+            let mut stmt = conn.prepare_cached("DELETE FROM blobs WHERE id = ?1")?;
+            for id in &ids_only {
+                stmt.execute([id])?;
+            }
+            Ok(())
+        })
+        .await?;
+
+        for (id, bytes) in to_delete {
+            let _ = self.blobs.delete_content(&id);
+            self.hot_cache.invalidate(&format!("blob:{id}")).await;
+            report.unreferenced_blobs_removed += 1;
+            report.bytes_freed = report.bytes_freed.saturating_add(bytes);
+        }
+        Ok(report)
+    }
+
     /// Stores a content-addressed blob (disk via `cap-std` + metadata row in `blobs`).
     pub async fn put_blob(
         &self,
@@ -269,29 +426,59 @@ impl Store {
         let meta = self.blobs.write_content(&mime_type, &filename, &thread_id, data)?;
         let m_clone = meta.clone();
         self.write(move |conn| {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "INSERT OR IGNORE INTO blobs (id, mime_type, filename, size_bytes, stored_bytes, encoding, thread_id, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                rusqlite::params![
-                    m_clone.id,
-                    m_clone.mime_type,
-                    m_clone.filename,
-                    m_clone.size_bytes,
-                    m_clone.stored_bytes,
-                    m_clone.encoding,
-                    m_clone.thread_id,
-                    m_clone.created_at_ms,
-                ],
             )?;
+            stmt.execute(rusqlite::params![
+                m_clone.id,
+                m_clone.mime_type,
+                m_clone.filename,
+                m_clone.size_bytes,
+                m_clone.stored_bytes,
+                m_clone.encoding,
+                m_clone.thread_id,
+                m_clone.created_at_ms,
+            ])?;
             Ok(())
         })
         .await?;
+        if data.len() <= 256 * 1024 {
+            self.hot_cache
+                .insert(format!("blob:{}", meta.id), Bytes::copy_from_slice(data))
+                .await;
+        }
         let id = meta.id.clone();
         self.read(move |conn| {
-            let row = conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, mime_type, filename, size_bytes, stored_bytes, encoding, thread_id, created_at_ms FROM blobs WHERE id = ?1",
-                [&id],
-                |r| {
+            )?;
+            let row = stmt.query_row([&id], |r| {
+                Ok(BlobMeta {
+                    id: r.get(0)?,
+                    mime_type: r.get(1)?,
+                    filename: r.get(2)?,
+                    size_bytes: r.get(3)?,
+                    stored_bytes: r.get(4)?,
+                    encoding: r.get(5)?,
+                    thread_id: r.get(6)?,
+                    created_at_ms: r.get(7)?,
+                })
+            })?;
+            Ok(row)
+        })
+        .await
+    }
+
+    /// Reads blob metadata + decoded raw bytes (backed by stampede-free `moka` `hot_cache`).
+    pub async fn get_blob(&self, id: &str) -> Result<(BlobMeta, Bytes), StoreError> {
+        let id_owned = id.to_owned();
+        let meta = self
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, mime_type, filename, size_bytes, stored_bytes, encoding, thread_id, created_at_ms FROM blobs WHERE id = ?1",
+                )?;
+                stmt.query_row([&id_owned], |r| {
                     Ok(BlobMeta {
                         id: r.get(0)?,
                         mime_type: r.get(1)?,
@@ -302,34 +489,7 @@ impl Store {
                         thread_id: r.get(6)?,
                         created_at_ms: r.get(7)?,
                     })
-                },
-            )?;
-            Ok(row)
-        })
-        .await
-    }
-
-    /// Reads blob metadata + decoded raw bytes.
-    pub async fn get_blob(&self, id: &str) -> Result<(BlobMeta, Bytes), StoreError> {
-        let id_owned = id.to_owned();
-        let meta = self
-            .read(move |conn| {
-                conn.query_row(
-                    "SELECT id, mime_type, filename, size_bytes, stored_bytes, encoding, thread_id, created_at_ms FROM blobs WHERE id = ?1",
-                    [&id_owned],
-                    |r| {
-                        Ok(BlobMeta {
-                            id: r.get(0)?,
-                            mime_type: r.get(1)?,
-                            filename: r.get(2)?,
-                            size_bytes: r.get(3)?,
-                            stored_bytes: r.get(4)?,
-                            encoding: r.get(5)?,
-                            thread_id: r.get(6)?,
-                            created_at_ms: r.get(7)?,
-                        })
-                    },
-                )
+                })
                 .map_err(|e| {
                     if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
                         StoreError::NotFound(format!("blob {id_owned}"))
@@ -339,25 +499,43 @@ impl Store {
                 })
             })
             .await?;
+
+        if meta.size_bytes <= 256 * 1024 {
+            let cache_key = format!("blob:{}", meta.id);
+            let blobs = Arc::clone(&self.blobs);
+            let bid = meta.id.clone();
+            let enc = meta.encoding.clone();
+            let data = self
+                .hot_cache
+                .try_get_with(cache_key, async move {
+                    tokio::task::spawn_blocking(move || blobs.read_content(&bid, &enc))
+                        .await
+                        .map_err(|e| StoreError::Invalid(format!("blob read panicked: {e}")))?
+                })
+                .await
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+            return Ok((meta, data));
+        }
+
         let data = self.blobs.read_content(&meta.id, &meta.encoding)?;
         Ok((meta, data))
     }
 
-    /// Encrypts and persists a Vault secret and refreshes the live `SecretScrubber`.
+    /// Encrypts and persists a Vault secret and refreshes the live SIMD `SecretScrubber`.
     pub async fn set_secret(&self, key: &str, plaintext: &str) -> Result<(), StoreError> {
         let (ct, nonce) = self.vault.encrypt(key, plaintext)?;
         let key_owned = key.to_owned();
         let ts = now_ms();
         self.write(move |conn| {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO vault_secrets (secret_key, ciphertext, nonce, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(secret_key) DO UPDATE SET
                    ciphertext = excluded.ciphertext,
                    nonce = excluded.nonce,
                    updated_at_ms = excluded.updated_at_ms",
-                rusqlite::params![key_owned, ct, nonce, ts],
             )?;
+            stmt.execute(rusqlite::params![key_owned, ct, nonce, ts])?;
             Ok(())
         })
         .await?;
@@ -365,23 +543,37 @@ impl Store {
         Ok(())
     }
 
+    /// Removes a Vault secret from SQLite and the live `SecretScrubber`.
+    pub async fn delete_secret(&self, key: &str) -> Result<bool, StoreError> {
+        let key_owned = key.to_owned();
+        let removed = self
+            .write(move |conn| {
+                let mut stmt =
+                    conn.prepare_cached("DELETE FROM vault_secrets WHERE secret_key = ?1")?;
+                let n = stmt.execute([&key_owned])?;
+                Ok(n > 0)
+            })
+            .await?;
+        self.vault.untrack(key);
+        Ok(removed)
+    }
+
     /// Decrypts a Vault secret by key.
     pub async fn get_secret(&self, key: &str) -> Result<String, StoreError> {
         let key_owned = key.to_owned();
         let (ct, nonce): (Vec<u8>, Vec<u8>) = self
             .read(move |conn| {
-                conn.query_row(
+                let mut stmt = conn.prepare_cached(
                     "SELECT ciphertext, nonce FROM vault_secrets WHERE secret_key = ?1",
-                    [&key_owned],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|e| {
-                    if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
-                        StoreError::NotFound(format!("secret {key_owned}"))
-                    } else {
-                        StoreError::Sqlite(e)
-                    }
-                })
+                )?;
+                stmt.query_row([&key_owned], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| {
+                        if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+                            StoreError::NotFound(format!("secret {key_owned}"))
+                        } else {
+                            StoreError::Sqlite(e)
+                        }
+                    })
             })
             .await?;
         self.vault.decrypt(key, &ct, &nonce)
@@ -542,5 +734,77 @@ mod tests {
         assert_eq!(hits, 1);
 
         store.reclaim_incremental(16).await.unwrap();
+
+        // 6. rkyv DocPreviewCache + SQL GROUP BY HostTelemetryBuckets.
+        let doc = DocPreviewEntry {
+            mime_type: "application/pdf".into(),
+            title: "Design Spec".into(),
+            page_count: 12,
+            rendered_html: "<h1>Design Spec</h1>".into(),
+            plain_text_excerpt: "Zero GC Rust".into(),
+        };
+        store
+            .cache
+            .put_doc_preview_rkyv("/docs/spec.pdf", 123456, 4096, &doc)
+            .unwrap();
+        let got_doc = store
+            .cache
+            .get_doc_preview_rkyv("/docs/spec.pdf", 123456, 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_doc, doc);
+
+        for (ts, cpu, rss) in [(60_000, 10.0, 100), (65_000, 30.0, 200), (120_000, 50.0, 300)] {
+            store
+                .cache
+                .record_host_telemetry(&HostTelemetrySample {
+                    sample_ts_ms: ts,
+                    cpu_percent: cpu,
+                    rss_bytes: rss,
+                    heap_bytes: rss / 2,
+                    disk_free_bytes: 1_000_000,
+                    pressure_level: "normal".into(),
+                })
+                .unwrap();
+        }
+        let buckets = store
+            .cache
+            .query_host_telemetry_buckets(0, 200_000, 60_000)
+            .unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].sample_count, 2);
+        assert!((buckets[0].avg_cpu_percent - 20.0).abs() < 0.01);
+
+        // 7. DatabaseStorageStats + budgeted incremental vacuum.
+        let stats = store.database_storage_stats().await.unwrap();
+        assert!(stats.db_bytes > 0);
+        assert!(!stats.compaction_recommended);
+        let _ = store.reclaim_incremental_budgeted(4).await.unwrap();
+
+        // 8. cap-std traversal rejection & Blob GC.
+        assert!(store.get_blob("../../etc/passwd").await.is_err());
+        let orphan = store
+            .put_blob("text/plain".into(), "orphan.txt".into(), String::new(), b"orphan-data")
+            .await
+            .unwrap();
+        let mut keep = std::collections::HashSet::new();
+        keep.insert(m1.id.clone());
+        let gc = store
+            .gc_blobs(&keep, std::time::Duration::from_secs(0), 0)
+            .await
+            .unwrap();
+        assert_eq!(gc.unreferenced_blobs_removed, 1);
+        assert!(store.get_blob(&orphan.id).await.is_err());
+        assert!(store.get_blob(&m1.id).await.is_ok());
+
+        // 9. Reopen store from same data_dir -> Vault auto-hydrates persisted secrets into SIMD scrubber!
+        drop(store);
+        let reopened = Store::open(StoreOptions {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        let rescrubbed = reopened.vault.scrub(&format!("leaked={secret}"));
+        assert_eq!(rescrubbed, "leaked=[REDACTED]");
     }
 }

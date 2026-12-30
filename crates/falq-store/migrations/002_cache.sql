@@ -12,15 +12,14 @@ CREATE TABLE IF NOT EXISTS http_etag_cache (
 CREATE INDEX IF NOT EXISTS idx_http_etag_exp ON http_etag_cache(expires_at_ms ASC);
 
 CREATE TABLE IF NOT EXISTS host_telemetry_samples (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    sampled_at_ms   INTEGER NOT NULL,
-    cpu_pct         REAL NOT NULL DEFAULT 0,
-    mem_used_bytes  INTEGER NOT NULL DEFAULT 0,
-    mem_total_bytes INTEGER NOT NULL DEFAULT 0,
+    sample_ts_ms    INTEGER PRIMARY KEY,
+    cpu_percent     REAL NOT NULL DEFAULT 0,
+    rss_bytes       INTEGER NOT NULL DEFAULT 0,
+    heap_bytes      INTEGER NOT NULL DEFAULT 0,
     disk_free_bytes INTEGER NOT NULL DEFAULT 0,
-    payload_json    TEXT NOT NULL DEFAULT '{}'
+    pressure_level  TEXT NOT NULL DEFAULT 'normal'
 );
-CREATE INDEX IF NOT EXISTS idx_host_telemetry_ts ON host_telemetry_samples(sampled_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_host_telemetry_ts ON host_telemetry_samples(sample_ts_ms DESC);
 
 CREATE TABLE IF NOT EXISTS doc_preview_cache (
     cache_key     TEXT PRIMARY KEY,

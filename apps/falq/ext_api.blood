@@ -2338,12 +2338,6 @@ priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fail
     add_wave3_routes(mut b, policy)?
     add_wave4_routes(mut b, policy)?
     add_live_ext_routes(mut b, policy)?
-    if default_falq_namespace_registry() is .Ok(reg) {
-        let r = reg.clone()
-        if r.route_id("limit_recovery", 0u32) is .Ok(base) {
-            let _ = r.resolve_namespace(base)
-        }
-    }
 }
 
 /// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.

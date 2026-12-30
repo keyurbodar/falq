@@ -397,8 +397,8 @@ priv fn dir_slug(title: str) -> str {
 /// after it was copied, or "".
 priv fn move_dir(from: str, to: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     if (try std.sys.Fs.rename(from, to)).is_ok() { return .Ok("") }
-    // Another file system. `cp` keeps links, modes and times.
-    let ran = try std.sys.Process.run_status(std.sys.Command { program: "/bin/cp", args: ["-a", "--", "${from}/.", "${to}/"], cwd: "/", stdout: .Null, stderr: .Capture, timeout_ns: 600_000_000_000u64 })
+    // Cross-filesystem move: prefer copy-on-write (--reflink=auto) with a bounded 60s timeout so HTTP workers never hang 10 minutes.
+    let ran = try std.sys.Process.run_status(std.sys.Command { program: "/bin/cp", args: ["-a", "--reflink=auto", "--", "${from}/.", "${to}/"], cwd: "/", stdout: .Null, stderr: .Capture, timeout_ns: 60_000_000_000u64 })
     if ran is .Ok(done) && done.status is .Code { code: 0u8 } {
         return .Ok(if (try std.sys.Fs.remove_tree(from)) is .Err(e) { "a copy of '${to}' stays at '${from}': ${e.kind.message()}" } else { "" })
     }

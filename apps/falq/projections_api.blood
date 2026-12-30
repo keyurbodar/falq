@@ -248,12 +248,12 @@ pub fn handle_secrets_check(
     }
     if eff_provider == "env" {
         let var_name = strip_prefix_str(reference, "env://").trim()
-        let found = false
-        for kv in fx.base_child_env {
+        let found = for kv in fx.base_child_env {
             if kv.starts_with("${var_name}=") && kv.len() > var_name.len() + 1u64 {
-                found = true
-                break
+                break true
             }
+        } else {
+            false
         }
         return http.Response.json(200u16, SecretsCheckReply {
             ok: found,

@@ -195,11 +195,19 @@ export function DiffAnnotationBar({
         client.reviewAnnotationsSendBatch({
           thread_id: threadId,
           annotation_ids: ids,
-        }),
+          dispatch: true,
+          resolve_after: true,
+        } as Parameters<typeof client.reviewAnnotationsSendBatch>[0]),
       );
-      const sentCount = typeof res.sent_count === "number" ? res.sent_count : ids.length;
+      const rawRes = res as { readonly count?: number; readonly sent_count?: number };
+      const sentCount =
+        typeof rawRes.count === "number"
+          ? rawRes.count
+          : typeof rawRes.sent_count === "number"
+            ? rawRes.sent_count
+            : ids.length;
       setAnnotations((prev) =>
-        prev.map((a) => (ids.includes(a.id) ? { ...a, status: "sent" } : a)),
+        prev.map((a) => (ids.includes(a.id) ? { ...a, status: "resolved" } : a)),
       );
       onBatchSent?.(sentCount);
     } catch (err) {

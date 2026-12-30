@@ -994,12 +994,13 @@ pub fn run_cli_schedule(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std
         "update" => {
             let w = std.json.Writer.new()
             w.begin_object()
+            if !parsed.id.is_empty() { w.field_str("id", parsed.id) }
             if !parsed.name.is_empty() { w.field_str("name", parsed.name) }
             if !parsed.schedule.is_empty() { w.field_str("schedule", parsed.schedule) }
             if !parsed.prompt.is_empty() { w.field_str("prompt", parsed.prompt) }
             if parsed.has_enabled { w.field_bool("enabled", parsed.enabled) }
             w.end_object()
-            cj_emit_http_result(cli_http_json("PATCH", "/api/v1/routines/${cj_url_encode(parsed.id)}", w.finish()), parsed.json)
+            cj_emit_http_result(cli_http_json("POST", "/api/v1/routines", w.finish()), parsed.json)
         }
         "delete" => cj_emit_http_result(cli_http_json("DELETE", "/api/v1/routines/${cj_url_encode(parsed.id)}"), parsed.json)
         "run" => cj_emit_http_result(cli_http_json("POST", "/api/v1/routines/${cj_url_encode(parsed.id)}/run", "{}"), parsed.json)

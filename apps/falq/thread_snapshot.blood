@@ -262,6 +262,18 @@ priv fn channel_position(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState
     std.sync.Shared.with_mutex<agent.EventHubState, realtime.StreamPosition>(hub) { mut st => st.broker.recover(topic, std.u64.MAX, "").pos }
 }
 
+/// Fast structural revision fingerprint for [[ThreadSnapshotReply]] — avoids double-encoding a 4 MiB JSON body.
+priv fn snapshot_rev(out: ThreadSnapshotReply) -> u64 {
+    let t_tag = if out.thread is .Some(t) { "${t.id}:${t.updated_at}:${t.status}:${t.title}:${t.has_proposed_plan}:${t.pinned}" } else { "" }
+    let last_item = if out.items.is_empty() { "" } else {
+        let last = out.items[out.items.len() - 1u64]
+        "${last.seq}:${last.id}:${last.content.len()}:${last.meta_json.len()}"
+    }
+    let lr_tag = if out.limit_recovery is .Some(lr) { "${lr.auto_resume}:${lr.snooze}:${lr.reset_at_ms}:${lr.updated_at_ms}" } else { "" }
+    let fp = "${t_tag}|${out.oldest_seq}|${out.has_more}|${out.items.len()}|${last_item}|${out.deferred_turns.len()}|${out.pending_turns.len()}|${out.pending_requests.len()}|${out.queue.items.len()}|${out.todos.len()}|${out.context_tokens}|${out.attachments.len()}|${out.recent_turn_files.len()}|${lr_tag}"
+    wire_rev(fp)
+}
+
 /// The end of a thread, by turns unless `tail` says how many items, or the items before `before_seq`, with all a client shows
 /// around them.
 priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<WarmCache<TurnFilesSummary>>>, id: str, tail: Option<i64>, before_seq: i64) -> ThreadSnapshotReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.McpTools } fails { sql.Error } {
@@ -271,7 +283,7 @@ priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mute
     // Items from before the server kept the diff of an edit.
     for i in mut out.items { keep_edit_diff(mut i) }
     if before_seq > 0i64 {
-        out.rev = wire_rev(std.json.encode(out))
+        out.rev = snapshot_rev(out)
         return out
     }
     out.todos = store.run_store< Result<Vec<store.TodoRow>, sql.Error>>(fx.db) { mut s => try s.list_todos(id) }?
@@ -280,7 +292,7 @@ priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mute
     let checkpoints = worktree_checkpoints(fx, turns.view_of())
     out.recent_turn_files = [summarize_turn(fx, cache, t, checkpoints.get_cloned(t)) for t in turns]
     out.thread = .Some(thread)
-    out.rev = wire_rev(std.json.encode(out))
+    out.rev = snapshot_rev(out)
     out.epoch = pos.epoch
     out.offset = pos.offset
     out

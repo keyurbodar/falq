@@ -34,10 +34,17 @@ priv fn known_branch_pr(db: store.Store, dir: str, status: store.GitRichStatus) 
     pr
 }
 
+/// Cheap structural fingerprint for [[GitStatusReply]] without double-encoding the full response JSON.
+priv fn git_status_rev(reply: GitStatusReply) -> u64 {
+    let pr_tag = if reply.pr is .Some(p) { "${p.number}:${p.state}:${p.updated_at}" } else { "" }
+    let fp = "${reply.ok}:${reply.error}:${reply.status.repo_root}:${reply.status.branch}:${reply.status.head_oid}:${reply.status.changed_files}:${reply.status.ahead}:${reply.status.behind}:${pr_tag}"
+    wire_rev(fp)
+}
+
 /// What `/git/status` answers.
 priv fn describe_git_status(fx: FalqRuntime, dir: str) -> GitStatusReply needs { store.FalqDb, std.sys.Fs } {
     let reply = read_git_status(fx, dir)
-    reply.rev = wire_rev(std.json.encode(reply))
+    reply.rev = git_status_rev(reply)
     reply
 }
 

@@ -3919,19 +3919,29 @@
       "capability": "OpenAPI 3.1 Route Coverage (458 declared Blood routes vs 260 in /openapi.json)",
       "benchmark": "Blood 0.0.25",
       "priority": "P1",
-      "status": "PARTIAL",
+      "status": "FULL",
       "layers": {
         "backend": "apps/falq/openapi.blood:1, pkg/protocol/openapi_schema.blood:1",
         "api": "web/packages/client-runtime/src/falq/client.ts:1",
         "ui": null,
         "tests": "scripts/audit_tool_surface.mjs:1"
       },
-      "missing_details": "198 of 458 declared Blood HTTP routes (including all Wave A-D, Wave 1-4, usage-limits, limit-recovery, review-annotations, workflows) are absent from /openapi.json.",
+      "missing_details": "",
       "probes": [
         {
           "type": "file_contains",
-          "file": "pkg/protocol/openapi_schema.blood",
-          "pattern": "enrich_openapi_json"
+          "file": "apps/falq/openapi.blood",
+          "pattern": "protocol.enrich_openapi_json"
+        },
+        {
+          "type": "openapi_route",
+          "method": "POST",
+          "path": "/api/v1/review/annotations"
+        },
+        {
+          "type": "openapi_route",
+          "method": "GET",
+          "path": "/api/v1/providers/usage-limits"
         }
       ]
     },
@@ -3972,19 +3982,13 @@
       "priority": "P1",
       "status": "DEAD",
       "layers": {
-        "backend": "apps/falq/namespace_router.blood:1, apps/falq/api.blood:1",
+        "backend": "apps/falq/api.blood:1",
         "api": null,
         "ui": "web/apps/web/src/components/workflows/WorkflowInbox.tsx:1, web/apps/web/src/components/workflows/WorkflowDefinitionEditor.tsx:1",
-        "tests": "apps/falq/namespace_router_tests.blood:1"
+        "tests": null
       },
-      "missing_details": "namespace_router.blood result is discarded (theater wiring); side-chats/promote & projects/directory-status & recover-directory have 0 client callers; WorkflowInbox, WorkflowDefinitionEditor, and web/packages/component-fixtures are unmounted/test-only.",
-      "probes": [
-        {
-          "type": "file_contains",
-          "file": "apps/falq/namespace_router.blood",
-          "pattern": "resolve_namespace"
-        }
-      ]
+      "missing_details": "namespace_router deleted; remaining orphans: side-chats/promote, projects/directory-status & recover-directory, WorkflowInbox, WorkflowDefinitionEditor, component-fixtures.",
+      "probes": []
     },
     {
       "id": "n3-durable-v2-tasks-schema-collision",

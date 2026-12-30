@@ -16,9 +16,17 @@ priv const MAX_TRUSTED_SESSIONS: u64 = 1024u64
 /// The sessions verified lately.
 priv struct SessionAuthCache {
     /// Until when each is believed, in Unix milliseconds, by the hash of its token. Never past its own end.
-    pub trusted: Map<str, i64> = Map.with_capacity(0u64)
+    pub trusted: std.SecureMap<str, i64>
     /// Moves on with every revocation, so that what was read before one is not kept after it.
     pub revocations: u64 = 0u64
+}
+
+priv fn session_auth_cache_new() -> SessionAuthCache {
+    let key = std.crypto.SipKey.from_bytes([
+        0x46u8, 0x61u8, 0x6cu8, 0x71u8, 0x53u8, 0x65u8, 0x73u8, 0x73u8,
+        0x41u8, 0x75u8, 0x74u8, 0x68u8, 0x32u8, 0x30u8, 0x32u8, 0x36u8,
+    ])
+    SessionAuthCache { trusted: std.SecureMap.with_key<str, i64>(key), revocations: 0u64 }
 }
 
 /// Tells whether a session cookie is good without waiting for the writer of the database (`sql.sqlite.Open` WAL readers).
@@ -30,7 +38,7 @@ pub struct SessionVerifier {
 pub fn SessionVerifier.new(db: store.Store) -> SessionVerifier {
     SessionVerifier {
         db: db.clone(),
-        cache: std.sync.Shared.new_mutex<SessionAuthCache>(SessionAuthCache {}),
+        cache: std.sync.Shared.new_mutex<SessionAuthCache>(session_auth_cache_new()),
     }
 }
 
@@ -55,7 +63,7 @@ pub fn SessionVerifier.is_valid(v: SessionVerifier, token: str, now_ms: i64) -> 
     if token.is_empty() { return false }
     let hash = store.browser_session_hash(token)
     let (is_trusted, revocations) = lock_state<SessionAuthCache, (bool, u64)>(v.cache) { mut c =>
-        ((c.trusted.get_cloned(hash) ?? 0i64) > now_ms, c.revocations)
+        ((c.trusted.get_cloned(hash.clone()) ?? 0i64) > now_ms, c.revocations)
     }
     if is_trusted { return true }
     let until = now_ms + SESSION_TRUST_MS
@@ -65,7 +73,7 @@ pub fn SessionVerifier.is_valid(v: SessionVerifier, token: str, now_ms: i64) -> 
     }
     lock_state<SessionAuthCache, ()>(v.cache) { mut c =>
         if c.revocations != revocations { return }
-        if c.trusted.len() >= MAX_TRUSTED_SESSIONS && !c.trusted.contains(hash) { c.trusted.clear() }
+        if c.trusted.len() >= MAX_TRUSTED_SESSIONS && !c.trusted.contains(hash.clone()) { c.trusted.clear() }
         c.trusted.insert(hash.clone(), until)
     }
     true

@@ -59,6 +59,15 @@ function measure() {
     path.join(ROOT, "apps/falq"),
     (_full, name) => name.endsWith(".blood") && !name.endsWith("_tests.blood"),
   );
+  const pkgServerNonTest = walkFiles(
+    path.join(ROOT, "pkg/server"),
+    (_full, name) => name.endsWith(".blood") && !name.endsWith("_tests.blood"),
+  );
+  const serverAndAppNonTest = [...appsFalqNonTest, ...pkgServerNonTest];
+  const allPkgManifests = [
+    ...walkFiles(path.join(ROOT, "pkg"), (_full, name) => name === "package.blood"),
+    ...walkFiles(path.join(ROOT, "apps"), (_full, name) => name === "package.blood"),
+  ];
   const pkgStoreNonTest = walkFiles(
     path.join(ROOT, "pkg/store"),
     (_full, name) => name.endsWith(".blood") && !name.endsWith("_tests.blood"),
@@ -127,11 +136,11 @@ function measure() {
     apps_falq_loc: countLines(appsFalqNonTest),
     apps_falq_files: appsFalqNonTest.length,
     apps_falq_deps: appsFalqDeps,
-    bsqlite_refs: countMatches([...pkgStoreNonTest, ...appsFalqNonTest], /\bbsqlite\./g),
-    manual_route_consts: countMatches(appsFalqNonTest, /\bconst\s+ROUTE_[A-Z0-9_]+/g),
+    bsqlite_refs: countMatches([...pkgStoreNonTest, ...serverAndAppNonTest, ...allPkgManifests], /\bbsqlite\.|name:\s*"bsqlite"/g),
+    manual_route_consts: countMatches(serverAndAppNonTest, /\bconst\s+ROUTE_[A-Z0-9_]+/g),
     shared_with_mutex: countMatches(allProdBlood, /\bShared\.with_mutex\b/g),
     map_new: countMatches(allProdBlood, /\bMap\.new\b/g),
-    json_writer_new: countMatches(appsFalqNonTest, /\bstd\.json\.Writer\.new\b/g),
+    json_writer_new: countMatches(serverAndAppNonTest, /\bstd\.json\.Writer\.new\b/g),
     peer_curl_calls: peerCurlCalls,
     pkg_title_loc: countLines(pkgTitleNonTest),
     client_runtime_falq_loc: countLines(clientRuntimeFalq),

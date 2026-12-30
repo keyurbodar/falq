@@ -19,8 +19,8 @@ test "every topic of ext_docs has a page, which names all there is to name" {
         "rightPanel.tabs", "statusBar.left", "statusBar.center", "statusBar.right", "overlays",
     ] { assert slots.contains("| ${id} |") }
     // The same names as in the types, so that neither falls behind.
-    for name in tokens.split("| Tokens.")[1u64..20u64] { assert EXT_SDK_DTS.contains("readonly ${name.split(" ")[0]}: Token<") }
-    for name in slots.split("| Slots.")[1u64..16u64] { assert EXT_SDK_DTS.contains("readonly ${name.split(" ")[0]}: Slot<") }
+    for name in tokens.split("| Tokens.")[1u64..20u64] { assert ext.EXT_SDK_DTS.contains("readonly ${name.split(" ")[0]}: Token<") }
+    for name in slots.split("| Slots.")[1u64..16u64] { assert ext.EXT_SDK_DTS.contains("readonly ${name.split(" ")[0]}: Slot<") }
     let mobile = ext_docs_page("mobile") ?? ""
     assert mobile.contains("[mobile]") && mobile.contains("ui_surfaces") && mobile.contains("sdk.os.") && mobile.contains("dist/mobile.<hash>.js")
     let modes = ext_docs_page("modes") ?? ""
